@@ -2678,6 +2678,534 @@ static void katToken(void){
   sqlite3_close(db);
 }
 
+/* ---- parse.c: lemon's driver on the real tables (decision 0006) ----
+** kpParser is sqlite3Parser with the grammar's actions removed, as lemon generates it for SQLite's settings
+** (YYNOERRORRECOVERY, YYFALLBACK, YYWILDCARD, a growable stack): it calls the amalgamation's own
+** yy_find_shift_action and yy_find_reduce_action on its tables, and logs each step. kpRun is the token loop of
+** sqlite3RunParser feeding it, with the error messages sqlite3ErrorMsg would record. */
+static const char *azParseSql[] = {
+  "select 1",
+  "SELECT * FROM t1",
+  "select a, b as c, t.* from t1 as t where a > 1 and b < 2 or not c",
+  "select distinct a from t1 group by a having count(*) > 1 order by a desc nulls last limit 10 offset 5",
+  "select all a from t1 order by 1 asc, 2 collate nocase desc nulls first limit 5, 10",
+  "select a from t1 natural left outer join t2 using (b) cross join t3 inner join t4 on t4.x = t1.x",
+  "select a from t1 left join t2 on 1 right join t3 on 2 full outer join t4 on 3",
+  "select * from t1, t2, (select 1) as s, main.t3 indexed by i1, t4 not indexed",
+  "select * from json_each('[1,2]') as j, generate_series(1, 10)",
+  "select a from t1 union select b from t2 union all select c from t3 intersect select d from t4 except select e from t5",
+  "values (1, 2), (3, 4)",
+  "select * from (values (1), (2)) where column1 in (select 1)",
+  "with recursive c(x) as (select 1 union all select x + 1 from c where x < 10) select x from c",
+  "with a as materialized (select 1), b(y) as not materialized (select 2) select * from a, b",
+  "select case when a then b when c then d else e end, case x when 1 then 'a' end from t",
+  "select cast(a as integer), cast(b as varchar(10)), cast(c as decimal(10, 2)) from t",
+  "select a like 'x%' escape '\\', b not glob 'y*', c regexp 'z', d match 'q', e not like 'w' from t",
+  "select a between 1 and 2, b not between 3 and 4, c in (1, 2, 3), d not in (select 1), e in t2, f in main.f(1) from t",
+  "select exists (select 1), not exists (select 2), (select max(x) from t2) from t",
+  "select a is null, b isnull, c notnull, d not null, e is not null, f is distinct from g, h is not distinct from i from t",
+  "select a -> '$.b', a ->> '$.c', -a, +b, ~c, not d, a || b, a << 2 >> 1, a & b | c, a % b * c / d - e + f from t",
+  "select count(distinct a), group_concat(b, ',' order by b desc), sum(c) filter (where c > 0) from t",
+  "select row_number() over (partition by a order by b rows between unbounded preceding and current row) from t",
+  "select sum(a) over w, avg(b) over (w range between 1 preceding and 2 following exclude ties) from t window w as (order by c)",
+  "select rank() over (order by a groups between current row and unbounded following exclude no others) from t",
+  "select sum(x) over (rows 3 preceding exclude current row), sum(y) over (range unbounded preceding exclude group) from t",
+  "select first_value(a) over win1, last_value(b) over (win1 order by c) from t window win1 as (partition by d), win2 as (win1)",
+  "select x'0a0b', 'str''ing', 1.5e10, 0x1F, ?, ?1, :name, @var, $tcl, null, true, false, current_time, current_date, current_timestamp",
+  "select a collate binary from t where b = ? and c != ? and d <> ? and e == ? and f >= ? and g <= ?",
+  "select * from t where a = 1 order by b limit (select 1)",
+  "select raise(ignore), raise(rollback, 'msg'), raise(abort, 'm'), raise(fail, 'f')",
+  "select t.a, main.t.b, \"quoted col\", [bracket col], `back col` from main.t",
+  "select replace, abort, key, rowid, over, filter, window, partition, range, rows, groups, do, nothing from t",
+  "select 1 as window, 2 as over, 3 as filter",
+  "select window, over, filter from window, over, filter",
+  "select x from t where (a, b) = (1, 2) and (c, d) in (select 1, 2)",
+  "select * from t1 join t2 using (a, b) join t3 on t3.a = t2.a and t3.b > 0",
+  "select a from t order by a limit 1 offset 2",
+  "select * from t where a not like b escape c and b glob c",
+  "insert into t values (1, 2, 3)",
+  "insert or replace into main.t (a, b) values (1, 2), (3, 4)",
+  "insert or ignore into t select * from t2",
+  "insert or abort into t default values",
+  "insert or fail into t(a) values(1)",
+  "insert or rollback into t(a) values(1)",
+  "replace into t values (1)",
+  "insert into t (a) values (1) on conflict (a) do update set b = excluded.b where a > 0",
+  "insert into t (a) values (1) on conflict do nothing",
+  "insert into t (a) select 1 where true on conflict (a) where a > 1 do nothing on conflict do update set (a, b) = (1, 2)",
+  "insert into t values (1) returning *",
+  "insert into t values (1) returning a, b as c, t.*",
+  "with x as (select 1) insert into t select * from x",
+  "update t set a = 1, b = b + 1 where c = 2",
+  "update or ignore t set (a, b) = (select 1, 2) where rowid = 1",
+  "update t set a = t2.b from t2 where t2.id = t.id returning a",
+  "update main.t indexed by i set a = 1",
+  "update t not indexed set a = 1",
+  "delete from t where a = 1",
+  "delete from main.t indexed by i where a = 1 returning *",
+  "delete from t",
+  "with x as (select 1) delete from t where a in x",
+  "create table t (a, b)",
+  "create table if not exists main.t (a integer primary key autoincrement, b text not null default 'x', c real unique, d blob check (d > 0), e references t2 (x) on delete cascade on update set null)",
+  "create temp table t (a int, b varchar(10) collate nocase, primary key (a, b), unique (b), check (a > 0), foreign key (a) references t2 (b) deferrable initially deferred)",
+  "create temporary table t as select * from t2",
+  "create table t (a int generated always as (b + 1) stored, b int as (c) virtual, c default (1 + 2), d default -1, e default +1.5, f default 'x', g default true)",
+  "create table t (a) without rowid",
+  "create table t (a int) strict",
+  "create table t (a int) strict, without rowid",
+  "create table t (a primary key desc on conflict replace, b not null on conflict ignore, c unique on conflict fail)",
+  "create table t (a, constraint pk primary key (a), constraint u unique (a), constraint c check (a))",
+  "create table t (a references p on delete set default on update restrict on update no action match full)",
+  "create table t (a, foreign key (a) references p (b) not deferrable initially immediate)",
+  "create table t (a int constraint nn not null constraint d default 1 collate rtrim)",
+  "create table t (\"quoted name\" text, [b] int, `c` blob, d \"type with space\")",
+  "create table t (x unsigned big int, y double precision, z character(20), w native character (70))",
+  "create unique index if not exists i on t (a collate nocase desc, b asc, c)",
+  "create index i on t (a) where a > 0",
+  "create index main.i on t (a + b, lower(c))",
+  "create view v as select 1",
+  "create temp view if not exists main.v (a, b) as select 1, 2",
+  "create trigger tr after insert on t begin select 1; end",
+  "create temp trigger if not exists main.tr before delete on t for each row when old.a > 0 begin delete from t2 where a = old.a; end",
+  "create trigger tr instead of update of a, b on v begin insert into t values (new.a); update t set a = 1; end",
+  "create trigger tr after update on t begin select raise(abort, 'no'); insert into t2 select * from t3; end",
+  "create trigger tr before insert on t begin insert into t2 (a) values (new.a) on conflict do nothing; end",
+  "create trigger tr delete on t begin update t2 set a = 1 from t3 where t3.x = t2.x; end",
+  "create virtual table v using fts5 (a, b, tokenize = 'porter')",
+  "create virtual table if not exists main.v using rtree (id, minx, maxx)",
+  "create virtual table v using mod (a (b, c), d [e f], 'g')",
+  "create virtual table v using mod",
+  "drop table t",
+  "drop table if exists main.t",
+  "drop index if exists i",
+  "drop view v",
+  "drop trigger if exists tr",
+  "alter table t rename to t2",
+  "alter table main.t add column c int default 0",
+  "alter table t add d text",
+  "alter table t drop column c",
+  "alter table t drop c",
+  "alter table t rename column a to b",
+  "alter table t rename a to b",
+  "attach database 'file.db' as aux",
+  "attach 'x' as y key 'k'",
+  "detach database aux",
+  "detach aux",
+  "begin",
+  "begin deferred transaction",
+  "begin immediate",
+  "begin exclusive transaction",
+  "commit",
+  "commit transaction",
+  "end",
+  "end transaction",
+  "rollback",
+  "rollback transaction",
+  "rollback to savepoint sp",
+  "rollback transaction to sp",
+  "savepoint sp",
+  "release savepoint sp",
+  "release sp",
+  "pragma foreign_keys",
+  "pragma main.foreign_keys = on",
+  "pragma cache_size = -2000",
+  "pragma table_info(t)",
+  "pragma main.index_list('t')",
+  "pragma journal_mode = 'wal'",
+  "pragma x = delete",
+  "pragma x = default",
+  "pragma x(on)",
+  "vacuum",
+  "vacuum main",
+  "vacuum into 'file.db'",
+  "vacuum main into 'f'",
+  "analyze",
+  "analyze main",
+  "analyze main.t",
+  "reindex",
+  "reindex main.i",
+  "reindex nocase",
+  "explain select 1",
+  "explain query plan select * from t where a = 1",
+  "select 1; select 2;",
+  "select 1;;select 2",
+  ";",
+  ";;",
+  "begin; commit",
+  "create table t(a); insert into t values(1); select * from t",
+  "select * from t where a in ()",
+  "select * from t where a in (1)",
+  "select (1, 2)",
+  "select (select 1, 2)",
+  "select * from (select 1) join (select 2) using (x)",
+  "select * from t1 left join t2 on t1.a = t2.a where t2.a is null",
+  "select * from t1 as a, t2 b where a.x = b.x",
+  "select a.* from t1 a",
+  "select max(a) over () from t",
+  "select ntile(2) over (order by a) from t",
+  "select * from t order by a collate nocase",
+  "select x from t group by x window w as (partition by x)",
+  "select count(*) from t",
+  "select count() from t",
+  "select coalesce(a, b, 1), ifnull(c, 2), nullif(d, 3) from t",
+  "select json_object('a', 1) ->> '$.a'",
+  "select a from t where a glob '*x*' and b like 'y%' escape '!'",
+  "select +1, -1, - -1, not not 1",
+  "select 1 is not null is null",
+  "select 1 not in (1) in (1)",
+  "select 1 = 2 = 3",
+  "select a < b < c from t",
+  "select 1 collate nocase collate binary",
+  "select ((((1))))",
+  "select 'a' || 'b' || 'c'",
+  "select a and b or c and d from t",
+  "select current_timestamp, rowid, _rowid_, oid from t",
+  "select * from t where a match 'x'",
+  "select * from t where t match 'x'",
+  "select 1 where 1 limit 1",
+  "select 1 order by 1",
+  "select 1 group by 1",
+  "select a, count(*) from t group by a having count(*) > 1 window w as (order by a) order by a limit 1",
+  "select * from t1 natural join t2",
+  "select * from t1 cross join t2",
+  "select * from t1 join t2",
+  "select * from t1 left join t2",
+  "select a from t1 except select a from t2 order by 1 limit 1",
+  "values (1) union values (2)",
+  "select 1 union all values (2), (3)",
+  "create table t (a int, b as (a * 2))",
+  "create table t (a check (a > 0) not null default 0 unique primary key)",
+  "create index i on t (a) where a is not null",
+  "insert into t (a, b) values (1, 2) returning a + b",
+  "update t set a = a + 1 returning *",
+  "delete from t returning a",
+  "create table temp.t (a)",
+  "create table \"t\" (\"a\")",
+  "select \"a\" from \"t\" where \"a\" = 'a'",
+  "select [a] from [t] where [a] = 1",
+};
+static const char *azParseErr[] = {
+  "select",
+  "select from t",
+  "select * from",
+  "select * from t where",
+  "select 1 +",
+  "select (1",
+  "select 1)",
+  "select ,",
+  "select * from t order",
+  "select * from t order by",
+  "select * from t group a",
+  "select a b c from t",
+  "selec 1",
+  "select 1 1",
+  "create table",
+  "create table t",
+  "create table t (",
+  "create table t ()",
+  "create table t (a,)",
+  "create table t (a int primary)",
+  "create index on t (a)",
+  "insert into t",
+  "insert into t values",
+  "insert into t values (",
+  "insert into t values (1",
+  "insert t values (1)",
+  "update t",
+  "update t set",
+  "update t set a =",
+  "delete t",
+  "delete from",
+  "drop",
+  "drop t",
+  "alter table t",
+  "alter table t add",
+  "begin foo",
+  "commit work",
+  "pragma",
+  "pragma x =",
+  "explain",
+  "explain query",
+  "explain query plan",
+  "with x as select 1",
+  "with x as (select 1)",
+  "select * from t join",
+  "select * from t join u on",
+  "select case end",
+  "select case when 1 end",
+  "select cast(a)",
+  "select cast(a as)",
+  "select x'",
+  "select 'abc",
+  "select \"abc",
+  "select [abc",
+  "select 1 !",
+  "select 1 # 2",
+  "select @",
+  "select $",
+  "select ?a",
+  "select 1 where a in (select)",
+  "select a over b",
+  "select sum(a) over (",
+  "select sum(a) filter (",
+  "select sum(a) filter (where a",
+  "create trigger tr after insert on t begin",
+  "create trigger tr after insert on t begin select 1;",
+  "create trigger tr after insert on t begin select 1",
+  "create trigger tr on t begin select 1; end",
+  "create virtual table v using",
+  "values",
+  "values ()",
+  "values (1),",
+  "select * from (",
+  "select * from ()",
+  "select 1 limit",
+  "select 1 limit 1,",
+  "select a from t window",
+  "select a from t window w",
+  "select a from t window w as",
+  "select a from t window w as (",
+  "release",
+  "rollback to",
+  "savepoint",
+  "attach",
+  "detach",
+  "analyze main.",
+  "select main.",
+  "select t.",
+  "select * from main.",
+  "create table t (a) without",
+  "create table t (a) without x",
+  "create table t (a) strict without rowid without",
+  "insert into t default",
+  "insert or into t values (1)",
+  "select 1 union",
+  "select 1 union all",
+  "select 1 except",
+  "select 1 intersect",
+  "select distinct",
+  "select all",
+  "select * from t limit 1 offset",
+  "select a -> from t",
+  "select a is distinct b",
+  "select a not",
+  "select a between 1",
+  "select a between 1 and",
+  "select a like",
+  "select a escape b",
+  "select exists",
+  "select exists (",
+  "select not exists",
+  "reindex main.",
+  "vacuum into",
+  "select raise(foo)",
+  "select raise(abort)",
+  "select raise(abort,",
+};
+
+typedef struct KpEntry { int stateno; int major; } KpEntry;
+static KpEntry *kpStack = 0;
+static int kpTos, kpEnd;
+static char *kpLog = 0; static int nKpLog, nKpLogAlloc;
+static int kpRc;                  /* pParse->rc */
+static char kpMsg[1200];          /* pParse->zErrMsg */
+static int kpHasMsg, kpErrOff;
+static int kpNErr;                /* pParse->nErr */
+
+static void kpOut(const char *zFmt, int v){
+  if( nKpLog + 24 > nKpLogAlloc ){
+    nKpLogAlloc = nKpLogAlloc*2 + 4096;
+    kpLog = realloc(kpLog, nKpLogAlloc);
+  }
+  nKpLog += snprintf(&kpLog[nKpLog], 24, zFmt, v);
+}
+static void kpGrow(void){
+  int oldSize = 1 + kpEnd;
+  int newSize = oldSize*2 + 100;
+  kpStack = realloc(kpStack, newSize*sizeof(KpEntry));
+  kpEnd = newSize - 1;
+}
+/* sqlite3ErrorMsg with a %T of the token at zSql[off], n bytes long */
+static void kpErrorT(const char *zPre, const char *zSql, int off, int n, const char *zPost){
+  snprintf(kpMsg, sizeof(kpMsg), "%s%.*s%s", zPre, n, &zSql[off], zPost);
+  kpHasMsg = 1;
+  kpErrOff = n>0 ? off : -1;
+  kpRc = SQLITE_ERROR;
+  kpNErr++;
+}
+static void kpParser(int yymajor, const char *zSql, int off, int n){
+  int yyact = kpStack[kpTos].stateno;
+  while( 1 ){
+    yyact = yy_find_shift_action((YYCODETYPE)yymajor, (YYACTIONTYPE)yyact);
+    if( yyact>=YY_MIN_REDUCE ){
+      int yyruleno = yyact - YY_MIN_REDUCE, yygoto, yysize;
+      kpOut(" R%d", yyruleno);
+      if( yyRuleInfoNRhs[yyruleno]==0 ){
+        if( kpTos>=kpEnd ) kpGrow();
+      }
+      /* yy_reduce, without the action */
+      yygoto = yyRuleInfoLhs[yyruleno];
+      yysize = yyRuleInfoNRhs[yyruleno];
+      yyact = yy_find_reduce_action((YYACTIONTYPE)kpStack[kpTos+yysize].stateno, (YYCODETYPE)yygoto);
+      kpTos += yysize + 1;
+      kpStack[kpTos].stateno = yyact;
+      kpStack[kpTos].major = yygoto;
+      kpOut(" G%d", yyact);
+    }else if( yyact<=YY_MAX_SHIFTREDUCE ){
+      /* yy_shift */
+      kpTos++;
+      if( kpTos>kpEnd ) kpGrow();
+      if( yyact>YY_MAX_SHIFT ) yyact += YY_MIN_REDUCE - YY_MIN_SHIFTREDUCE;
+      kpStack[kpTos].stateno = yyact;
+      kpStack[kpTos].major = yymajor;
+      kpOut(" S%d", yyact);
+      break;
+    }else if( yyact==YY_ACCEPT_ACTION ){
+      kpTos--;
+      kpOut(" A", 0);
+      return;
+    }else{
+      kpOut(" E%d", yymajor);
+      /* yy_syntax_error: parse.y's %syntax_error */
+      if( zSql[off] ){
+        kpErrorT("near \"", zSql, off, n, "\": syntax error");
+      }else{
+        snprintf(kpMsg, sizeof(kpMsg), "incomplete input");
+        kpHasMsg = 1; kpErrOff = -1; kpRc = SQLITE_ERROR; kpNErr++;
+      }
+      break;
+    }
+  }
+}
+static void kpRun(const char *zSql0, int n0, int mxSqlLen0){
+  const char *zSql = zSql0;
+  int n = 0, tokenType, lastTokenParsed = -1, mxSqlLen = mxSqlLen0, nErr = 0;
+  nKpLog = 0; if( kpLog ) kpLog[0] = 0;
+  kpRc = SQLITE_OK; kpHasMsg = 0; kpErrOff = -1; kpMsg[0] = 0; kpNErr = 0;
+  /* sqlite3ParserInit */
+  kpEnd = YYSTACKDEPTH - 1;
+  kpStack = realloc(kpStack, YYSTACKDEPTH*sizeof(KpEntry));
+  kpTos = 0; kpStack[0].stateno = 0; kpStack[0].major = 0;
+  while( 1 ){
+    n = sqlite3GetToken((u8*)zSql, &tokenType);
+    mxSqlLen -= n;
+    if( mxSqlLen<0 ){ kpRc = SQLITE_TOOBIG; kpNErr++; break; }
+    if( tokenType>=TK_WINDOW ){
+      if( tokenType==TK_SPACE ){ zSql += n; continue; }
+      if( zSql[0]==0 ){
+        if( lastTokenParsed==TK_SEMI ){
+          tokenType = 0;
+        }else if( lastTokenParsed==0 ){
+          break;
+        }else{
+          tokenType = TK_SEMI;
+        }
+        n = 0;
+      }else if( tokenType==TK_WINDOW ){
+        tokenType = analyzeWindowKeyword((const u8*)&zSql[6]);
+      }else if( tokenType==TK_OVER ){
+        tokenType = analyzeOverKeyword((const u8*)&zSql[4], lastTokenParsed);
+      }else if( tokenType==TK_FILTER ){
+        tokenType = analyzeFilterKeyword((const u8*)&zSql[6], lastTokenParsed);
+      }else if( tokenType!=TK_QNUMBER ){
+        kpErrorT("unrecognized token: \"", zSql0, (int)(zSql - zSql0), n, "\"");
+        break;
+      }
+    }
+    kpParser(tokenType, zSql0, (int)(zSql - zSql0), n);
+    lastTokenParsed = tokenType;
+    zSql += n;
+    if( kpRc!=SQLITE_OK ) break;
+  }
+  if( kpHasMsg || (kpRc!=SQLITE_OK && kpRc!=SQLITE_DONE) ){
+    if( !kpHasMsg ){ snprintf(kpMsg, sizeof(kpMsg), "%s", sqlite3ErrStr(kpRc)); kpHasMsg = 1; }
+    nErr++;
+  }
+  printf("p "); hexOrDash(zSql0, n0);
+  printf(" %d %d %d %d %d %d ", mxSqlLen0, kpRc, nErr, kpNErr, (int)(zSql - zSql0), kpErrOff);
+  if( kpHasMsg ) hexOrDash(kpMsg, (int)strlen(kpMsg)); else printf("!");
+  printf("%s\n", kpLog ? kpLog : "");
+}
+
+/* The offsets of the token boundaries of z (after each non-space token), at most mx of them. */
+static int kpBounds(const char *z, int *aOff, int mx){
+  int i = 0, nB = 0;
+  while( z[i] && nB<mx ){
+    int t, m = sqlite3GetToken((const u8*)&z[i], &t);
+    if( m<=0 ) break;
+    i += m;
+    if( t!=TK_SPACE ) aOff[nB++] = i;
+  }
+  return nB;
+}
+
+static void katParser(void){
+  int nSql = (int)(sizeof(azParseSql)/sizeof(azParseSql[0]));
+  int nErr = (int)(sizeof(azParseErr)/sizeof(azParseErr[0]));
+  int i, k;
+  char z[4000];
+  int aOff[400];
+  printf("# lemon's driver on parse.c's tables (oracle/kat): p hex mxSqlLen rc nErr pParse.nErr tail errOff msg events "
+         "(S shift to state, R reduce by rule, G goto state, A accept, E syntax error on token)\n");
+  for(i=0; i<nSql; i++){
+    const char *zS = azParseSql[i];
+    int nB = kpBounds(zS, aOff, 400);
+    kpRun(zS, (int)strlen(zS), 1000000000);
+    /* every prefix at a token boundary but the whole */
+    for(k=0; k<nB-1; k++){
+      memcpy(z, zS, aOff[k]); z[aOff[k]] = 0;
+      kpRun(z, aOff[k], 1000000000);
+    }
+  }
+  for(i=0; i<nErr; i++){
+    kpRun(azParseErr[i], (int)strlen(azParseErr[i]), 1000000000);
+  }
+  /* splices: a prefix of one statement, then the rest of another from one of its token boundaries */
+  for(i=0; i<1500; i++){
+    const char *zA = azParseSql[katNext()%nSql];
+    const char *zB = azParseSql[katNext()%nSql];
+    int aB[400], nA, nBB, cutA, cutB, n;
+    nA = kpBounds(zA, aOff, 400);
+    nBB = kpBounds(zB, aB, 400);
+    cutA = aOff[katNext()%nA];
+    cutB = nBB>1 ? aB[katNext()%(nBB-1)] : 0;
+    n = cutA;
+    memcpy(z, zA, cutA);
+    if( katNext()%2 ) z[n++] = ' ';
+    memcpy(&z[n], &zB[cutB], strlen(zB)-cutB); n += (int)strlen(zB) - cutB;
+    z[n] = 0;
+    kpRun(z, n, (katNext()%10==0) ? (int)(katNext()%(n+1)) : 1000000000);
+  }
+  /* deep nesting: the stack grows past YYSTACKDEPTH */
+  {
+    static const int aDepth[] = { 30, 48, 49, 50, 98, 99, 100, 101, 150, 300, 500 };
+    for(i=0; i<(int)(sizeof(aDepth)/sizeof(aDepth[0])); i++){
+      int d = aDepth[i], n;
+      n = snprintf(z, sizeof(z), "select ");
+      for(k=0; k<d; k++) z[n++] = '(';
+      z[n++] = '1';
+      for(k=0; k<d; k++) z[n++] = ')';
+      z[n] = 0;
+      kpRun(z, n, 1000000000);
+      if( d<=150 ){
+        n = snprintf(z, sizeof(z), "select ");
+        for(k=0; k<d; k++){ memcpy(&z[n], "-~", 2); n += 2; }
+        z[n++] = '1';
+        z[n] = 0;
+        kpRun(z, n, 1000000000);
+      }
+      if( d<=100 ){
+        n = snprintf(z, sizeof(z), "select ");
+        for(k=0; k<d; k++){ memcpy(&z[n], "(select ", 8); n += 8; }
+        z[n++] = '1';
+        for(k=0; k<d; k++) z[n++] = ')';
+        z[n] = 0;
+        kpRun(z, n, 1000000000);
+      }
+    }
+  }
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -2701,6 +3229,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
   if( strcmp(argv[1], "record")==0 ){ krRecord(0); krRecord(1); krRecord(2); return 0; }
   if( strcmp(argv[1], "token")==0 ){ katToken(); return 0; }
+  if( strcmp(argv[1], "parser")==0 ){ katParser(); return 0; }
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);

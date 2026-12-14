@@ -1,0 +1,76 @@
+# 0006: The parser is lemon's tables with a ported driver
+
+**Status:** proposed, 2026-12-14. Written at the start of E11 s2 (grammar and AST).
+
+## Context
+
+SQLite's parser is generated: lemon turns parse.y into parse.c, an LALR(1) automaton stored as tables plus a
+fixed driver (lempar.c) and one C block per grammar rule. In 3.46.0 it has 583 states, 409 rules (344 with an
+action), 186 terminals and an action table of 2142 entries. Three things in it are hard to get right by hand
+and visible to users:
+
+- **What is accepted.** Precedence, associativity and `%fallback` (147 keywords that may serve as identifiers,
+  depending on the state) decide which statements parse, and how.
+- **Where a syntax error is reported.** `near "X": syntax error` names the token the automaton rejects, and
+  `sqlite3_error_offset()` points at it. Applications and tests match these messages.
+- **The order of the actions.** Actions build the AST and, for whole commands, generate code at once
+  (`cmd ::= select` calls `sqlite3Select`). Their order fixes the order of errors such as "no such table".
+
+The amalgamation already holds lemon's output for the pinned version, as it held keywordhash.h, whose tables
+`scripts/gen-keywordhash.py` copies.
+
+## Decision
+
+1. **Tables are generated, not written.** A script, `scripts/gen-parser.py`, copies `yy_action`,
+   `yy_lookahead`, `yy_shift_ofst`, `yy_reduce_ofst`, `yy_default`, `yyRuleInfoLhs`, `yyRuleInfoNRhs` and the
+   `YY*` constants from the amalgamation's parse.c into `parse/parsetables.lphc`. `yyFallback` is already
+   in `parse/tokens.lphc` (E11 s1). The automaton is therefore 3.46.0's, state for state.
+2. **The driver is ported by hand** into `sqlite.parse.parser`: `yy_find_shift_action`,
+   `yy_find_reduce_action`, `yy_shift`, `yy_reduce`'s dispatch, `sqlite3Parser` with SQLite's settings
+   (`YYNOERRORRECOVERY`, `YYFALLBACK`, `YYWILDCARD`, the growable stack of `YYDYNSTACK` starting at
+   `YYSTACKDEPTH` 100), `yyStackOverflow` ("parser stack overflow"), `yy_syntax_error` and `yy_accept`. It is
+   about 400 lines of C.
+3. **Tokens are immutable objects.** C's `Token` (a pointer and a length, copied by value) is a class holding
+   the text's buffer, an offset and a length, never changed once made: a struct holding the text's list
+   would copy it at each copy, and leaks it as an enum payload natively in Loup 1.36.1 (ask B10).
+4. **Semantic values are an enum.** `YYMINORTYPE`, a C union, becomes `enum Minor` with one case per `%type`
+   (Token, int, Expr, ExprList, Select, SrcList, IdList, With, Window, Upsert, OnOrUsing, Trigger step,
+   and the small structs some rules use). `yy_destructor` frees what ARC does not: the memory charges that
+   decision 0005 attaches to an object (an AST node itself is not charged).
+5. **Actions are hand-translated** in `sqlite.parse.actions`, one `match` arm per rule number. Each arm quotes
+   its rule from parse.y. If one function grows too large for the toolchain, it is split by rule-number range,
+   as the porting guide allows for the VDBE switch.
+6. **The AST builders the actions call are ported in E11** in their final modules: the constructors of
+   expr.c (`sqlite3PExpr`, `sqlite3ExprAlloc`, `sqlite3ExprFunction`, `sqlite3ExprListAppend`, ...), select.c
+   (`sqlite3SelectNew`, `sqlite3JoinType`), build.c (`sqlite3SrcListAppend*`, `sqlite3IdListAppend`), with.c,
+   window.c and upsert.c. They need no schema.
+7. **Code generation entry points come with their epics.** Rules for whole commands call ~60 functions
+   (`sqlite3Select`, `sqlite3Insert`, `sqlite3BeginTransaction`, `sqlite3CreateIndex`, ...) whose bodies
+   belong to E12 to E18. In E11 each exists in its final module with a body that records the call in the
+   `Parse` object (its name and the TreeView text of the AST it was given) and then frees the AST as C does
+   after code generation. Each epic replaces the body; the record is removed once the last body lands.
+8. **The oracles.** For the driver and tables: the known-answer generator runs `sqlite3Parser` with the actions
+   removed, on the amalgamation's own `yy_find_shift_action`, `yy_find_reduce_action` and tables, through
+   the real token loop, and logs every shift, reduce, goto, accept and syntax error
+   (`tests/data/parser.kat`). The port reports the same steps through a trace callback (C's
+   `sqlite3ParserTrace`). For the actions: a second build of the generator with `SQLITE_DEBUG` prints the
+   TreeView text of each command's AST (`sqlite3TreeViewSelect`, `...Insert`, `...Update`, `...Delete`,
+   `...Trigger`); the port carries treeview.c (`sqlite.util.treeview`, a debug aid, as in C). That corpus
+   runs against a schema that defines every table it names, so C reaches the end of each statement.
+
+## Alternatives not taken
+
+- **A hand-written recursive-descent parser.** It would have to reproduce precedence, fallback and
+  error positions by construction. There is no way to show it accepts the same language, and each divergence
+  surfaces as a user-visible change.
+- **Running lemon with a Loup template.** It would let parse.y changes regenerate the port, but needs
+  lemon's C emitter rewritten for Loup's syntax and types. The version is pinned, so copying the tables gives
+  the same automaton now. This can be revisited when the port moves to a newer SQLite.
+
+## Consequences
+
+- Accepted statements, error messages and error offsets match C by construction of the tables, and the trace
+  oracle checks the driver shift by shift.
+- Actions are the bulk of the work (344 blocks). The TreeView oracle checks what they build.
+- Until E12 to E18 land, preparing a statement parses it and records its commands, but runs nothing.
+- `parsetables.lphc` is large generated code. It is never edited by hand: rerun the script.
