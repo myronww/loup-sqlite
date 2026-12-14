@@ -70,3 +70,9 @@ connection closes, `run.py` appends `file size=<n> sha256=<hash>`, and lists any
 | `errors` | error codes and messages (E11, E24) |
 | `file_rollback` | on-disk file, rollback journal, 1 KiB pages; file bytes pinned (E06, E08) |
 | `file_wal` | on-disk file, WAL, auto-vacuum, WITHOUT ROWID; file bytes pinned (E07, E08) |
+
+## Known answers for internal functions (`kat/`)
+
+`kat/kat.c` includes the amalgamation, so it can call SQLite's internal functions directly. `kat/gen.sh` builds it
+(`build/kat`, about 1.5 minutes) and writes one known-answer file per subcommand to `packages/sqlite/tests/data/`.
+Those files are committed; tests and CI do not need the generator.

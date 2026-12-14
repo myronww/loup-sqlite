@@ -1,0 +1,290 @@
+@mode(host.native)
+
+# sqlite.util.bytes: the one module that reads and writes raw bytes (decision 0002).
+#
+# Port of the byte-level helpers of util.c (SQLite 3.46.0 amalgamation): sqlite3PutVarint,
+# sqlite3GetVarint, sqlite3GetVarint32, sqlite3VarintLen, sqlite3Get4byte, sqlite3Put4byte; and of the
+# macros get2byte, put2byte, getVarint32, putVarint32 (btreeInt.h, sqliteInt.h). memcpy, memmove, memset
+# and memcmp on page and record buffers are here too, as copy, move, fill and compare.
+#
+# A C pointer into a buffer (u8 *p) is a (ByteBuf, offset) pair. C out-parameters are returned as tuples:
+# sqlite3GetVarint(p, &v) returns n and stores v; getVarint(b, off) returns (n, v).
+#
+# Integers cross this module's boundary as `int`, except the 64-bit varint value, which is a `uint64` as in C
+# (u64). Writers take the value C would truncate: put4(b, off, -1) stores ff ff ff ff, as Put4byte does with
+# (u32)-1.
+#
+# Left out: get2byteAligned and the SQLITE_BYTEORDER fast paths (byte order does not exist here); the unrolled
+# form of sqlite3GetVarint, which is a speed optimisation of the plain loop used here (same results; the known
+# answers in tests/data/varint.kat include non-canonical inputs).
+
+# A shared, mutable byte buffer: a page, a cell or a record. It is a class so that it is never copied
+# implicitly; ask for a copy with `clone`.
+pub class ByteBuf {
+    pub var d: list[uint8] = [];
+
+    # A buffer of n zero bytes.
+    new(n: int) {
+        var i = 0;
+        while (i < n) { this.d.push(0 as uint8); i += 1; }
+    }
+
+    pub func len(): int {
+        return this.d.len();
+    }
+}
+
+# A buffer holding a copy of `data`.
+pub func fromList(data: list[uint8]): ByteBuf {
+    let b = ByteBuf(0);
+    safe { b.d = data; }
+    return b;
+}
+
+# A new buffer holding a copy of b[off, off+n).
+pub func clone(b: ByteBuf, off: int, n: int): ByteBuf {
+    let c = ByteBuf(n);
+    copy(edits: c, 0, b, off, n);
+    return c;
+}
+
+pub func getByte(b: ByteBuf, off: int): int {
+    return b.d[off] as int;
+}
+
+pub func putByte(edits b: ByteBuf, off: int, v: int): void {
+    safe { b.d[off] = (v & 0xFF) as uint8; }
+}
+
+# C: get2byte
+pub func get2(b: ByteBuf, off: int): int {
+    return ((b.d[off] as int) << 8) | (b.d[off + 1] as int);
+}
+
+# C: put2byte
+pub func put2(edits b: ByteBuf, off: int, v: int): void {
+    safe {
+        b.d[off] = ((v >> 8) & 0xFF) as uint8;
+        b.d[off + 1] = (v & 0xFF) as uint8;
+    }
+}
+
+# C: sqlite3Get4byte
+pub func get4(b: ByteBuf, off: int): int {
+    return ((b.d[off] as int) << 24) | ((b.d[off + 1] as int) << 16)
+         | ((b.d[off + 2] as int) << 8) | (b.d[off + 3] as int);
+}
+
+# C: sqlite3Put4byte
+pub func put4(edits b: ByteBuf, off: int, v: int): void {
+    safe {
+        b.d[off] = ((v >> 24) & 0xFF) as uint8;
+        b.d[off + 1] = ((v >> 16) & 0xFF) as uint8;
+        b.d[off + 2] = ((v >> 8) & 0xFF) as uint8;
+        b.d[off + 3] = (v & 0xFF) as uint8;
+    }
+}
+
+# An n-byte big-endian unsigned integer, 1 <= n <= 8 (record serial types, WAL and journal headers).
+pub func getBE(b: ByteBuf, off: int, n: int): uint64 {
+    var v: uint64 = 0;
+    var i = 0;
+    while (i < n) {
+        v = (v << 8) | (b.d[off + i] as uint64);
+        i += 1;
+    }
+    return v;
+}
+
+# Stores the low n bytes of v big-endian, 1 <= n <= 8.
+pub func putBE(edits b: ByteBuf, off: int, n: int, v: uint64): void {
+    var x = v;
+    var i = n - 1;
+    safe {
+        while (i >= 0) {
+            b.d[off + i] = (x & 0xFF) as uint8;
+            x = x >> 8;
+            i -= 1;
+        }
+    }
+}
+
+# The variable-length integer encoding:
+#
+#   KEY:   A = 0xxxxxxx    7 bits of data and one flag bit
+#          B = 1xxxxxxx    7 bits of data and one flag bit
+#          C = xxxxxxxx    8 bits of data
+#
+#    7 bits - A               35 bits - BBBBA
+#   14 bits - BA              42 bits - BBBBBA
+#   21 bits - BBA             49 bits - BBBBBBA
+#   28 bits - BBBA            56 bits - BBBBBBBA
+#                             64 bits - BBBBBBBBC
+
+# C: putVarint64
+func putVarint64(edits b: ByteBuf, off: int, value: uint64): int {
+    var v = value;
+    if ((v & 0xFF00_0000_0000_0000) != 0) {
+        safe {
+            b.d[off + 8] = (v & 0xFF) as uint8;
+            v = v >> 8;
+            var i = 7;
+            while (i >= 0) {
+                b.d[off + i] = ((v & 0x7F) | 0x80) as uint8;
+                v = v >> 7;
+                i -= 1;
+            }
+        }
+        return 9;
+    }
+    var buf: list[uint8] = [];
+    var first = true;
+    while (first || v != 0) {
+        first = false;
+        buf.push(((v & 0x7F) | 0x80) as uint8);
+        v = v >> 7;
+    }
+    buf[0] = buf[0] & 0x7F;
+    let n = buf.len();
+    safe {
+        var i = 0;
+        var j = n - 1;
+        while (j >= 0) {
+            b.d[off + i] = buf[j];
+            i += 1;
+            j -= 1;
+        }
+    }
+    return n;
+}
+
+# Writes v as a 1 to 9 byte varint at b[off] and returns the number of bytes written.
+# C: sqlite3PutVarint
+pub func putVarint(edits b: ByteBuf, off: int, v: uint64): int {
+    if (v <= 0x7F) {
+        safe { b.d[off] = (v & 0x7F) as uint8; }
+        return 1;
+    }
+    if (v <= 0x3FFF) {
+        safe {
+            b.d[off] = (((v >> 7) & 0x7F) | 0x80) as uint8;
+            b.d[off + 1] = (v & 0x7F) as uint8;
+        }
+        return 2;
+    }
+    return putVarint64(edits: b, off, v);
+}
+
+# Reads the varint at b[off]: (bytes read, value).
+# C: sqlite3GetVarint
+pub func getVarint(b: ByteBuf, off: int): (int, uint64) {
+    var v: uint64 = 0;
+    var i = 0;
+    while (i < 8) {
+        let x = b.d[off + i];
+        v = (v << 7) | ((x & 0x7F) as uint64);
+        if (x < 0x80) { return (i + 1, v); }
+        i += 1;
+    }
+    v = (v << 8) | (b.d[off + 8] as uint64);
+    return (9, v);
+}
+
+# Reads the varint at b[off] as a 32-bit value: (bytes read, value). A value that does not fit 32 bits reads
+# as 0xffffffff; the byte count is still the varint's.
+# C: getVarint32 (macro) and sqlite3GetVarint32
+pub func getVarint32(b: ByteBuf, off: int): (int, int) {
+    let p0 = b.d[off] as int;
+    if (p0 < 0x80) { return (1, p0); }
+    let p1 = b.d[off + 1] as int;
+    if ((p1 & 0x80) == 0) {
+        return (2, ((p0 & 0x7F) << 7) | p1);
+    }
+    let p2 = b.d[off + 2] as int;
+    if ((p2 & 0x80) == 0) {
+        return (3, ((p0 & 0x7F) << 14) | ((p1 & 0x7F) << 7) | p2);
+    }
+    let (n, v64) = getVarint(b, off);
+    if ((v64 & 0xFFFF_FFFF) != v64) {
+        return (n, 0xFFFF_FFFF);
+    }
+    return (n, v64 as int);
+}
+
+# Writes a value below 2^32 as a varint; returns the number of bytes written.
+# C: putVarint32 (macro)
+pub func putVarint32(edits b: ByteBuf, off: int, v: int): int {
+    if (v < 0x80) {
+        safe { b.d[off] = v as uint8; }
+        return 1;
+    }
+    return putVarint(edits: b, off, v as uint64);
+}
+
+# The number of 7-bit groups in v: the varint length for v < 2^63, and 10 (one more than putVarint writes)
+# for v >= 2^63, as in C.
+# C: sqlite3VarintLen
+pub func varintLen(value: uint64): int {
+    var v = value >> 7;
+    var i = 1;
+    while (v != 0) {
+        v = v >> 7;
+        i += 1;
+    }
+    return i;
+}
+
+# memcpy(dst+dOff, src+sOff, n). The ranges must not overlap when dst and src are one buffer; use move then.
+pub func copy(edits dst: ByteBuf, dOff: int, src: ByteBuf, sOff: int, n: int): void {
+    safe {
+        var i = 0;
+        while (i < n) {
+            dst.d[dOff + i] = src.d[sOff + i];
+            i += 1;
+        }
+    }
+}
+
+# memmove(b+dOff, b+sOff, n) within one buffer; the ranges may overlap.
+pub func move(edits b: ByteBuf, dOff: int, sOff: int, n: int): void {
+    safe {
+        if (dOff < sOff) {
+            var i = 0;
+            while (i < n) {
+                b.d[dOff + i] = b.d[sOff + i];
+                i += 1;
+            }
+        } else if (dOff > sOff) {
+            var i = n - 1;
+            while (i >= 0) {
+                b.d[dOff + i] = b.d[sOff + i];
+                i -= 1;
+            }
+        }
+    }
+}
+
+# memset(b+off, v, n)
+pub func fill(edits b: ByteBuf, off: int, n: int, v: int): void {
+    let x = (v & 0xFF) as uint8;
+    safe {
+        var i = 0;
+        while (i < n) {
+            b.d[off + i] = x;
+            i += 1;
+        }
+    }
+}
+
+# memcmp(a+aOff, b+bOff, n): the difference of the first differing bytes (as unsigned), or 0. C only promises
+# the sign; callers must test the sign only.
+pub func compare(a: ByteBuf, aOff: int, b: ByteBuf, bOff: int, n: int): int {
+    var i = 0;
+    while (i < n) {
+        let x = a.d[aOff + i] as int;
+        let y = b.d[bOff + i] as int;
+        if (x != y) { return x - y; }
+        i += 1;
+    }
+    return 0;
+}

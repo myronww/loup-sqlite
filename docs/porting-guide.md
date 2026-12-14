@@ -67,9 +67,13 @@ assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 
 ## 4. Bytes
 
-All byte access goes through `sqlite.util.bytes` (decision 0002): `get2/get4/put2/put4`, `getVarint/putVarint`,
-`copy`, `move`, `fill`, `compare`. No other module indexes a `ByteBuf`'s list directly. Pages are never copied
-implicitly. A function that needs a copy calls `copy` and says why.
+All byte access goes through `sqlite.util.bytes` (decision 0002): `get2/get4/put2/put4`, `getBE/putBE`,
+`getVarint/putVarint`, `getVarint32/putVarint32`, `copy`, `move`, `fill`, `compare`. No other module indexes a
+`ByteBuf`'s list directly. Pages are never copied implicitly. A function that needs a copy calls `clone` and says why.
+
+A parameter with no verb is read-only in Loup, even a class reference. A function that writes into a buffer takes it
+as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Readers take a plain `b: ByteBuf`.
+(`edits`, `shares` and a `modifier` method cost the same in a native build; `edits` says what the call does.)
 
 ## 5. Control flow
 
@@ -107,6 +111,11 @@ one mutex implementation (decision 0001).
 - **Port behaviour, not structure, into tests.** For each module, write known-answer tests whose expected values
   come from C SQLite, not from reading the code. `oracle/build/sqlite3` answers most questions directly:
   `oracle/build/sqlite3 :memory: "select hex(...)"`.
+- **Internal functions get known-answer files.** `oracle/kat/kat.c` includes the amalgamation, so it can call
+  SQLite's static functions (`sqlite3PutVarint`, `sqlite3AtoF`, ...). Add a subcommand for the module, list it in
+  `oracle/kat/gen.sh`, and run `oracle/kat/gen.sh`: it writes `packages/sqlite/tests/data/<name>.kat`, which is
+  committed. Tests read it with `readText("tests/data/<name>.kat")`.
+- **Check that a new test can fail:** break the code on purpose once and watch the test catch it.
 - **Once statements run end to end**, every module is covered by the oracle corpus (`oracle/run.py check --impl`).
   Add a corpus script when a feature lands, and record its golden with the reference build.
 - **Every gate runs through `scripts/test.sh`**, which CI also runs.
