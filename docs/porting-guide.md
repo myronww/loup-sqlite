@@ -51,7 +51,7 @@ assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 | `int` used as a count, index, size or boolean result | `int` | Loup `int` is 64-bit. Where C relies on 32-bit truncation, write it out explicitly |
 | `u32` page numbers, sizes read from disk | `uint32` at the byte boundary, `int` in arithmetic | Convert where the value leaves `sqlite.util.bytes` |
 | `u8`, `u16` flags and fields | `uint8`, `uint16`, or `int` for flag words | Flag words that are only tested with `&` may stay `int` |
-| Unsigned arithmetic that relies on wraparound (checksums, hashes, PRNG) | `wrapping uint32` / `wrapping uint64` | Never wrap anything else: a trap means a translation error |
+| Unsigned arithmetic that relies on wraparound (checksums, hashes, PRNG) | `wrapping uint32` / `wrapping uint64` | Never wrap anything else: a trap means a translation error. A class field of `list[wrapping T]` does not build natively in 1.36.1 (loup#587): store `list[T]` and wrap in locals |
 | `double` | `float` | Bits through `reinterpret[float, uint64]` under `@unsafe("...")` |
 | `char*` SQL text | `list[uint8]` (UTF-8 bytes) | The tokenizer, error offsets and `sqlite3_error_offset` count bytes, as C does. Convert to `string` only at the public API |
 | TEXT and BLOB values | `ByteBuf` (bytes plus encoding) | TEXT may hold invalid UTF-8, or UTF-16; it is never a Loup `string` inside the engine |

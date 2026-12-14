@@ -375,8 +375,27 @@ static void katUtf(void){
   }
 }
 
+/* "s <seed>" sets SQLITE_TESTCTRL_PRNG_SEED (which also resets the generator), then "r <N> <hex>" lines are
+** successive sqlite3_randomness(N) outputs, and "z" marks a sqlite3_randomness(0, 0) reset. */
+static void katRandom(void){
+  static const int aSeed[] = { 1, 2, 12345, -1, 0x7fffffff };
+  static const int aN[] = { 1, 2, 3, 5, 8, 13, 21, 34, 55, 64, 65, 100, 7, 128, 1, 63 };
+  int i, k;
+  printf("# sqlite3_randomness known answers (oracle/kat): s seed; r N bytes; z reset\n");
+  for(i=0; i<(int)(sizeof(aSeed)/sizeof(aSeed[0])); i++){
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, aSeed[i], (sqlite3*)0);
+    printf("s %d\n", aSeed[i]);
+    for(k=0; k<(int)(sizeof(aN)/sizeof(aN[0])); k++){
+      u8 buf[200];
+      if( k==9 ){ sqlite3_randomness(0, 0); printf("z\n"); }
+      sqlite3_randomness(aN[k], buf);
+      printf("r %d ", aN[k]); hexOut(buf, aN[k]); printf("\n");
+    }
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -388,6 +407,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "arith")==0 ){ katArith(); return 0; }
   if( strcmp(argv[1], "logest")==0 ){ katLogEst(); return 0; }
   if( strcmp(argv[1], "utf")==0 ){ katUtf(); return 0; }
+  if( strcmp(argv[1], "random")==0 ){ katRandom(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
