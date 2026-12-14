@@ -1,0 +1,221 @@
+@mode(host.native)
+
+# Port of utf.c (SQLite 3.46.0 amalgamation): UTF-8 and UTF-16 decoding, encoding and translation.
+#
+# Text is a (ByteBuf, offset, length). Where C reads up to a NUL terminator, a read at or past the length gives 0.
+#
+# sqlite3VdbeMemTranslate works on a Mem in C. Its byte translation is `translate` here, which returns the new
+# bytes; the Mem wrapper (and sqlite3VdbeMemHandleBom, sqlite3Utf16to8) come with the value system (E09).
+# Left out: sqlite3Utf8To8 and sqlite3UtfSelfTest (test builds only).
+#
+# Kept as in C, because callers can observe them:
+# - READ_UTF8 takes any number of continuation bytes, and the 32-bit code point wraps (u32).
+# - UTF-16 to UTF-8 joins a surrogate with the next code unit whatever it is (SQLITE_REPLACE_INVALID_UTF is off),
+#   and writes a surrogate left at the end of the input as a 3-byte sequence.
+# - SQLITE_UTF16NATIVE is little-endian, as on every platform the port runs on.
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_UTF16BE);
+from sqlite.util.bytes import (ByteBuf, getByte, fromList);
+
+# The value of the first byte of a multi-byte UTF-8 character, indexed by (byte - 0xC0).
+# C: sqlite3Utf8Trans1
+const UTF8_TRANS1: list[int] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00
+];
+
+# The byte at z[off + i], or 0 (the NUL terminator) at or past n.
+func at(z: ByteBuf, off: int, n: int, i: int): int {
+    if (i >= n) { return 0; }
+    return getByte(z, off + i);
+}
+
+# Appends code point c (any u32) to o as UTF-8.
+# C: WRITE_UTF8
+pub func writeUtf8(edits o: list[uint8], c: int): void {
+    if (c < 0x00080) {
+        o.push((c & 0xFF) as uint8);
+    } else if (c < 0x00800) {
+        o.push((0xC0 + ((c >> 6) & 0x1F)) as uint8);
+        o.push((0x80 + (c & 0x3F)) as uint8);
+    } else if (c < 0x10000) {
+        o.push((0xE0 + ((c >> 12) & 0x0F)) as uint8);
+        o.push((0x80 + ((c >> 6) & 0x3F)) as uint8);
+        o.push((0x80 + (c & 0x3F)) as uint8);
+    } else {
+        o.push((0xF0 + ((c >> 18) & 0x07)) as uint8);
+        o.push((0x80 + ((c >> 12) & 0x3F)) as uint8);
+        o.push((0x80 + ((c >> 6) & 0x3F)) as uint8);
+        o.push((0x80 + (c & 0x3F)) as uint8);
+    }
+}
+
+# Appends code point c (any u32) to o as UTF-16LE.
+# C: WRITE_UTF16LE
+pub func writeUtf16le(edits o: list[uint8], c: int): void {
+    if (c <= 0xFFFF) {
+        o.push((c & 0x00FF) as uint8);
+        o.push(((c >> 8) & 0x00FF) as uint8);
+    } else {
+        o.push((((c >> 10) & 0x003F) + (((c - 0x10000) >> 10) & 0x00C0)) as uint8);
+        o.push((0x00D8 + (((c - 0x10000) >> 18) & 0x03)) as uint8);
+        o.push((c & 0x00FF) as uint8);
+        o.push((0x00DC + ((c >> 8) & 0x03)) as uint8);
+    }
+}
+
+# Appends code point c (any u32) to o as UTF-16BE.
+# C: WRITE_UTF16BE
+pub func writeUtf16be(edits o: list[uint8], c: int): void {
+    if (c <= 0xFFFF) {
+        o.push(((c >> 8) & 0x00FF) as uint8);
+        o.push((c & 0x00FF) as uint8);
+    } else {
+        o.push((0x00D8 + (((c - 0x10000) >> 18) & 0x03)) as uint8);
+        o.push((((c >> 10) & 0x003F) + (((c - 0x10000) >> 10) & 0x00C0)) as uint8);
+        o.push((0x00DC + ((c >> 8) & 0x03)) as uint8);
+        o.push((c & 0x00FF) as uint8);
+    }
+}
+
+# Reads one UTF-8 character at z[off + i], stopping at index n (the end of the text): (code point, next i).
+# Invalid sequences, surrogates and U+FFFE/U+FFFF give U+FFFD.
+# C: READ_UTF8
+pub func readUtf8(z: ByteBuf, off: int, i0: int, n: int): (int, int) {
+    var i = i0;
+    var c: wrapping uint32 = getByte(z, off + i) as wrapping uint32;
+    i += 1;
+    if (c >= 0xC0) {
+        c = UTF8_TRANS1[(c - 0xC0) as int] as wrapping uint32;
+        while (i < n && (getByte(z, off + i) & 0xC0) == 0x80) {
+            c = (c << 6) + ((0x3F & getByte(z, off + i)) as wrapping uint32);
+            i += 1;
+        }
+        if (c < 0x80 || (c & 0xFFFF_F800) == 0xD800 || (c & 0xFFFF_FFFE) == 0xFFFE) { c = 0xFFFD; }
+    }
+    return ((c as uint32) as int, i);
+}
+
+# Reads one UTF-8 character from z[off, off+n) followed by a NUL: (code point, bytes read). Like readUtf8, but
+# the end of the character is found at the first byte that is not a continuation byte (C assumes a NUL
+# terminator).
+# C: sqlite3Utf8Read
+pub func utf8Read(z: ByteBuf, off: int, n: int): (int, int) {
+    var i = 0;
+    var c: wrapping uint32 = at(z, off, n, i) as wrapping uint32;
+    i += 1;
+    if (c >= 0xC0) {
+        c = UTF8_TRANS1[(c - 0xC0) as int] as wrapping uint32;
+        while ((at(z, off, n, i) & 0xC0) == 0x80) {
+            c = (c << 6) + ((0x3F & at(z, off, n, i)) as wrapping uint32);
+            i += 1;
+        }
+        if (c < 0x80 || (c & 0xFFFF_F800) == 0xD800 || (c & 0xFFFF_FFFE) == 0xFFFE) { c = 0xFFFD; }
+    }
+    return ((c as uint32) as int, i);
+}
+
+# Reads one UTF-8 character from z[off, off+n), n > 0, using at most 4 bytes: (bytes read, code point). Does not
+# replace invalid characters.
+# C: sqlite3Utf8ReadLimited
+pub func utf8ReadLimited(z: ByteBuf, off: int, n0: int): (int, int) {
+    var n = n0;
+    var i = 1;
+    var c = getByte(z, off);
+    if (c >= 0xC0) {
+        c = UTF8_TRANS1[c - 0xC0];
+        if (n > 4) { n = 4; }
+        while (i < n && (getByte(z, off + i) & 0xC0) == 0x80) {
+            c = (c << 6) + (0x3F & getByte(z, off + i));
+            i += 1;
+        }
+    }
+    return (i, c);
+}
+
+# The bytes of z[off, off+n), in encoding fromEnc, translated to toEnc (the two differ).
+# Between the two UTF-16 byte orders, the bytes are swapped in pairs and an odd last byte stays.
+# C: sqlite3VdbeMemTranslate (the translation; the Mem bookkeeping is E09's)
+pub func translate(z: ByteBuf, off: int, n0: int, fromEnc: int, toEnc: int): ByteBuf {
+    var n = n0;
+    var out: list[uint8] = [];
+    if (fromEnc != SQLITE_UTF8 && toEnc != SQLITE_UTF8) {
+        let even = n & bnot 1;
+        var i = 0;
+        while (i < even) {
+            out.push(getByte(z, off + i + 1) as uint8);
+            out.push(getByte(z, off + i) as uint8);
+            i += 2;
+        }
+        if (even < n) { out.push(getByte(z, off + even) as uint8); }
+        return fromList(out);
+    }
+    if (fromEnc == SQLITE_UTF8) {
+        var i = 0;
+        while (i < n) {
+            let (c, next) = readUtf8(z, off, i, n);
+            i = next;
+            if (toEnc == SQLITE_UTF16LE) { writeUtf16le(edits: out, c); } else { writeUtf16be(edits: out, c); }
+        }
+        return fromList(out);
+    }
+    # UTF-16 to UTF-8
+    n = n & bnot 1;
+    let le = fromEnc == SQLITE_UTF16LE;
+    var i = 0;
+    while (i < n) {
+        var c = if (le) { getByte(z, off + i) + (getByte(z, off + i + 1) << 8) }
+                else { (getByte(z, off + i) << 8) + getByte(z, off + i + 1) };
+        i += 2;
+        if (c >= 0xD800 && c < 0xE000) {
+            if (i < n) {
+                let c2 = if (le) { getByte(z, off + i) + (getByte(z, off + i + 1) << 8) }
+                         else { (getByte(z, off + i) << 8) + getByte(z, off + i + 1) };
+                i += 2;
+                c = (c2 & 0x03FF) + ((c & 0x003F) << 10) + (((c & 0x03C0) + 0x0040) << 10);
+            }
+        }
+        writeUtf8(edits: out, c);
+    }
+    return fromList(out);
+}
+
+# The number of characters in the UTF-8 text z[off, ...): up to nByte bytes, or to the NUL terminator if
+# nByte < 0 (here also the end of the buffer), whichever comes first.
+# C: sqlite3Utf8CharLen
+pub func utf8CharLen(z: ByteBuf, off: int, nByte: int): int {
+    let end = if (nByte >= 0) { off + nByte } else { z.len() };
+    var r = 0;
+    var p = off;
+    while (p < end && p < z.len() && getByte(z, p) != 0) {
+        # C: SQLITE_SKIP_UTF8
+        let c = getByte(z, p);
+        p += 1;
+        if (c >= 0xC0) {
+            while (p < z.len() && (getByte(z, p) & 0xC0) == 0x80) { p += 1; }
+        }
+        r += 1;
+    }
+    return r;
+}
+
+# The number of bytes in the first nChar characters of the native-order (little-endian) UTF-16 text at z[off].
+# C: sqlite3Utf16ByteLen
+pub func utf16ByteLen(z: ByteBuf, off: int, nChar: int): int {
+    # C: z++ for little-endian, so p reads the high byte of each code unit
+    var p = off + 1;
+    var n = 0;
+    while (n < nChar) {
+        let c = getByte(z, p);
+        p += 2;
+        if (c >= 0xD8 && c < 0xDC && getByte(z, p) >= 0xDC && getByte(z, p) < 0xE0) { p += 2; }
+        n += 1;
+    }
+    return p - off - 1;
+}

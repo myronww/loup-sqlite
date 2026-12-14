@@ -278,8 +278,105 @@ static void katLogEst(void){
   }
 }
 
+/* A random byte string that looks like UTF-8 or UTF-16 often enough to reach every branch. No NUL bytes. */
+static int katUtfInput(u8 *z, int mode){
+  int n = 0, k, len = 1 + (int)(katNext()%12);
+  for(k=0; k<len; k++){
+    u64 r = katNext();
+    if( mode==1 ){
+      switch( r%9 ){
+        case 0: z[n++] = 1 + (u8)(r>>8)%0x7f; break;                       /* ASCII */
+        case 1: { u32 c = 0x80 + (u32)((r>>8)%0x780);                        /* 2-byte */
+                  z[n++] = 0xC0 + (c>>6); z[n++] = 0x80 + (c&0x3f); break; }
+        case 2: { u32 c = 0x800 + (u32)((r>>8)%0xF800);                      /* 3-byte, surrogates too */
+                  z[n++] = 0xE0 + (c>>12); z[n++] = 0x80 + ((c>>6)&0x3f); z[n++] = 0x80 + (c&0x3f); break; }
+        case 3: { u32 c = 0x10000 + (u32)((r>>8)%0x100000);                  /* 4-byte */
+                  z[n++] = 0xF0 + (c>>18); z[n++] = 0x80 + ((c>>12)&0x3f);
+                  z[n++] = 0x80 + ((c>>6)&0x3f); z[n++] = 0x80 + (c&0x3f); break; }
+        case 4: z[n++] = 0x80 + (u8)((r>>8)%0x40); break;                      /* stray continuation */
+        case 5: { int m = 1 + (int)((r>>8)%7); z[n++] = 0xC0 + (u8)((r>>16)%0x40);   /* long runs */
+                  while( m-- ) z[n++] = 0x80 + (u8)((r>>(20+m))%0x40); break; }
+        case 6: z[n++] = 0xC0 + (u8)((r>>8)%0x40); break;                      /* truncated lead */
+        case 7: z[n++] = 0xEF; z[n++] = 0xBF; z[n++] = 0xBE + (u8)((r>>8)&1); break;   /* U+FFFE/F */
+        default: z[n++] = 0xC0 + (u8)((r>>8)&1); z[n++] = 0x80 + (u8)((r>>9)%0x40); break; /* overlong */
+      }
+    }else{
+      u32 u;
+      switch( r%5 ){
+        case 0: u = 0xD800 + (u32)((r>>8)%0x400); break;   /* high surrogate */
+        case 1: u = 0xDC00 + (u32)((r>>8)%0x400); break;   /* low surrogate */
+        default: u = 1 + (u32)((r>>8)%0xFFFF); break;
+      }
+      if( (u&0xff)==0 ) u |= 1;
+      if( (u>>8)==0 ) u |= 0x100;
+      z[n++] = (u8)(u&0xff); z[n++] = (u8)(u>>8);           /* little-endian */
+    }
+  }
+  return n;
+}
+
+/* utf.c known answers:
+**   t <from> <to> <in hex> <out hex>     sqlite3VdbeMemTranslate
+**   r <in hex> <c>,<consumed> ...        sqlite3Utf8Read over a NUL-terminated input
+**   l <in hex> <n> <consumed> <c>        sqlite3Utf8ReadLimited
+**   c <in hex> <nByte> <chars>           sqlite3Utf8CharLen
+**   b <in hex, UTF-16LE> <nChar> <bytes> sqlite3Utf16ByteLen */
+static void katUtf(void){
+  int i, j;
+  printf("# utf.c known answers (oracle/kat): t from to in out; r in c,consumed...; l in n consumed c; "
+         "c in nByte chars; b in16le nChar bytes\n");
+  for(i=0; i<400; i++){
+    u8 in[120], cpy[120];
+    int mode = (i%2) ? 1 : 2, n = katUtfInput(in, mode), from, to;
+    for(from=1; from<=3; from++) for(to=1; to<=3; to++){
+      Mem m;
+      int len = n;
+      if( from==to ) continue;
+      if( from==1 && mode!=1 ) continue;
+      if( from!=1 && mode!=2 ) continue;
+      if( from!=1 && (i%7)==0 ) len = n-1;                 /* odd length */
+      memcpy(cpy, in, n);
+      if( from==3 ) for(j=0; j+1<n; j+=2){ u8 t = cpy[j]; cpy[j] = cpy[j+1]; cpy[j+1] = t; }
+      memset(&m, 0, sizeof(m));
+      sqlite3VdbeMemSetStr(&m, (const char*)cpy, len, (u8)from, SQLITE_TRANSIENT);
+      m.n = len;
+      sqlite3VdbeMemTranslate(&m, (u8)to);
+      printf("t %d %d ", from, to); hexStr((const char*)cpy, len); printf(" ");
+      hexStr(m.z, m.n); printf("\n");
+      sqlite3VdbeMemRelease(&m);
+    }
+    if( mode==1 ){
+      const u8 *z = in;
+      in[n] = 0;
+      printf("r "); hexStr((const char*)in, n);
+      while( *z ){
+        const u8 *z0 = z;
+        u32 c = sqlite3Utf8Read(&z);
+        printf(" %u,%d", c, (int)(z-z0));
+      }
+      printf("\n");
+      for(j=1; j<=6 && j<=n; j++){
+        u32 c; int k = sqlite3Utf8ReadLimited(in, j, &c);
+        printf("l "); hexStr((const char*)in, n); printf(" %d %d %u\n", j, k, c);
+      }
+      for(j=-1; j<=n; j+=3){
+        printf("c "); hexStr((const char*)in, n); printf(" %d %d\n", j, sqlite3Utf8CharLen((const char*)in, j));
+      }
+    }else{
+      in[n] = 0; in[n+1] = 0;
+      /* Only nChar values the input holds: sqlite3Utf16ByteLen requires at least nChar characters. */
+      for(j=0; j<=n/2; j++){
+        int nb = sqlite3Utf16ByteLen(in, j);
+        if( nb>n ) break;
+        if( j>0 && j<n/2 && (j%3)!=0 ) continue;
+        printf("b "); hexStr((const char*)in, n); printf(" %d %d\n", j, nb);
+      }
+    }
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -290,6 +387,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "int64totext")==0 ){ katInt64ToText(); return 0; }
   if( strcmp(argv[1], "arith")==0 ){ katArith(); return 0; }
   if( strcmp(argv[1], "logest")==0 ){ katLogEst(); return 0; }
+  if( strcmp(argv[1], "utf")==0 ){ katUtf(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
