@@ -923,8 +923,103 @@ static void katPrintf(void){
   sqlite3_close(db);
 }
 
+/* malloc.c accounting known answers, relative to the memory in use after sqlite3_initialize() (B):
+** "a n" sqlite3_malloc64(n), "f k" sqlite3_free of live allocation k, "r k n" sqlite3_realloc64 of live
+** allocation k (n 0 frees it), "s n" sqlite3_soft_heap_limit64(B+n) (n<=0 passed as is), "h n"
+** sqlite3_hard_heap_limit64 likewise; each followed by its result (ok/fail, or the prior limit relative to B) and
+** "= used highwater count mallocsize nearlyfull", all relative. */
+static void katMalloc(void){
+  void *aLive[64]; int nLive = 0;
+  i64 B, cur, hw, cnt0, x;
+  int k, phase;
+  sqlite3_initialize();
+  sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &B, &hw, 1);
+  sqlite3_status64(SQLITE_STATUS_MALLOC_COUNT, &cnt0, &hw, 1);
+  sqlite3_status64(SQLITE_STATUS_MALLOC_SIZE, &x, &hw, 1);
+  printf("# malloc.c accounting known answers (oracle/kat): a n; f k; r k n; s n; h n; then = used hw count msize nf\n");
+#define REL(v) ((v)>0 ? (v)-B : (v))
+  for(phase=0; phase<6; phase++){
+    i64 lim = 0;
+    switch( phase ){
+      case 1: lim = 4000; x = sqlite3_soft_heap_limit64(B+lim); printf("s %lld %lld\n", lim, REL(x)); break;
+      case 2: lim = 6000; x = sqlite3_hard_heap_limit64(B+lim); printf("h %lld %lld\n", lim, REL(x)); break;
+      case 3: x = sqlite3_soft_heap_limit64(B+9000); printf("s 9000 %lld\n", REL(x));
+              x = sqlite3_soft_heap_limit64(B+2000); printf("s 2000 %lld\n", REL(x));
+              x = sqlite3_soft_heap_limit64(-1); printf("s -1 %lld\n", REL(x)); break;
+      case 4: x = sqlite3_soft_heap_limit64(0); printf("s 0 %lld\n", REL(x));
+              x = sqlite3_hard_heap_limit64(B+3000); printf("h 3000 %lld\n", REL(x));
+              x = sqlite3_hard_heap_limit64(-5); printf("h -5 %lld\n", REL(x)); break;
+      case 5: x = sqlite3_hard_heap_limit64(0); printf("h 0 %lld\n", REL(x));
+              x = sqlite3_soft_heap_limit64(0); printf("s 0 %lld\n", REL(x)); break;
+    }
+    for(k=0; k<120; k++){
+      u64 r = katNext();
+      int op = (int)(r%10);
+      static const int aN[] = { 1, 7, 8, 9, 15, 16, 17, 100, 255, 256, 1000, 1500, 2047, 2048, 0, 2147483392 };
+      int n = (r>>8)%5==0 ? aN[(r>>16)%16] : (int)(1 + (r>>16)%600);
+      if( op<5 || nLive==0 ){
+        void *p;
+        if( nLive>=64 ){ sqlite3_free(aLive[--nLive]); printf("f %d\n", nLive); }
+        p = sqlite3_malloc64((u64)n);
+        printf("a %d %s\n", n, p ? "ok" : "fail");
+        if( p ) aLive[nLive++] = p;
+      }else if( op<8 ){
+        int j = (int)((r>>32)%nLive);
+        sqlite3_free(aLive[j]);
+        aLive[j] = aLive[--nLive];
+        printf("f %d\n", j);
+      }else{
+        int j = (int)((r>>32)%nLive);
+        void *p;
+        if( (r>>40)%9==0 ) n = 0;
+        p = sqlite3_realloc64(aLive[j], (u64)n);
+        printf("r %d %d %s\n", j, n, p ? "ok" : "fail");
+        if( p ) aLive[j] = p; else if( n==0 ) aLive[j] = aLive[--nLive];
+      }
+      sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &hw, 0);
+      sqlite3_status64(SQLITE_STATUS_MALLOC_COUNT, &x, &hw, 0);
+      {
+        i64 c2 = x, hw2, ms, msh;
+        sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &hw2, 0);
+        sqlite3_status64(SQLITE_STATUS_MALLOC_SIZE, &ms, &msh, 0);
+        printf("= %lld %lld %lld %lld %d\n", cur-B, hw2-B, c2-cnt0, msh, sqlite3HeapNearlyFull());
+      }
+    }
+  }
+  while( nLive>0 ){ sqlite3_free(aLive[--nLive]); printf("f %d\n", nLive); }
+  /* Exactly at the hard limit: a charge or growth that would reach the limit fails, one below it succeeds. */
+  {
+    static const int aEdge[][3] = {   /* op (0 malloc, 1 realloc of the last), n, unused */
+      { 0, 496, 0 }, { 0, 504, 0 }, { 0, 496, 0 }, { 1, 1000, 0 }, { 1, 504, 0 }, { 1, 8, 0 }, { 1, 512, 0 },
+      { 0, 1, 0 }, { 1, 0, 0 }, { 0, 8, 0 } };
+    x = sqlite3_hard_heap_limit64(B+1000); printf("h 1000 %lld\n", REL(x));
+    for(k=0; k<(int)(sizeof(aEdge)/sizeof(aEdge[0])); k++){
+      void *p;
+      i64 hw2, ms, msh;
+      if( aEdge[k][0]==0 || nLive==0 ){
+        p = sqlite3_malloc64((u64)aEdge[k][1]);
+        printf("a %d %s\n", aEdge[k][1], p ? "ok" : "fail");
+        if( p ) aLive[nLive++] = p;
+      }else{
+        int j = nLive-1;
+        p = sqlite3_realloc64(aLive[j], (u64)aEdge[k][1]);
+        printf("r %d %d %s\n", j, aEdge[k][1], p ? "ok" : "fail");
+        if( p ) aLive[j] = p; else if( aEdge[k][1]==0 ) nLive--;
+      }
+      sqlite3_status64(SQLITE_STATUS_MALLOC_COUNT, &x, &hw, 0);
+      sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &hw2, 0);
+      sqlite3_status64(SQLITE_STATUS_MALLOC_SIZE, &ms, &msh, 0);
+      printf("= %lld %lld %lld %lld %d\n", cur-B, hw2-B, x-cnt0, msh, sqlite3HeapNearlyFull());
+    }
+    while( nLive>0 ){ sqlite3_free(aLive[--nLive]); printf("f %d\n", nLive); }
+    x = sqlite3_hard_heap_limit64(0); printf("h 0 %lld\n", REL(x));
+    x = sqlite3_soft_heap_limit64(0); printf("s 0 %lld\n", REL(x));
+  }
+#undef REL
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -943,6 +1038,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "rowset")==0 ){ katRowSet(); return 0; }
   if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
   if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
+  if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

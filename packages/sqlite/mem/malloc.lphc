@@ -1,0 +1,193 @@
+@mode(host.native)
+
+# Port of the process-wide part of malloc.c (SQLite 3.46.0 amalgamation) under decision 0005: memory is
+# accounted, not allocated. ARC allocates and frees; this module charges and releases sizes, keeps the
+# SQLITE_STATUS_MEMORY_USED, _MALLOC_COUNT and _MALLOC_SIZE counters, and enforces the soft and hard heap
+# limits, with C's logic. A charge of 0 stands for an allocation that failed (C returns NULL).
+#
+# Sizes round up to 8, as mem1.c does on our oracle build (no SQLITE_MALLOCSIZE: an 8-byte size prefix), so a
+# sequence of charges gives C's counters exactly (tests/data/malloc.kat).
+#
+# Left out: sqlite3_release_memory frees nothing (C returns 0 too without SQLITE_ENABLE_MEMORY_MANAGEMENT); the
+# deprecated sqlite3_memory_alarm is a no-op in C too. The per-connection functions (sqlite3DbMallocRaw,
+# sqlite3OomFault, sqlite3ApiExit, ...) come with the connection object.
+
+from sqlite.consts import (SQLITE_STATUS_MEMORY_USED, SQLITE_STATUS_MALLOC_COUNT, SQLITE_STATUS_MALLOC_SIZE);
+from sqlite.mem.status import (statusValue, statusUp, statusDown, statusHighwater, status64);
+from sqlite.mem.fault import (faultStep);
+
+# C: SQLITE_MAX_ALLOCATION_SIZE
+pub const SQLITE_MAX_ALLOCATION_SIZE: int = 2147483391;
+
+# C: mem0.alarmThreshold (the soft heap limit), mem0.hardLimit, mem0.nearlyFull (SQLITE_MAX_MEMORY is 0)
+var gAlarmThreshold: int = 0;
+var gHardLimit: int = 0;
+var gNearlyFull: bool = false;
+
+# C: sqlite3GlobalConfig.bMemstat (SQLITE_DEFAULT_MEMSTATUS is 1)
+var gMemstat: bool = true;
+
+# The size an allocation of n bytes is charged: n rounded up to 8.
+# C: sqlite3MemRoundup (mem1.c, ROUND8)
+pub func memRoundup(n: int): int {
+    return (n + 7) & (bnot 7);
+}
+
+# Turns accounting on or off. Off, nothing is counted and the heap limits are not enforced.
+# C: sqlite3_config(SQLITE_CONFIG_MEMSTATUS, on)
+pub safe func setMemstat(on: bool): void {
+    gMemstat = on;
+}
+
+# C: sqlite3_release_memory (without SQLITE_ENABLE_MEMORY_MANAGEMENT)
+pub func releaseMemory(n: int): int {
+    return 0;
+}
+
+# Sets the soft heap limit to n (0: none; never above a hard limit) and returns the previous one; a negative n
+# only returns it.
+# C: sqlite3_soft_heap_limit64
+pub safe func softHeapLimit64(n0: int): int {
+    var n = n0;
+    let prior = gAlarmThreshold;
+    if (n < 0) { return prior; }
+    if (gHardLimit > 0 && (n > gHardLimit || n == 0)) {
+        n = gHardLimit;
+    }
+    gAlarmThreshold = n;
+    let nUsed = statusValue(SQLITE_STATUS_MEMORY_USED);
+    gNearlyFull = n > 0 && n <= nUsed;
+    let excess = memoryUsed() - n;
+    if (excess > 0) { releaseMemory(excess & 0x7fffffff); }
+    return prior;
+}
+
+# C: sqlite3_soft_heap_limit
+pub safe func softHeapLimit(n: int): void {
+    softHeapLimit64(if (n < 0) { 0 } else { n });
+}
+
+# Sets the hard heap limit to n (0: none), lowering the soft limit to it, and returns the previous one; a
+# negative n only returns it.
+# C: sqlite3_hard_heap_limit64
+pub safe func hardHeapLimit64(n: int): int {
+    let prior = gHardLimit;
+    if (n >= 0) {
+        gHardLimit = n;
+        if (n < gAlarmThreshold || gAlarmThreshold == 0) {
+            gAlarmThreshold = n;
+        }
+    }
+    return prior;
+}
+
+# True when the soft heap limit is nearly reached: the page cache then reuses pages rather than adding more.
+# C: sqlite3HeapNearlyFull
+pub func heapNearlyFull(): bool {
+    return gNearlyFull;
+}
+
+# Forgets the limits, as sqlite3_shutdown() does. The status counters are kept, as in C.
+# C: sqlite3MallocEnd
+pub safe func mallocEnd(): void {
+    gAlarmThreshold = 0;
+    gHardLimit = 0;
+    gNearlyFull = false;
+}
+
+# C: sqlite3_memory_used
+pub func memoryUsed(): int {
+    return statusValue(SQLITE_STATUS_MEMORY_USED);
+}
+
+# C: sqlite3_memory_highwater
+pub safe func memoryHighwater(reset: bool): int {
+    let (_, _, hw) = status64(SQLITE_STATUS_MEMORY_USED, reset);
+    return hw;
+}
+
+# C: sqlite3MallocAlarm (sqlite3_release_memory frees nothing here)
+func mallocAlarm(n: int): void {
+    if (gAlarmThreshold <= 0) { return; }
+    releaseMemory(n);
+}
+
+# C: mallocWithAlarm
+safe func mallocWithAlarm(n: int): int {
+    var nFull = memRoundup(n);
+    statusHighwater(SQLITE_STATUS_MALLOC_SIZE, n);
+    if (gAlarmThreshold > 0) {
+        var nUsed = statusValue(SQLITE_STATUS_MEMORY_USED);
+        if (nUsed >= gAlarmThreshold - nFull) {
+            gNearlyFull = true;
+            mallocAlarm(nFull);
+            if (gHardLimit != 0) {
+                nUsed = statusValue(SQLITE_STATUS_MEMORY_USED);
+                if (nUsed >= gHardLimit - nFull) { return 0; }
+            }
+        } else {
+            gNearlyFull = false;
+        }
+    }
+    # C: sqlite3GlobalConfig.m.xMalloc, which fails when the fault simulator says so
+    if (faultStep()) { return 0; }
+    statusUp(SQLITE_STATUS_MEMORY_USED, nFull);
+    statusUp(SQLITE_STATUS_MALLOC_COUNT, 1);
+    return nFull;
+}
+
+# Charges an allocation of n bytes: returns the size charged, or 0 if the allocation fails (n is 0 or over
+# SQLITE_MAX_ALLOCATION_SIZE, the hard heap limit would be passed, or a fault was injected). Give the size back
+# to memRelease when the memory goes.
+# C: sqlite3Malloc, sqlite3_malloc64
+pub safe func memCharge(n: int): int {
+    if (n <= 0 || n > SQLITE_MAX_ALLOCATION_SIZE) { return 0; }
+    if (gMemstat) { return mallocWithAlarm(n); }
+    if (faultStep()) { return 0; }
+    return memRoundup(n);
+}
+
+# Releases a charge (0 does nothing).
+# C: sqlite3_free
+pub safe func memRelease(size: int): void {
+    if (size == 0) { return; }
+    if (gMemstat) {
+        statusDown(SQLITE_STATUS_MEMORY_USED, size);
+        statusDown(SQLITE_STATUS_MALLOC_COUNT, 1);
+    }
+}
+
+# Changes a charge of oldSize (0: none) to n bytes: Some(the new charge), Some(0) when n is 0 (the charge is
+# released), or None if it fails, the old charge then standing.
+# C: sqlite3Realloc, sqlite3_realloc64
+pub safe func memRecharge(oldSize: int, n: int): Option[int] {
+    if (oldSize == 0) {
+        let size = memCharge(n);
+        return if (size == 0) { None } else { Some(size) };
+    }
+    if (n == 0) {
+        memRelease(oldSize);
+        return Some(0);
+    }
+    if (n >= 0x7fffff00) { return None; }
+    let nOld = oldSize;
+    let nNew = memRoundup(n);
+    if (nOld == nNew) { return Some(nOld); }
+    if (gMemstat) {
+        statusHighwater(SQLITE_STATUS_MALLOC_SIZE, n);
+        let nDiff = nNew - nOld;
+        if (nDiff > 0) {
+            let nUsed = statusValue(SQLITE_STATUS_MEMORY_USED);
+            if (nUsed >= gAlarmThreshold - nDiff) {
+                mallocAlarm(nDiff);
+                if (gHardLimit > 0 && nUsed >= gHardLimit - nDiff) { return None; }
+            }
+        }
+        # C: sqlite3GlobalConfig.m.xRealloc
+        if (faultStep()) { return None; }
+        statusUp(SQLITE_STATUS_MEMORY_USED, nNew - nOld);
+        return Some(nNew);
+    }
+    if (faultStep()) { return None; }
+    return Some(nNew);
+}

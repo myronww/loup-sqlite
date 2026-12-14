@@ -16,7 +16,8 @@
 # writes nothing; %z is %s (no ownership to take over); %p prints an Int argument in hex. Out-of-memory cannot
 # happen, so SQLITE_NOMEM is never set. The connection's length limit is passed in where C reads db->aLimit.
 
-from sqlite.consts import (SQLITE_UTF8, SQLITE_TOOBIG);
+from sqlite.consts import (SQLITE_UTF8, SQLITE_TOOBIG, SQLITE_NOMEM);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge);
 from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
 from sqlite.util.util import (FpDecode, fpDecode, int64ToText, atoi64, atoF, realToI64);
 
@@ -109,6 +110,8 @@ pub class StrAccum {
     pub var mxAlloc: int = 0;
     pub var accError: int = 0;
     pub var printfFlags: int = 0;
+    # The size charged for the buffer once it has grown (decision 0005); 0 while it is the first buffer
+    var chargeSize: int = 0;
 
     # An accumulator with a first buffer of n bytes (no buffer when n is 0, as zBase NULL), growing to at most
     # mx bytes; mx 0 never grows, and truncates.
@@ -143,16 +146,18 @@ pub class StrAccum {
     }
 
     # C: sqlite3_str_reset
-    pub modifier func reset(): void {
+    pub safe modifier func reset(): void {
         this.printfFlags = this.printfFlags & (bnot SQLITE_PRINTF_MALLOCED);
         this.nAlloc = 0;
         this.text = [];
         this.hasText = false;
+        memRelease(this.chargeSize);
+        this.chargeSize = 0;
     }
 
     # Makes room for n more bytes: returns how many may be appended (perhaps 0).
-    # C: sqlite3StrAccumEnlarge (with no SQLITE_MALLOCSIZE, the allocation is the size asked for)
-    pub modifier func enlarge(n: int): int {
+    # C: sqlite3StrAccumEnlarge
+    pub safe modifier func enlarge(n: int): int {
         if (this.accError != 0) { return 0; }
         let nChar = this.text.len();
         if (this.mxAlloc == 0) {
@@ -169,7 +174,23 @@ pub class StrAccum {
             this.setError(SQLITE_TOOBIG);
             return 0;
         }
-        this.nAlloc = szNew;
+        # C: sqlite3DbRealloc or sqlite3Realloc of the buffer; the allocation's size is then the charge (8-rounded)
+        var size = 0;
+        if (this.chargeSize == 0) {
+            size = memCharge(szNew);
+        } else {
+            match (memRecharge(this.chargeSize, szNew)) {
+                Some(sz) => { size = sz; }
+                None => {}
+            }
+        }
+        if (size == 0) {
+            this.reset();
+            this.setError(SQLITE_NOMEM);
+            return 0;
+        }
+        this.chargeSize = size;
+        this.nAlloc = size;
         this.hasText = true;
         this.printfFlags = this.printfFlags | SQLITE_PRINTF_MALLOCED;
         return n;
@@ -211,7 +232,11 @@ pub class StrAccum {
 
     # The finished text, or None after an error that dropped it (or when nothing was ever allocated).
     # C: sqlite3StrAccumFinish, sqlite3_str_finish
-    pub modifier func finish(): Option[list[uint8]] {
+    # The text goes to the caller uncharged: whatever keeps it (a value, a message) charges it in turn. C copies
+    # text still in the first buffer to a new allocation here, which can fail; the port does not.
+    pub safe modifier func finish(): Option[list[uint8]] {
+        memRelease(this.chargeSize);
+        this.chargeSize = 0;
         if (!this.hasText) { return None; }
         this.printfFlags = this.printfFlags | SQLITE_PRINTF_MALLOCED;
         return Some(this.text);
@@ -388,17 +413,20 @@ class ArgReader {
     }
 }
 
-# Whether a temporary buffer of n bytes may be had. Fails if the accumulator is in error, or sets SQLITE_TOOBIG
-# when n is beyond both its allocation and its limit (checked before any allocation, so that SQL cannot ask for
-# a huge buffer through a width or precision).
+# Charges a temporary buffer of n bytes, released once the field is output: the size charged, or 0 if it cannot
+# be had: the accumulator is in error, n is beyond both its allocation and its limit (SQLITE_TOOBIG, checked
+# before allocating, so that SQL cannot ask for a huge buffer through a width or precision), or the allocation
+# fails (SQLITE_NOMEM).
 # C: printfTempBuf
-safe func tempBufOk(edits acc: StrAccum, n: int): bool {
-    if (acc.accError != 0) { return false; }
+safe func tempBuf(edits acc: StrAccum, n: int): int {
+    if (acc.accError != 0) { return 0; }
     if (n > acc.nAlloc && n > acc.mxAlloc) {
         acc.setError(SQLITE_TOOBIG);
-        return false;
+        return 0;
     }
-    return true;
+    let size = memCharge(n);
+    if (size == 0) { acc.setError(SQLITE_NOMEM); }
+    return size;
 }
 
 # Adds to width one for each UTF-8 continuation byte of the field, so that "!" widths count characters.
@@ -546,6 +574,8 @@ safe func formatInto(edits acc: StrAccum, fmt: list[uint8], args: list[PrintfArg
 
         # The field: its bytes, and how wide it should be
         var field: list[uint8] = [];
+        # C: zExtra, freed once the field is output (the size charged for it)
+        var extra = 0;
         if (xtype == ET_POINTER || xtype == ET_ORDINAL || xtype == ET_RADIX || xtype == ET_DECIMAL) {
             if (xtype == ET_POINTER) { flagLong = 2; }
             if (xtype != ET_DECIMAL) { cThousand = 0; }
@@ -573,7 +603,8 @@ safe func formatInto(edits acc: StrAccum, fmt: list[uint8], args: list[PrintfArg
             if (precision >= ET_BUFSIZE - 10 - ET_BUFSIZE / 3) {
                 var n = precision + 10;
                 if (cThousand != 0) { n += precision / 3; }
-                if (!tempBufOk(edits: acc, n)) { return; }
+                extra = tempBuf(edits: acc, n);
+                if (extra == 0) { return; }
             }
             # The digits, built backwards as in C
             var rev: list[uint8] = [];
@@ -686,7 +717,8 @@ safe func formatInto(edits acc: StrAccum, fmt: list[uint8], args: list[PrintfArg
                 var szBufNeeded = (if (e2 > 0) { e2 } else { 0 }) + precision + width + 15;
                 if (cThousand != 0 && e2 > 0) { szBufNeeded += (e2 + 2) / 3; }
                 if (szBufNeeded > ET_BUFSIZE) {
-                    if (!tempBufOk(edits: acc, szBufNeeded)) { return; }
+                    extra = tempBuf(edits: acc, szBufNeeded);
+                    if (extra == 0) { return; }
                 }
                 let dp = precision > 0 || alternateform || altform2;
                 if (prefix != 0) { field.push(prefix as uint8); }
@@ -897,7 +929,8 @@ safe func formatInto(edits acc: StrAccum, fmt: list[uint8], args: list[PrintfArg
             let needQuote = !isnull && xtype == ET_SQLESCAPE2;
             n += i + 3;
             if (n > ET_BUFSIZE) {
-                if (!tempBufOk(edits: acc, n)) { return; }
+                extra = tempBuf(edits: acc, n);
+                if (extra == 0) { return; }
             }
             if (needQuote) { field.push(q as uint8); }
             var m = 0;
@@ -932,6 +965,7 @@ safe func formatInto(edits acc: StrAccum, fmt: list[uint8], args: list[PrintfArg
         } else {
             acc.append(field, 0, field.len());
         }
+        memRelease(extra);
         p += 1;
     }
 }
