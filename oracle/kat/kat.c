@@ -537,8 +537,60 @@ static void katBitvec(void){
   }
 }
 
+/* RowSet known answers. "n" a new RowSet; "+ v" sqlite3RowSetInsert; "t batch v r" sqlite3RowSetTest;
+** "r v" a value from sqlite3RowSetNext, "e" its end. */
+static void katRowSet(void){
+  sqlite3 *db;
+  int c, k;
+  sqlite3_open(":memory:", &db);
+  printf("# rowset.c known answers (oracle/kat): n; + v; t batch v r; r v; e\n");
+  /* insert then read back: sorted runs, reversed, random with duplicates, negative and extreme rowids */
+  for(c=0; c<8; c++){
+    RowSet *p = sqlite3RowSetInit(db);
+    int nIns = (c==0) ? 0 : (c<3 ? 20 : 300);
+    int round;
+    printf("n\n");
+    for(round=0; round<2; round++){
+      i64 v;
+      for(k=0; k<nIns; k++){
+        u64 r = katNext();
+        switch( c ){
+          case 1: v = k*3; break;
+          case 2: v = 100 - k; break;
+          case 3: v = (i64)(r%50); break;
+          case 4: v = (i64)(r%100000) - 50000; break;
+          case 5: v = (k%7==0) ? (i64)(r%2==0 ? LARGEST_INT64 : SMALLEST_INT64) : (i64)r; break;
+          case 6: v = (k<150) ? k : 1000 - k; break;
+          default: v = (i64)(r%1000); break;
+        }
+        sqlite3RowSetInsert(p, v);
+        printf("+ %lld\n", v);
+      }
+      while( sqlite3RowSetNext(p, &v) ){ printf("r %lld\n", v); }
+      printf("e\n");
+    }
+    sqlite3RowSetDelete(p);
+  }
+  /* test and insert, as OP_RowSetTest: batches change, values repeat */
+  for(c=0; c<4; c++){
+    RowSet *p = sqlite3RowSetInit(db);
+    int batch = 0;
+    int nOps = (c==0) ? 60 : 700;
+    printf("n\n");
+    for(k=0; k<nOps; k++){
+      u64 r = katNext();
+      i64 v = (c==3) ? (i64)(r%5000) : (i64)(r%(c==1 ? 40 : 400));
+      if( (r>>32)%(c==2 ? 3 : 25)==0 ) batch++;
+      printf("t %d %lld %d\n", batch, v, sqlite3RowSetTest(p, batch, v));
+      if( (r>>40)%4!=0 ){ sqlite3RowSetInsert(p, v); printf("+ %lld\n", v); }
+    }
+    sqlite3RowSetDelete(p);
+  }
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -554,6 +606,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "hash")==0 ){ katHash(); return 0; }
   if( strcmp(argv[1], "keyword")==0 ){ katKeyword(); return 0; }
   if( strcmp(argv[1], "bitvec")==0 ){ katBitvec(); return 0; }
+  if( strcmp(argv[1], "rowset")==0 ){ katRowSet(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

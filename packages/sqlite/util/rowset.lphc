@@ -1,0 +1,274 @@
+@mode(host.native)
+
+# Port of rowset.c (SQLite 3.46.0 amalgamation): a set of rowids for the VDBE (OP_RowSetAdd, OP_RowSetRead,
+# OP_RowSetTest).
+#
+# Two ways to use one, never mixed: insert rowids and read them back with next(), in order and without
+# duplicates; or insert and test(), where a test sees the rowids inserted before the last change of batch
+# number. Tested rowids live in a forest of balanced trees whose sizes double, so testing stays O(log N).
+#
+# C links entries by pointer, with a sentinel "head" for merges and pointers to pointers for the lists it
+# rebuilds. Here entries are slots of parallel lists linked by index (-1 is NULL), and functions that write
+# through a pointer to a pointer return the new values instead. C's chunk allocator is not needed.
+
+# C: ROWSET_SORTED, ROWSET_NEXT
+const ROWSET_SORTED: int = 0x01;
+const ROWSET_NEXT: int = 0x02;
+
+# C: struct RowSet (and struct RowSetEntry, as slots)
+pub class RowSet {
+    # The entries: value, pRight (larger entries, or the next in a list) and pLeft (smaller entries)
+    var eV: list[int] = [];
+    var eRight: list[int] = [];
+    var eLeft: list[int] = [];
+    # C: RowSet.pEntry (the list of entries not yet in the forest), pLast, pForest
+    var pEntry: int = -1;
+    var pLast: int = -1;
+    var pForest: int = -1;
+    # C: RowSet.rsFlags, iBatch
+    var rsFlags: int = ROWSET_SORTED;
+    var iBatch: int = 0;
+
+    # C: sqlite3RowSetInit
+    pub new() {}
+
+    # Removes every entry. The batch number is kept, as in C.
+    # C: sqlite3RowSetClear
+    pub modifier func clear(): void {
+        this.eV = [];
+        this.eRight = [];
+        this.eLeft = [];
+        this.pEntry = -1;
+        this.pLast = -1;
+        this.pForest = -1;
+        this.rsFlags = ROWSET_SORTED;
+    }
+
+    # C: rowSetEntryAlloc
+    modifier func entryAlloc(): int {
+        this.eV.push(0);
+        this.eRight.push(-1);
+        this.eLeft.push(-1);
+        return this.eV.len() - 1;
+    }
+
+    # Adds a rowid. Not after next().
+    # C: sqlite3RowSetInsert
+    pub modifier func insert(rowid: int): void {
+        let e = this.entryAlloc();
+        this.eV[e] = rowid;
+        this.eRight[e] = -1;
+        let last = this.pLast;
+        if (last >= 0) {
+            if (rowid <= this.eV[last]) {
+                # Keep ROWSET_SORTED where possible, to avoid needless sorts.
+                this.rsFlags = this.rsFlags & (bnot ROWSET_SORTED);
+            }
+            this.eRight[last] = e;
+        } else {
+            this.pEntry = e;
+        }
+        this.pLast = e;
+    }
+
+    # Merges two sorted lists (linked by eRight) into one, dropping duplicates.
+    # C: rowSetEntryMerge
+    modifier func entryMerge(a0: int, b0: int): int {
+        var a = a0;
+        var b = b0;
+        var head = -1;
+        var tail = -1;
+        while (true) {
+            if (this.eV[a] <= this.eV[b]) {
+                if (this.eV[a] < this.eV[b]) {
+                    if (tail < 0) { head = a; } else { this.eRight[tail] = a; }
+                    tail = a;
+                }
+                a = this.eRight[a];
+                if (a < 0) {
+                    if (tail < 0) { head = b; } else { this.eRight[tail] = b; }
+                    break;
+                }
+            } else {
+                if (tail < 0) { head = b; } else { this.eRight[tail] = b; }
+                tail = b;
+                b = this.eRight[b];
+                if (b < 0) {
+                    if (tail < 0) { head = a; } else { this.eRight[tail] = a; }
+                    break;
+                }
+            }
+        }
+        return head;
+    }
+
+    # Sorts a list (linked by eRight), dropping duplicates: a merge sort over 40 buckets of sizes 2^i.
+    # C: rowSetEntrySort
+    modifier func entrySort(in0: int): int {
+        var bucket: list[int] = [];
+        var k = 0;
+        while (k < 40) {
+            bucket.push(-1);
+            k += 1;
+        }
+        var pIn = in0;
+        while (pIn >= 0) {
+            let next = this.eRight[pIn];
+            this.eRight[pIn] = -1;
+            var i = 0;
+            while (bucket[i] >= 0) {
+                pIn = this.entryMerge(bucket[i], pIn);
+                bucket[i] = -1;
+                i += 1;
+            }
+            bucket[i] = pIn;
+            pIn = next;
+        }
+        pIn = bucket[0];
+        var i = 1;
+        while (i < 40) {
+            if (bucket[i] >= 0) {
+                pIn = if (pIn >= 0) { this.entryMerge(pIn, bucket[i]) } else { bucket[i] };
+            }
+            i += 1;
+        }
+        return pIn;
+    }
+
+    # Flattens a tree into a sorted list linked by eRight: returns its first and last entries.
+    # C: rowSetTreeToList
+    modifier func treeToList(pIn: int): (int, int) {
+        var first = pIn;
+        if (this.eLeft[pIn] >= 0) {
+            let (f, l) = this.treeToList(this.eLeft[pIn]);
+            first = f;
+            this.eRight[l] = pIn;
+        }
+        var last = pIn;
+        if (this.eRight[pIn] >= 0) {
+            let (f, l) = this.treeToList(this.eRight[pIn]);
+            this.eRight[pIn] = f;
+            last = l;
+        }
+        return (first, last);
+    }
+
+    # Takes entries from the front of a sorted list to build a balanced tree of the given depth: returns the
+    # tree and what remains of the list.
+    # C: rowSetNDeepTree
+    modifier func nDeepTree(list0: int, depth: int): (int, int) {
+        var list = list0;
+        if (list < 0) { return (-1, list); }
+        if (depth > 1) {
+            let (left, rest) = this.nDeepTree(list, depth - 1);
+            list = rest;
+            let p = list;
+            if (p < 0) { return (left, list); }
+            this.eLeft[p] = left;
+            list = this.eRight[p];
+            let (right, rest2) = this.nDeepTree(list, depth - 1);
+            this.eRight[p] = right;
+            return (p, rest2);
+        }
+        let p = list;
+        list = this.eRight[p];
+        this.eLeft[p] = -1;
+        this.eRight[p] = -1;
+        return (p, list);
+    }
+
+    # Turns a sorted list into a balanced tree.
+    # C: rowSetListToTree
+    modifier func listToTree(list0: int): int {
+        var p = list0;
+        var list = this.eRight[p];
+        this.eLeft[p] = -1;
+        this.eRight[p] = -1;
+        var depth = 1;
+        while (list >= 0) {
+            let left = p;
+            p = list;
+            list = this.eRight[p];
+            this.eLeft[p] = left;
+            let (right, rest) = this.nDeepTree(list, depth);
+            this.eRight[p] = right;
+            list = rest;
+            depth += 1;
+        }
+        return p;
+    }
+
+    # The next rowid in increasing order, or None when there are no more (the set is then emptied). Not with
+    # test().
+    # C: sqlite3RowSetNext
+    pub modifier func next(): Option[int] {
+        if ((this.rsFlags & ROWSET_NEXT) == 0) {
+            if ((this.rsFlags & ROWSET_SORTED) == 0) {
+                this.pEntry = this.entrySort(this.pEntry);
+            }
+            this.rsFlags = this.rsFlags | ROWSET_SORTED | ROWSET_NEXT;
+        }
+        if (this.pEntry < 0) { return None; }
+        let v = this.eV[this.pEntry];
+        this.pEntry = this.eRight[this.pEntry];
+        if (this.pEntry < 0) {
+            # Free the entries at once, rather than at finalize.
+            this.clear();
+        }
+        return Some(v);
+    }
+
+    # True if rowid was inserted before the last change of batch number. A new batch number first moves the
+    # rowids inserted since into the forest. Not after next().
+    # C: sqlite3RowSetTest
+    pub modifier func test(iBatch: int, rowid: int): bool {
+        if (iBatch != this.iBatch) {
+            var p = this.pEntry;
+            if (p >= 0) {
+                if ((this.rsFlags & ROWSET_SORTED) == 0) {
+                    p = this.entrySort(p);
+                }
+                # Merge into the forest like a binary counter: tree k holds 2^k-ish entries.
+                var prevTree = -1;
+                var tree = this.pForest;
+                while (tree >= 0) {
+                    prevTree = tree;
+                    if (this.eLeft[tree] < 0) {
+                        this.eLeft[tree] = this.listToTree(p);
+                        break;
+                    }
+                    let (aux, _) = this.treeToList(this.eLeft[tree]);
+                    this.eLeft[tree] = -1;
+                    p = this.entryMerge(aux, p);
+                    tree = this.eRight[tree];
+                }
+                if (tree < 0) {
+                    tree = this.entryAlloc();
+                    if (prevTree < 0) { this.pForest = tree; } else { this.eRight[prevTree] = tree; }
+                    this.eV[tree] = 0;
+                    this.eRight[tree] = -1;
+                    this.eLeft[tree] = this.listToTree(p);
+                }
+                this.pEntry = -1;
+                this.pLast = -1;
+                this.rsFlags = this.rsFlags | ROWSET_SORTED;
+            }
+            this.iBatch = iBatch;
+        }
+        var tree = this.pForest;
+        while (tree >= 0) {
+            var p = this.eLeft[tree];
+            while (p >= 0) {
+                if (this.eV[p] < rowid) {
+                    p = this.eRight[p];
+                } else if (this.eV[p] > rowid) {
+                    p = this.eLeft[p];
+                } else {
+                    return true;
+                }
+            }
+            tree = this.eRight[tree];
+        }
+        return false;
+    }
+}
