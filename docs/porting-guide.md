@@ -59,8 +59,9 @@ assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 | Struct with identity, mutated through pointers (`Btree`, `BtCursor`, `Pager`, `PgHdr`, `Vdbe`, `Mem`, `Expr`, `Select`) | `class` | Shared by reference (ARC). Mutating methods are `modifier`, and callers use `safe { ... }` |
 | Small value struct copied by value in C (`Token`, `IdxCover`, a `LogEst` pair) | `struct` | Copies are cheap and intended |
 | Linked list or tree pointer (`pNext`, `pLeft`) | `Option[T]` field (`T?`) | `None` replaces `NULL` |
-| Table of function pointers (`sqlite3_vfs`, `sqlite3_io_methods`, `sqlite3_pcache_methods2`, `sqlite3_mutex_methods`, `sqlite3_module`) | `interface` | One implementing class per C implementation |
+| Table of function pointers (`sqlite3_vfs`, `sqlite3_io_methods`, `sqlite3_pcache_methods2`, `sqlite3_mutex_methods`, `sqlite3_module`) | `interface` | One implementing class per C implementation. Declare interface methods plain and implement them with `modifier` methods: `modifier func` in an interface does not parse in 1.36.1 (ask ak_P6DHJXPR2WAH). Natively, `r = Some(i)` into a local `Option` of the interface takes no reference (ask ak_4JY38CDR4DKA): return `Some(i)` directly, or store into a field |
 | Single callback (`xDel`, `xCompare`, `xFunc`) | `fn(...)` type | |
+| Several results (`int sqlite3Foo(..., T **ppOut)`) | A tuple | Natively, a class value bound by destructuring (`let (rc, p) = f()`) is lost when stored in a list or `Option` (ask ak_KSKZKZDK50VT): keep the tuple whole (`t.0`, `t.1`) when the class value is kept |
 | `#define` constant | `pub const` | Keep the C name: `pub const SQLITE_OK: int = 0;` |
 | Function-like macro | `func` | Name it as the macro, camel-cased: `get4byte` becomes `get4byte` in `sqlite.util.bytes` |
 | `SQLITE_ENABLE_*` / `SQLITE_OMIT_*` | `pub const` booleans in `sqlite.config`, generated from `oracle/compile-options.txt` | `if (ENABLE_STAT4) { ... }`. Keep the code for options the profile turns off only when a later epic needs it |

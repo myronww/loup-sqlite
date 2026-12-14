@@ -1,0 +1,724 @@
+@mode(host.native)
+
+# Port of pcache.c and pcache.h (SQLite 3.46.0 amalgamation): the page cache front end that the pager uses. It
+# keeps a PgHdr for each page in use: its reference count, its flags and its place in the dirty list (in LRU
+# order: newest first). Page storage and recycling are left to a pluggable cache module (sqlite3_pcache_methods2):
+# by default pcache1 (sqlite.pcache.pcache1); an application or Helios may install its own with
+# setPcacheModule (SQLITE_CONFIG_PCACHE2).
+#
+# The C structures point at each other. Here a PcachePage holds its PgHdr and the PgHdr its PcachePage and its
+# PCache, and dirty pages are linked both ways; ARC does not reclaim such cycles. They are broken where C stops
+# using the memory: a cache module drops a page's PgHdr when it frees or recycles the page, MakeClean unlinks a
+# page from the dirty list, and close() unlinks what is left. A pager that drops a PCache without closing it
+# leaks it, as C does.
+#
+# pPager and the pager's per-page extra space (pExtra, the btree's MemPage) come with the pager (E06).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_NOMEM);
+from sqlite.util.bytes import (ByteBuf, fill);
+
+# Bit values for PgHdr.flags. C: PGHDR_*
+pub const PGHDR_CLEAN: int = 0x001;        # Page not on the PCache dirty list
+pub const PGHDR_DIRTY: int = 0x002;        # Page is on the PCache dirty list
+pub const PGHDR_WRITEABLE: int = 0x004;    # Journaled and ready to modify
+pub const PGHDR_NEED_SYNC: int = 0x008;    # Fsync the rollback journal before writing this page to the database
+pub const PGHDR_DONT_WRITE: int = 0x010;   # Do not write content to disk
+pub const PGHDR_MMAP: int = 0x020;         # This is an mmap page object
+pub const PGHDR_WAL_APPEND: int = 0x040;   # Appended to wal file
+
+# The size of a PgHdr on our oracle build (x86-64), which a cache module adds to each page's extra space.
+# C: ROUND8(sizeof(PgHdr)), sqlite3HeaderSizePcache
+pub const PGHDR_SIZE: int = 80;
+
+# C: PCACHE_DIRTYLIST_*
+const DIRTYLIST_REMOVE: int = 1;    # Remove pPage from dirty list
+const DIRTYLIST_ADD: int = 2;       # Add pPage to the dirty list
+const DIRTYLIST_FRONT: int = 3;     # Move pPage to the front of the list
+
+# C: N_SORT_BUCKET
+const N_SORT_BUCKET: int = 32;
+
+# A page as a cache module hands it out: its content buffer and the PgHdr the front end keeps in it.
+# C: sqlite3_pcache_page (pBuf; pExtra holds the PgHdr)
+pub class PcachePage {
+    pub var buf: ByteBuf;
+    # The front end's PgHdr; None until the front end sets it up. A cache module sets it to None whenever it
+    # hands a page out new or recycled (C zeroes PgHdr.pPage there) and when it frees the page.
+    pub var hdr: Option[PgHdr] = None;
+    # For the cache module's own use: pcache1 keeps its slot number here.
+    pub var slot: int = 0;
+
+    new(buf: ByteBuf, slot: int) {
+        this.buf = buf;
+        this.slot = slot;
+    }
+}
+
+# A cache instance, as a module creates it. Method names follow sqlite3_pcache_methods2 without the x.
+# C: sqlite3_pcache with the per-cache methods of sqlite3_pcache_methods2
+pub interface PcacheInstance {
+    # Sets the suggested maximum number of pages (xCachesize).
+    func cachesize(nMax: int): void;
+    # The number of pages in the cache (xPagecount).
+    func pagecount(): int;
+    # The page with key, or None. createFlag 0: only an existing page; 1: create one if that is cheap; 2: create
+    # one unless memory runs out (xFetch).
+    func fetch(key: int, createFlag: int): Option[PcachePage];
+    # Releases a page; discard: it is unlikely to be needed again (xUnpin).
+    func unpin(page: PcachePage, discard: bool): void;
+    # Changes a page's key (xRekey).
+    func rekey(page: PcachePage, oldKey: int, newKey: int): void;
+    # Discards the pages with keys of limit or more (xTruncate).
+    func truncate(limit: int): void;
+    # Frees the cache and its pages (xDestroy).
+    func destroy(): void;
+    # Frees as much memory as it can (xShrink).
+    func shrink(): void;
+}
+
+# A page cache module. C: sqlite3_pcache_methods2 (xInit, xShutdown, xCreate)
+pub interface PcacheModule {
+    func init(): int;
+    func shutdown(): void;
+    # A new cache of pages of szPage bytes with szExtra bytes of extra space each, or None if out of memory.
+    func create(szPage: int, szExtra: int, purgeable: bool): Option[PcacheInstance];
+}
+
+# C: sqlite3GlobalConfig.pcache2
+var gModule: Option[PcacheModule] = None;
+
+# Installs a page cache module (SQLITE_CONFIG_PCACHE2), or with None forgets it so that the next
+# initialization installs the default.
+pub safe func setPcacheModule(m: Option[PcacheModule]): void {
+    gModule = m;
+}
+
+# The installed module. C: SQLITE_CONFIG_GETPCACHE2
+pub func pcacheModule(): Option[PcacheModule] {
+    return gModule;
+}
+
+func moduleOf(): PcacheModule {
+    match (gModule) {
+        Some(m) => { return m; }
+        None => { panic("pcache: no page cache module; initialize first"); }
+    }
+}
+
+# Every page in the cache is controlled by one PgHdr.
+# C: PgHdr
+pub class PgHdr {
+    pub var page: PcachePage;            # pPage: the cache module's page
+    pub var data: ByteBuf;               # pData: page content
+    var cache: PCache;                   # pCache: cache that owns this page
+    pub var dirty: Option[PgHdr] = None; # pDirty: transient list of dirty pages sorted by pgno
+    pub var pgno: int = 0;               # Page number for this page
+    pub var flags: int = PGHDR_CLEAN;    # PGHDR flags
+    # The fields below are the page cache's own (C: "private to pcache.c"); pub only for PCache.
+    pub var nRef: int = 0;                   # Number of users of this page
+    pub var dirtyNext: Option[PgHdr] = None; # Next element in list of dirty pages
+    pub var dirtyPrev: Option[PgHdr] = None; # Previous element in list of dirty pages
+
+    new(page: PcachePage, cache: PCache, pgno: int) {
+        this.page = page;
+        this.data = page.buf;
+        this.cache = cache;
+        this.pgno = pgno;
+    }
+
+    # Decrements the reference count. If the page is clean and the count drops to 0, it may be recycled.
+    # C: sqlite3PcacheRelease
+    pub safe modifier func release(): void {
+        this.cache.nRefSum -= 1;
+        this.nRef -= 1;
+        if (this.nRef == 0) {
+            if ((this.flags & PGHDR_CLEAN) != 0) {
+                this.cache.unpinPage(this);
+            } else {
+                this.cache.manageDirtyList(edits: this, DIRTYLIST_FRONT);
+            }
+        }
+    }
+
+    # Increments the reference count of a page that is in use.
+    # C: sqlite3PcacheRef
+    pub safe modifier func ref(): void {
+        this.nRef += 1;
+        this.cache.nRefSum += 1;
+    }
+
+    # Drops the page from the cache. There must be exactly one reference to it, which this takes.
+    # C: sqlite3PcacheDrop
+    pub safe modifier func drop(): void {
+        if ((this.flags & PGHDR_DIRTY) != 0) {
+            this.cache.manageDirtyList(edits: this, DIRTYLIST_REMOVE);
+        }
+        this.cache.nRefSum -= 1;
+        this.cache.inst().unpin(this.page, true);
+    }
+
+    # Marks the page dirty if it is not.
+    # C: sqlite3PcacheMakeDirty
+    pub safe modifier func makeDirty(): void {
+        if ((this.flags & (PGHDR_CLEAN | PGHDR_DONT_WRITE)) != 0) {
+            this.flags = this.flags & (bnot PGHDR_DONT_WRITE);
+            if ((this.flags & PGHDR_CLEAN) != 0) {
+                this.flags = this.flags ^ (PGHDR_DIRTY | PGHDR_CLEAN);
+                this.cache.manageDirtyList(edits: this, DIRTYLIST_ADD);
+            }
+        }
+    }
+
+    # Marks a dirty page clean.
+    # C: sqlite3PcacheMakeClean
+    pub safe modifier func makeClean(): void {
+        this.cache.manageDirtyList(edits: this, DIRTYLIST_REMOVE);
+        this.flags = this.flags & (bnot (PGHDR_DIRTY | PGHDR_NEED_SYNC | PGHDR_WRITEABLE));
+        this.flags = this.flags | PGHDR_CLEAN;
+        if (this.nRef == 0) {
+            this.cache.unpinPage(this);
+        }
+    }
+
+    # Changes the page number to newPgno, dropping any unreferenced page that had it.
+    # C: sqlite3PcacheMove
+    pub safe modifier func move(newPgno: int): void {
+        let c = this.cache;
+        let found = c.inst().fetch(newPgno, 0);
+        match (found) {
+            Some(other) => {
+                match (other.hdr) {
+                    Some(x) => {
+                        x.nRef += 1;
+                        c.nRefSum += 1;
+                        x.drop();
+                    }
+                    None => { panic("pcache: page in cache without a header"); }
+                }
+            }
+            None => {}
+        }
+        c.inst().rekey(this.page, this.pgno, newPgno);
+        this.pgno = newPgno;
+        if ((this.flags & PGHDR_DIRTY) != 0 && (this.flags & PGHDR_NEED_SYNC) != 0) {
+            c.manageDirtyList(edits: this, DIRTYLIST_FRONT);
+        }
+    }
+
+    # The number of references to the page.
+    # C: sqlite3PcachePageRefcount
+    pub func refcount(): int {
+        return this.nRef;
+    }
+}
+
+# A page cache: one per open database file.
+# C: PCache
+pub class PCache {
+    var pDirty: Option[PgHdr] = None;      # List of dirty pages in LRU order (newest first)
+    var pDirtyTail: Option[PgHdr] = None;  # Its oldest end
+    var pSynced: Option[PgHdr] = None;     # Last synced page in dirty page list
+    # The page cache's own (pub only for PgHdr): sum of ref counts over all pages
+    pub var nRefSum: int = 0;
+    var szCache: int = 100;                # Configured cache size
+    var szSpill: int = 1;                  # Size before spilling occurs
+    var szPage: int = 1;                   # Size of every page in this cache
+    var szExtra: int = 0;                  # Size of extra space for each page
+    var bPurgeable: bool = false;          # True if pages are on backing store
+    var eCreate: int = 2;                  # eCreate value for xFetch()
+    var stress: fn(PgHdr): int;            # xStress (with pStress): call to try to make a page clean
+    var pcache: Option[PcacheInstance] = None;   # Pluggable cache module instance
+
+    new(szExtra: int, purgeable: bool, stress: fn(PgHdr): int) {
+        this.szExtra = szExtra;
+        this.bPurgeable = purgeable;
+        this.stress = stress;
+    }
+
+    func inst(): PcacheInstance {
+        match (this.pcache) {
+            Some(i) => { return i; }
+            None => { panic("pcache: the cache is not open"); }
+        }
+    }
+
+    # True if the cache has a cache module instance: false after pcacheOpen or setPageSize failed.
+    pub func isOpen(): bool {
+        return this.pcache != None;
+    }
+
+    # Manages a page's place on the dirty list: DIRTYLIST_REMOVE takes it off, DIRTYLIST_ADD puts it at the
+    # front, DIRTYLIST_FRONT does both.
+    # C: pcacheManageDirtyList
+    safe modifier func manageDirtyList(edits page: PgHdr, addRemove: int): void {
+        if ((addRemove & DIRTYLIST_REMOVE) != 0) {
+            # Update the pSynced variable if necessary.
+            if (this.pSynced == Some(page)) {
+                this.pSynced = page.dirtyPrev;
+            }
+            match (page.dirtyNext) {
+                Some(n) => { n.dirtyPrev = page.dirtyPrev; }
+                None => { this.pDirtyTail = page.dirtyPrev; }
+            }
+            match (page.dirtyPrev) {
+                Some(pr) => { pr.dirtyNext = page.dirtyNext; }
+                None => {
+                    # If there are now no dirty pages in the cache, set eCreate to 2. This lets fetch() skip
+                    # looking for a dirty page to eject from the cache when it might otherwise have to.
+                    this.pDirty = page.dirtyNext;
+                    if (this.pDirty == None) {
+                        this.eCreate = 2;
+                    }
+                }
+            }
+            # Not in C: unlink the page, so that the list holds no cycle once it is off it.
+            page.dirtyNext = None;
+            page.dirtyPrev = None;
+        }
+        if ((addRemove & DIRTYLIST_ADD) != 0) {
+            page.dirtyPrev = None;
+            page.dirtyNext = this.pDirty;
+            match (page.dirtyNext) {
+                Some(n) => { n.dirtyPrev = Some(page); }
+                None => {
+                    this.pDirtyTail = Some(page);
+                    if (this.bPurgeable) {
+                        this.eCreate = 1;
+                    }
+                }
+            }
+            this.pDirty = Some(page);
+            # If pSynced is None and this page has a clear NEED_SYNC flag, point pSynced at it. Checking the flag
+            # is an optimization: fetchStress looks through the newer entries for a page with NEED_SYNC clear
+            # anyway.
+            if (this.pSynced == None && (page.flags & PGHDR_NEED_SYNC) == 0) {
+                this.pSynced = Some(page);
+            }
+        }
+    }
+
+    # Unpins a page through the cache module, unless the cache is for an in-memory database.
+    # C: pcacheUnpin
+    func unpinPage(p: PgHdr): void {
+        if (this.bPurgeable) {
+            this.inst().unpin(p.page, false);
+        }
+    }
+
+    # The number of pages the cache should hold: cache_size, or for a negative cache_size N about -1024*N bytes
+    # of pages.
+    # C: numberOfCachePages
+    func numberOfCachePages(): int {
+        if (this.szCache >= 0) {
+            return this.szCache;
+        }
+        var n = (-1024 * this.szCache) / (this.szPage + this.szExtra);
+        if (n > 1000000000) { n = 1000000000; }
+        return n;
+    }
+
+    # Changes the page size, replacing the cache module instance. There must be no page in use and no dirty
+    # page. SQLITE_NOMEM if the new instance cannot be created; the old one then stays.
+    # C: sqlite3PcacheSetPageSize
+    pub safe modifier func setPageSize(szPage: int): int {
+        if (this.szPage != 0) {
+            # Held in a local for the whole call, against loup bug B5 (docs/platform/asks.md).
+            let made = moduleOf().create(szPage, this.szExtra + PGHDR_SIZE, this.bPurgeable);
+            match (made) {
+                Some(pNew) => {
+                    pNew.cachesize(this.numberOfCachePages());
+                    match (this.pcache) {
+                        Some(old) => { old.destroy(); }
+                        None => {}
+                    }
+                    this.pcache = Some(pNew);
+                    this.szPage = szPage;
+                }
+                None => { return SQLITE_NOMEM; }
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # Looks a page up, creating it if createFlag is 3 and that can be done without spilling dirty pages and
+    # without passing the cache size. None if the page is not there and was not created. Finish with
+    # fetchFinish().
+    # C: sqlite3PcacheFetch
+    pub safe func fetch(pgno: int, createFlag: int): Option[PcachePage] {
+        # eCreate: 0, do not create a page; 1, create one if that is cheap (the cache is purgeable and has dirty
+        # pages); 2, create one even if that is difficult.
+        let eCreate = createFlag & this.eCreate;
+        return this.inst().fetch(pgno, eCreate);
+    }
+
+    # When fetch() could not create a page because no clean page was free and the cache is full, tries harder:
+    # spills a dirty page through the stress callback if the cache holds more than the spill size, then
+    # creates the page unless memory runs out. Returns (rc, page).
+    # C: sqlite3PcacheFetchStress
+    pub safe modifier func fetchStress(pgno: int): (int, Option[PcachePage]) {
+        if (this.eCreate == 2) { return (0, None); }
+        if (this.pagecount() > this.szSpill) {
+            # Find a dirty page to write out and recycle. First try one that needs no journal sync (NEED_SYNC
+            # clear), but if there is none settle for any other unreferenced dirty page. If the LRU page with
+            # NEED_SYNC clear is referenced, this may leave pSynced pointing elsewhere: it is an optimization.
+            var pPg = this.pSynced;
+            while (true) {
+                match (pPg) {
+                    Some(p) => {
+                        if (p.nRef != 0 || (p.flags & PGHDR_NEED_SYNC) != 0) {
+                            pPg = p.dirtyPrev;
+                        } else {
+                            break;
+                        }
+                    }
+                    None => { break; }
+                }
+            }
+            this.pSynced = pPg;
+            if (pPg == None) {
+                pPg = this.pDirtyTail;
+                while (true) {
+                    match (pPg) {
+                        Some(p) => {
+                            if (p.nRef != 0) {
+                                pPg = p.dirtyPrev;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => { break; }
+                    }
+                }
+            }
+            match (pPg) {
+                Some(p) => {
+                    let rc = this.stress(p);
+                    if (rc != SQLITE_OK && rc != SQLITE_BUSY) {
+                        return (rc, None);
+                    }
+                }
+                None => {}
+            }
+        }
+        let page = this.inst().fetch(pgno, 2);
+        return (if (page == None) { SQLITE_NOMEM } else { SQLITE_OK }, page);
+    }
+
+    # The PgHdr of a page fetch() or fetchStress() returned, with one more reference. A new page gets a fresh
+    # PgHdr: clean, unreferenced, with no pager data.
+    # C: sqlite3PcacheFetchFinish, pcacheFetchFinishWithInit
+    pub safe modifier func fetchFinish(pgno: int, edits page: PcachePage): PgHdr {
+        var h: PgHdr;
+        match (page.hdr) {
+            Some(x) => { h = x; }
+            None => {
+                h = PgHdr(page, this, pgno);
+                page.hdr = Some(h);
+            }
+        }
+        this.nRefSum += 1;
+        h.nRef += 1;
+        return h;
+    }
+
+    # Makes every page clean.
+    # C: sqlite3PcacheCleanAll
+    pub safe modifier func cleanAll(): void {
+        while (true) {
+            match (this.pDirty) {
+                Some(p) => { p.makeClean(); }
+                None => { break; }
+            }
+        }
+    }
+
+    # Clears the NEED_SYNC and WRITEABLE flags of all dirty pages.
+    # C: sqlite3PcacheClearWritable
+    pub safe modifier func clearWritable(): void {
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    x.flags = x.flags & (bnot (PGHDR_NEED_SYNC | PGHDR_WRITEABLE));
+                    p = x.dirtyNext;
+                }
+                None => { break; }
+            }
+        }
+        this.pSynced = this.pDirtyTail;
+    }
+
+    # Clears the NEED_SYNC flag of all dirty pages.
+    # C: sqlite3PcacheClearSyncFlags
+    pub safe modifier func clearSyncFlags(): void {
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    x.flags = x.flags & (bnot PGHDR_NEED_SYNC);
+                    p = x.dirtyNext;
+                }
+                None => { break; }
+            }
+        }
+        this.pSynced = this.pDirtyTail;
+    }
+
+    # Drops every page with a page number greater than pgno. No page above pgno may be in use, except page 1:
+    # if pgno is 0 and pages are in use, page 1 is kept and its content zeroed.
+    # C: sqlite3PcacheTruncate
+    pub safe modifier func truncate(pgno0: int): void {
+        if (this.pcache == None) { return; }
+        var pgno = pgno0;
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    let pNext = x.dirtyNext;
+                    # Only called with a positive pgno right after cleanAll(); so with dirty pages, pgno is 0.
+                    if (x.pgno > pgno) {
+                        x.makeClean();
+                    }
+                    p = pNext;
+                }
+                None => { break; }
+            }
+        }
+        if (pgno == 0 && this.nRefSum != 0) {
+            # Page 1 is in the cache, because pages are in use.
+            let found = this.inst().fetch(1, 0);
+            match (found) {
+                Some(page1) => {
+                    fill(edits: page1.buf, 0, this.szPage, 0);
+                    pgno = 1;
+                }
+                None => {}
+            }
+        }
+        this.inst().truncate(pgno + 1);
+    }
+
+    # Closes the cache, freeing its pages.
+    # C: sqlite3PcacheClose
+    pub safe modifier func close(): void {
+        this.inst().destroy();
+        this.pcache = None;
+        # Not in C: unlink what is left of the dirty list, so that nothing keeps it alive.
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    p = x.dirtyNext;
+                    x.dirtyNext = None;
+                    x.dirtyPrev = None;
+                }
+                None => { break; }
+            }
+        }
+        this.pDirty = None;
+        this.pDirtyTail = None;
+        this.pSynced = None;
+    }
+
+    # Discards the content of the cache.
+    # C: sqlite3PcacheClear
+    pub safe modifier func clear(): void {
+        this.truncate(0);
+    }
+
+    # The dirty pages, sorted by page number and linked through PgHdr.dirty.
+    # C: sqlite3PcacheDirtyList
+    pub safe func dirtyList(): Option[PgHdr] {
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    x.dirty = x.dirtyNext;
+                    p = x.dirtyNext;
+                }
+                None => { break; }
+            }
+        }
+        return sortDirtyList(this.pDirty);
+    }
+
+    # The sum of the reference counts of all pages.
+    # C: sqlite3PcacheRefCount
+    pub func refCount(): int {
+        return this.nRefSum;
+    }
+
+    # The number of pages in the cache.
+    # C: sqlite3PcachePagecount
+    pub func pagecount(): int {
+        return this.inst().pagecount();
+    }
+
+    # C: sqlite3PcacheGetCachesize
+    pub func cachesize(): int {
+        return this.numberOfCachePages();
+    }
+
+    # Sets the suggested cache size (PRAGMA cache_size).
+    # C: sqlite3PcacheSetCachesize
+    pub safe modifier func setCachesize(mxPage: int): void {
+        this.szCache = mxPage;
+        this.inst().cachesize(this.numberOfCachePages());
+    }
+
+    # Sets the spill size (0: keep it; negative: in KiB) and returns the effective one, the larger of it and the
+    # cache size.
+    # C: sqlite3PcacheSetSpillsize
+    pub safe modifier func setSpillsize(mxPage0: int): int {
+        var mxPage = mxPage0;
+        if (mxPage != 0) {
+            if (mxPage < 0) {
+                mxPage = (-1024 * mxPage) / (this.szPage + this.szExtra);
+            }
+            this.szSpill = mxPage;
+        }
+        var res = this.numberOfCachePages();
+        if (res < this.szSpill) { res = this.szSpill; }
+        return res;
+    }
+
+    # Frees as much memory as possible.
+    # C: sqlite3PcacheShrink
+    pub safe func shrink(): void {
+        this.inst().shrink();
+    }
+
+    # The number of dirty pages as a percentage of the cache size.
+    # C: sqlite3PCachePercentDirty
+    pub func percentDirty(): int {
+        var nDirty = 0;
+        let nCache = this.numberOfCachePages();
+        var p = this.pDirty;
+        while (true) {
+            match (p) {
+                Some(x) => {
+                    nDirty += 1;
+                    p = x.dirtyNext;
+                }
+                None => { break; }
+            }
+        }
+        return if (nCache != 0) { (nDirty * 100) / nCache } else { 0 };
+    }
+
+    # True if a page is dirty.
+    # C: sqlite3PCacheIsDirty
+    pub func isDirty(): bool {
+        return this.pDirty != None;
+    }
+}
+
+# A new page cache for pages of szPage bytes with szExtra bytes of pager data each. Returns (rc, cache): with
+# SQLITE_NOMEM the cache is not open (isOpen() is false) and may only be opened again or dropped.
+# C: sqlite3PcacheOpen
+pub safe func pcacheOpen(szPage: int, szExtra: int, purgeable: bool, stress: fn(PgHdr): int): (int, PCache) {
+    let p = PCache(szExtra, purgeable, stress);
+    let rc = p.setPageSize(szPage);
+    return (rc, p);
+}
+
+# Merges two lists of pages linked through PgHdr.dirty and sorted by pgno.
+# C: pcacheMergeDirtyList
+safe func mergeDirtyList(pA0: PgHdr, pB0: PgHdr): PgHdr {
+    var pA = pA0;
+    var pB = pB0;
+    # C builds the list on a dummy PgHdr: here head, and tail for C's pTail
+    var head: Option[PgHdr] = None;
+    var tail: Option[PgHdr] = None;
+    while (true) {
+        if (pA.pgno < pB.pgno) {
+            match (tail) {
+                Some(t) => { t.dirty = Some(pA); }
+                None => { head = Some(pA); }
+            }
+            tail = Some(pA);
+            match (pA.dirty) {
+                Some(n) => { pA = n; }
+                None => {
+                    pA.dirty = Some(pB);
+                    break;
+                }
+            }
+        } else {
+            match (tail) {
+                Some(t) => { t.dirty = Some(pB); }
+                None => { head = Some(pB); }
+            }
+            tail = Some(pB);
+            match (pB.dirty) {
+                Some(n) => { pB = n; }
+                None => {
+                    pB.dirty = Some(pA);
+                    break;
+                }
+            }
+        }
+    }
+    match (head) {
+        Some(h) => { return h; }
+        None => { panic("pcache: empty merge"); }
+    }
+}
+
+# Sorts a list of pages linked through PgHdr.dirty by pgno.
+# C: pcacheSortDirtyList
+safe func sortDirtyList(pIn0: Option[PgHdr]): Option[PgHdr] {
+    var a: list[Option[PgHdr]] = [];
+    var i = 0;
+    while (i < N_SORT_BUCKET) {
+        a.push(None);
+        i += 1;
+    }
+    var pIn = pIn0;
+    while (true) {
+        match (pIn) {
+            Some(x) => {
+                var p = x;
+                pIn = x.dirty;
+                p.dirty = None;
+                i = 0;
+                while (i < N_SORT_BUCKET - 1) {
+                    match (a[i]) {
+                        None => {
+                            a[i] = Some(p);
+                            break;
+                        }
+                        Some(ai) => {
+                            p = mergeDirtyList(ai, p);
+                            a[i] = None;
+                        }
+                    }
+                    i += 1;
+                }
+                if (i == N_SORT_BUCKET - 1) {
+                    # Needs 2^N_SORT_BUCKET pages: cannot happen.
+                    match (a[i]) {
+                        Some(ai) => { a[i] = Some(mergeDirtyList(ai, p)); }
+                        None => { a[i] = Some(p); }
+                    }
+                }
+            }
+            None => { break; }
+        }
+    }
+    var res = a[0];
+    i = 1;
+    while (i < N_SORT_BUCKET) {
+        match (a[i]) {
+            Some(ai) => {
+                match (res) {
+                    Some(r) => { res = Some(mergeDirtyList(r, ai)); }
+                    None => { res = Some(ai); }
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    return res;
+}

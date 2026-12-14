@@ -11,7 +11,10 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 | B1 | loup | (bug) | filed 2026-12-13 as ak_KK43KH59X70D: destructuring assignment is a silent no-op; worked around, and `scripts/test.sh` refuses it |
 | B2 | loup | (bug) | accepted 2026-12-13 as loup#2901 (ask ak_9T1V5PHTQVJC), in loup's burn-down: a const list of consts imported through an intermediate module reads empty in the interpreter (native is right); generated tables hold numbers instead |
 | B3 | loup | (bug) | filed 2026-12-13 as ak_WBEY0C6Z69GH: `bnot` of a `wrapping uint64` with the top bit set overflows in the interpreter (native is right); printf negates as `0 - v` instead |
-| B4 | loup | (bug) | filed 2026-12-13 as ak_B9BMK35SKRV1: while a finalizable instance is live, the self-hosted interpreter faults (IndexError) in a function that reassigns a `float` local (native and Stage0 are right); memory charges are released explicitly instead of by `finalize()` |
+| B4 | loup | (bug) | accepted 2026-12-14 as loup#2906 (ask ak_B9BMK35SKRV1): while a finalizable instance is live, the self-hosted interpreter faults (IndexError) in a function that reassigns a `float` local (native and Stage0 are right); memory charges are released explicitly instead of by `finalize()` |
+| B5 | loup | (bug) | filed 2026-12-14 as ak_4JY38CDR4DKA: natively, a class instance stored into a local `Option` of an interface type (`r = Some(i)`, `i` bound by `match`) takes no reference, so it is freed with the value matched (a local of a `safe {}` block, or a call's result); `pcache1`'s module `create` returns `Some(i)` from inside the match instead |
+| B6 | loup | (bug) | filed 2026-12-14 as ak_KSKZKZDK50VT: natively, a class value bound by tuple destructuring (`let (rc, p) = f()`) is lost when stored in a list or `Option` (read back as freed memory); the tuple is used whole (`t.0`, `t.1`) where such a value is kept |
+| B7 | loup | (bug) | filed 2026-12-14 as ak_P6DHJXPR2WAH: `modifier func` in an `interface` does not parse, though the spec allows it; interface methods are declared plain and implemented by `modifier` methods (both lanes accept that) |
 | H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; received, not decided |
 
 ## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)

@@ -1,0 +1,766 @@
+@mode(host.native)
+
+# Port of pcache1.c (SQLite 3.46.0 amalgamation): the default page cache module. It keeps each cache's pages in
+# a hash table by page number and the unpinned (recyclable) pages on an LRU list, and recycles the oldest
+# unpinned page when a cache is full or memory is short.
+#
+# Caches belong to a PGroup, which holds the LRU list and the page limits: by default each cache has a group of
+# its own (C's mode 1); in single-thread mode with a SQLITE_CONFIG_PAGECACHE buffer, all caches share one group
+# and recycle each other's pages (mode 2).
+#
+# Pages live in their group's arena, a list of slots linked by slot number (hash chains, the LRU list with its
+# anchor in slot 0, a cache's free list of bulk pages), so that nothing forms an ARC cycle. A slot's PcachePage
+# keeps its buffer across recycling, as the C memory does.
+#
+# Memory (decision 0005) is charged as C allocates it, with C's sizes on our oracle build (x86-64): a PCache1
+# with its PGroup, the hash table (8 bytes a slot), the bulk allocation and each page line (page, extra space and
+# PgHdr1), so that heap limits act as in C. SQLITE_CONFIG_PAGECACHE's buffer is not real memory here: its slots
+# are counted, uncharged, as C's are. The mutexes come with E04; sqlite3PcacheReleaseMemory needs
+# SQLITE_ENABLE_MEMORY_MANAGEMENT, which the oracle build lacks.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_STATUS_PAGECACHE_USED, SQLITE_STATUS_PAGECACHE_OVERFLOW,
+                           SQLITE_STATUS_PAGECACHE_SIZE);
+from sqlite.util.bytes import (ByteBuf, fromList);
+from sqlite.mem.malloc import (memCharge, memRelease, heapNearlyFull);
+from sqlite.mem.status import (statusUp, statusDown, statusHighwater);
+from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
+from sqlite.pcache.pcache import (PcachePage, PcacheInstance, PcacheModule);
+
+# The size of a PgHdr1 on the oracle build, part of every page line. C: ROUND8(sizeof(PgHdr1))
+pub const PGHDR1_SIZE: int = 56;
+# C: sizeof(PCache1), sizeof(PGroup)
+const PCACHE1_SIZE: int = 88;
+const PGROUP_SIZE: int = 80;
+
+const NONE: int = -1;
+const ANCHOR: int = 0;
+
+# C's unsigned int arithmetic.
+func u32(x: int): int {
+    return x & 0xFFFFFFFF;
+}
+
+# A new page buffer: C's memory is uninitialized, ours is zeroed.
+func newBuf(n: int): ByteBuf {
+    var d: list[uint8] = [];
+    var i = 0;
+    while (i < n) {
+        d.push(0 as uint8);
+        i += 1;
+    }
+    return fromList(d);
+}
+
+# A set of caches that recycle each other's unpinned pages, and the arena holding their pages. (The class is
+# private to this module; its fields are pub for the module's functions.)
+# C: PGroup (and the PgHdr1 fields of its pages)
+class PGroup {
+    pub var nMaxPage: int = 0;       # Sum of nMax for purgeable caches
+    pub var nMinPage: int = 0;       # Sum of nMin for purgeable caches
+    pub var mxPinned: int = 10;      # nMaxPage + 10 - nMinPage
+    pub var nPurgeable: int = 0;     # Number of purgeable pages allocated
+
+    # The arena: one entry per slot. Slot 0 is the LRU anchor (C: PGroup.lru).
+    pub var pages: list[Option[PcachePage]] = [None];
+    pub var iKey: list[int] = [0];                     # Key value (page number)
+    pub var isBulkLocal: list[bool] = [false];         # This page from bulk local storage
+    pub var pNext: list[int] = [NONE];                 # Next in hash table chain (or the cache's free list)
+    pub var owner: list[Option[PCache1]] = [None];     # Cache that currently owns this page
+    pub var pLruNext: list[int] = [ANCHOR];            # Next in circular LRU list of unpinned pages (NONE: pinned)
+    pub var pLruPrev: list[int] = [ANCHOR];            # Previous in LRU list
+    pub var alloc: list[int] = [0];                    # The page's memory: its charge, SLOT for a PAGECACHE slot, 0 bulk
+    pub var freeSlots: list[int] = [];                 # Arena slots not in use
+}
+
+# One page cache.
+# C: PCache1
+class PCache1 {
+    pub var szPage: int = 0;              # Size of database content section
+    pub var szExtra: int = 0;             # sizeof(MemPage)+sizeof(PgHdr)
+    pub var szAlloc: int = 0;             # Total size of one pcache line
+    pub var bPurgeable: bool = false;     # True if cache is purgeable
+    pub var nMin: int = 0;                # Minimum number of pages reserved
+    pub var nMax: int = 0;                # Configured "cache_size" value
+    pub var n90pct: int = 0;              # nMax*9/10
+    pub var iMaxKey: int = 0;             # Largest key seen since xTruncate()
+    pub var nPurgeableDummy: int = 0;     # Counts the pages of a cache that is not purgeable
+
+    pub var nRecyclable: int = 0;         # Number of pages in the LRU list
+    pub var nPage: int = 0;               # Total number of pages in apHash
+    pub var nHash: int = 0;               # Number of slots in apHash[]
+    pub var apHash: list[int] = [];       # Hash table for fast lookup by key: first slot of each chain
+    pub var pFree: int = NONE;            # List of unused pcache-local pages
+    pub var bulkCharge: int = 0;          # Bulk memory used by pcache-local (pBulk): its charge, 0 for none
+    pub var hashCharge: int = 0;          # The charge for apHash
+    pub var selfCharge: int = 0;          # The charge for the PCache1 (and its PGroup)
+}
+
+# alloc[] value of a page in a SQLITE_CONFIG_PAGECACHE slot.
+const SLOT: int = -1;
+
+# C: pcache1_g (PCacheGlobal)
+var gGrp: PGroup = PGroup();          # The global PGroup for mode (2)
+var gIsInit: bool = false;            # True if initialized
+var gSeparateCache: bool = false;     # Use a new PGroup for each PCache
+var gInitPage: int = 0;               # Initial bulk allocation size
+var gSzSlot: int = 0;                 # Size of each free slot
+var gNSlot: int = 0;                  # The number of pcache slots
+var gNReserve: int = 0;               # Try to keep nFreeSlot above this
+var gNFreeSlot: int = 0;              # Number of unused pcache slots
+var gUnderPressure: bool = false;     # True if low on PAGECACHE memory
+
+# The configuration pcache1 reads. C: sqlite3GlobalConfig.pPage (whether a buffer was given), szPage, nPage,
+# bCoreMutex (SQLITE_DEFAULT_PCACHE_INITSZ is 20; the core mutexes are on unless SQLITE_CONFIG_SINGLETHREAD)
+var gCfgBuffer: bool = false;
+var gCfgSzPage: int = 0;
+var gCfgNPage: int = 20;
+var gCfgCoreMutex: bool = true;
+
+# SQLITE_CONFIG_PAGECACHE: n page lines of sz bytes in a buffer the application gives (hasBuffer), or with no
+# buffer a bulk allocation of n pages per cache (of -1024*n bytes if n is negative). Takes effect at the next
+# initialization.
+pub safe func configPagecache(hasBuffer: bool, sz: int, n: int): void {
+    gCfgBuffer = hasBuffer;
+    gCfgSzPage = sz;
+    gCfgNPage = n;
+}
+
+# Whether the core mutexes are on: SQLITE_CONFIG_SINGLETHREAD turns them off, SQLITE_CONFIG_MULTITHREAD and
+# _SERIALIZED on. Takes effect at the next initialization.
+pub safe func configCoreMutex(on: bool): void {
+    gCfgCoreMutex = on;
+}
+
+# Drops a SQLITE_CONFIG_PAGECACHE buffer that cannot be used: none given, lines under 512 bytes, or no lines.
+# The line count stays, for the bulk allocation. Called before the page cache is initialized.
+# C: the SQLITE_CONFIG_PAGECACHE check of sqlite3MallocInit
+pub safe func mallocInitPagecache(): void {
+    if (!gCfgBuffer || gCfgSzPage < 512 || gCfgNPage <= 0) {
+        gCfgBuffer = false;
+        gCfgSzPage = 0;
+    }
+}
+
+# Sets up the SQLITE_CONFIG_PAGECACHE slots after pcache1 is initialized.
+# C: sqlite3PCacheBufferSetup (with the configured pPage, szPage, nPage)
+pub safe func pcacheBufferSetup(): void {
+    if (gIsInit) {
+        var sz = gCfgSzPage;
+        var n = gCfgNPage;
+        if (!gCfgBuffer) {
+            sz = 0;
+            n = 0;
+        }
+        if (n == 0) { sz = 0; }
+        sz = sz & (bnot 7);
+        gSzSlot = sz;
+        gNSlot = n;
+        gNFreeSlot = n;
+        gNReserve = if (n > 90) { 10 } else { n / 10 + 1 };
+        gUnderPressure = false;
+    }
+}
+
+# Memory for a page line of nByte bytes: from a SQLITE_CONFIG_PAGECACHE slot if one is free and large enough
+# (SLOT), else charged (the size charged). 0 if out of memory.
+# C: pcache1Alloc
+safe func pcache1Alloc(nByte: int): int {
+    if (nByte <= gSzSlot && gNFreeSlot > 0) {
+        gNFreeSlot -= 1;
+        gUnderPressure = gNFreeSlot < gNReserve;
+        statusHighwater(SQLITE_STATUS_PAGECACHE_SIZE, nByte);
+        statusUp(SQLITE_STATUS_PAGECACHE_USED, 1);
+        return SLOT;
+    }
+    # Not available in the SQLITE_CONFIG_PAGECACHE pool: from sqlite3Malloc instead.
+    let sz = memCharge(nByte);
+    if (sz != 0) {
+        statusHighwater(SQLITE_STATUS_PAGECACHE_SIZE, nByte);
+        statusUp(SQLITE_STATUS_PAGECACHE_OVERFLOW, sz);
+    }
+    return sz;
+}
+
+# Frees what pcache1Alloc gave.
+# C: pcache1Free
+safe func pcache1Free(a: int): void {
+    if (a == 0) { return; }
+    if (a == SLOT) {
+        statusDown(SQLITE_STATUS_PAGECACHE_USED, 1);
+        gNFreeSlot += 1;
+        gUnderPressure = gNFreeSlot < gNReserve;
+    } else {
+        statusDown(SQLITE_STATUS_PAGECACHE_OVERFLOW, a);
+        memRelease(a);
+    }
+}
+
+# Memory from the SQLITE_CONFIG_PAGECACHE pool or the heap, as the pager takes for its temporary page.
+# C: the buffer sqlite3PageMalloc returns
+pub class PageMem {
+    pub var buf: ByteBuf;
+    # pcache1's own: where the memory came from (as alloc[] in PGroup)
+    pub var alloc: int = 0;
+
+    new(buf: ByteBuf, alloc: int) {
+        this.buf = buf;
+        this.alloc = alloc;
+    }
+}
+
+# C: sqlite3PageMalloc
+pub safe func pageMalloc(sz: int): Option[PageMem] {
+    let a = pcache1Alloc(sz);
+    if (a == 0) { return None; }
+    return Some(PageMem(newBuf(sz), a));
+}
+
+# C: sqlite3PageFree
+pub safe func pageFree(edits m: PageMem): void {
+    pcache1Free(m.alloc);
+    m.alloc = 0;
+}
+
+# Whether new page lines should be avoided: the PAGECACHE slots are running out, or (pages from the heap) the
+# heap is nearly full.
+# C: pcache1UnderMemoryPressure
+func underMemoryPressure(c: PCache1): bool {
+    if (gNSlot != 0 && (c.szPage + c.szExtra) <= gSzSlot) {
+        return gUnderPressure;
+    }
+    return heapNearlyFull();
+}
+
+# The default page cache module: what pcache.c's sqlite3PCacheSetDefault installs.
+pub class Pcache1Module implements PcacheModule {
+    # C: pcache1Init
+    pub modifier func init(): int {
+        safe { pcache1Init(); }
+        return SQLITE_OK;
+    }
+
+    # C: pcache1Shutdown
+    pub modifier func shutdown(): void {
+        safe { pcache1Shutdown(); }
+    }
+
+    # C: pcache1Create
+    pub modifier func create(szPage: int, szExtra: int, purgeable: bool): Option[PcacheInstance] {
+        # Returned from inside the match: natively, storing a class instance into a local Option of an interface
+        # (r = Some(i)) takes no reference, so the instance is freed with the matched value (loup bug B5,
+        # docs/platform/asks.md).
+        var made: Option[Pcache1] = None;
+        safe { made = pcache1Create(szPage, szExtra, purgeable); }
+        match (made) {
+            Some(i) => { return Some(i); }
+            None => { return None; }
+        }
+    }
+}
+
+safe func pcache1Init(): void {
+    resetGlobals();
+    # The caches share one PGroup (mode 2) only in a single-threaded program with a SQLITE_CONFIG_PAGECACHE
+    # buffer; otherwise each cache has its own (mode 1).
+    gSeparateCache = !gCfgBuffer || gCfgCoreMutex;
+    if (gSeparateCache && gCfgNPage != 0 && !gCfgBuffer) {
+        gInitPage = gCfgNPage;
+    } else {
+        gInitPage = 0;
+    }
+    gGrp.mxPinned = 10;
+    gIsInit = true;
+}
+
+safe func pcache1Shutdown(): void {
+    resetGlobals();
+}
+
+# C: memset(&pcache1, 0, sizeof(pcache1))
+safe func resetGlobals(): void {
+    gGrp = PGroup();
+    gGrp.mxPinned = 0;
+    gIsInit = false;
+    gSeparateCache = false;
+    gInitPage = 0;
+    gSzSlot = 0;
+    gNSlot = 0;
+    gNReserve = 0;
+    gNFreeSlot = 0;
+    gUnderPressure = false;
+}
+
+safe func pcache1Create(szPage: int, szExtra: int, purgeable: bool): Option[Pcache1] {
+    let sz = PCACHE1_SIZE + (if (gSeparateCache) { PGROUP_SIZE } else { 0 });
+    let charge = memCharge(sz);
+    if (charge == 0) { return None; }
+    let g = if (gSeparateCache) { PGroup() } else { gGrp };
+    let c = PCache1();
+    c.selfCharge = charge;
+    c.szPage = szPage;
+    c.szExtra = szExtra;
+    c.szAlloc = szPage + szExtra + PGHDR1_SIZE;
+    c.bPurgeable = purgeable;
+    resizeHash(edits: g, edits: c);
+    if (purgeable) {
+        c.nMin = 10;
+        g.nMinPage = u32(g.nMinPage + c.nMin);
+        g.mxPinned = u32(g.nMaxPage + 10 - g.nMinPage);
+    }
+    let inst = Pcache1(g, c);
+    if (c.nHash == 0) {
+        inst.destroy();
+        return None;
+    }
+    return Some(inst);
+}
+
+# A cache of the default module.
+# C: PCache1 as an sqlite3_pcache, with the sqlite3_pcache_methods2 methods of pcache1.c
+pub class Pcache1 implements PcacheInstance {
+    var g: PGroup;
+    var c: PCache1;
+
+    new(g: PGroup, c: PCache1) {
+        this.g = g;
+        this.c = c;
+    }
+
+    # C: pcache1Cachesize
+    pub modifier func cachesize(nMax: int): void {
+        safe {
+            let g = this.g;
+            let c = this.c;
+            if (c.bPurgeable) {
+                var n = u32(nMax);
+                let lim = u32(0x7fff0000 - g.nMaxPage + c.nMax);
+                if (n > lim) { n = lim; }
+                g.nMaxPage = u32(g.nMaxPage + n - c.nMax);
+                g.mxPinned = u32(g.nMaxPage + 10 - g.nMinPage);
+                c.nMax = n;
+                c.n90pct = u32(c.nMax * 9) / 10;
+                enforceMaxPage(edits: g, edits: c);
+            }
+        }
+    }
+
+    # C: pcache1Shrink
+    pub modifier func shrink(): void {
+        safe {
+            let g = this.g;
+            let c = this.c;
+            if (c.bPurgeable) {
+                let savedMaxPage = g.nMaxPage;
+                g.nMaxPage = 0;
+                enforceMaxPage(edits: g, edits: c);
+                g.nMaxPage = savedMaxPage;
+            }
+        }
+    }
+
+    # C: pcache1Pagecount
+    pub func pagecount(): int {
+        return this.c.nPage;
+    }
+
+    # C: pcache1Fetch, pcache1FetchNoMutex
+    pub modifier func fetch(key: int, createFlag: int): Option[PcachePage] {
+        var r: Option[PcachePage] = None;
+        safe {
+            let g = this.g;
+            let c = this.c;
+            # Step 1: Search the hash table for an existing entry.
+            var p = c.apHash[key % c.nHash];
+            while (p != NONE && g.iKey[p] != key) { p = g.pNext[p]; }
+            # Step 2: If the page was found in the hash table, return it. If it was not and createFlag is 0,
+            # give up. Otherwise go on to create it.
+            if (p != NONE) {
+                if (g.pLruNext[p] != NONE) { pinPage(edits: g, p); }
+                r = g.pages[p];
+            } else if (createFlag != 0) {
+                let q = fetchStage2(edits: g, edits: c, key, createFlag);
+                if (q != NONE) { r = g.pages[q]; }
+            }
+        }
+        return r;
+    }
+
+    # C: pcache1Unpin
+    pub modifier func unpin(page: PcachePage, discard: bool): void {
+        safe {
+            let g = this.g;
+            let c = this.c;
+            let p = page.slot;
+            if (discard || g.nPurgeable > g.nMaxPage) {
+                removeFromHash(edits: g, p, true);
+            } else {
+                # Add the page to the PGroup LRU list.
+                g.pLruPrev[p] = ANCHOR;
+                g.pLruNext[p] = g.pLruNext[ANCHOR];
+                g.pLruPrev[g.pLruNext[p]] = p;
+                g.pLruNext[ANCHOR] = p;
+                c.nRecyclable += 1;
+            }
+        }
+    }
+
+    # C: pcache1Rekey
+    pub modifier func rekey(page: PcachePage, oldKey: int, newKey: int): void {
+        safe {
+            let g = this.g;
+            let c = this.c;
+            let p = page.slot;
+            unlinkFromChain(edits: g, edits: c, oldKey % c.nHash, p);
+            let hNew = newKey % c.nHash;
+            g.iKey[p] = newKey;
+            g.pNext[p] = c.apHash[hNew];
+            c.apHash[hNew] = p;
+            if (newKey > c.iMaxKey) {
+                c.iMaxKey = newKey;
+            }
+        }
+    }
+
+    # C: pcache1Truncate
+    pub modifier func truncate(limit: int): void {
+        safe {
+            let c = this.c;
+            if (limit <= c.iMaxKey) {
+                truncateUnsafe(edits: this.g, edits: c, limit);
+                c.iMaxKey = u32(limit - 1);
+            }
+        }
+    }
+
+    # C: pcache1Destroy
+    pub modifier func destroy(): void {
+        safe {
+            let g = this.g;
+            let c = this.c;
+            if (c.nPage != 0) { truncateUnsafe(edits: g, edits: c, 0); }
+            g.nMaxPage = u32(g.nMaxPage - c.nMax);
+            g.nMinPage = u32(g.nMinPage - c.nMin);
+            g.mxPinned = u32(g.nMaxPage + 10 - g.nMinPage);
+            enforceMaxPage(edits: g, edits: c);
+            freeBulk(edits: g, edits: c);
+            memRelease(c.hashCharge);
+            c.hashCharge = 0;
+            c.apHash = [];
+            c.nHash = 0;
+            memRelease(c.selfCharge);
+            c.selfCharge = 0;
+        }
+    }
+}
+
+# A free arena slot for a new page (the PcachePage is made by the caller).
+safe func newSlot(edits g: PGroup): int {
+    if (g.freeSlots.len() > 0) {
+        return g.freeSlots.pop();
+    }
+    g.pages.push(None);
+    g.iKey.push(0);
+    g.isBulkLocal.push(false);
+    g.pNext.push(NONE);
+    g.owner.push(None);
+    g.pLruNext.push(NONE);
+    g.pLruPrev.push(NONE);
+    g.alloc.push(0);
+    return g.pages.len() - 1;
+}
+
+# Gives an arena slot back, dropping its page (and with it the PgHdr the front end kept there).
+safe func releaseSlot(edits g: PGroup, p: int): void {
+    match (g.pages[p]) {
+        Some(pg) => { pg.hdr = None; }
+        None => {}
+    }
+    g.pages[p] = None;
+    g.owner[p] = None;
+    g.pNext[p] = NONE;
+    g.pLruNext[p] = NONE;
+    g.alloc[p] = 0;
+    g.isBulkLocal[p] = false;
+    g.freeSlots.push(p);
+}
+
+# Fills the cache's free list from one bulk allocation. True if the free list then holds pages.
+# C: pcache1InitBulk
+safe func initBulk(edits g: PGroup, edits c: PCache1): bool {
+    if (gInitPage == 0) { return false; }
+    # Do not bother with a bulk allocation if the cache size very small
+    if (c.nMax < 3) { return false; }
+    beginBenignMalloc();
+    var szBulk = if (gInitPage > 0) { c.szAlloc * gInitPage } else { -1024 * gInitPage };
+    if (szBulk > c.szAlloc * c.nMax) {
+        szBulk = c.szAlloc * c.nMax;
+    }
+    let charge = memCharge(szBulk);
+    c.bulkCharge = charge;
+    endBenignMalloc();
+    if (charge != 0) {
+        # C: sqlite3MallocSize(zBulk) / szAlloc lines; the do-while makes at least one
+        var nBulk = charge / c.szAlloc;
+        while (true) {
+            let p = newSlot(edits: g);
+            g.pages[p] = Some(PcachePage(newBuf(c.szPage), p));
+            g.isBulkLocal[p] = true;
+            g.alloc[p] = 0;
+            g.pNext[p] = c.pFree;
+            g.pLruPrev[p] = NONE;
+            c.pFree = p;
+            nBulk -= 1;
+            if (nBulk <= 0) { break; }
+        }
+    }
+    return c.pFree != NONE;
+}
+
+# Frees the bulk allocation and the pages on the free list made from it (the cache holds no page).
+# C: sqlite3_free(pCache->pBulk); pCache->pBulk = pCache->pFree = 0
+safe func freeBulk(edits g: PGroup, edits c: PCache1): void {
+    if (c.bulkCharge == 0) { return; }
+    var p = c.pFree;
+    while (p != NONE) {
+        let next = g.pNext[p];
+        releaseSlot(edits: g, p);
+        p = next;
+    }
+    memRelease(c.bulkCharge);
+    c.bulkCharge = 0;
+    c.pFree = NONE;
+}
+
+# A new page for the cache, from its bulk free list or freshly allocated: its slot, or NONE if out of memory.
+# C: pcache1AllocPage
+safe func allocPage(edits g: PGroup, edits c: PCache1, benignMalloc: bool): int {
+    var p = NONE;
+    if (c.pFree != NONE || (c.nPage == 0 && initBulk(edits: g, edits: c))) {
+        p = c.pFree;
+        c.pFree = g.pNext[p];
+        g.pNext[p] = NONE;
+    } else {
+        if (benignMalloc) { beginBenignMalloc(); }
+        let a = pcache1Alloc(c.szAlloc);
+        if (benignMalloc) { endBenignMalloc(); }
+        if (a == 0) { return NONE; }
+        p = newSlot(edits: g);
+        g.pages[p] = Some(PcachePage(newBuf(c.szPage), p));
+        g.isBulkLocal[p] = false;
+        g.alloc[p] = a;
+        g.pLruPrev[p] = NONE;
+    }
+    if (c.bPurgeable) {
+        g.nPurgeable = u32(g.nPurgeable + 1);
+    } else {
+        c.nPurgeableDummy += 1;
+    }
+    return p;
+}
+
+# Frees a page: back on its cache's bulk free list, or its memory freed.
+# C: pcache1FreePage
+safe func freePage(edits g: PGroup, p: int): void {
+    match (g.owner[p]) {
+        Some(c) => {
+            if (g.isBulkLocal[p]) {
+                match (g.pages[p]) {
+                    Some(pg) => { pg.hdr = None; }
+                    None => {}
+                }
+                g.pNext[p] = c.pFree;
+                c.pFree = p;
+            } else {
+                pcache1Free(g.alloc[p]);
+                releaseSlot(edits: g, p);
+            }
+            if (c.bPurgeable) {
+                g.nPurgeable = u32(g.nPurgeable - 1);
+            } else {
+                c.nPurgeableDummy -= 1;
+            }
+        }
+        None => { panic("pcache1: freeing a page no cache owns"); }
+    }
+}
+
+# Doubles the hash table (to at least 256 slots), relinking the cache's pages, which live in group g. If the
+# new table cannot be had, the old one stays.
+# C: pcache1ResizeHash
+safe func resizeHash(edits g: PGroup, edits c: PCache1): void {
+    var nNew = c.nHash * 2;
+    if (nNew < 256) { nNew = 256; }
+    if (c.nHash != 0) { beginBenignMalloc(); }
+    let charge = memCharge(8 * nNew);
+    if (c.nHash != 0) { endBenignMalloc(); }
+    if (charge != 0) {
+        var apNew: list[int] = [];
+        var i = 0;
+        while (i < nNew) {
+            apNew.push(NONE);
+            i += 1;
+        }
+        i = 0;
+        while (i < c.nHash) {
+            var pNext = c.apHash[i];
+            while (pNext != NONE) {
+                let p = pNext;
+                let h = g.iKey[p] % nNew;
+                pNext = g.pNext[p];
+                g.pNext[p] = apNew[h];
+                apNew[h] = p;
+            }
+            i += 1;
+        }
+        c.apHash = apNew;
+        memRelease(c.hashCharge);
+        c.hashCharge = charge;
+        c.nHash = nNew;
+    }
+}
+
+# Takes a page off the LRU list.
+# C: pcache1PinPage
+safe func pinPage(edits g: PGroup, p: int): void {
+    g.pLruNext[g.pLruPrev[p]] = g.pLruNext[p];
+    g.pLruPrev[g.pLruNext[p]] = g.pLruPrev[p];
+    g.pLruNext[p] = NONE;
+    match (g.owner[p]) {
+        Some(c) => { c.nRecyclable -= 1; }
+        None => {}
+    }
+}
+
+# Unlinks slot p from hash chain h of cache c.
+safe func unlinkFromChain(edits g: PGroup, edits c: PCache1, h: int, p: int): void {
+    if (c.apHash[h] == p) {
+        c.apHash[h] = g.pNext[p];
+        return;
+    }
+    var q = c.apHash[h];
+    while (g.pNext[q] != p) { q = g.pNext[q]; }
+    g.pNext[q] = g.pNext[p];
+}
+
+# Removes a page from its cache's hash table, freeing it if freeFlag.
+# C: pcache1RemoveFromHash
+safe func removeFromHash(edits g: PGroup, p: int, freeFlag: bool): void {
+    match (g.owner[p]) {
+        Some(c) => {
+            unlinkFromChain(edits: g, edits: c, g.iKey[p] % c.nHash, p);
+            c.nPage -= 1;
+        }
+        None => { panic("pcache1: page with no cache"); }
+    }
+    if (freeFlag) { freePage(edits: g, p); }
+}
+
+# Recycles unpinned pages while the group holds more than nMaxPage; frees the bulk memory once the cache is
+# empty.
+# C: pcache1EnforceMaxPage
+safe func enforceMaxPage(edits g: PGroup, edits c: PCache1): void {
+    while (g.nPurgeable > g.nMaxPage && g.pLruPrev[ANCHOR] != ANCHOR) {
+        let p = g.pLruPrev[ANCHOR];
+        pinPage(edits: g, p);
+        removeFromHash(edits: g, p, true);
+    }
+    if (c.nPage == 0 && c.bulkCharge != 0) {
+        freeBulk(edits: g, edits: c);
+    }
+}
+
+# Discards the pages with keys of iLimit or more, unpinning them first.
+# C: pcache1TruncateUnsafe
+safe func truncateUnsafe(edits g: PGroup, edits c: PCache1, iLimit: int): void {
+    var h = 0;
+    var iStop = 0;
+    if (u32(c.iMaxKey - iLimit) < c.nHash) {
+        # Shaving the last few pages off the end of the cache: scan only the hash slots that may hold them.
+        h = iLimit % c.nHash;
+        iStop = c.iMaxKey % c.nHash;
+    } else {
+        # Many pages go: scan the whole table.
+        h = c.nHash / 2;
+        iStop = h - 1;
+    }
+    while (true) {
+        var prev = NONE;
+        var p = c.apHash[h];
+        while (p != NONE) {
+            let next = g.pNext[p];
+            if (g.iKey[p] >= iLimit) {
+                c.nPage -= 1;
+                if (prev == NONE) { c.apHash[h] = next; } else { g.pNext[prev] = next; }
+                if (g.pLruNext[p] != NONE) { pinPage(edits: g, p); }
+                freePage(edits: g, p);
+            } else {
+                prev = p;
+            }
+            p = next;
+        }
+        if (h == iStop) { break; }
+        h = (h + 1) % c.nHash;
+    }
+}
+
+# Steps 3 to 5 of a fetch that did not find the page: its new slot, or NONE.
+# C: pcache1FetchStage2
+safe func fetchStage2(edits g: PGroup, edits c: PCache1, iKey: int, createFlag: int): int {
+    # Step 3: Abort if createFlag is 1 but the cache is nearly full.
+    let nPinned = c.nPage - c.nRecyclable;
+    if (createFlag == 1 && (nPinned >= g.mxPinned || nPinned >= c.n90pct
+                            || (underMemoryPressure(c) && c.nRecyclable < nPinned))) {
+        return NONE;
+    }
+    if (c.nPage >= c.nHash) { resizeHash(edits: g, edits: c); }
+
+    # Step 4. Try to recycle a page.
+    var p = NONE;
+    if (c.bPurgeable && g.pLruPrev[ANCHOR] != ANCHOR
+        && ((c.nPage + 1 >= c.nMax) || underMemoryPressure(c))) {
+        p = g.pLruPrev[ANCHOR];
+        removeFromHash(edits: g, p, false);
+        pinPage(edits: g, p);
+        match (g.owner[p]) {
+            Some(other) => {
+                if (other.szAlloc != c.szAlloc) {
+                    freePage(edits: g, p);
+                    p = NONE;
+                } else {
+                    let d = (if (other.bPurgeable) { 1 } else { 0 }) - (if (c.bPurgeable) { 1 } else { 0 });
+                    g.nPurgeable = u32(g.nPurgeable - d);
+                }
+            }
+            None => { panic("pcache1: recycled page with no cache"); }
+        }
+    }
+
+    # Step 5. If a usable page buffer has still not been found, attempt to allocate a new one.
+    if (p == NONE) {
+        p = allocPage(edits: g, edits: c, createFlag == 1);
+    }
+
+    if (p != NONE) {
+        let h = iKey % c.nHash;
+        c.nPage += 1;
+        g.iKey[p] = iKey;
+        g.pNext[p] = c.apHash[h];
+        g.owner[p] = Some(c);
+        g.pLruNext[p] = NONE;
+        match (g.pages[p]) {
+            Some(pg) => { pg.hdr = None; }
+            None => {}
+        }
+        c.apHash[h] = p;
+        if (iKey > c.iMaxKey) {
+            c.iMaxKey = iKey;
+        }
+    }
+    return p;
+}
+
+# C: sqlite3HeaderSizePcache1
+pub func headerSizePcache1(): int {
+    return PGHDR1_SIZE;
+}
+

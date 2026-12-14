@@ -1018,8 +1018,279 @@ static void katMalloc(void){
 #undef REL
 }
 
+/* pcache.c and pcache1.c known answers. Three caches driven by random operations, logged in full so the port
+** replays them: every line is an operation and its arguments, then its results; "=" lines give the state.
+** Configuration variant v (argv[2]) is applied before sqlite3_initialize(). */
+static u64 aKatPcBuf[3][64];          /* storage for the three PCache objects */
+static u64 aKatPageBuf[12*1400/8];    /* SQLITE_CONFIG_PAGECACHE memory */
+static int katStress(void *pArg, PgHdr *pPg){
+  int m = (int)(katNext()%5);
+  printf("x %d %u %d\n", (int)(intptr_t)pArg, pPg->pgno, m);
+  if( m==0 ) return SQLITE_BUSY;
+  if( m==1 ) return SQLITE_IOERR_WRITE;
+  sqlite3PcacheMakeClean(pPg);
+  return SQLITE_OK;
+}
+/* Variant 12's operations: {op, cache, parameter, its modulus (-1: the number of held pages), flag (-1: any)}.
+** Two purgeable caches in one group with cache sizes 6 and 3: mxPinned = 6+3+10-20 wraps (unsigned), so with two
+** pages pinned, one of them dirty, a third is still created without spilling. */
+static const int aKatScript12[][5] = {
+  { 19, 0, 6, 12, -1 },   /* z 0 6 */
+  { 19, 1, 3, 12, -1 },   /* z 1 3 */
+  { 0, 0, 0, 30, 1 },     /* f 0 1 3 */
+  { 0, 0, 1, 30, 1 },     /* f 0 2 3 */
+  { 10, 0, 1, -1, -1 },   /* m 1 */
+  { 6, 0, 1, -1, -1 },    /* u 1: page 2 dirty and unreferenced */
+  { 0, 0, 2, 30, 1 },     /* f 0 3 3: created, not refused */
+  { 0, 0, 3, 30, 1 },     /* f 0 4 3 */
+  { 0, 0, 4, 30, 1 },     /* f 0 5 3 */
+  { 0, 0, 5, 30, 1 },     /* f 0 6 3 */
+  { 18, 0, 0, 0, -1 },    /* l 0 */
+};
+/* The smallest r the random loop decodes as operation op on cache c, with parameter a (modulo m) and fetch flag
+** b. */
+static u64 katScriptR(int op, int c, int a, int m, int b){
+  u64 r;
+  for(r=(u64)op; ; r+=28){
+    if( (int)((r>>8)%3)!=c ) continue;
+    if( m>0 && (int)((r>>16)%(u64)m)!=a ) continue;
+    if( b>=0 && (((r>>24)%4)!=0)!=b ) continue;
+    return r;
+  }
+}
+static void katPcache(int v0){
+  /* Variants 6 to 11 are 0 to 5 without page-size changes and reopens: long-lived caches. Variant 12 runs
+  ** aKatScript12 in variant 2's configuration. */
+  int v = v0==12 ? 2 : v0 % 6, steady = v0 >= 6;
+  int nOp = v0==12 ? (int)(sizeof(aKatScript12)/sizeof(aKatScript12[0])) : 2000;
+  const int *e;
+  static const int aCs[] = { 0, 1, 2, 3, 4, 5, 6, 8, 12, 100, -1, -8 };
+  static const int aSp[] = { 0, 1, 2, 4, -1, -3 };
+  static const int aSz[] = { 512, 1024, 2048 };
+  static const int aEx[] = { 8, 12, 120, 136 };
+  PCache *ap[3];
+  int aOpen[3];
+  struct { int c; PgHdr *p; } aHeld[40];
+  int nHeld = 0, k, c, j;
+  u32 tagNext = 1;
+  int hardSet = 0;
+  i64 B, x, hw;
+  int rcCfg = SQLITE_OK;
+  katState ^= (u64)(v0+1) * 0x2545F4914F6CDD1DULL;
+  /* main() has initialized the library: configuration needs it shut down. */
+  sqlite3_shutdown();
+  if( v==2 || v==5 ) rcCfg |= sqlite3_config(SQLITE_CONFIG_SINGLETHREAD);
+  if( v==1 || v==2 ) rcCfg |= sqlite3_config(SQLITE_CONFIG_PAGECACHE, aKatPageBuf, 1400, 12);
+  if( v==3 ) rcCfg |= sqlite3_config(SQLITE_CONFIG_PAGECACHE, (void*)0, 0, -3);
+  if( v==4 ) rcCfg |= sqlite3_config(SQLITE_CONFIG_PAGECACHE, (void*)0, 0, 0);
+  if( v==5 ) rcCfg |= sqlite3_config(SQLITE_CONFIG_PAGECACHE, aKatPageBuf, 1400, 0);
+  if( rcCfg!=SQLITE_OK ){ fprintf(stderr, "kat pcache: sqlite3_config failed\n"); exit(1); }
+  sqlite3_initialize();
+  sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &B, &hw, 1);
+  sqlite3_status64(SQLITE_STATUS_PAGECACHE_SIZE, &x, &hw, 1);
+  printf("# variant %d: sizeof PgHdr %d, PgHdr1 %d, PCache1 %d, PGroup %d\n", v, (int)sizeof(PgHdr),
+         (int)sizeof(PgHdr1), (int)sizeof(PCache1), (int)sizeof(PGroup));
+  printf("V %d\n", v0);
+  for(c=0; c<3; c++){
+    int sz = c==1 ? 512 : 1024, ex = aEx[c], purg = c!=2, rc;
+    ap[c] = (PCache*)aKatPcBuf[c];
+    rc = sqlite3PcacheOpen(sz, ex, purg, katStress, (void*)(intptr_t)c, ap[c]);
+    aOpen[c] = rc==SQLITE_OK;
+    printf("O %d %d %d %d %d\n", c, sz, ex, purg, rc);
+  }
+  for(k=0; k<nOp; k++){
+    u64 r;
+    if( v0==12 ){
+      e = aKatScript12[k];
+      r = katScriptR(e[0], e[1], e[2], e[3]<0 ? nHeld : e[3], e[4]);
+    }else{
+      r = katNext();
+    }
+    int op = (int)(r%28);
+    c = (int)((r>>8)%3);
+    if( op>=26 ) op = (int)((r>>56)%6);     /* more fetches */
+    if( !aOpen[c] && op!=24 && (r>>60)%4!=0 ) continue;
+    if( (op==23 || op==24) && aOpen[c] && (steady || (r>>58)%3!=0) ) continue;
+    if( op<=5 ){
+      int pg = 1 + (int)((r>>16)%30), flag = (r>>24)%4==0 ? 0 : 3, rc = 0;
+      sqlite3_pcache_page *pP;
+      if( nHeld>=12 ){ sqlite3PcacheRelease(aHeld[nHeld-1].p); nHeld--; printf("u %d\n", nHeld); }
+      printf("f %d %d %d\n", c, pg, flag);
+      pP = sqlite3PcacheFetch(ap[c], pg, flag);
+      if( pP==0 && flag ) rc = sqlite3PcacheFetchStress(ap[c], pg, &pP);
+      if( pP ){
+        int isNew = ((PgHdr*)pP->pExtra)->pPage==0;
+        PgHdr *h = sqlite3PcacheFetchFinish(ap[c], pg, pP);
+        u32 tag;
+        if( isNew ){ tag = tagNext++; memcpy(h->pData, &tag, 4); }
+        memcpy(&tag, h->pData, 4);
+        printf("r %s %u\n", isNew ? "n" : "h", tag);
+        aHeld[nHeld].c = c; aHeld[nHeld].p = h; nHeld++;
+      }else{
+        printf("r - %d\n", rc);
+      }
+    }else if( op<=7 ){
+      if( nHeld==0 ) continue;
+      j = (int)((r>>16)%nHeld);
+      sqlite3PcacheRelease(aHeld[j].p);
+      aHeld[j] = aHeld[--nHeld];
+      printf("u %d\n", j);
+    }else if( op==8 ){
+      if( nHeld==0 || nHeld>=12 ) continue;
+      j = (int)((r>>16)%nHeld);
+      sqlite3PcacheRef(aHeld[j].p);
+      aHeld[nHeld++] = aHeld[j];
+      printf("e %d\n", j);
+    }else if( op==9 ){
+      for(j=0; j<nHeld && aHeld[j].p->nRef!=1; j++){}
+      if( j>=nHeld ) continue;
+      sqlite3PcacheDrop(aHeld[j].p);
+      aHeld[j] = aHeld[--nHeld];
+      printf("d %d\n", j);
+    }else if( op<=11 ){
+      if( nHeld==0 ) continue;
+      j = (int)((r>>16)%nHeld);
+      sqlite3PcacheMakeDirty(aHeld[j].p);
+      printf("m %d\n", j);
+    }else if( op==12 ){
+      if( nHeld==0 ) continue;
+      j = (int)((r>>16)%nHeld);
+      if( (aHeld[j].p->flags & PGHDR_DIRTY)==0 ) continue;
+      sqlite3PcacheMakeClean(aHeld[j].p);
+      printf("k %d\n", j);
+    }else if( op==13 ){
+      int f;
+      if( nHeld==0 ) continue;
+      j = (int)((r>>16)%nHeld);
+      f = (aHeld[j].p->flags & PGHDR_DIRTY) ? (int[]){PGHDR_NEED_SYNC, PGHDR_WRITEABLE, PGHDR_DONT_WRITE,
+            PGHDR_NEED_SYNC|PGHDR_WRITEABLE}[(r>>24)%4] : PGHDR_NEED_SYNC;
+      aHeld[j].p->flags |= f;
+      printf("g %d %d\n", j, f);
+    }else if( op==14 ){
+      sqlite3PcacheCleanAll(ap[c]);
+      printf("a %d\n", c);
+    }else if( op==15 ){
+      if( (r>>16)&1 ){ sqlite3PcacheClearWritable(ap[c]); printf("w %d\n", c); }
+      else{ sqlite3PcacheClearSyncFlags(ap[c]); printf("y %d\n", c); }
+    }else if( op==16 ){
+      int pg, i;
+      if( nHeld==0 ) continue;
+      j = (int)((r>>16)%nHeld);
+      pg = 1 + (int)((r>>24)%30);
+      if( pg==(int)aHeld[j].p->pgno ) continue;
+      for(i=0; i<nHeld && !(aHeld[i].c==aHeld[j].c && (int)aHeld[i].p->pgno==pg); i++){}
+      if( i<nHeld ) continue;
+      sqlite3PcacheMove(aHeld[j].p, pg);
+      printf("v %d %d\n", j, pg);
+    }else if( op==17 ){
+      int mx = 0, i, t;
+      for(i=0; i<nHeld; i++){
+        if( aHeld[i].c==c && aHeld[i].p->pgno>1 && (int)aHeld[i].p->pgno>mx ) mx = (int)aHeld[i].p->pgno;
+      }
+      t = mx + (int)((r>>16)%6);
+      sqlite3PcacheTruncate(ap[c], t);
+      printf("t %d %d\n", c, t);
+    }else if( op==18 ){
+      PgHdr *p = sqlite3PcacheDirtyList(ap[c]);
+      printf("l %d", c);
+      for(; p; p=p->pDirty) printf(" %u", p->pgno);
+      printf("\n");
+    }else if( op==19 ){
+      int n = aCs[(r>>16)%12];
+      sqlite3PcacheSetCachesize(ap[c], n);
+      printf("z %d %d\n", c, n);
+    }else if( op==20 ){
+      int n = aSp[(r>>16)%6];
+      printf("p %d %d %d\n", c, n, sqlite3PcacheSetSpillsize(ap[c], n));
+    }else if( op==21 ){
+      sqlite3PcacheShrink(ap[c]);
+      printf("h %d\n", c);
+    }else if( op==22 ){
+      int n = (int)((r>>16)%25000);
+      if( (r>>40)%3==0 ) n = 0;
+      if( hardSet && (r>>44)%2==0 ){
+        x = sqlite3_hard_heap_limit64(0);
+        hardSet = 0;
+        printf("H 0\n");
+      }else if( (r>>48)%6==0 ){
+        i64 cur, mx;
+        sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &mx, 0);
+        n = (int)(cur - B) + (int)((r>>16)%6000);
+        x = sqlite3_hard_heap_limit64(B+n);
+        hardSet = 1;
+        printf("H %d\n", n);
+      }else{
+        if( n ){
+          i64 cur, mx;
+          sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &mx, 0);
+          n = (int)(cur - B) - 3000 + n % 9000;
+          if( n<=0 ) n = 1;
+        }
+        x = sqlite3_soft_heap_limit64(n ? B+n : 0);
+        printf("S %d\n", n);
+      }
+    }else if( op==23 && (r>>52)%2==0 ){
+      int sz = aSz[(r>>16)%3], i, rc;
+      for(i=nHeld-1; i>=0; i--){
+        if( aHeld[i].c==c ){ sqlite3PcacheRelease(aHeld[i].p); aHeld[i] = aHeld[--nHeld]; printf("u %d\n", i); }
+      }
+      sqlite3PcacheCleanAll(ap[c]);
+      rc = sqlite3PcacheSetPageSize(ap[c], sz);
+      printf("P %d %d %d\n", c, sz, rc);
+    }else if( op==24 || op==23 ){
+      int sz = aSz[(r>>16)%3], ex = aEx[(r>>24)%4], purg = (int)((r>>32)%3!=0), i, rc;
+      for(i=nHeld-1; i>=0; i--){
+        if( aHeld[i].c==c ){ sqlite3PcacheRelease(aHeld[i].p); aHeld[i] = aHeld[--nHeld]; printf("u %d\n", i); }
+      }
+      if( aOpen[c] ) sqlite3PcacheClose(ap[c]);
+      rc = sqlite3PcacheOpen(sz, ex, purg, katStress, (void*)(intptr_t)c, ap[c]);
+      aOpen[c] = rc==SQLITE_OK;
+      printf("O %d %d %d %d %d\n", c, sz, ex, purg, rc);
+      if( aOpen[c] && (r>>36)%2 ){
+        /* A small cache from the start: the first fetch sizes the bulk allocation by it. */
+        int n = (int)((r>>40)%7);
+        sqlite3PcacheSetCachesize(ap[c], n);
+        printf("z %d %d\n", c, n);
+      }
+    }else{
+      int n = (int)((r>>16)%7);
+      sqlite3PcacheSetCachesize(ap[c], n);
+      printf("z %d %d\n", c, n);
+    }
+    {
+      i64 cur, mx, pu, po, ps;
+      printf("=");
+      for(c=0; c<3; c++){
+        if( aOpen[c] ){
+          printf(" %d %lld %d", sqlite3PcachePagecount(ap[c]), sqlite3PcacheRefCount(ap[c]),
+                 sqlite3PCachePercentDirty(ap[c]));
+        }else{
+          printf(" - - -");
+        }
+      }
+      sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &mx, 0);
+      sqlite3_status64(SQLITE_STATUS_PAGECACHE_USED, &pu, &mx, 0);
+      sqlite3_status64(SQLITE_STATUS_PAGECACHE_OVERFLOW, &po, &mx, 0);
+      sqlite3_status64(SQLITE_STATUS_PAGECACHE_SIZE, &x, &ps, 0);
+      printf(" %lld %lld %lld %lld %d\n", cur-B, pu, po, ps, sqlite3HeapNearlyFull());
+    }
+  }
+  /* Release everything, then close the caches. */
+  while( nHeld>0 ){ sqlite3PcacheRelease(aHeld[--nHeld].p); printf("u %d\n", nHeld); }
+  for(c=0; c<3; c++){
+    if( aOpen[c] ){ sqlite3PcacheClose(ap[c]); printf("C %d\n", c); }
+  }
+  {
+    i64 cur, mx, pu, po;
+    sqlite3_status64(SQLITE_STATUS_MEMORY_USED, &cur, &mx, 0);
+    sqlite3_status64(SQLITE_STATUS_PAGECACHE_USED, &pu, &mx, 0);
+    sqlite3_status64(SQLITE_STATUS_PAGECACHE_OVERFLOW, &po, &mx, 0);
+    printf("E %lld %lld %lld\n", cur-B, pu, po);
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -1039,6 +1310,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
   if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
   if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
+  if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

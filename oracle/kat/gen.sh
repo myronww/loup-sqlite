@@ -17,3 +17,9 @@ for k in varint atof atoi fpdecode int64totext arith logest utf random hash keyw
     "$BIN" "$k" > "$OUT/$k.kat"
     echo "wrote tests/data/$k.kat ($(wc -l < "$OUT/$k.kat") lines)"
 done
+# The page cache takes its configuration before sqlite3_initialize(): one process per variant.
+: > "$OUT/pcache.kat"
+for v in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
+    "$BIN" pcache "$v" >> "$OUT/pcache.kat"
+done
+echo "wrote tests/data/pcache.kat ($(wc -l < "$OUT/pcache.kat") lines)"
