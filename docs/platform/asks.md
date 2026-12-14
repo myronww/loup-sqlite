@@ -10,6 +10,7 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 | L3 | loup | wi_19JQ6DEAVWJS | filed 2026-12-13 as ak_QTEGTDTZ14GT; **accepted** 2026-12-13, after loup's bug burn-down |
 | B1 | loup | (bug) | filed 2026-12-13 as ak_KK43KH59X70D: destructuring assignment is a silent no-op; worked around, and `scripts/test.sh` refuses it |
 | B2 | loup | (bug) | accepted 2026-12-13 as loup#2901 (ask ak_9T1V5PHTQVJC), in loup's burn-down: a const list of consts imported through an intermediate module reads empty in the interpreter (native is right); generated tables hold numbers instead |
+| B3 | loup | (bug) | filed 2026-12-13 as ak_WBEY0C6Z69GH: `bnot` of a `wrapping uint64` with the top bit set overflows in the interpreter (native is right); printf negates as `0 - v` instead |
 | H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; received, not decided |
 
 ## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)

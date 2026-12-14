@@ -691,8 +691,240 @@ static void katComplete(void){
   }
 }
 
+/* printf known answers. Arguments are written k:value with k one of i (C int), l (i64), f (double, as its 64-bit
+** pattern in hex), s (text, hex, "-" for empty), n (NULL text); for the SQL function, i is an INTEGER, f a REAL,
+** s a TEXT and n a NULL. "m fmt args = out" sqlite3_mprintf; "s size fmt args = out" sqlite3_snprintf; "p fmt
+** args = out" SELECT printf(fmt, args). fmt and out are hex ("-" for empty); out is "NULL" for a NULL result. */
+typedef struct KatArg { char k; long long i; double f; const char *s; } KatArg;
+static void katArgOut(const KatArg *a){
+  if( a->k=='f' ){ u64 b; memcpy(&b, &a->f, 8); printf(" f:%016llx", (unsigned long long)b); }
+  else if( a->k=='s' ){ printf(" s:"); hexOrDash(a->s, (int)strlen(a->s)); }
+  else if( a->k=='n' ) printf(" n");
+  else printf(" %c:%lld", a->k, a->i);
+}
+#define KA(a) ((a).k=='f' ? 0 : 0)
+/* Calls F(fmt, ...) with the arguments: up to two star ints, then at most one value. */
+#define KAT_DISPATCH(CALL) \
+  switch( nStar*8 + (nArg>nStar ? (aArg[nStar].k=='i' ? 1 : aArg[nStar].k=='l' ? 2 : aArg[nStar].k=='f' ? 3 : 4) : 0) ){ \
+    case 0: CALL(); break; \
+    case 1: CALL(, (int)aArg[0].i); break; \
+    case 2: CALL(, aArg[0].i); break; \
+    case 3: CALL(, aArg[0].f); break; \
+    case 4: CALL(, aArg[0].s); break; \
+    case 8: CALL(, (int)aArg[0].i); break; \
+    case 9: CALL(, (int)aArg[0].i, (int)aArg[1].i); break; \
+    case 10: CALL(, (int)aArg[0].i, aArg[1].i); break; \
+    case 11: CALL(, (int)aArg[0].i, aArg[1].f); break; \
+    case 12: CALL(, (int)aArg[0].i, aArg[1].s); break; \
+    case 16: CALL(, (int)aArg[0].i, (int)aArg[1].i); break; \
+    case 17: CALL(, (int)aArg[0].i, (int)aArg[1].i, (int)aArg[2].i); break; \
+    case 18: CALL(, (int)aArg[0].i, (int)aArg[1].i, aArg[2].i); break; \
+    case 19: CALL(, (int)aArg[0].i, (int)aArg[1].i, aArg[2].f); break; \
+    case 20: CALL(, (int)aArg[0].i, (int)aArg[1].i, aArg[2].s); break; \
+  }
+static const char *katStrings[] = { "", "abc", "it's", "a\"b\"c", "h\xc3\xa9llo w\xc3\xb6rld", "\xe2\x82\xac\xf0\x9f\x98\x80x",
+  "O'Reilly''s", "0123456789012345678901234567890123456789012345678901234567890123456789extra", "%d", "NUL" };
+static double katDouble(void){
+  static const double aD[] = { 0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 1.5, 2.5, 123.456, -123.456, 1e-5, 9.9999e-5, 1e100,
+    1e-300, 3.141592653589793, 1e15, 1e16, 1e17, 123456789012345678.0, 0.000123456, 99.995, 0.05, 5e-324,
+    1.7976931348623157e308, 1e22, 4503599627370496.5, 0.3 };
+  u64 r = katNext();
+  if( r%8==0 ){ u64 b = katNext(); double d; memcpy(&d, &b, 8); if( d!=d ) d = 1.25; return d; }
+  if( r%8==1 ){ return ((double)(i64)katNext()) / (double)(1 + katNext()%100000); }
+  if( r%31==2 ){ return (r%2) ? 1.0/0.0 : -1.0/0.0; }
+  if( r%37==3 ){ return 0.0/0.0; }
+  return aD[(r>>8)%(sizeof(aD)/sizeof(aD[0]))];
+}
+static void katPrintfCase(int mode, int size, sqlite3 *db){
+  static const char *azConv = "dixXoucsqQwfeEgG%r";
+  char fmt[80];
+  int n = 0, nStar = 0, nArg = 0, k;
+  KatArg aArg[3];
+  char conv = azConv[katNext()%strlen(azConv)];
+  const char *zFlags = "-+ #!0,";
+  if( katNext()%3==0 ) fmt[n++] = 'a';
+  fmt[n++] = '%';
+  for(k=0; k<7; k++) if( katNext()%7==0 ) fmt[n++] = zFlags[k];
+  switch( katNext()%6 ){
+    case 0: case 1: break;
+    case 2: n += sprintf(&fmt[n], "%d", (int)(1 + katNext()%25)); break;
+    case 3: n += sprintf(&fmt[n], "%d", (int)(1 + katNext()%9)); break;
+    case 4: fmt[n++] = '*'; nStar++; break;
+    default: n += sprintf(&fmt[n], "0%d", (int)(katNext()%12)); break;
+  }
+  switch( katNext()%7 ){
+    case 0: case 1: case 2: break;
+    case 3: n += sprintf(&fmt[n], ".%d", (int)(katNext()%22)); break;
+    case 4: fmt[n++] = '.'; break;
+    case 5: fmt[n++] = '.'; fmt[n++] = '*'; nStar++; break;
+    default: n += sprintf(&fmt[n], ".%d", (int)(katNext()%4)); break;
+  }
+  if( strchr("dixXour", conv) && mode!=2 ){
+    int r = (int)(katNext()%3);
+    if( r==1 ) fmt[n++] = 'l';
+    if( r==2 ){ fmt[n++] = 'l'; fmt[n++] = 'l'; }
+  }
+  fmt[n++] = conv;
+  if( katNext()%3==0 ) fmt[n++] = 'z';
+  fmt[n] = 0;
+  for(k=0; k<nStar; k++){
+    u64 r = katNext();
+    aArg[nArg].k = 'i';
+    aArg[nArg].i = (r%10==0) ? -(long long)(r>>8)%40 : (long long)((r>>8)%30);
+    nArg++;
+  }
+  if( conv!='%' ){
+    KatArg *a = &aArg[nArg++];
+    u64 r = katNext();
+    int isLong = strstr(fmt, "l")!=0;
+    if( mode==2 ){
+      /* SQL function: any type for any conversion */
+      switch( r%9 ){
+        case 0: case 1: a->k = 'i'; a->i = (long long)(i64)katNext() >> (katNext()%64); break;
+        case 2: case 3: a->k = 'f'; a->f = katDouble();
+          if( a->f!=a->f ){ a->k = 'n'; a->s = 0; }   /* sqlite3_bind_double stores NaN as NULL */
+          break;
+        case 4: a->k = 'n'; a->s = 0; break;
+        default: a->k = 's'; a->s = katStrings[katNext()%(sizeof(katStrings)/sizeof(katStrings[0]))];
+          if( r%9==8 ){ static const char *az[] = { "12", "-7.5e3", "12abc", " 42 ", "0x1F", "1e400", "" };
+                        a->s = az[katNext()%7]; }
+          break;
+      }
+    }else if( strchr("dixXour", conv) ){
+      i64 v = (i64)katNext();
+      int sh = (int)(katNext()%64);
+      v = (r%5==0) ? (i64)(r%3)-1 : (v >> sh);
+      if( r%17==1 ) v = SMALLEST_INT64;
+      if( isLong ){ a->k = 'l'; a->i = v; }else{ a->k = 'i'; a->i = (int)v; }
+    }else if( conv=='c' ){
+      static const unsigned aC[] = { 'A', 'z', ' ', 0xe9, 0x20ac, 0x1f600, 0x7ff, 0x800, 0xffff, 0x10000, '\'' };
+      a->k = 'i'; a->i = aC[r%(sizeof(aC)/sizeof(aC[0]))];
+    }else if( strchr("sqQw", conv) ){
+      if( r%7==0 ){ a->k = 'n'; a->s = 0; }else{ a->k = 's'; a->s = katStrings[r%(sizeof(katStrings)/sizeof(katStrings[0]))]; }
+    }else{
+      a->k = 'f'; a->f = katDouble();
+    }
+  }
+  if( mode==0 ){
+    char *z;
+#define CALLM(...) z = sqlite3_mprintf(fmt __VA_ARGS__)
+    KAT_DISPATCH(CALLM)
+    printf("m "); hexOrDash(fmt, n);
+    for(k=0; k<nArg; k++) katArgOut(&aArg[k]);
+    printf(" = ");
+    if( z ){ hexOrDash(z, (int)strlen(z)); }else{ printf("NULL"); }
+    printf("\n");
+    sqlite3_free(z);
+  }else if( mode==1 ){
+    char buf[200];
+    memset(buf, 0, sizeof(buf));
+#define CALLS(...) sqlite3_snprintf(size, buf, fmt __VA_ARGS__)
+    KAT_DISPATCH(CALLS)
+    printf("s %d ", size); hexOrDash(fmt, n);
+    for(k=0; k<nArg; k++) katArgOut(&aArg[k]);
+    printf(" = "); hexOrDash(buf, (int)strlen(buf)); printf("\n");
+  }else{
+    char zSql[80];
+    sqlite3_stmt *pStmt;
+    int nUse = nArg - (katNext()%11==0 && nArg>0 ? 1 : 0);   /* now and then an argument is missing */
+    int m = sprintf(zSql, "SELECT printf(?1");
+    for(k=0; k<nUse; k++) m += sprintf(&zSql[m], ", ?%d", k+2);
+    sprintf(&zSql[m], ")");
+    sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
+    sqlite3_bind_text(pStmt, 1, fmt, n, SQLITE_STATIC);
+    for(k=0; k<nUse; k++){
+      KatArg *a = &aArg[k];
+      if( a->k=='i' || a->k=='l' ) sqlite3_bind_int64(pStmt, k+2, a->i);
+      else if( a->k=='f' ) sqlite3_bind_double(pStmt, k+2, a->f);
+      else if( a->k=='s' ) sqlite3_bind_text(pStmt, k+2, a->s, -1, SQLITE_STATIC);
+      else sqlite3_bind_null(pStmt, k+2);
+    }
+    printf("p "); hexOrDash(fmt, n);
+    for(k=0; k<nUse; k++) katArgOut(&aArg[k]);
+    printf(" = ");
+    if( sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_type(pStmt, 0)!=SQLITE_NULL ){
+      hexOrDash((const char*)sqlite3_column_text(pStmt, 0), sqlite3_column_bytes(pStmt, 0));
+    }else{
+      printf("NULL");
+    }
+    printf("\n");
+    sqlite3_finalize(pStmt);
+  }
+}
+static void katPrintf(void){
+  static const char *azFixed[] = { "", "plain", "%", "a%", "%%", "%5%", "%y", "a%yb", "%5", "%l", "%lld", "%.", "%-5.3c",
+    "%5.3c", "%.3c", "%!.3s", "%!5s", "%!-5s|", "%,d", "%,.20d", "%r", "%#x", "%#o", "%#X", "%+.3e", "% g", "%#g", "%!g",
+    "%!.20e", "%010.3f", "%-010.3f|", "%,f", "%,.2f", "%.0f", "%#.0f", "%.0e", "%#.0e", "%g", "%G", "%E", "%.999999999d",
+    "%2000000000d", "%1100000000f", "%.40d", "%,.40d", "%.40f", "%q", "%Q", "%w", "%.3q", "%!.3q", "%.0Q", "%c", "%5c",
+    "%-5c|", "%.5c", "%,lld", "%llx", "%llo", "%lld", "%llu", "%llr", "%li", "%-+8.3d|", "%08.3d", "% 08d", "%+08d" };
+  sqlite3 *db;
+  int i, k;
+  sqlite3_open(":memory:", &db);
+  printf("# printf known answers (oracle/kat): m fmt args = out; s size fmt args = out; p fmt args = out. Arguments\n"
+         "# i:int l:i64 f:double-bits s:text-hex n:NULL; fmt and texts are hex, - for empty; out NULL for a NULL result\n");
+  /* fixed formats with each kind of argument that fits */
+  for(i=0; i<(int)(sizeof(azFixed)/sizeof(azFixed[0])); i++){
+    const char *f = azFixed[i];
+    int n = (int)strlen(f);
+    char last = n ? f[n-1] : 0;
+    char *z = 0;
+    if( last=='|' ) last = f[n-2];
+    if( strchr("sqQw", last) && last ){
+      for(k=0; k<(int)(sizeof(katStrings)/sizeof(katStrings[0])); k++){
+        z = sqlite3_mprintf(f, katStrings[k]);
+        printf("m "); hexOrDash(f, n); printf(" s:"); hexOrDash(katStrings[k], (int)strlen(katStrings[k]));
+        printf(" = "); if( z ) hexOrDash(z, (int)strlen(z)); else printf("NULL"); printf("\n"); sqlite3_free(z);
+      }
+      z = sqlite3_mprintf(f, (char*)0);
+      printf("m "); hexOrDash(f, n); printf(" n = "); if( z ) hexOrDash(z, (int)strlen(z)); else printf("NULL");
+      printf("\n"); sqlite3_free(z);
+    }else if( strchr("efgEG", last) && last ){
+      static const double aF[] = { 0.0, 1.0, -2.5, 123456.789, 1e-7, 1e300, 0.1, 99.5 };
+      for(k=0; k<8; k++){
+        u64 b; memcpy(&b, &aF[k], 8);
+        z = sqlite3_mprintf(f, aF[k]);
+        printf("m "); hexOrDash(f, n); printf(" f:%016llx = ", (unsigned long long)b);
+        if( z ) hexOrDash(z, (int)strlen(z)); else printf("NULL"); printf("\n"); sqlite3_free(z);
+      }
+    }else if( strchr("dixoXurc", last) && last ){
+      static const long long aI[] = { 0, 1, -1, 42, 1234567, -1234567, 2147483647, 11, 12, 13, 111, 1000000 };
+      int isLong = strstr(f, "l")!=0;
+      for(k=0; k<12; k++){
+        if( last=='c' && (aI[k]<=0 || aI[k]>0x10ffff) ) continue;
+        z = isLong ? sqlite3_mprintf(f, (i64)aI[k]*(k==4 ? 1000000007LL : 1)) : sqlite3_mprintf(f, (int)aI[k]);
+        printf("m "); hexOrDash(f, n);
+        if( isLong ) printf(" l:%lld = ", aI[k]*(k==4 ? 1000000007LL : 1)); else printf(" i:%d = ", (int)aI[k]);
+        if( z ) hexOrDash(z, (int)strlen(z)); else printf("NULL"); printf("\n"); sqlite3_free(z);
+      }
+    }else{
+      z = sqlite3_mprintf(f, 0);
+      printf("m "); hexOrDash(f, n); printf(" = "); if( z ) hexOrDash(z, (int)strlen(z)); else printf("NULL");
+      printf("\n"); sqlite3_free(z);
+    }
+  }
+  for(i=0; i<2500; i++) katPrintfCase(0, 0, db);
+  for(i=0; i<500; i++){ static const int aSz[] = { 1, 2, 3, 5, 8, 13, 30 }; katPrintfCase(1, aSz[i%7], db); }
+  for(i=0; i<1500; i++) katPrintfCase(2, 0, db);
+  {
+    static const char *azSql[] = { "SELECT printf('')", "SELECT printf('%s', '')", "SELECT printf(NULL)",
+      "SELECT printf()", "SELECT printf('%d %d', 1)", "SELECT printf('%s', x'414243')", "SELECT printf(5)",
+      "SELECT printf('%c', NULL)", "SELECT printf('%5c|', '\xc3\xa9t\xc3\xa9')", "SELECT printf('%!5c|', '\xc3\xa9')" };
+    for(i=0; i<(int)(sizeof(azSql)/sizeof(azSql[0])); i++){
+      sqlite3_stmt *pStmt;
+      sqlite3_prepare_v2(db, azSql[i], -1, &pStmt, 0);
+      printf("# sql %s = ", azSql[i]);
+      if( sqlite3_step(pStmt)==SQLITE_ROW && sqlite3_column_type(pStmt, 0)!=SQLITE_NULL ){
+        hexOrDash((const char*)sqlite3_column_text(pStmt, 0), sqlite3_column_bytes(pStmt, 0));
+      }else printf("NULL");
+      printf("\n");
+      sqlite3_finalize(pStmt);
+    }
+  }
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -710,6 +942,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "bitvec")==0 ){ katBitvec(); return 0; }
   if( strcmp(argv[1], "rowset")==0 ){ katRowSet(); return 0; }
   if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
+  if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
