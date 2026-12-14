@@ -5,10 +5,10 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 
 | # | To | Roadmap task | Status |
 |---|---|---|---|
-| L1 | loup | wi_CDDH7DEVQCQW | drafted; liaison request ar_GT6AB77N1WBJ pending |
-| L2 | loup | wi_YJT7GZFPMSHS | drafted; liaison request ar_GT6AB77N1WBJ pending |
-| L3 | loup | wi_19JQ6DEAVWJS | drafted; liaison request ar_GT6AB77N1WBJ pending |
-| H1 | helios | wi_DYJ4MCGNPEAD | drafted; liaison request ar_FNZ98VQANTFQ pending |
+| L1 | loup | wi_CDDH7DEVQCQW | filed 2026-12-13 as ak_XPWWY460NSZS; open |
+| L2 | loup | wi_YJT7GZFPMSHS | filed 2026-12-13 as ak_ZZMN9PMH3QSE; open |
+| L3 | loup | wi_19JQ6DEAVWJS | filed 2026-12-13 as ak_QTEGTDTZ14GT; open |
+| H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; open |
 
 ## L1: Random-access file I/O, durability, locking and fast byte buffers
 
