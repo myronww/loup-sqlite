@@ -435,8 +435,43 @@ static void katHash(void){
   sqlite3HashClear(&h);
 }
 
+/* "n <i> <name>" from sqlite3_keyword_name, then "k <hex> <code>" from sqlite3KeywordCode for each keyword in
+** upper, lower and mixed case, its near misses, and generated identifiers. */
+static void katKeyword(void){
+  int i, j;
+  printf("# keyword hash known answers (oracle/kat): n i name; k identifier-hex token-code\n");
+  for(i=0; i<sqlite3_keyword_count(); i++){
+    const char *z; int n;
+    sqlite3_keyword_name(i, &z, &n);
+    printf("n %d %.*s\n", i, n, z);
+  }
+  for(i=0; i<sqlite3_keyword_count(); i++){
+    const char *z; int n, v;
+    char buf[40];
+    sqlite3_keyword_name(i, &z, &n);
+    for(v=0; v<6; v++){
+      int m = n;
+      memcpy(buf, z, n);
+      if( v==1 ) for(j=0; j<n; j++) buf[j] = (char)sqlite3Tolower(buf[j]);
+      if( v==2 ) for(j=0; j<n; j+=2) buf[j] = (char)sqlite3Tolower(buf[j]);
+      if( v==3 ){ buf[m++] = 'S'; }
+      if( v==4 ){ if( m>1 ) m--; }
+      if( v==5 ){ buf[n-1] ^= 0x01; }
+      printf("k "); hexStr(buf, m); printf(" %d\n", sqlite3KeywordCode((const u8*)buf, m));
+    }
+  }
+  for(i=0; i<300; i++){
+    char buf[20]; int n = 1 + (int)(katNext()%9);
+    for(j=0; j<n; j++){
+      u64 r = katNext();
+      buf[j] = (r%13==0) ? (char)(0x80 + r%0x80) : (char)('A' + (r>>8)%26 + ((r>>16)%2)*32);
+    }
+    printf("k "); hexStr(buf, n); printf(" %d\n", sqlite3KeywordCode((const u8*)buf, n));
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -450,6 +485,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "utf")==0 ){ katUtf(); return 0; }
   if( strcmp(argv[1], "random")==0 ){ katRandom(); return 0; }
   if( strcmp(argv[1], "hash")==0 ){ katHash(); return 0; }
+  if( strcmp(argv[1], "keyword")==0 ){ katKeyword(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

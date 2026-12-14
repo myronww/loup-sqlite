@@ -87,6 +87,7 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 | `a ? b : c` | `if (a) { b } else { c }` (an expression) |
 | `x++` inside an expression | A separate statement before or after |
 | A function returning two values into existing variables | `let (m0, m1) = f(); r0 = m0; r1 = m1;`. **Never** `(r0, r1) = f();`: Loup 1.36.1 accepts it and silently does nothing (ask ak_KK43KH59X70D). `scripts/test.sh` refuses it |
+| A constant table of named codes (`[TK_SELECT, TK_ID, ...]`) | Numbers, with the names in a comment or generated. A const list built from consts that an imported module imported reads empty in the 1.36.1 interpreter (ask ak_9T1V5PHTQVJC); the native lane catches it, the interpreter alone does not |
 | Assignment inside a condition (`while( (rc = step())==SQLITE_ROW )`) | Assign first, then test: `rc = step(); while (rc == SQLITE_ROW) { ...; rc = step(); }` |
 
 ## 6. Errors
