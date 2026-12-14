@@ -1289,6 +1289,409 @@ static void katPcache(int v0){
   }
 }
 
+/* vdbemem.c known answers (E09): six Mem slots driven by random operations, logged in full. Strings come
+** from four aligned pools: 0 and 1 hold UTF-8 tokens, 2 UTF-16LE and 3 UTF-16BE ones (some with a byte-order
+** mark), each token followed by a zero terminator. Before an operation changes a slot, any other slot whose z
+** points into its buffer is made writable (logged as "m", or "n" if that fails), as the VDBE keeps its shallow
+** copies valid. Variant 0 has no connection; variant 1 a connection with lookaside off and a changing
+** SQLITE_LIMIT_LENGTH. */
+#define KM_SLOTS 6
+#define KM_POOL 4
+#define KM_POOLSZ 104
+static u64 aKmPoolStore[KM_POOL][KM_POOLSZ/8];
+static int aKmTok[KM_POOL][64];
+static int nKmTok[KM_POOL];
+static Mem aKm[KM_SLOTS];
+static sqlite3 *kmDb;
+static sqlite3_int64 kmBase;
+static const char *azKmTok[] = {
+  "0", "-0", "12", "-12", "+7", "  42  ", "3.5", "-2.25e3", "1e308", "1e999", "-1e999", "4.9e-324", "48.00",
+  "48.5", ".5", "5.", "1e", "0x10", "0X1f", "9223372036854775807", "9223372036854775808",
+  "-9223372036854775808", "-9223372036854775809", "18446744073709551616", "1.0e+15", "123456789012345678",
+  "9.9999999999999999e22", "abc", "12abc", " x", "", "NaN", "inf", "-", "+", "1.", "00012", "2251799813685248",
+  "2251799813685247", "-2251799813685249", "9007199254740993", "1e-5", "0.1", "123e-2", "\xc3\xa9t\xc3\xa9",
+  "\xe2\x82\xac" "9", "a b ", "x  ", "ABC", "abc ", "Abd", "\xf0\x9f\x98\x80", "\xc0\x80", "\xff\xfe", "7 ",
+  "-4.5e-3 ", "1e+2", "3e", "0.000001", "1234567890123456789012"
+};
+static u8 *kmPool(int k){ return (u8*)aKmPoolStore[k]; }
+static int kmPoolOf(const void *z){
+  int k;
+  for(k=0; k<KM_POOL; k++){
+    if( (const u8*)z>=kmPool(k) && (const u8*)z<kmPool(k)+KM_POOLSZ ) return k;
+  }
+  return -1;
+}
+static void kmDestructor(void *p){
+  int k = kmPoolOf(p);
+  printf("x %d %d\n", k, k<0 ? -1 : (int)((u8*)p - kmPool(k)));
+}
+/* Appends token z to pool k at *pi in the pool's encoding, then its terminator. */
+static void kmPoolToken(int k, int *pi, const char *z, int bom){
+  u8 *p = kmPool(k);
+  int i = *pi, n = (int)strlen(z), j;
+  if( k>=2 ){
+    if( i&1 ) i++;
+    if( bom==1 && i+2<KM_POOLSZ-4 ){ p[i++] = k==2 ? 0xFF : 0xFE; p[i++] = k==2 ? 0xFE : 0xFF; }
+    if( bom==2 && i+2<KM_POOLSZ-4 ){ p[i++] = k==2 ? 0xFE : 0xFF; p[i++] = k==2 ? 0xFF : 0xFE; }
+  }
+  aKmTok[k][nKmTok[k]++] = i;
+  for(j=0; j<n && i<KM_POOLSZ-4; ){
+    u32 c = (u8)z[j++];
+    if( k<2 ){ p[i++] = (u8)c; continue; }
+    if( c>=0xC0 ){
+      int extra = c>=0xF0 ? 3 : c>=0xE0 ? 2 : 1;
+      c &= (0x3F>>extra);
+      while( extra-- && j<n ){ c = (c<<6) | ((u8)z[j++] & 0x3F); }
+    }
+    if( c>=0x10000 ){
+      u32 hi = 0xD800 + ((c-0x10000)>>10), lo = 0xDC00 + ((c-0x10000)&0x3FF);
+      if( i+4>KM_POOLSZ-4 ) break;
+      if( k==2 ){ p[i++]=hi&0xFF; p[i++]=hi>>8; p[i++]=lo&0xFF; p[i++]=lo>>8; }
+      else{ p[i++]=hi>>8; p[i++]=hi&0xFF; p[i++]=lo>>8; p[i++]=lo&0xFF; }
+    }else{
+      if( i+2>KM_POOLSZ-4 ) break;
+      if( k==2 ){ p[i++]=c&0xFF; p[i++]=(c>>8)&0xFF; }else{ p[i++]=(c>>8)&0xFF; p[i++]=c&0xFF; }
+    }
+  }
+  if( i<KM_POOLSZ-4 ) p[i++] = 0;
+  if( k>=2 && i<KM_POOLSZ-4 ) p[i++] = 0;
+  *pi = i;
+}
+static void kmFillPools(void){
+  int k;
+  memset(aKmPoolStore, 0, sizeof(aKmPoolStore));
+  for(k=0; k<KM_POOL; k++){
+    int i = 0;
+    nKmTok[k] = 0;
+    while( i<KM_POOLSZ-12 && nKmTok[k]<64 ){
+      u64 r = katNext();
+      if( r%9==0 ){
+        /* raw bytes: digits, letters, spaces, high bytes, a lone surrogate */
+        u8 *p = kmPool(k);
+        int n = 1 + (int)((r>>8)%6), j;
+        if( k>=2 && (i&1) ) i++;
+        aKmTok[k][nKmTok[k]++] = i;
+        for(j=0; j<n && i<KM_POOLSZ-6; j++){
+          static const u8 aByte[] = { '1', '9', '.', 'e', '-', ' ', 'a', 'Z', 0x80, 0xC3, 0xD8, 0xDC, 0xFF, 0x00 };
+          p[i++] = aByte[(r>>(12+4*j))%sizeof(aByte)];
+        }
+        p[i++] = 0;
+        if( k>=2 ){ p[i++] = 0; }
+      }else{
+        int bom = k>=2 && r%7==1 ? 1 : (k>=2 && r%11==2 ? 2 : 0);
+        kmPoolToken(k, &i, azKmTok[(r>>8)%(sizeof(azKmTok)/sizeof(azKmTok[0]))], bom);
+      }
+    }
+    printf("B %d ", k); hexOut(kmPool(k), KM_POOLSZ); printf("\n");
+  }
+}
+static void kmState(int s){
+  Mem *p = &aKm[s];
+  printf("= %d %x %d %d", s, p->flags, p->n, p->enc);
+  if( p->flags & (MEM_Int|MEM_IntReal) ) printf(" i%lld", p->u.i);
+  if( p->flags & MEM_Real ){ u64 b; memcpy(&b, &p->u.r, 8); printf(" r%016llx", (unsigned long long)b); }
+  if( p->flags & MEM_Zero ) printf(" z%d", p->u.nZero);
+  if( (p->flags & (MEM_Str|MEM_Blob))!=0 && p->z!=0 ){
+    printf(" s");
+    hexOut((const u8*)p->z, p->n);
+    if( p->flags & MEM_Term ){
+      printf(" t%02x", (u8)p->z[p->n]);
+      if( p->enc!=SQLITE_UTF8 ) printf("%02x", (u8)p->z[p->n+1]);
+    }
+  }
+  printf(" m%d%s\n", p->szMalloc, (p->szMalloc>0 && p->z==p->zMalloc) ? "o" : "");
+}
+static void kmGlobal(void){
+  printf("g %lld %d\n", (long long)(sqlite3_memory_used() - kmBase), kmDb ? kmDb->mallocFailed : 0);
+}
+/* Before slot s changes: make every other slot whose z points into s's buffer writable. */
+static void kmFixDeps(int s){
+  Mem *p = &aKm[s];
+  int t;
+  if( p->szMalloc<=0 ) return;
+  for(t=0; t<KM_SLOTS; t++){
+    Mem *q = &aKm[t];
+    int rc;
+    if( t==s || (q->flags & (MEM_Str|MEM_Blob))==0 || q->z==0 ) continue;
+    if( q->z<p->zMalloc || q->z>=p->zMalloc+p->szMalloc ) continue;
+    printf("m %d\n", t);
+    rc = sqlite3VdbeMemMakeWriteable(q);
+    printf("r %d\n", rc);
+    if( rc ){
+      printf("n %d\n", t);
+      sqlite3VdbeMemSetNull(q);
+    }
+    kmState(t);
+  }
+}
+static i64 kmInt(void){
+  static const i64 aEdge[] = { 0, 1, -1, 2, 42, -42, 1000, 2251799813685248LL, -2251799813685248LL,
+    2251799813685247LL, 9007199254740993LL, LARGEST_INT64, SMALLEST_INT64, LARGEST_INT64-1, SMALLEST_INT64+1,
+    4294967296LL, -4294967296LL, 123456789012345678LL };
+  u64 r = katNext();
+  if( r%3==0 ) return aEdge[(r>>8)%(sizeof(aEdge)/sizeof(aEdge[0]))];
+  if( r%3==1 ) return (i64)((r>>8)%2001) - 1000;
+  return (i64)katNext();
+}
+static double kmDouble(void){
+  static const double aEdge[] = { 0.0, -0.0, 1.0, -1.0, 0.5, 48.0, 1e15, 1e16, 9.2233720368547758e18,
+    -9.2233720368547758e18, 9.223372036854774784e18, -9.223372036854775808e18, 1e308, -1e308, 4.9e-324,
+    2251799813685248.0, 2251799813685247.0, -2251799813685249.0, 3.0e-5, 123.456, 1e100, 0.1 };
+  u64 r = katNext();
+  double d;
+  if( r%4==0 ) return aEdge[(r>>8)%(sizeof(aEdge)/sizeof(aEdge[0]))];
+  if( r%4==1 ) return (double)((i64)((r>>8)%200001) - 100000) / ((r>>40)%2 ? 1.0 : 8.0);
+  if( r%4==2 ){ u64 b = katNext(); memcpy(&d, &b, 8); return d; }   /* any bits, NaN and infinities too */
+  return (double)(i64)katNext();
+}
+static CollSeq aKmColl[6];
+static void kmSetReal(int s, double d){
+  u64 b; memcpy(&b, &d, 8);
+  kmFixDeps(s); printf("r %d %016llx\n", s, (unsigned long long)b); sqlite3VdbeMemSetDouble(&aKm[s], d); kmState(s);
+  kmGlobal();
+}
+static void kmSetInt(int s, i64 x){
+  kmFixDeps(s); printf("i %d %lld\n", s, x); sqlite3VdbeMemSetInt64(&aKm[s], x); kmState(s);
+  kmGlobal();
+}
+static void kmCompare(int s, int t){
+  int res = sqlite3MemCompare(&aKm[s], &aKm[t], 0);
+  printf("c %d %d -1\nr %d\n", s, t, res<0 ? -1 : res>0);
+  kmGlobal();
+}
+/* Cases the random operations reach rarely: integer affinity at the int64 bounds, integer against real at
+** 2^63, NaN, and a MEM_Zero blob against SQLITE_LIMIT_LENGTH. */
+static void kmDirected(void){
+  static const double aR[] = { -9223372036854775808.0, 9223372036854775808.0, -9223372036854774784.0,
+                               9223372036854774784.0, -9223372036854777856.0, 1e19, -1e19, 0.5, -0.5 };
+  static const i64 aI[] = { LARGEST_INT64, SMALLEST_INT64, LARGEST_INT64-1023, SMALLEST_INT64+1024, 0 };
+  u64 nanBits = 0x7ff8000000000001ULL, infBits = 0x7ff0000000000000ULL;
+  double d;
+  int a, b;
+  for(a=0; a<(int)(sizeof(aR)/sizeof(aR[0])); a++){
+    kmSetReal(0, aR[a]);
+    kmFixDeps(0); printf("F 0\n"); sqlite3VdbeIntegerAffinity(&aKm[0]); kmState(0); kmGlobal();
+    kmSetReal(0, aR[a]);
+    for(b=0; b<(int)(sizeof(aI)/sizeof(aI[0])); b++){
+      kmSetInt(1, aI[b]);
+      kmCompare(1, 0);
+      kmCompare(0, 1);
+      kmFixDeps(1); printf("j %d %lld\n", 1, aI[b]); sqlite3VdbeMemSetNull(&aKm[1]); aKm[1].u.i = aI[b];
+      aKm[1].flags = MEM_IntReal; kmState(1); kmGlobal();
+      kmCompare(1, 0);
+    }
+  }
+  memcpy(&d, &nanBits, 8); kmSetReal(2, d);
+  memcpy(&d, &infBits, 8); kmSetReal(2, d);
+  kmSetInt(1, LARGEST_INT64);
+  kmCompare(1, 2);
+  kmCompare(2, 1);
+  if( kmDb ){
+    int n;
+    printf("l 10\n"); sqlite3_limit(kmDb, SQLITE_LIMIT_LENGTH, 10); kmGlobal();
+    for(n=8; n<=12; n+=2){
+      kmFixDeps(3); printf("z 3 %d\n", n); sqlite3VdbeMemSetZeroBlob(&aKm[3], n); kmState(3); kmGlobal();
+      printf("G 3\nr %d\n", sqlite3VdbeMemTooBig(&aKm[3])); kmGlobal();
+    }
+    printf("l 1000000000\n"); sqlite3_limit(kmDb, SQLITE_LIMIT_LENGTH, 1000000000); kmGlobal();
+  }
+}
+static void kmMem(int v){
+  int k, nOp = 3000;
+  katState ^= (u64)(v+1) * 0xD1B54A32D192ED03ULL;
+  if( v==1 ){
+    if( sqlite3_open(":memory:", &kmDb)!=SQLITE_OK ){ printf("open failed\n"); exit(1); }
+    if( sqlite3_db_config(kmDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0)!=SQLITE_OK ){
+      printf("lookaside config failed\n"); exit(1);
+    }
+  }else{
+    kmDb = 0;
+  }
+  printf("V %d\n", v);
+  memset(aKm, 0, sizeof(aKm));
+  for(k=0; k<KM_SLOTS; k++) sqlite3VdbeMemInit(&aKm[k], kmDb, MEM_Null);
+  /* collations: BINARY in each encoding, NOCASE, RTRIM */
+  memset(aKmColl, 0, sizeof(aKmColl));
+  for(k=0; k<3; k++){ aKmColl[k].enc = (u8)(k+1); aKmColl[k].xCmp = binCollFunc; }
+  aKmColl[3].enc = SQLITE_UTF8; aKmColl[3].xCmp = nocaseCollatingFunc;
+  aKmColl[4].enc = SQLITE_UTF8; aKmColl[4].xCmp = rtrimCollFunc;
+  aKmColl[5].enc = SQLITE_UTF16LE; aKmColl[5].xCmp = nocaseCollatingFunc;
+  kmFillPools();
+  kmBase = sqlite3_memory_used();
+  for(k=0; k<nOp; k++){
+    u64 r = katNext();
+    int op = (int)(r%32);
+    int s = (int)((r>>8)%KM_SLOTS);
+    int t = (int)((r>>12)%KM_SLOTS);
+    int enc = 1 + (int)((r>>16)%3);
+    Mem *p = &aKm[s];
+    int rc;
+    if( op==0 ){
+      kmFixDeps(s); printf("n %d\n", s); sqlite3VdbeMemSetNull(p); kmState(s);
+    }else if( op==1 ){
+      i64 x = kmInt();
+      kmFixDeps(s); printf("i %d %lld\n", s, x); sqlite3VdbeMemSetInt64(p, x); kmState(s);
+    }else if( op==2 ){
+      double d = kmDouble(); u64 b; memcpy(&b, &d, 8);
+      kmFixDeps(s); printf("r %d %016llx\n", s, (unsigned long long)b); sqlite3VdbeMemSetDouble(p, d); kmState(s);
+    }else if( op<=6 ){
+      /* setStr */
+      int pk = (int)((r>>20)%KM_POOL), off, len, e, xd, nAlloc = 0;
+      const u8 *z;
+      void (*xDel)(void*) = SQLITE_STATIC;
+      char cx;
+      e = pk<2 ? SQLITE_UTF8 : pk==2 ? SQLITE_UTF16LE : SQLITE_UTF16BE;
+      if( (r>>24)%5==0 ) e = (int)((r>>28)%4);   /* any encoding, 0 a blob */
+      if( (r>>32)%4!=0 && nKmTok[pk]>0 ){
+        off = aKmTok[pk][(r>>36)%nKmTok[pk]];
+        len = -1;
+        if( (r>>44)%3==0 ){ int l2 = (int)((r>>48)%12); len = off+l2<=KM_POOLSZ-4 ? l2 : 0; }
+      }else{
+        off = (int)((r>>36)%(KM_POOLSZ-8));
+        len = (int)((r>>44)%(KM_POOLSZ-4-off+1));
+        if( (r>>52)%4==0 ) len = -1;
+      }
+      if( e==0 && len<0 ) len = (int)((r>>56)%8);
+      xd = (int)((r>>60)%4);
+      cx = "STDF"[xd];
+      z = kmPool(pk)+off;
+      if( xd==1 ) xDel = SQLITE_TRANSIENT;
+      if( xd==3 ) xDel = kmDestructor;
+      kmFixDeps(s);
+      if( xd==2 ){
+        u8 *pNew;
+        int nl = len;
+        if( nl<0 ){
+          if( e==SQLITE_UTF8 ){ nl = (int)strlen((const char*)z); nAlloc = nl+1; }
+          else{ for(nl=0; z[nl]|z[nl+1]; nl+=2){} nAlloc = nl+2; }
+        }else{
+          nAlloc = nl;
+        }
+        printf("t %d %d %d %d %d %c %d\n", s, pk, off, len, e, cx, nAlloc);
+        pNew = nAlloc>0 ? sqlite3DbMallocRaw(kmDb, nAlloc) : 0;
+        if( pNew==0 ){ printf("r f\n"); kmGlobal(); continue; }
+        memcpy(pNew, z, nAlloc);
+        z = pNew;
+        xDel = SQLITE_DYNAMIC;
+      }else{
+        printf("t %d %d %d %d %d %c\n", s, pk, off, len, e, cx);
+      }
+      rc = sqlite3VdbeMemSetStr(p, (const char*)z, len, (u8)e, xDel);
+      printf("r %d\n", rc);
+      kmState(s);
+    }else if( op==7 ){
+      int n = (int)((r>>20)%41) - 3;
+      kmFixDeps(s); printf("z %d %d\n", s, n); sqlite3VdbeMemSetZeroBlob(p, n); kmState(s);
+    }else if( op==8 ){
+      i64 x = kmInt();
+      kmFixDeps(s); printf("j %d %lld\n", s, x); sqlite3VdbeMemSetNull(p); p->u.i = x; p->flags = MEM_IntReal;
+      kmState(s);
+    }else if( op==9 ){
+      int force = (int)((r>>20)%2);
+      if( (p->flags & (MEM_Int|MEM_Real|MEM_IntReal))==0 || (p->flags & (MEM_Str|MEM_Blob|MEM_Zero))!=0 ) continue;
+      kmFixDeps(s); printf("S %d %d %d\n", s, enc, force);
+      rc = sqlite3VdbeMemStringify(p, (u8)enc, (u8)force); printf("r %d\n", rc); kmState(s);
+    }else if( op==10 ){
+      kmFixDeps(s); printf("P %d\n", s); sqlite3VdbeMemNumerify(p); kmState(s);
+    }else if( op==11 ){
+      kmFixDeps(s); printf("U %d\n", s); sqlite3VdbeMemIntegerify(p); kmState(s);
+    }else if( op==12 ){
+      kmFixDeps(s); printf("Q %d\n", s); sqlite3VdbeMemRealify(p); kmState(s);
+    }else if( op==13 ){
+      if( (p->flags & (MEM_Real|MEM_IntReal))==0 ) continue;
+      kmFixDeps(s); printf("F %d\n", s); sqlite3VdbeIntegerAffinity(p); kmState(s);
+    }else if( op==14 || op==15 ){
+      static const u8 aAff[] = { SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC, SQLITE_AFF_INTEGER,
+                                 SQLITE_AFF_REAL };
+      u8 aff = aAff[(r>>20)%5];
+      kmFixDeps(s); printf("K %d %d %d\n", s, aff, enc);
+      rc = sqlite3VdbeMemCast(p, aff, (u8)enc); printf("r %d\n", rc); kmState(s);
+    }else if( op==16 || op==17 ){
+      u8 aff = (u8)(SQLITE_AFF_NONE + (r>>20)%7);
+      kmFixDeps(s); printf("A %d %d %d\n", s, aff, enc); sqlite3ValueApplyAffinity(p, aff, (u8)enc); kmState(s);
+    }else if( op==18 ){
+      kmFixDeps(s); printf("E %d %d\n", s, enc);
+      rc = sqlite3VdbeChangeEncoding(p, enc); printf("r %d\n", rc); kmState(s);
+    }else if( op==19 ){
+      int w = (int)((r>>20)%4);
+      if( w==3 && (p->flags & MEM_Zero)==0 ) w = 0;
+      kmFixDeps(s);
+      if( w==0 ){ printf("M %d\n", s); rc = sqlite3VdbeMemMakeWriteable(p); }
+      else if( w==1 ){ printf("T %d\n", s); rc = sqlite3VdbeMemNulTerminate(p); }
+      else if( w==2 ){ printf("Z %d\n", s); sqlite3VdbeMemZeroTerminateIfAble(p); rc = 0; }
+      else{ printf("X %d\n", s); rc = sqlite3VdbeMemExpandBlob(p); }
+      printf("r %d\n", rc); kmState(s);
+    }else if( op==20 ){
+      int e2 = enc | ((r>>20)%4==0 ? SQLITE_UTF16_ALIGNED : 0);
+      const void *z;
+      /* No caller passes SQLITE_UTF16_ALIGNED for a number: valueToText's stringify keeps the bit in enc. */
+      if( (p->flags & (MEM_Str|MEM_Blob))==0 ) e2 = enc;
+      kmFixDeps(s); printf("V %d %d\n", s, e2);
+      z = sqlite3ValueText(p, (u8)e2);
+      printf("r %d\n", z==0 ? 0 : (z==(const void*)p->z ? 1 : 2)); kmState(s);
+    }else if( op==21 ){
+      kmFixDeps(s); printf("W %d %d\n", s, enc); printf("r %d\n", sqlite3ValueBytes(p, (u8)enc)); kmState(s);
+    }else if( op==22 ){
+      kmFixDeps(s); printf("y %d\n", s); printf("r %d\n", sqlite3_value_numeric_type(p)); kmState(s);
+    }else if( op==23 ){
+      int w = (int)((r>>20)%4);
+      if( w==0 ){ printf("I %d\n", s); printf("r %lld\n", sqlite3VdbeIntValue(p)); }
+      else if( w==1 ){ double d = sqlite3VdbeRealValue(p); u64 b; memcpy(&b, &d, 8);
+                       printf("R %d\n", s); printf("r %016llx\n", (unsigned long long)b); }
+      else if( w==2 ){ int ifNull = (int)((r>>24)%3) - 1;
+                       printf("b %d %d\n", s, ifNull); printf("r %d\n", sqlite3VdbeBooleanValue(p, ifNull)); }
+      else{ printf("Y %d\n", s); printf("r %d\n", sqlite3_value_type(p)); }
+    }else if( op==24 || op==25 ){
+      int c = (int)((r>>20)%7) - 1;
+      int res = sqlite3MemCompare(&aKm[s], &aKm[t], c<0 ? 0 : &aKmColl[c]);
+      printf("c %d %d %d\n", s, t, c);
+      printf("r %d\n", res<0 ? -1 : res>0);
+    }else if( op==26 ){
+      int type = (r>>20)%3==0 ? MEM_Static : MEM_Ephem;
+      if( s==t ) continue;
+      kmFixDeps(t); printf("h %d %d %d\n", t, s, type); sqlite3VdbeMemShallowCopy(&aKm[t], p, type); kmState(t);
+    }else if( op==27 ){
+      if( s==t ) continue;
+      kmFixDeps(t); printf("k %d %d\n", t, s);
+      rc = sqlite3VdbeMemCopy(&aKm[t], p); printf("r %d\n", rc); kmState(t);
+    }else if( op==28 ){
+      if( s==t ) continue;
+      kmFixDeps(t); printf("v %d %d\n", t, s); sqlite3VdbeMemMove(&aKm[t], p); kmState(t); kmState(s);
+    }else if( op==29 ){
+      if( (r>>20)%2 || VdbeMemDynamic(p) ){ kmFixDeps(s); printf("e %d\n", s); sqlite3VdbeMemRelease(p); }
+      else{ kmFixDeps(s); printf("w %d\n", s); sqlite3VdbeMemReleaseMalloc(p); }
+      kmState(s);
+      /* A released Mem is abandoned or overwritten: its z is gone. */
+      printf("n %d\n", s); sqlite3VdbeMemSetNull(p); kmState(s);
+    }else if( op==30 ){
+      sqlite3_int64 lim = (r>>20)%2 ? 0 : sqlite3_memory_used() + (sqlite3_int64)((r>>24)%400);
+      printf("H %lld\n", lim ? (long long)(lim - kmBase) : 0LL);
+      sqlite3_hard_heap_limit64(lim);
+    }else{
+      if( kmDb==0 ) continue;
+      if( (r>>20)%3==0 ){
+        printf("o\n");
+        sqlite3OomClear(kmDb);
+      }else if( (r>>20)%3==1 ){
+        int lim = (r>>24)%2 ? 1000000000 : (int)((r>>28)%60);
+        printf("l %d\n", lim);
+        sqlite3_limit(kmDb, SQLITE_LIMIT_LENGTH, lim);
+      }else{
+        printf("G %d\n", s); printf("r %d\n", sqlite3VdbeMemTooBig(p));
+      }
+    }
+    kmGlobal();
+  }
+  sqlite3_hard_heap_limit64(0);
+  printf("H 0\n");
+  kmGlobal();
+  kmDirected();
+  for(k=0; k<KM_SLOTS; k++){ printf("e %d\n", k); sqlite3VdbeMemRelease(&aKm[k]); }
+  kmGlobal();
+  if( kmDb ) sqlite3_close(kmDb);
+  kmDb = 0;
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -1310,6 +1713,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
   if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
   if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
+  if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;

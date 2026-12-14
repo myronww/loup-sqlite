@@ -1,0 +1,405 @@
+@mode(host.scripted)
+
+# Tests of sqlite.vdbe.vdbemem (vdbemem.c, with the Mem functions of utf.c, vdbe.c, vdbeapi.c and vdbeaux.c) and
+# sqlite.collseq. Known answers come from C SQLite 3.46.0 (tests/data/mem.kat, made by oracle/kat/kat.c mem):
+# six Mem slots driven by random operations, without a connection and then with one. Every operation's result,
+# the full state of the slots it touched (flags, length, encoding, value, bytes, terminator, allocation) and the
+# memory charged must match C, and each destructor call must be the one C made.
+
+from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_IntReal, MEM_Null, MEM_Int, MEM_Real, MEM_Str, MEM_Blob, MEM_Zero,
+                                 MEM_Term, memInit, memSetNull, memSetInt64, memSetDouble, memSetStr,
+                                 memSetZeroBlob, memStringify, memNumerify, memIntegerify, memRealify,
+                                 integerAffinity, memCast, valueApplyAffinity, changeEncoding, memMakeWriteable,
+                                 memNulTerminate, memZeroTerminateIfAble, memExpandBlob, valueText, valueBytesIn,
+                                 valueNumericType, intValue, realValue, booleanValue, valueType, memCompare,
+                                 memShallowCopy, memCopy, memMove, memRelease, memReleaseMalloc, memTooBig,
+                                 xdelStatic, xdelTransient, xdelDynamic, xdelFunc, noBuf, valueNew, valueFree);
+from sqlite.collseq import (CollSeq, newBinaryColl, newNocaseColl, newRtrimColl, binCollFunc, nocaseCollatingFunc,
+                            rtrimCollFunc, isBinary);
+from sqlite.db import (Sqlite3, newConnection);
+from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64, dbMallocRaw);
+from sqlite.util.bytes import (ByteBuf, getByte, putByte, copy, fromList, textBytes);
+from sqlite.consts import (SQLITE_OK, SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+# The kat lines, read by the test and by the destructors.
+class Replay {
+    pub var lines: list[string] = [];
+    pub var pos: int = 0;
+    pub var nDestructor: int = 0;
+
+    pub modifier func next(): list[string] {
+        let f = this.lines[this.pos].split(" ");
+        this.pos += 1;
+        return f;
+    }
+}
+
+const HEX: string = "0123456789abcdef";
+
+func hexDigit(v: int): string {
+    return HEX.substring(v, v + 1);
+}
+
+# n bytes of b at off as lower-case hex, as the kat's hexOut prints them.
+func hexOf(b: ByteBuf, off: int, n: int): string {
+    var s = "";
+    var i = 0;
+    while (i < n) {
+        let v = getByte(b, off + i);
+        s = s + hexDigit(v >> 4) + hexDigit(v & 15);
+        i += 1;
+    }
+    return s;
+}
+
+func hexInt(v0: int): string {
+    if (v0 == 0) { return "0"; }
+    var v = v0;
+    var s = "";
+    while (v > 0) {
+        s = hexDigit(v & 15) + s;
+        v = v >> 4;
+    }
+    return s;
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func bitsOf(f: float): uint64 {
+    return reinterpret[float, uint64](f);
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func floatOf(b: uint64): float {
+    return reinterpret[uint64, float](b);
+}
+
+func hex64(b: uint64): string {
+    var s = "";
+    var k = 60;
+    while (k >= 0) {
+        s = s + hexDigit(((b >> (k as uint64)) & 15) as int);
+        k -= 4;
+    }
+    return s;
+}
+
+func parseHex64(s: string): uint64 {
+    var v: uint64 = 0;
+    var i = 0;
+    while (i < s.len()) {
+        let c = HEX.indexOf(s.substring(i, i + 1));
+        v = (v << 4) | (c as uint64);
+        i += 1;
+    }
+    return v;
+}
+
+func parseHexBytes(s: string): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i + 1 < s.len()) {
+        out.push((HEX.indexOf(s.substring(i, i + 1)) * 16 + HEX.indexOf(s.substring(i + 1, i + 2))) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+# The kat's state line for slot s.
+func stateOf(s: int, p: Mem): string {
+    var t = "= " + str(s) + " " + hexInt(p.flags) + " " + str(p.n) + " " + str(p.enc);
+    if ((p.flags & (MEM_Int | MEM_IntReal)) != 0) { t = t + " i" + str(p.i); }
+    if ((p.flags & MEM_Real) != 0) { t = t + " r" + hex64(bitsOf(p.r)); }
+    if ((p.flags & MEM_Zero) != 0) { t = t + " z" + str(p.i); }
+    if ((p.flags & (MEM_Str | MEM_Blob)) != 0 && p.z != noBuf()) {
+        t = t + " s" + hexOf(p.z, p.zOff, p.n);
+        if ((p.flags & MEM_Term) != 0) {
+            t = t + " t" + hexOf(p.z, p.zOff + p.n, 1);
+            if (p.enc != SQLITE_UTF8) { t = t + hexOf(p.z, p.zOff + p.n + 1, 1); }
+        }
+    }
+    let own = p.szMalloc > 0 && p.z == p.zMalloc && p.zOff == 0;
+    return t + " m" + str(p.szMalloc) + (if (own) { "o" } else { "" });
+}
+
+# A destructor for text from pool k at off: its call must be the kat's next line, "x k off".
+func destructorFor(r0: Replay, pools: list[ByteBuf], k: int, off: int): fn(ByteBuf): void {
+    let r = r0;
+    let pool = pools[k];
+    return func(b: ByteBuf): void {
+        var f: list[string] = [];
+        safe {
+            let rr = r;
+            f = rr.next();
+            rr.nDestructor += 1;
+        }
+        expectEq(f[0] + " " + f[1] + " " + f[2], "x " + str(k) + " " + str(off), "destructor call");
+        expectEq(b == pool, true, "destructor buffer");
+    };
+}
+
+func sign(v: int): int {
+    return if (v < 0) { -1 } else if (v > 0) { 1 } else { 0 };
+}
+
+safe func newSlots(db: Option[Sqlite3]): list[Mem] {
+    var slots: list[Mem] = [];
+    var k = 0;
+    while (k < 6) {
+        slots.push(memInit(db, MEM_Null));
+        k += 1;
+    }
+    return slots;
+}
+
+func test_mem_known_answers(): void {
+    let r = Replay();
+    safe { r.lines = katLines("mem.kat"); }
+    var pools: list[ByteBuf] = [];
+    var db: Option[Sqlite3] = None;
+    var slots: list[Mem] = [];
+    var colls: list[CollSeq] = [];
+    var base = 0;
+    var nVariant = 0;
+    var nOps = 0;
+    safe {
+        colls = [newBinaryColl(1), newBinaryColl(2), newBinaryColl(3), newNocaseColl(SQLITE_UTF8),
+                 newRtrimColl(SQLITE_UTF8), newNocaseColl(SQLITE_UTF16LE)];
+    }
+    while (r.pos < r.lines.len()) {
+        var f: list[string] = [];
+        safe { f = r.next(); }
+        let op = f[0];
+        let line = r.lines[r.pos - 1];
+        # The slot an operation changed, whose state line follows (-1: none).
+        var shown = -1;
+        safe {
+            if (op == "V" && f.len() == 2) {
+                # A variant: "V 0" without a connection, "V 1" with one ("V s enc" is valueText).
+                nVariant += 1;
+                hardHeapLimit64(0);
+                db = if (f[1] == "1") { Some(newConnection()) } else { None };
+                slots = newSlots(db);
+                pools = [];
+            } else if (op == "B") {
+                pools.push(fromList(parseHexBytes(f[2])));
+                if (pools.len() == 4) { base = memoryUsed(); }
+            } else if (op == "g") {
+                nOps += 1;
+                var failed = 0;
+                match (db) {
+                    Some(d) => { if (d.mallocFailed) { failed = 1; } }
+                    None => {}
+                }
+                expectEq("g " + str(memoryUsed() - base) + " " + str(failed), line, "memory at line " + str(r.pos));
+            } else if (op == "r" && f.len() == 2) {
+                panic("unexpected result line " + str(r.pos) + ": " + line + " after " + r.lines[r.pos - 2]);
+            } else if (op == "=") {
+                panic("unexpected state line " + str(r.pos) + ": " + line);
+            } else if (op == "H") {
+                let n = f[1].toInt();
+                hardHeapLimit64(if (n != 0) { base + n } else { 0 });
+            } else if (op == "o") {
+                match (db) {
+                    Some(d) => { let dd = d; dd.mallocFailed = false; }
+                    None => {}
+                }
+            } else if (op == "l") {
+                match (db) {
+                    Some(d) => {
+                        var v = f[1].toInt();
+                        if (v < 1) { v = 1; }
+                        let dd = d;
+                        dd.aLimit[SQLITE_LIMIT_LENGTH] = v;
+                    }
+                    None => {}
+                }
+            } else if (op == "G") {
+                let p = slots[f[1].toInt()];
+                expectRes(r, if (memTooBig(p)) { "1" } else { "0" }, line);
+            } else if (op == "c") {
+                let c = f[3].toInt();
+                let coll: Option[CollSeq] = if (c < 0) { None } else { Some(colls[c]) };
+                expectRes(r, str(sign(memCompare(slots[f[1].toInt()], slots[f[2].toInt()], coll))), line);
+            } else if (op == "I") {
+                expectRes(r, str(intValue(slots[f[1].toInt()])), line);
+            } else if (op == "R") {
+                expectRes(r, hex64(bitsOf(realValue(slots[f[1].toInt()]))), line);
+            } else if (op == "b") {
+                expectRes(r, str(booleanValue(slots[f[1].toInt()], f[2].toInt())), line);
+            } else if (op == "Y") {
+                expectRes(r, str(valueType(slots[f[1].toInt()])), line);
+            } else {
+                let s = f[1].toInt();
+                var p = slots[s];
+                shown = s;
+                if (op == "n") {
+                    memSetNull(edits: p);
+                } else if (op == "i") {
+                    memSetInt64(edits: p, f[2].toInt());
+                } else if (op == "r") {
+                    memSetDouble(edits: p, floatOf(parseHex64(f[2])));
+                } else if (op == "j") {
+                    memSetNull(edits: p);
+                    p.i = f[2].toInt();
+                    p.flags = MEM_IntReal;
+                } else if (op == "z") {
+                    memSetZeroBlob(edits: p, f[2].toInt());
+                } else if (op == "t") {
+                    let k = f[2].toInt();
+                    let off = f[3].toInt();
+                    let len = f[4].toInt();
+                    let e = f[5].toInt();
+                    let xd = f[6];
+                    var z = pools[k];
+                    var zOff = off;
+                    var x = xdelStatic();
+                    if (xd == "T") {
+                        x = xdelTransient();
+                    } else if (xd == "F") {
+                        x = xdelFunc(destructorFor(r, pools, k, off));
+                    } else if (xd == "D") {
+                        let nAlloc = f[7].toInt();
+                        # The kat allocates only a non-empty copy.
+                        let charge = if (nAlloc > 0) { dbMallocRaw(db, nAlloc) } else { 0 };
+                        if (r.lines[r.pos] == "r f") {
+                            expectEq(charge, 0, line);
+                            r.next();
+                            shown = -1;
+                        } else {
+                            expectEq(charge > 0, true, line);
+                            z = ByteBuf(charge);
+                            copy(edits: z, 0, pools[k], off, nAlloc);
+                            zOff = 0;
+                            x = xdelDynamic(charge);
+                        }
+                    }
+                    if (shown >= 0) {
+                        expectRes(r, str(memSetStr(edits: p, Some(z), zOff, len, e, x)), line);
+                    }
+                } else if (op == "S") {
+                    expectRes(r, str(memStringify(edits: p, f[2].toInt(), f[3] == "1")), line);
+                } else if (op == "P") {
+                    memNumerify(edits: p);
+                } else if (op == "U") {
+                    memIntegerify(edits: p);
+                } else if (op == "Q") {
+                    memRealify(edits: p);
+                } else if (op == "F") {
+                    integerAffinity(edits: p);
+                } else if (op == "K") {
+                    expectRes(r, str(memCast(edits: p, f[2].toInt(), f[3].toInt())), line);
+                } else if (op == "A") {
+                    valueApplyAffinity(edits: p, f[2].toInt(), f[3].toInt());
+                } else if (op == "E") {
+                    expectRes(r, str(changeEncoding(edits: p, f[2].toInt())), line);
+                } else if (op == "M" || op == "m") {
+                    expectRes(r, str(memMakeWriteable(edits: p)), line);
+                    if (r.lines[r.pos].startsWith("n ")) {
+                        r.next();
+                        memSetNull(edits: p);
+                    }
+                } else if (op == "T") {
+                    expectRes(r, str(memNulTerminate(edits: p)), line);
+                } else if (op == "Z") {
+                    memZeroTerminateIfAble(edits: p);
+                    expectRes(r, "0", line);
+                } else if (op == "X") {
+                    expectRes(r, str(memExpandBlob(edits: p)), line);
+                } else if (op == "V") {
+                    expectRes(r, if (valueText(edits: p, f[2].toInt())) { "1" } else { "0" }, line);
+                } else if (op == "W") {
+                    expectRes(r, str(valueBytesIn(edits: p, f[2].toInt())), line);
+                } else if (op == "y") {
+                    expectRes(r, str(valueNumericType(edits: p)), line);
+                } else if (op == "h") {
+                    memShallowCopy(edits: p, slots[f[2].toInt()], f[3].toInt());
+                } else if (op == "k") {
+                    expectRes(r, str(memCopy(edits: p, slots[f[2].toInt()])), line);
+                } else if (op == "v") {
+                    var src = slots[f[2].toInt()];
+                    memMove(edits: p, edits: src);
+                    expectState(r, s, p);
+                    shown = f[2].toInt();
+                } else if (op == "e") {
+                    memRelease(edits: p);
+                } else if (op == "w") {
+                    memReleaseMalloc(edits: p);
+                } else {
+                    panic("unknown kat line " + str(r.pos) + ": " + line);
+                }
+            }
+        }
+        if (shown >= 0 && r.pos < r.lines.len() && r.lines[r.pos].startsWith("= ")) {
+            expectState(r, shown, slots[shown]);
+        }
+    }
+    safe { hardHeapLimit64(0); }
+    expectEq(nVariant, 2, "variants");
+    expectEq(nOps, 6077, "operations");
+    expectEq(r.nDestructor, 188, "destructor calls");
+}
+
+# The next line is "r <want>".
+safe func expectRes(r0: Replay, got: string, line: string): void {
+    let r = r0;
+    let f = r.next();
+    expectEq("r " + got, f[0] + " " + f[1], line + " (line " + str(r.pos - 1) + ")");
+}
+
+# The next line is slot s's state.
+safe func expectState(r0: Replay, s: int, p: Mem): void {
+    let r = r0;
+    let line = r.lines[r.pos];
+    r.next();
+    expectEq(stateOf(s, p), line, "state after line " + str(r.pos - 1) + ": " + r.lines[r.pos - 2]);
+}
+
+# The built-in collations on cases with a known sign, and BINARY's identity.
+func test_collations(): void {
+    let a = fromList(textBytes("abc  "));
+    let b = fromList(textBytes("ABD"));
+    expectEq(sign(binCollFunc(3, a, 0, 3, b, 0)), 1, "BINARY: a > A");
+    expectEq(sign(nocaseCollatingFunc(3, a, 0, 3, b, 0)), -1, "NOCASE: abc < ABD");
+    expectEq(sign(nocaseCollatingFunc(2, a, 0, 2, b, 0)), 0, "NOCASE: ab = AB");
+    expectEq(sign(rtrimCollFunc(5, a, 0, 3, a, 0)), 0, "RTRIM ignores trailing spaces");
+    expectEq(sign(binCollFunc(5, a, 0, 3, a, 0)), 1, "BINARY counts them");
+    # sqlite3StrNICmp stops at a zero byte in key 1, and equal prefixes compare by length.
+    let n1 = fromList([0x61 as uint8, 0 as uint8, 0x62 as uint8]);
+    let n2 = fromList([0x41 as uint8, 0 as uint8, 0x63 as uint8]);
+    expectEq(nocaseCollatingFunc(3, n1, 0, 3, n2, 0), 0, "NOCASE stops at NUL");
+    expectEq(sign(nocaseCollatingFunc(3, n1, 0, 2, n2, 0)), 1, "then the longer key is greater");
+    expectEq(sign(binCollFunc(3, n1, 0, 3, n2, 0)), 1, "BINARY does not stop");
+    safe {
+        expectEq(isBinary(None), true, "no collation is BINARY");
+        expectEq(isBinary(Some(newBinaryColl(SQLITE_UTF8))), true, "BINARY");
+        expectEq(isBinary(Some(newNocaseColl(SQLITE_UTF8))), false, "NOCASE");
+    }
+}
+
+# sqlite3ValueNew charges a Mem's size; sqlite3ValueFree releases it and the value's buffer.
+func test_value_new_free(): void {
+    let before = memoryUsed();
+    safe {
+        match (valueNew(None)) {
+            Some(v) => {
+                var vv = v;
+                expectEq(memoryUsed() - before, 56, "a new value");
+                memSetStr(edits: vv, Some(fromList(textBytes("hello"))), 0, 5, SQLITE_UTF8, xdelTransient());
+                expectEq(memoryUsed() - before, 56 + 32, "with its text");
+                valueFree(edits: vv);
+            }
+            None => { expectEq(true, false, "valueNew failed"); }
+        }
+    }
+    expectEq(memoryUsed() - before, 0, "freed");
+}

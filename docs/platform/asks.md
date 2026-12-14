@@ -15,6 +15,7 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 | B5 | loup | (bug) | filed 2026-12-14 as ak_4JY38CDR4DKA: natively, a class instance stored into a local `Option` of an interface type (`r = Some(i)`, `i` bound by `match`) takes no reference, so it is freed with the value matched (a local of a `safe {}` block, or a call's result); `pcache1`'s module `create` returns `Some(i)` from inside the match instead |
 | B6 | loup | (bug) | filed 2026-12-14 as ak_KSKZKZDK50VT: natively, a class value bound by tuple destructuring (`let (rc, p) = f()`) is lost when stored in a list or `Option` (read back as freed memory); the tuple is used whole (`t.0`, `t.1`) where such a value is kept |
 | B7 | loup | (bug) | filed 2026-12-14 as ak_P6DHJXPR2WAH: `modifier func` in an `interface` does not parse, though the spec allows it; interface methods are declared plain and implemented by `modifier` methods (both lanes accept that) |
+| B8 | loup | (bug) | filed 2026-12-14 as ak_A4AWT06P4GZ1: natively, `Some(f)` of a capturing closure that arrived as a parameter takes no reference, so the closure is freed with the caller's value and calling it segfaults; callbacks that are kept are stored in plain `fn` fields with a no-op default, not `Option[fn]` |
 | H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; received, not decided |
 
 ## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)

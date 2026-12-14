@@ -1,0 +1,1248 @@
+@mode(host.native)
+
+# Port of vdbemem.c (SQLite 3.46.0 amalgamation): the Mem value (sqlite3_value) and its conversions. It
+# follows vdbemem.c in order, then the functions of other C files that work on a Mem and that the value system
+# needs now:
+# - utf.c: sqlite3VdbeMemTranslate and sqlite3VdbeMemHandleBom;
+# - vdbe.c: applyAffinity and its helpers, sqlite3ValueApplyAffinity, sqlite3_value_numeric_type;
+# - vdbeapi.c: sqlite3_value_type;
+# - vdbeaux.c: sqlite3MemCompare and its helpers.
+#
+# A Mem's text or blob is a (ByteBuf, offset, length): z, zOff, n. A null z is the shared empty buffer
+# `noBuf()`, compared by identity. The Mem's own buffer is zMalloc, whose length is szMalloc, the size charged
+# for it (decision 0005): "z == zMalloc" in C is z identical to zMalloc with zOff 0. An ephemeral or static
+# string shares another buffer, as C shares the pointer. The union u is two fields: i (u.i, and u.nZero) and
+# r (u.r).
+#
+# What sqlite3VdbeMemSetStr does with the bytes it is given (C's xDel) is an Xdel. A custom destructor is a
+# function of the buffer, called when the Mem lets go of it.
+#
+# Not here yet, each with its first user:
+# - aggregate contexts (MEM_Agg, sqlite3VdbeMemFinalize, sqlite3VdbeMemAggValue): FuncDef, E10 and E19;
+# - pointer values (sqlite3VdbeMemSetPointer) and sqlite3ValueIsOfClass: the API and JSON (E24, E20);
+#   sqlite3_free and sqlite3RCStrUnref destructors, which sqlite3VdbeMemZeroTerminateIfAble recognises;
+# - a RowSet in a Mem (sqlite3VdbeMemSetRowSet): the VDBE (E10);
+# - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset: the b-tree (E08);
+# - sqlite3ValueFromExpr and the STAT4 functions: expressions (E12, E16);
+# - sqlite3VdbeMemAboutToChange, sqlite3VdbeCheckMemInvariants and sqlite3VdbeMemValidStrRep: debug builds only.
+# sqlite3ErrorToParser has no parser to tell yet: a too-big string returns SQLITE_TOOBIG.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_UTF16BE,
+                           SQLITE_UTF16_ALIGNED, SQLITE_LIMIT_LENGTH, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT,
+                           SQLITE_BLOB, SQLITE_NULL);
+from sqlite.db import (Sqlite3, SQLITE_MAX_LENGTH);
+from sqlite.collseq import (CollSeq);
+from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree);
+from sqlite.util.bytes import (ByteBuf, getByte, putByte, copy, move, fill, compare, resize, putList);
+from sqlite.util.util import (atoF, atoi64, int64ToText, realToI64);
+from sqlite.util.utf import (readUtf8, writeUtf8, writeUtf16le, writeUtf16be);
+from sqlite.util.printf import (snprintf, PrintfArg);
+
+# The representations a Mem holds.
+# C: MEM_Undefined, ..., MEM_AffMask
+pub const MEM_Undefined: int = 0x0000;   # Value is undefined
+pub const MEM_Null: int = 0x0001;        # Value is NULL (or a pointer)
+pub const MEM_Str: int = 0x0002;         # Value is a string
+pub const MEM_Int: int = 0x0004;         # Value is an integer
+pub const MEM_Real: int = 0x0008;        # Value is a real number
+pub const MEM_Blob: int = 0x0010;        # Value is a BLOB
+pub const MEM_IntReal: int = 0x0020;     # MEM_Int that stringifies like MEM_Real
+pub const MEM_AffMask: int = 0x003f;     # Mask of affinity bits
+
+# Extra bits that modify the meanings of the core datatypes above.
+pub const MEM_FromBind: int = 0x0040;    # Value originates from sqlite3_bind()
+pub const MEM_Cleared: int = 0x0100;     # NULL set by OP_Null, not from data
+pub const MEM_Term: int = 0x0200;        # String in Mem.z is zero terminated
+pub const MEM_Zero: int = 0x0400;        # Mem.i contains count of 0s appended to blob
+pub const MEM_Subtype: int = 0x0800;     # Mem.eSubtype is valid
+pub const MEM_TypeMask: int = 0x0dbf;    # Mask of type bits
+
+# Bits that determine the storage for Mem.z for a string or blob or aggregate accumulator.
+pub const MEM_Dyn: int = 0x1000;         # Need to call Mem.xDel() on Mem.z
+pub const MEM_Static: int = 0x2000;      # Mem.z points to a static string
+pub const MEM_Ephem: int = 0x4000;       # Mem.z points to an ephemeral string
+pub const MEM_Agg: int = 0x8000;         # Mem.z points to an agg function context
+
+# Column affinity types (sqliteInt.h).
+# C: SQLITE_AFF_NONE, ..., SQLITE_AFF_MASK
+pub const SQLITE_AFF_NONE: int = 0x40;      # '@'
+pub const SQLITE_AFF_BLOB: int = 0x41;      # 'A'
+pub const SQLITE_AFF_TEXT: int = 0x42;      # 'B'
+pub const SQLITE_AFF_NUMERIC: int = 0x43;   # 'C'
+pub const SQLITE_AFF_INTEGER: int = 0x44;   # 'D'
+pub const SQLITE_AFF_REAL: int = 0x45;      # 'E'
+pub const SQLITE_AFF_FLEXNUM: int = 0x46;   # 'F'
+pub const SQLITE_AFF_MASK: int = 0x47;
+
+# The size of a Mem in C, which sqlite3ValueNew allocates (64-bit build without SQLITE_DEBUG).
+# C: sizeof(Mem)
+pub const MEM_SIZE: int = 56;
+
+const LARGEST_INT64: int = 9223372036854775807;
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+
+# The null z: an empty buffer, recognised by identity.
+var gNoBuf: ByteBuf = ByteBuf(0);
+
+# The buffer that stands for a null z.
+pub func noBuf(): ByteBuf {
+    return gNoBuf;
+}
+
+# What sqlite3VdbeMemSetStr does with the bytes it is given.
+pub const XDEL_STATIC: int = 0;       # C: SQLITE_STATIC: the bytes outlive the Mem and never change
+pub const XDEL_TRANSIENT: int = -1;   # C: SQLITE_TRANSIENT: the bytes are copied at once
+pub const XDEL_DYNAMIC: int = -2;     # C: SQLITE_DYNAMIC: the Mem takes the buffer and its charge
+pub const XDEL_FUNC: int = 1;         # C: a destructor: called with the buffer when the Mem lets go of it
+
+# C: the xDel argument of sqlite3VdbeMemSetStr
+pub class Xdel {
+    pub var kind: int = XDEL_STATIC;
+    # XDEL_DYNAMIC: the charge of the buffer (C: sqlite3DbMallocSize of it).
+    pub var charge: int = 0;
+    # XDEL_FUNC: the destructor. A plain field, not an Option: Some(f) of a closure parameter takes no reference
+    # natively (B8).
+    pub var f: fn(ByteBuf): void = noDestructor;
+}
+
+# The destructor of an Xdel or Mem that has none (C: xDel unused unless MEM_Dyn).
+func noDestructor(b: ByteBuf): void {
+}
+
+# C: SQLITE_STATIC
+pub safe func xdelStatic(): Xdel {
+    return Xdel();
+}
+
+# C: SQLITE_TRANSIENT
+pub safe func xdelTransient(): Xdel {
+    let x = Xdel();
+    x.kind = XDEL_TRANSIENT;
+    return x;
+}
+
+# C: SQLITE_DYNAMIC, for a buffer charged `charge` (it must start at offset 0).
+pub safe func xdelDynamic(charge: int): Xdel {
+    let x = Xdel();
+    x.kind = XDEL_DYNAMIC;
+    x.charge = charge;
+    return x;
+}
+
+# C: a destructor function
+pub safe func xdelFunc(f: fn(ByteBuf): void): Xdel {
+    let x = Xdel();
+    x.kind = XDEL_FUNC;
+    x.f = f;
+    return x;
+}
+
+# C: struct sqlite3_value (Mem)
+pub class Mem {
+    pub var i: int = 0;                   # u.i: integer value (MEM_Int, MEM_IntReal); u.nZero with MEM_Zero
+    pub var r: float = 0.0;               # u.r: real value (MEM_Real)
+    pub var z: ByteBuf = gNoBuf;          # String or BLOB value
+    pub var zOff: int = 0;                # Where the value starts in z
+    pub var n: int = 0;                   # Number of characters in string value, excluding '\0'
+    pub var flags: int = MEM_Null;        # Some combination of MEM_Null, MEM_Str, MEM_Dyn, etc.
+    pub var enc: int = 0;                 # SQLITE_UTF8, SQLITE_UTF16BE, SQLITE_UTF16LE
+    pub var eSubtype: int = 0;            # Subtype for this value
+    # ShallowCopy only needs to copy the information above.
+    pub var db: Option[Sqlite3] = None;   # The associated database connection
+    pub var szMalloc: int = 0;            # Size of the zMalloc allocation
+    pub var uTemp: int = 0;               # Transient storage for serial_type in OP_MakeRecord
+    pub var zMalloc: ByteBuf = gNoBuf;    # Space to hold MEM_Str or MEM_Blob if szMalloc>0
+    pub var xDel: fn(ByteBuf): void = noDestructor;   # Destructor for Mem.z - only valid if MEM_Dyn
+    # The charge of a Mem made by valueNew (C allocates the Mem itself), released by valueFree.
+    pub var selfCharge: int = 0;
+}
+
+# True if z is the null buffer.
+func isNoBuf(z: ByteBuf): bool {
+    return z == gNoBuf;
+}
+
+# True if pMem.z is pMem.zMalloc (C: pMem->z==pMem->zMalloc).
+func zIsMalloc(p: Mem): bool {
+    return p.z == p.zMalloc && p.zOff == 0;
+}
+
+# Clears the type bits of p.flags and sets f.
+# C: MemSetTypeFlag
+func memSetTypeFlag(edits p: Mem, f: int): void {
+    p.flags = (p.flags & bnot (MEM_TypeMask | MEM_Zero)) | f;
+}
+
+# True if X holds content that needs to be destroyed.
+# C: VdbeMemDynamic
+pub func vdbeMemDynamic(x: Mem): bool {
+    return (x.flags & (MEM_Agg | MEM_Dyn)) != 0;
+}
+
+# Renders a Mem holding MEM_Int, MEM_Real or MEM_IntReal into its buffer (sz bytes) as text, setting p.n.
+# C: vdbeMemRenderNum
+safe func vdbeMemRenderNum(sz: int, edits p: Mem): void {
+    var t: list[uint8] = [];
+    if ((p.flags & MEM_Int) != 0) {
+        t = int64ToText(p.i);
+    } else {
+        let v = if ((p.flags & MEM_IntReal) != 0) { p.i as float } else { p.r };
+        t = snprintf(sz, "%!.15g", [PrintfArg.Float(v)]);
+    }
+    t.push(0 as uint8);
+    putList(edits: p.z, p.zOff, t);
+    p.n = t.len() - 1;
+}
+
+# If pMem holds a string, makes sure it is in encoding desiredEnc (SQLITE_UTF8, SQLITE_UTF16LE or
+# SQLITE_UTF16BE). Returns SQLITE_OK, or SQLITE_NOMEM if the conversion could not allocate.
+# C: sqlite3VdbeChangeEncoding
+pub safe func changeEncoding(edits pMem: Mem, desiredEnc: int): int {
+    if ((pMem.flags & MEM_Str) == 0) {
+        pMem.enc = desiredEnc;
+        return SQLITE_OK;
+    }
+    if (pMem.enc == desiredEnc) {
+        return SQLITE_OK;
+    }
+    # memTranslate may return SQLITE_OK or SQLITE_NOMEM. If NOMEM is returned, then the encoding of the value
+    # may not have changed.
+    return memTranslate(edits: pMem, desiredEnc);
+}
+
+# Makes pMem.z a writable allocation of at least n bytes, keeping the content if bPreserve (pMem then holds a
+# string or blob).
+# C: sqlite3VdbeMemGrow
+pub safe func memGrow(edits pMem: Mem, n: int, bPreserveIn: bool): int {
+    var bPreserve = bPreserveIn;
+    var size = 0;
+    if (pMem.szMalloc > 0 && bPreserve && zIsMalloc(pMem)) {
+        size = dbReallocOrFree(pMem.db, pMem.szMalloc, n);
+        if (size != 0) {
+            resize(edits: pMem.zMalloc, size);
+        }
+        bPreserve = false;
+    } else {
+        if (pMem.szMalloc > 0) { dbFree(pMem.db, pMem.szMalloc); }
+        size = dbMallocRaw(pMem.db, n);
+        if (size != 0) {
+            pMem.zMalloc = ByteBuf(size);
+        }
+    }
+    if (size == 0) {
+        pMem.zMalloc = gNoBuf;
+        memSetNull(edits: pMem);
+        pMem.z = gNoBuf;
+        pMem.zOff = 0;
+        pMem.szMalloc = 0;
+        return SQLITE_NOMEM;
+    }
+    pMem.szMalloc = size;
+
+    if (bPreserve && !isNoBuf(pMem.z)) {
+        copy(edits: pMem.zMalloc, 0, pMem.z, pMem.zOff, pMem.n);
+    }
+    if ((pMem.flags & MEM_Dyn) != 0) {
+        callDestructor(pMem);
+    }
+
+    pMem.z = pMem.zMalloc;
+    pMem.zOff = 0;
+    pMem.flags = pMem.flags & bnot (MEM_Dyn | MEM_Ephem | MEM_Static);
+    return SQLITE_OK;
+}
+
+# Calls pMem's destructor on its buffer (MEM_Dyn).
+func callDestructor(pMem: Mem): void {
+    pMem.xDel(pMem.z);
+}
+
+# Makes pMem.zMalloc at least szNew bytes. A string or blob may be lost; MEM_Int, MEM_Real, MEM_IntReal and
+# MEM_Null are kept.
+# C: sqlite3VdbeMemClearAndResize
+pub safe func memClearAndResize(edits pMem: Mem, szNew: int): int {
+    if (pMem.szMalloc < szNew) {
+        return memGrow(edits: pMem, szNew, false);
+    }
+    pMem.z = pMem.zMalloc;
+    pMem.zOff = 0;
+    pMem.flags = pMem.flags & (MEM_Null | MEM_Int | MEM_Real | MEM_IntReal);
+    return SQLITE_OK;
+}
+
+# If pMem is a string in its own buffer with room for a terminator, writes the terminator and sets MEM_Term.
+# An optimization: correct operation continues even if this does nothing.
+# C: sqlite3VdbeMemZeroTerminateIfAble
+pub safe func memZeroTerminateIfAble(edits pMem: Mem): void {
+    if ((pMem.flags & (MEM_Str | MEM_Term | MEM_Ephem | MEM_Static)) != MEM_Str) {
+        # pMem must be a string, and it cannot be an ephemeral or static string
+        return;
+    }
+    if (pMem.enc != SQLITE_UTF8) { return; }
+    if (isNoBuf(pMem.z)) { return; }
+    if ((pMem.flags & MEM_Dyn) != 0) {
+        # C: for the sqlite3_free and sqlite3RCStrUnref destructors only, which a custom destructor never is.
+        return;
+    } else if (pMem.szMalloc >= pMem.n + 1) {
+        putByte(edits: pMem.z, pMem.zOff + pMem.n, 0);
+        pMem.flags = pMem.flags | MEM_Term;
+        return;
+    }
+}
+
+# Adds a zero terminator to a string known to have none: three zero bytes, so that a UTF-16 string has a
+# double zero on an even boundary even if its length is odd.
+# C: vdbeMemAddTerminator
+safe func vdbeMemAddTerminator(edits pMem: Mem): int {
+    if (memGrow(edits: pMem, pMem.n + 3, true) != SQLITE_OK) {
+        return SQLITE_NOMEM;
+    }
+    fill(edits: pMem.z, pMem.zOff + pMem.n, 3, 0);
+    pMem.flags = pMem.flags | MEM_Term;
+    return SQLITE_OK;
+}
+
+# Moves pMem's string or blob into pMem.zMalloc, where it can be written.
+# C: sqlite3VdbeMemMakeWriteable
+pub safe func memMakeWriteable(edits pMem: Mem): int {
+    if ((pMem.flags & (MEM_Str | MEM_Blob)) != 0) {
+        if (expandBlob(edits: pMem) != SQLITE_OK) { return SQLITE_NOMEM; }
+        if (pMem.szMalloc == 0 || !zIsMalloc(pMem)) {
+            let rc = vdbeMemAddTerminator(edits: pMem);
+            if (rc != SQLITE_OK) { return rc; }
+        }
+    }
+    pMem.flags = pMem.flags & bnot MEM_Ephem;
+    return SQLITE_OK;
+}
+
+# C: ExpandBlob
+pub safe func expandBlob(edits p: Mem): int {
+    if ((p.flags & MEM_Zero) != 0) { return memExpandBlob(edits: p); }
+    return SQLITE_OK;
+}
+
+# Turns a blob with a zero-filled tail into an ordinary blob in pMem's own buffer.
+# C: sqlite3VdbeMemExpandBlob
+pub safe func memExpandBlob(edits pMem: Mem): int {
+    # Set nByte to the number of bytes required to store the expanded blob.
+    var nByte = pMem.n + pMem.i;
+    if (nByte <= 0) {
+        if ((pMem.flags & MEM_Blob) == 0) { return SQLITE_OK; }
+        nByte = 1;
+    }
+    if (memGrow(edits: pMem, nByte, true) != SQLITE_OK) {
+        return SQLITE_NOMEM;
+    }
+    fill(edits: pMem.z, pMem.zOff + pMem.n, pMem.i, 0);
+    pMem.n += pMem.i;
+    pMem.flags = pMem.flags & bnot (MEM_Zero | MEM_Term);
+    return SQLITE_OK;
+}
+
+# Makes sure the given Mem is zero-terminated.
+# C: sqlite3VdbeMemNulTerminate
+pub safe func memNulTerminate(edits pMem: Mem): int {
+    if ((pMem.flags & (MEM_Term | MEM_Str)) != MEM_Str) {
+        return SQLITE_OK;   # Nothing to do
+    }
+    return vdbeMemAddTerminator(edits: pMem);
+}
+
+# Adds MEM_Str to the representations of a number (never a NULL or a BLOB). The numeric representations are
+# dropped if bForce.
+# C: sqlite3VdbeMemStringify
+pub safe func memStringify(edits pMem: Mem, enc: int, bForce: bool): int {
+    let nByte = 32;
+    if (memClearAndResize(edits: pMem, nByte) != SQLITE_OK) {
+        pMem.enc = 0;
+        return SQLITE_NOMEM;
+    }
+    vdbeMemRenderNum(nByte, edits: pMem);
+    pMem.enc = SQLITE_UTF8;
+    pMem.flags = pMem.flags | MEM_Str | MEM_Term;
+    if (bForce) { pMem.flags = pMem.flags & bnot (MEM_Int | MEM_Real | MEM_IntReal); }
+    changeEncoding(edits: pMem, enc);
+    return SQLITE_OK;
+}
+
+# Frees a value that needs its destructor, and sets p to NULL.
+# C: vdbeMemClearExternAndSetNull
+safe func vdbeMemClearExternAndSetNull(edits p: Mem): void {
+    if ((p.flags & MEM_Agg) != 0) {
+        panic("vdbemem: MEM_Agg values come with aggregate functions (E10)");
+    }
+    if ((p.flags & MEM_Dyn) != 0) {
+        callDestructor(p);
+    }
+    p.flags = MEM_Null;
+}
+
+# C: vdbeMemClear
+safe func vdbeMemClear(edits p: Mem): void {
+    if (vdbeMemDynamic(p)) {
+        vdbeMemClearExternAndSetNull(edits: p);
+    }
+    if (p.szMalloc != 0) {
+        dbFree(p.db, p.szMalloc);
+        p.szMalloc = 0;
+        p.zMalloc = gNoBuf;
+    }
+    p.z = gNoBuf;
+    p.zOff = 0;
+}
+
+# Releases everything p holds: the destructor's value and p.zMalloc. Use before abandoning a Mem, or to bring
+# it back to its smallest size. memSetNull releases only the destructor's value.
+# C: sqlite3VdbeMemRelease
+pub safe func memRelease(edits p: Mem): void {
+    if (vdbeMemDynamic(p) || p.szMalloc != 0) {
+        vdbeMemClear(edits: p);
+    }
+}
+
+# memRelease for a Mem known not to be MEM_Dyn or MEM_Agg.
+# C: sqlite3VdbeMemReleaseMalloc
+pub safe func memReleaseMalloc(edits p: Mem): void {
+    if (p.szMalloc != 0) { vdbeMemClear(edits: p); }
+}
+
+# C: memIntValue
+func memIntValue(pMem: Mem): int {
+    let (_, value) = atoi64(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+    return value;
+}
+
+# The best integer for the value: exact for an integer, the integer part of a real, a string or blob
+# converted, 0 for NULL.
+# C: sqlite3VdbeIntValue
+pub func intValue(pMem: Mem): int {
+    let flags = pMem.flags;
+    if ((flags & (MEM_Int | MEM_IntReal)) != 0) {
+        return pMem.i;
+    } else if ((flags & MEM_Real) != 0) {
+        return realToI64(pMem.r);
+    } else if ((flags & (MEM_Str | MEM_Blob)) != 0 && !isNoBuf(pMem.z)) {
+        return memIntValue(pMem);
+    } else {
+        return 0;
+    }
+}
+
+# C: memRealValue
+func memRealValue(pMem: Mem): float {
+    let (_, val) = atoF(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+    return val;
+}
+
+# The best double for the value: the number, a string or blob converted, 0.0 for NULL.
+# C: sqlite3VdbeRealValue
+pub func realValue(pMem: Mem): float {
+    if ((pMem.flags & MEM_Real) != 0) {
+        return pMem.r;
+    } else if ((pMem.flags & (MEM_Int | MEM_IntReal)) != 0) {
+        return pMem.i as float;
+    } else if ((pMem.flags & (MEM_Str | MEM_Blob)) != 0) {
+        return memRealValue(pMem);
+    } else {
+        return 0.0;
+    }
+}
+
+# 1 if pMem is true, 0 if false, ifNull if NULL.
+# C: sqlite3VdbeBooleanValue
+pub func booleanValue(pMem: Mem, ifNull: int): int {
+    if ((pMem.flags & (MEM_Int | MEM_IntReal)) != 0) { return if (pMem.i != 0) { 1 } else { 0 }; }
+    if ((pMem.flags & MEM_Null) != 0) { return ifNull; }
+    return if (realValue(pMem) != 0.0) { 1 } else { 0 };
+}
+
+# Makes a MEM_Real or MEM_IntReal a MEM_Int if that loses nothing.
+# C: sqlite3VdbeIntegerAffinity
+pub safe func integerAffinity(edits pMem: Mem): void {
+    if ((pMem.flags & MEM_IntReal) != 0) {
+        memSetTypeFlag(edits: pMem, MEM_Int);
+    } else {
+        let ix = realToI64(pMem.r);
+        # Only mark the value as an integer if (1) the round-trip conversion real->int->real is a no-op, and
+        # (2) the integer is neither the largest nor the smallest possible integer (ticket #3922).
+        if (pMem.r == ix as float && ix > SMALLEST_INT64 && ix < LARGEST_INT64) {
+            pMem.i = ix;
+            memSetTypeFlag(edits: pMem, MEM_Int);
+        }
+    }
+}
+
+# Converts pMem to an integer, dropping the other representations.
+# C: sqlite3VdbeMemIntegerify
+pub safe func memIntegerify(edits pMem: Mem): int {
+    pMem.i = intValue(pMem);
+    memSetTypeFlag(edits: pMem, MEM_Int);
+    return SQLITE_OK;
+}
+
+# Converts pMem to a real, dropping the other representations.
+# C: sqlite3VdbeMemRealify
+pub safe func memRealify(edits pMem: Mem): int {
+    pMem.r = realValue(pMem);
+    memSetTypeFlag(edits: pMem, MEM_Real);
+    return SQLITE_OK;
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func floatBits(f: float): uint64 {
+    return reinterpret[float, uint64](f);
+}
+
+# True if the double r1 equals the integer i (obtained from r1) within the precision of the double.
+# C: sqlite3RealSameAsInt
+pub func realSameAsInt(r1: float, i: int): bool {
+    let r2 = i as float;
+    return r1 == 0.0
+        || (floatBits(r1) == floatBits(r2) && i >= -2251799813685248 && i < 2251799813685248);
+}
+
+# Converts pMem to MEM_Real or MEM_Int, dropping the other representations. As much of a string as looks like a
+# number is converted.
+# C: sqlite3VdbeMemNumerify
+pub safe func memNumerify(edits pMem: Mem): int {
+    if ((pMem.flags & (MEM_Int | MEM_Real | MEM_IntReal | MEM_Null)) == 0) {
+        let (rc, r) = atoF(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+        pMem.r = r;
+        var ix = 0;
+        var isInt = false;
+        if (rc == 0 || rc == 1) {
+            let (rc2, v) = atoi64(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+            ix = v;
+            isInt = rc2 <= 1;
+        }
+        if (!isInt) {
+            ix = realToI64(pMem.r);
+            isInt = realSameAsInt(pMem.r, ix);
+        }
+        if (isInt) {
+            pMem.i = ix;
+            memSetTypeFlag(edits: pMem, MEM_Int);
+        } else {
+            memSetTypeFlag(edits: pMem, MEM_Real);
+        }
+    }
+    pMem.flags = pMem.flags & bnot (MEM_Str | MEM_Blob | MEM_Zero);
+    return SQLITE_OK;
+}
+
+# Casts pMem to affinity aff, even if data is lost (the CAST operator).
+# C: sqlite3VdbeMemCast
+pub safe func memCast(edits pMem: Mem, aff: int, encoding: int): int {
+    if ((pMem.flags & MEM_Null) != 0) { return SQLITE_OK; }
+    if (aff == SQLITE_AFF_BLOB) {
+        # Really a cast to BLOB
+        if ((pMem.flags & MEM_Blob) == 0) {
+            valueApplyAffinity(edits: pMem, SQLITE_AFF_TEXT, encoding);
+            if ((pMem.flags & MEM_Str) != 0) { memSetTypeFlag(edits: pMem, MEM_Blob); }
+        } else {
+            pMem.flags = pMem.flags & bnot (MEM_TypeMask & bnot MEM_Blob);
+        }
+    } else if (aff == SQLITE_AFF_NUMERIC) {
+        memNumerify(edits: pMem);
+    } else if (aff == SQLITE_AFF_INTEGER) {
+        memIntegerify(edits: pMem);
+    } else if (aff == SQLITE_AFF_REAL) {
+        memRealify(edits: pMem);
+    } else {
+        pMem.flags = pMem.flags | ((pMem.flags & MEM_Blob) >> 3);
+        valueApplyAffinity(edits: pMem, SQLITE_AFF_TEXT, encoding);
+        pMem.flags = pMem.flags & bnot (MEM_Int | MEM_Real | MEM_IntReal | MEM_Blob | MEM_Zero);
+        if (encoding != SQLITE_UTF8) { pMem.n = pMem.n & bnot 1; }
+        let rc = changeEncoding(edits: pMem, encoding);
+        if (rc != SQLITE_OK) { return rc; }
+        memZeroTerminateIfAble(edits: pMem);
+    }
+    return SQLITE_OK;
+}
+
+# A new Mem for db (or none), with the given flags.
+# C: sqlite3VdbeMemInit
+pub safe func memInit(db: Option[Sqlite3], flags: int): Mem {
+    let pMem = Mem();
+    pMem.flags = flags;
+    pMem.db = db;
+    pMem.szMalloc = 0;
+    return pMem;
+}
+
+# Sets pMem to NULL, calling its destructor but keeping pMem.zMalloc (memRelease frees that too).
+# C: sqlite3VdbeMemSetNull, sqlite3ValueSetNull
+pub safe func memSetNull(edits pMem: Mem): void {
+    if (vdbeMemDynamic(pMem)) {
+        vdbeMemClearExternAndSetNull(edits: pMem);
+    } else {
+        pMem.flags = MEM_Null;
+    }
+}
+
+# Sets pMem to a BLOB of n zero bytes, kept as a count (MEM_Zero).
+# C: sqlite3VdbeMemSetZeroBlob (SQLITE_OMIT_INCRBLOB is off)
+pub safe func memSetZeroBlob(edits pMem: Mem, nIn: int): void {
+    memRelease(edits: pMem);
+    pMem.flags = MEM_Blob | MEM_Zero;
+    pMem.n = 0;
+    let n = if (nIn < 0) { 0 } else { nIn };
+    pMem.i = n;
+    pMem.enc = SQLITE_UTF8;
+    pMem.z = gNoBuf;
+    pMem.zOff = 0;
+}
+
+# C: vdbeReleaseAndSetInt64
+safe func vdbeReleaseAndSetInt64(edits pMem: Mem, val: int): void {
+    memSetNull(edits: pMem);
+    pMem.i = val;
+    pMem.flags = MEM_Int;
+}
+
+# Sets pMem to the integer val.
+# C: sqlite3VdbeMemSetInt64, sqlite3MemSetArrayInt64
+pub safe func memSetInt64(edits pMem: Mem, val: int): void {
+    if (vdbeMemDynamic(pMem)) {
+        vdbeReleaseAndSetInt64(edits: pMem, val);
+    } else {
+        pMem.i = val;
+        pMem.flags = MEM_Int;
+    }
+}
+
+# Sets pMem to the real val; a NaN gives NULL.
+# C: sqlite3VdbeMemSetDouble
+pub safe func memSetDouble(edits pMem: Mem, val: float): void {
+    memSetNull(edits: pMem);
+    if (val == val) {
+        pMem.r = val;
+        pMem.flags = MEM_Real;
+    }
+}
+
+# True if p is a TEXT or BLOB longer than its connection's SQLITE_LIMIT_LENGTH.
+# C: sqlite3VdbeMemTooBig
+pub func memTooBig(p: Mem): bool {
+    if ((p.flags & (MEM_Str | MEM_Blob)) != 0) {
+        var n = p.n;
+        if ((p.flags & MEM_Zero) != 0) {
+            n += p.i;
+        }
+        match (p.db) {
+            Some(d) => { return n > d.aLimit[SQLITE_LIMIT_LENGTH]; }
+            None => { panic("vdbemem: memTooBig needs a connection"); }
+        }
+    }
+    return false;
+}
+
+# C: vdbeClrCopy
+safe func vdbeClrCopy(edits pTo: Mem, pFrom: Mem, eType: int): void {
+    vdbeMemClearExternAndSetNull(edits: pTo);
+    memShallowCopy(edits: pTo, pFrom, eType);
+}
+
+# Copies the cell of pFrom into pTo (the value, not pFrom's buffer, which pTo shares). A string or blob in pTo
+# gets srcType (MEM_Ephem or MEM_Static) unless pFrom's is static.
+# C: sqlite3VdbeMemShallowCopy
+pub safe func memShallowCopy(edits pTo: Mem, pFrom: Mem, srcType: int): void {
+    if (vdbeMemDynamic(pTo)) {
+        vdbeClrCopy(edits: pTo, pFrom, srcType);
+        return;
+    }
+    copyCell(edits: pTo, pFrom);
+    if ((pFrom.flags & MEM_Static) == 0) {
+        pTo.flags = pTo.flags & bnot (MEM_Dyn | MEM_Static | MEM_Ephem);
+        pTo.flags = pTo.flags | srcType;
+    }
+}
+
+# C: memcpy(pTo, pFrom, MEMCELLSIZE)
+func copyCell(edits pTo: Mem, pFrom: Mem): void {
+    pTo.i = pFrom.i;
+    pTo.r = pFrom.r;
+    pTo.z = pFrom.z;
+    pTo.zOff = pFrom.zOff;
+    pTo.n = pFrom.n;
+    pTo.flags = pFrom.flags;
+    pTo.enc = pFrom.enc;
+    pTo.eSubtype = pFrom.eSubtype;
+}
+
+# Copies pFrom into pTo, with its own copy of a string or blob.
+# C: sqlite3VdbeMemCopy
+pub safe func memCopy(edits pTo: Mem, pFrom: Mem): int {
+    var rc = SQLITE_OK;
+    if (vdbeMemDynamic(pTo)) { vdbeMemClearExternAndSetNull(edits: pTo); }
+    copyCell(edits: pTo, pFrom);
+    pTo.flags = pTo.flags & bnot MEM_Dyn;
+    if ((pTo.flags & (MEM_Str | MEM_Blob)) != 0) {
+        if ((pFrom.flags & MEM_Static) == 0) {
+            pTo.flags = pTo.flags | MEM_Ephem;
+            rc = memMakeWriteable(edits: pTo);
+        }
+    }
+    return rc;
+}
+
+# Moves pFrom into pTo, which is freed first. pFrom is left NULL.
+# C: sqlite3VdbeMemMove
+pub safe func memMove(edits pTo: Mem, edits pFrom: Mem): void {
+    memRelease(edits: pTo);
+    copyCell(edits: pTo, pFrom);
+    pTo.db = pFrom.db;
+    pTo.szMalloc = pFrom.szMalloc;
+    pTo.uTemp = pFrom.uTemp;
+    pTo.zMalloc = pFrom.zMalloc;
+    pTo.xDel = pFrom.xDel;
+    pFrom.flags = MEM_Null;
+    pFrom.szMalloc = 0;
+    pFrom.zMalloc = gNoBuf;
+}
+
+# The length of the string at z[off]: to its zero terminator (one zero byte in UTF-8, two on an even boundary
+# in UTF-16), or the end of the buffer, which reads as zeros. UTF-16 stops after iLimit+2 bytes.
+func cstrLen(z: ByteBuf, off: int, enc: int, iLimit: int): int {
+    let end = z.len() - off;
+    var nByte = 0;
+    if (enc == SQLITE_UTF8) {
+        while (nByte < end && getByte(z, off + nByte) != 0) { nByte += 1; }
+        return nByte;
+    }
+    while (nByte <= iLimit && (byteOr0(z, off, end, nByte) | byteOr0(z, off, end, nByte + 1)) != 0) {
+        nByte += 2;
+    }
+    return nByte;
+}
+
+func byteOr0(z: ByteBuf, off: int, end: int, i: int): int {
+    if (i >= end) { return 0; }
+    return getByte(z, off + i);
+}
+
+# Sets pMem to a string or BLOB: n bytes of z at off (n < 0: up to the zero terminator), in encoding enc (0 for
+# a BLOB). xDel says what becomes of z. A z of None sets NULL. Returns SQLITE_TOOBIG past SQLITE_LIMIT_LENGTH
+# (pMem is then NULL), or SQLITE_NOMEM.
+# C: sqlite3VdbeMemSetStr
+pub safe func memSetStr(edits pMem: Mem, z0: Option[ByteBuf], off: int, n: int, encIn: int, xDel: Xdel): int {
+    var z = gNoBuf;
+    match (z0) {
+        Some(b) => { z = b; }
+        None => {
+            # If z is a NULL pointer, set pMem to contain an SQL NULL.
+            memSetNull(edits: pMem);
+            return SQLITE_OK;
+        }
+    }
+    var enc = encIn;
+    var nByte = n;        # New value for pMem.n
+    var iLimit = SQLITE_MAX_LENGTH;   # Maximum allowed string or blob size
+    match (pMem.db) {
+        Some(d) => { iLimit = d.aLimit[SQLITE_LIMIT_LENGTH]; }
+        None => {}
+    }
+    var flags = 0;        # New value for pMem.flags
+    if (nByte < 0) {
+        nByte = cstrLen(z, off, enc, iLimit);
+        flags = MEM_Str | MEM_Term;
+    } else if (enc == 0) {
+        flags = MEM_Blob;
+        enc = SQLITE_UTF8;
+    } else {
+        flags = MEM_Str;
+    }
+    if (nByte > iLimit) {
+        if (xDel.kind == XDEL_DYNAMIC) {
+            dbFree(pMem.db, xDel.charge);
+        } else if (xDel.kind == XDEL_FUNC) {
+            xDel.f(z);
+        }
+        memSetNull(edits: pMem);
+        return SQLITE_TOOBIG;
+    }
+
+    # Set the new values of pMem.z and pMem.xDel, and the memory management flag (MEM_Dyn or MEM_Static).
+    if (xDel.kind == XDEL_TRANSIENT) {
+        var nAlloc = nByte;
+        var nTerm = 0;
+        if ((flags & MEM_Term) != 0) {
+            nTerm = if (enc == SQLITE_UTF8) { 1 } else { 2 };
+            nAlloc += nTerm;
+        }
+        if (memClearAndResize(edits: pMem, if (nAlloc > 32) { nAlloc } else { 32 }) != SQLITE_OK) {
+            return SQLITE_NOMEM;
+        }
+        copy(edits: pMem.z, 0, z, off, nByte);
+        fill(edits: pMem.z, nByte, nTerm, 0);
+    } else {
+        memRelease(edits: pMem);
+        pMem.z = z;
+        pMem.zOff = off;
+        if (xDel.kind == XDEL_DYNAMIC) {
+            pMem.zMalloc = pMem.z;
+            pMem.szMalloc = xDel.charge;
+        } else {
+            pMem.xDel = xDel.f;
+            flags = flags | (if (xDel.kind == XDEL_STATIC) { MEM_Static } else { MEM_Dyn });
+        }
+    }
+
+    pMem.n = nByte & 0x7fffffff;
+    pMem.flags = flags;
+    pMem.enc = enc;
+
+    if (enc > SQLITE_UTF8 && memHandleBom(edits: pMem) != SQLITE_OK) {
+        return SQLITE_NOMEM;
+    }
+    return SQLITE_OK;
+}
+
+# pVal is known not to be NULL: converts it to text in encoding enc, zero-terminated. True if pVal.z then holds
+# that text (C returns pVal->z), false if a conversion failed (C returns 0).
+# C: valueToText
+safe func valueToText(edits pVal: Mem, enc: int): bool {
+    if ((pVal.flags & (MEM_Blob | MEM_Str)) != 0) {
+        if (expandBlob(edits: pVal) != SQLITE_OK) { return false; }
+        pVal.flags = pVal.flags | MEM_Str;
+        if (pVal.enc != (enc & bnot SQLITE_UTF16_ALIGNED)) {
+            changeEncoding(edits: pVal, enc & bnot SQLITE_UTF16_ALIGNED);
+        }
+        # C tests the address for alignment; a buffer starts aligned here, so the offset tells.
+        if ((enc & SQLITE_UTF16_ALIGNED) != 0 && (pVal.zOff & 1) == 1) {
+            if (memMakeWriteable(edits: pVal) != SQLITE_OK) {
+                return false;
+            }
+        }
+        memNulTerminate(edits: pVal);
+    } else {
+        memStringify(edits: pVal, enc, false);
+    }
+    # A failed terminator or conversion leaves pVal NULL with no buffer: C returns that null z.
+    return pVal.enc == (enc & bnot SQLITE_UTF16_ALIGNED) && !isNoBuf(pVal.z);
+}
+
+# Converts pVal to zero-terminated text in encoding enc (SQLITE_UTF8, SQLITE_UTF16LE or SQLITE_UTF16BE, which
+# may be or-ed with SQLITE_UTF16_ALIGNED): true if pVal.z then holds it, false for NULL or if a conversion
+# failed. Like sqlite3_value_text, in any encoding.
+# C: sqlite3ValueText
+pub safe func valueText(edits pVal: Mem, enc: int): bool {
+    if ((pVal.flags & (MEM_Str | MEM_Term)) == (MEM_Str | MEM_Term) && pVal.enc == enc) {
+        return true;
+    }
+    if ((pVal.flags & MEM_Null) != 0) {
+        return false;
+    }
+    return valueToText(edits: pVal, enc);
+}
+
+# A new NULL value for db, charged as C allocates it; None if that fails.
+# C: sqlite3ValueNew
+pub safe func valueNew(db: Option[Sqlite3]): Option[Mem] {
+    let charge = dbMallocRaw(db, MEM_SIZE);
+    if (charge == 0) { return None; }
+    let p = memInit(db, MEM_Null);
+    p.selfCharge = charge;
+    return Some(p);
+}
+
+# Changes the string value of v.
+# C: sqlite3ValueSetStr
+pub safe func valueSetStr(edits v: Mem, n: int, z: Option[ByteBuf], off: int, enc: int, xDel: Xdel): void {
+    memSetStr(edits: v, z, off, n, enc, xDel);
+}
+
+# Frees a value made by valueNew.
+# C: sqlite3ValueFree
+pub safe func valueFree(edits v: Mem): void {
+    memRelease(edits: v);
+    dbFree(v.db, v.selfCharge);
+    v.selfCharge = 0;
+}
+
+# C: valueBytes
+safe func valueBytes(edits pVal: Mem, enc: int): int {
+    return if (valueToText(edits: pVal, enc)) { pVal.n } else { 0 };
+}
+
+# The number of bytes in pVal as text in encoding enc.
+# C: sqlite3ValueBytes
+pub safe func valueBytesIn(edits p: Mem, enc: int): int {
+    if ((p.flags & MEM_Str) != 0 && p.enc == enc) {
+        return p.n;
+    }
+    if ((p.flags & MEM_Str) != 0 && enc != SQLITE_UTF8 && p.enc != SQLITE_UTF8) {
+        return p.n;
+    }
+    if ((p.flags & MEM_Blob) != 0) {
+        if ((p.flags & MEM_Zero) != 0) {
+            return p.n + p.i;
+        } else {
+            return p.n;
+        }
+    }
+    if ((p.flags & MEM_Null) != 0) { return 0; }
+    return valueBytes(edits: p, enc);
+}
+
+# ---- utf.c ----
+
+# Translates pMem's string to encoding desiredEnc. Returns SQLITE_OK, or SQLITE_NOMEM (the encoding may then be
+# unchanged).
+# C: sqlite3VdbeMemTranslate (utf.c; SQLITE_REPLACE_INVALID_UTF is off)
+pub safe func memTranslate(edits pMem: Mem, desiredEnc: int): int {
+    # If the translation is between UTF-16 little and big endian, then all that is required is to swap the
+    # byte order.
+    if (pMem.enc != SQLITE_UTF8 && desiredEnc != SQLITE_UTF8) {
+        let rc = memMakeWriteable(edits: pMem);
+        if (rc != SQLITE_OK) {
+            return SQLITE_NOMEM;
+        }
+        let even = pMem.n & bnot 1;
+        var k = 0;
+        while (k < even) {
+            let a = getByte(pMem.z, pMem.zOff + k);
+            putByte(edits: pMem.z, pMem.zOff + k, getByte(pMem.z, pMem.zOff + k + 1));
+            putByte(edits: pMem.z, pMem.zOff + k + 1, a);
+            k += 2;
+        }
+        pMem.enc = desiredEnc;
+        return SQLITE_OK;
+    }
+
+    # Set len to the maximum number of bytes required in the output buffer.
+    var len = 0;
+    if (desiredEnc == SQLITE_UTF8) {
+        # From UTF-16, a 2-byte character becomes at most 4 bytes of UTF-8, and one byte holds the terminator.
+        pMem.n = pMem.n & bnot 1;
+        len = 2 * pMem.n + 1;
+    } else {
+        # From UTF-8, a 1-byte character becomes 2 bytes of UTF-16, and two bytes hold the terminator.
+        len = 2 * pMem.n + 2;
+    }
+
+    let charge = dbMallocRaw(pMem.db, len);
+    if (charge == 0) {
+        return SQLITE_NOMEM;
+    }
+    var out: list[uint8] = [];
+    if (pMem.enc == SQLITE_UTF8) {
+        var k = 0;
+        while (k < pMem.n) {
+            let (c, next) = readUtf8(pMem.z, pMem.zOff, k, pMem.n);
+            k = next;
+            if (desiredEnc == SQLITE_UTF16LE) { writeUtf16le(edits: out, c); } else { writeUtf16be(edits: out, c); }
+        }
+        out.push(0 as uint8);
+        out.push(0 as uint8);
+    } else {
+        let le = pMem.enc == SQLITE_UTF16LE;
+        var k = 0;
+        while (k < pMem.n) {
+            var c = utf16Unit(pMem, k, le);
+            k += 2;
+            if (c >= 0xD800 && c < 0xE000) {
+                if (k < pMem.n) {
+                    let c2 = utf16Unit(pMem, k, le);
+                    k += 2;
+                    c = (c2 & 0x03FF) + ((c & 0x003F) << 10) + (((c & 0x03C0) + 0x0040) << 10);
+                }
+            }
+            writeUtf8(edits: out, c);
+        }
+        out.push(0 as uint8);
+    }
+    let nOut = out.len() - (if (pMem.enc == SQLITE_UTF8) { 2 } else { 1 });
+    let zOut = ByteBuf(charge);
+    putList(edits: zOut, 0, out);
+
+    let c = MEM_Str | MEM_Term | (pMem.flags & (MEM_AffMask | MEM_Subtype));
+    memRelease(edits: pMem);
+    pMem.flags = c;
+    pMem.enc = desiredEnc;
+    pMem.z = zOut;
+    pMem.zOff = 0;
+    pMem.n = nOut;
+    pMem.zMalloc = zOut;
+    pMem.szMalloc = charge;
+    return SQLITE_OK;
+}
+
+# The UTF-16 code unit at byte k of pMem's string.
+func utf16Unit(p: Mem, k: int, le: bool): int {
+    let b0 = getByte(p.z, p.zOff + k);
+    let b1 = getByte(p.z, p.zOff + k + 1);
+    return if (le) { b0 + (b1 << 8) } else { (b0 << 8) + b1 };
+}
+
+# Removes a byte-order mark from the start of pMem's UTF-16 string, setting pMem.enc from it (no byte swapping).
+# C: sqlite3VdbeMemHandleBom (utf.c)
+pub safe func memHandleBom(edits pMem: Mem): int {
+    var rc = SQLITE_OK;
+    var bom = 0;
+    if (pMem.n > 1) {
+        let b1 = getByte(pMem.z, pMem.zOff);
+        let b2 = getByte(pMem.z, pMem.zOff + 1);
+        if (b1 == 0xFE && b2 == 0xFF) {
+            bom = SQLITE_UTF16BE;
+        }
+        if (b1 == 0xFF && b2 == 0xFE) {
+            bom = SQLITE_UTF16LE;
+        }
+    }
+    if (bom != 0) {
+        rc = memMakeWriteable(edits: pMem);
+        if (rc == SQLITE_OK) {
+            pMem.n -= 2;
+            move(edits: pMem.z, pMem.zOff, pMem.zOff + 2, pMem.n);
+            putByte(edits: pMem.z, pMem.zOff + pMem.n, 0);
+            putByte(edits: pMem.z, pMem.zOff + pMem.n + 1, 0);
+            pMem.flags = pMem.flags | MEM_Term;
+            pMem.enc = bom;
+        }
+    }
+    return rc;
+}
+
+# ---- vdbe.c ----
+
+# The string in pRec looks like an integer and has the double value rValue: Some(the integer) if it is in range
+# to be one.
+# C: alsoAnInt (vdbe.c)
+func alsoAnInt(pRec: Mem, rValue: float): Option[int] {
+    let iValue = realToI64(rValue);
+    if (realSameAsInt(rValue, iValue)) {
+        return Some(iValue);
+    }
+    let (rc, v) = atoi64(pRec.z, pRec.zOff, pRec.n, pRec.enc);
+    if (rc == 0) { return Some(v); }
+    return None;
+}
+
+# Converts a string that looks like a number to that number, losing nothing. With bTryForInt, a real with no
+# fractional part ('48.00') also becomes an integer.
+# C: applyNumericAffinity (vdbe.c)
+safe func applyNumericAffinity(edits pRec: Mem, bTryForInt: bool): void {
+    let enc = pRec.enc;
+    let (rc, rValue) = atoF(pRec.z, pRec.zOff, pRec.n, enc);
+    if (rc <= 0) { return; }
+    var asInt: Option[int] = None;
+    if (rc == 1) { asInt = alsoAnInt(pRec, rValue); }
+    match (asInt) {
+        Some(v) => {
+            pRec.i = v;
+            pRec.flags = pRec.flags | MEM_Int;
+        }
+        None => {
+            pRec.r = rValue;
+            pRec.flags = pRec.flags | MEM_Real;
+            if (bTryForInt) { integerAffinity(edits: pRec); }
+        }
+    }
+    # TEXT->NUMERIC is many->one, so the string representation goes: it might not be the canonical one for the
+    # number. Ticket [343634942dd54ab57b7024] 2018-01-31.
+    pRec.flags = pRec.flags & bnot MEM_Str;
+}
+
+# Applies an affinity: INTEGER, REAL, NUMERIC convert a string to a number if that loses nothing (an integer
+# when possible, even for REAL); FLEXNUM converts text only; TEXT converts a number to text; BLOB and NONE do
+# nothing.
+# C: applyAffinity (vdbe.c)
+safe func applyAffinity(edits pRec: Mem, affinity: int, enc: int): void {
+    if (affinity >= SQLITE_AFF_NUMERIC) {
+        if ((pRec.flags & MEM_Int) == 0) {
+            if ((pRec.flags & (MEM_Real | MEM_IntReal)) == 0) {
+                if ((pRec.flags & MEM_Str) != 0) { applyNumericAffinity(edits: pRec, true); }
+            } else if (affinity <= SQLITE_AFF_REAL) {
+                integerAffinity(edits: pRec);
+            }
+        }
+    } else if (affinity == SQLITE_AFF_TEXT) {
+        # Only a number with no string representation is converted (blob and NULL are not).
+        if ((pRec.flags & MEM_Str) == 0) {
+            if ((pRec.flags & (MEM_Real | MEM_Int | MEM_IntReal)) != 0) {
+                memStringify(edits: pRec, enc, true);
+            }
+        }
+        pRec.flags = pRec.flags & bnot (MEM_Real | MEM_Int | MEM_IntReal);
+    }
+}
+
+# C: sqlite3ValueApplyAffinity (vdbe.c)
+pub safe func valueApplyAffinity(edits pVal: Mem, affinity: int, enc: int): void {
+    applyAffinity(edits: pVal, affinity, enc);
+}
+
+# Converts a TEXT value to a number if that loses nothing, and returns its type.
+# C: sqlite3_value_numeric_type (vdbe.c)
+pub safe func valueNumericType(edits pVal: Mem): int {
+    var eType = valueType(pVal);
+    if (eType == SQLITE_TEXT) {
+        applyNumericAffinity(edits: pVal, false);
+        eType = valueType(pVal);
+    }
+    return eType;
+}
+
+# ---- vdbeapi.c ----
+
+# SQLITE_INTEGER (1), SQLITE_FLOAT (2), SQLITE_TEXT (3), SQLITE_BLOB (4) or SQLITE_NULL (5) by the low six flag
+# bits.
+const VALUE_TYPE: list[int] = [
+    4, 5, 3, 5, 1, 5, 1, 5, 2, 5, 2, 5, 1, 5, 1, 5,
+    4, 5, 3, 5, 1, 5, 1, 5, 2, 5, 2, 5, 1, 5, 1, 5,
+    2, 5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 5,
+    4, 5, 3, 5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 5, 2, 5
+];
+
+# The datatype of a value.
+# C: sqlite3_value_type (vdbeapi.c)
+pub func valueType(pVal: Mem): int {
+    return VALUE_TYPE[pVal.flags & MEM_AffMask];
+}
+
+# ---- vdbeaux.c ----
+
+# Compares two strings with collation pColl, converting them to its encoding first if needed. Sets errCode[0]
+# to SQLITE_NOMEM if that fails.
+# C: vdbeCompareMemString (vdbeaux.c)
+pub safe func vdbeCompareMemString(pMem1: Mem, pMem2: Mem, pColl: CollSeq, edits prcErr: list[int]): int {
+    if (pMem1.enc == pColl.enc) {
+        # The strings are already in the correct encoding. Call the comparison function directly.
+        return pColl.xCmp(pMem1.n, pMem1.z, pMem1.zOff, pMem2.n, pMem2.z, pMem2.zOff);
+    }
+    var c1 = memInit(pMem1.db, MEM_Null);
+    var c2 = memInit(pMem1.db, MEM_Null);
+    memShallowCopy(edits: c1, pMem1, MEM_Ephem);
+    memShallowCopy(edits: c2, pMem2, MEM_Ephem);
+    let v1 = valueText(edits: c1, pColl.enc);
+    let v2 = valueText(edits: c2, pColl.enc);
+    var rc = 0;
+    if (!v1 || !v2) {
+        if (prcErr.len() > 0) { prcErr[0] = SQLITE_NOMEM; }
+        rc = 0;
+    } else {
+        rc = pColl.xCmp(c1.n, c1.z, c1.zOff, c2.n, c2.z, c2.zOff);
+    }
+    memReleaseMalloc(edits: c1);
+    memReleaseMalloc(edits: c2);
+    return rc;
+}
+
+# True if the n bytes at z[off] are all zero.
+# C: isAllZero (vdbeaux.c)
+func isAllZero(z: ByteBuf, off: int, n: int): bool {
+    var i = 0;
+    while (i < n) {
+        if (getByte(z, off + i) != 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# Compares two blobs: negative, zero or positive. If one is a prefix of the other, the shorter is less.
+# C: sqlite3BlobCompare (vdbeaux.c)
+pub func blobCompare(pB1: Mem, pB2: Mem): int {
+    let n1 = pB1.n;
+    let n2 = pB2.n;
+    if (((pB1.flags | pB2.flags) & MEM_Zero) != 0) {
+        if ((pB1.flags & pB2.flags & MEM_Zero) != 0) {
+            return pB1.i - pB2.i;
+        } else if ((pB1.flags & MEM_Zero) != 0) {
+            if (!isAllZero(pB2.z, pB2.zOff, pB2.n)) { return -1; }
+            return pB1.i - n2;
+        } else {
+            if (!isAllZero(pB1.z, pB1.zOff, pB1.n)) { return 1; }
+            return n1 - pB2.i;
+        }
+    }
+    let c = compare(pB1.z, pB1.zOff, pB2.z, pB2.zOff, if (n1 > n2) { n2 } else { n1 });
+    if (c != 0) { return c; }
+    return n1 - n2;
+}
+
+# Compares a 64-bit integer with a double: negative, zero or positive. NaN, which SQLite treats as NULL, is
+# less than every integer.
+# C: sqlite3IntFloatCompare (vdbeaux.c; the exact comparison without long double, decision 0004)
+pub func intFloatCompare(i: int, r: float): int {
+    if (r != r) {
+        return 1;
+    }
+    if (r < -9223372036854775808.0) { return 1; }
+    if (r >= 9223372036854775808.0) { return -1; }
+    let y = r as int;
+    if (i < y) { return -1; }
+    if (i > y) { return 1; }
+    let x = i as float;
+    return if (x < r) { -1 } else if (x > r) { 1 } else { 0 };
+}
+
+# Compares two values: NULLs first, then numbers numerically, then text by collation pColl (memcmp if None),
+# then blobs by memcmp. Two NULLs are equal.
+# C: sqlite3MemCompare (vdbeaux.c)
+pub safe func memCompare(pMem1: Mem, pMem2: Mem, pColl: Option[CollSeq]): int {
+    let f1 = pMem1.flags;
+    let f2 = pMem2.flags;
+    let combinedFlags = f1 | f2;
+
+    # If one value is NULL, it is less than the other. If both values are NULL, return 0.
+    if ((combinedFlags & MEM_Null) != 0) {
+        return (f2 & MEM_Null) - (f1 & MEM_Null);
+    }
+
+    # At least one of the two values is a number
+    if ((combinedFlags & (MEM_Int | MEM_Real | MEM_IntReal)) != 0) {
+        if ((f1 & f2 & (MEM_Int | MEM_IntReal)) != 0) {
+            if (pMem1.i < pMem2.i) { return -1; }
+            if (pMem1.i > pMem2.i) { return 1; }
+            return 0;
+        }
+        if ((f1 & f2 & MEM_Real) != 0) {
+            if (pMem1.r < pMem2.r) { return -1; }
+            if (pMem1.r > pMem2.r) { return 1; }
+            return 0;
+        }
+        if ((f1 & (MEM_Int | MEM_IntReal)) != 0) {
+            if ((f2 & MEM_Real) != 0) {
+                return intFloatCompare(pMem1.i, pMem2.r);
+            } else if ((f2 & (MEM_Int | MEM_IntReal)) != 0) {
+                if (pMem1.i < pMem2.i) { return -1; }
+                if (pMem1.i > pMem2.i) { return 1; }
+                return 0;
+            } else {
+                return -1;
+            }
+        }
+        if ((f1 & MEM_Real) != 0) {
+            if ((f2 & (MEM_Int | MEM_IntReal)) != 0) {
+                return -intFloatCompare(pMem2.i, pMem1.r);
+            } else {
+                return -1;
+            }
+        }
+        return 1;
+    }
+
+    # If one value is a string and the other is a blob, the string is less. If both are strings, compare using
+    # the collating functions.
+    if ((combinedFlags & MEM_Str) != 0) {
+        if ((f1 & MEM_Str) == 0) {
+            return 1;
+        }
+        if ((f2 & MEM_Str) == 0) {
+            return -1;
+        }
+        match (pColl) {
+            Some(c) => {
+                var none: list[int] = [];
+                return vdbeCompareMemString(pMem1, pMem2, c, edits: none);
+            }
+            None => {}
+        }
+        # If a NULL pointer was passed as the collate function, fall through to the blob case and use memcmp().
+    }
+
+    # Both values must be blobs. Compare using memcmp().
+    return blobCompare(pMem1, pMem2);
+}
