@@ -16,6 +16,7 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 | B6 | loup | (bug) | filed 2026-12-14 as ak_KSKZKZDK50VT: natively, a class value bound by tuple destructuring (`let (rc, p) = f()`) is lost when stored in a list or `Option` (read back as freed memory); the tuple is used whole (`t.0`, `t.1`) where such a value is kept |
 | B7 | loup | (bug) | filed 2026-12-14 as ak_P6DHJXPR2WAH: `modifier func` in an `interface` does not parse, though the spec allows it; interface methods are declared plain and implemented by `modifier` methods (both lanes accept that) |
 | B8 | loup | (bug) | filed 2026-12-14 as ak_A4AWT06P4GZ1: natively, `Some(f)` of a capturing closure that arrived as a parameter takes no reference, so the closure is freed with the caller's value and calling it segfaults; callbacks that are kept are stored in plain `fn` fields with a no-op default, not `Option[fn]` |
+| B9 | loup | (bug) | filed 2026-12-14 as ak_WDMTNQTEMGWW: in the interpreter, `bnot` of the smallest int64 raises an overflow (the result fits); `~i` of a negative `i` is written `-(i + 1)` |
 | H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; received, not decided |
 
 ## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)

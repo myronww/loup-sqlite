@@ -1,0 +1,1018 @@
+@mode(host.native)
+
+# The record format (SQLite 3.46.0 amalgamation): the record parts of vdbeaux.c, in C order, with the record
+# encoder of vdbe.c's OP_MakeRecord, the record reader of OP_Column, and struct KeyInfo with its allocator from
+# select.c (sqlite3KeyInfoAlloc, Ref, Unref), which the comparators need now.
+#
+# A record is a (ByteBuf, offset, length). The fast comparators read up to a header and eight bytes past a
+# short record, as C does: the buffer must go on (b-tree pages always do; a record held alone is padded).
+# A Mem decoded from a record points into the record's buffer (MEM_Ephem), as in C.
+#
+# The OP_MakeRecord and OP_Column ports are the opcodes' record logic, as functions of their registers: the
+# VDBE (E10) calls them. OP_Column's reader is here for a record held whole in memory (szRow==payloadSize); its
+# b-tree cursor, deferred seek and overflow-page reads come with the b-tree and the VDBE (E08, E10). Errors are
+# returned as codes (SQLITE_TOOBIG, SQLITE_NOMEM after sqlite3OomFault, SQLITE_CORRUPT): the VDBE's error
+# labels set the message.
+#
+# sqlite3VdbeFindCompare returns a comparator, as C does; findCompareKind tells which (0 sqlite3VdbeRecordCompare,
+# 1 vdbeRecordCompareInt, 2 vdbeRecordCompareString), for the tests. Left for their users: sqlite3VdbeIdxRowid
+# and sqlite3VdbeIdxKeyCompare (cursors, E10), vdbeRecordCompareDebug (debug builds only).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_CORRUPT, SQLITE_INTERNAL,
+                           SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3);
+from sqlite.collseq import (CollSeq);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
+from sqlite.util.bytes import (ByteBuf, getByte, putByte, getBE, putBE, getVarint32, putVarint, varintLen, copy,
+                               compare);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Str, MEM_Int, MEM_Real, MEM_Blob, MEM_IntReal, MEM_Zero,
+                                 MEM_Term, MEM_Ephem, MEM_Static, MEM_Dyn, MEM_Agg, MEM_SIZE, SQLITE_AFF_REAL,
+                                 memInit, memSetNull, memShallowCopy, memGrow, memClearAndResize, memExpandBlob,
+                                 applyAffinity, vdbeCompareMemString, intFloatCompare, isAllZero, noBuf);
+
+# C: KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL
+pub const KEYINFO_ORDER_DESC: int = 0x01;      # DESC sort order
+pub const KEYINFO_ORDER_BIGNULL: int = 0x02;   # NULL is larger than any other value
+
+# sizeof(KeyInfo) less its one aColl[] slot, and sizeof(UnpackedRecord) rounded to 8, on a 64-bit build.
+const KEYINFO_BASE: int = 32;
+const UNPACKED_SIZE: int = 40;
+
+# ---- struct KeyInfo (sqliteInt.h) and its allocator (select.c) ----
+
+# Controls the comparison of two index keys. aSortFlags and aColl have nAllField entries: the key columns, then
+# the others (the rowid last).
+# C: struct KeyInfo
+pub class KeyInfo {
+    pub var nRef: int = 1;                       # Number of references to this KeyInfo object
+    pub var enc: int;                            # Text encoding - one of the SQLITE_UTF* values
+    pub var nKeyField: int;                      # Number of key columns in the index
+    pub var nAllField: int;                      # Total columns, including key plus others
+    pub var db: Sqlite3;                         # The database connection
+    pub var aSortFlags: list[int] = [];          # Sort order for each column
+    pub var aColl: list[Option[CollSeq]] = [];   # Collating sequence for each term of the key (None: BINARY)
+    pub var charge: int = 0;                     # The allocation's charge
+
+    new(db: Sqlite3, n: int, x: int) {
+        this.db = db;
+        this.enc = db.enc;
+        this.nKeyField = n;
+        this.nAllField = n + x;
+        var k = 0;
+        while (k < n + x) {
+            this.aSortFlags.push(0);
+            this.aColl.push(None);
+            k += 1;
+        }
+    }
+}
+
+# A KeyInfo for an index of n key columns and x extra columns, charged as C allocates it; None if that fails.
+# C: sqlite3KeyInfoAlloc (select.c)
+pub safe func keyInfoAlloc(db: Sqlite3, n: int, x: int): Option[KeyInfo] {
+    let nExtra = (n + x) * 9 - 8;
+    let charge = dbMallocRaw(Some(db), KEYINFO_BASE + 8 + nExtra);
+    if (charge == 0) {
+        oomFault(db);
+        return None;
+    }
+    let p = KeyInfo(db, n, x);
+    p.charge = charge;
+    return Some(p);
+}
+
+# Drops a reference; the last frees it.
+# C: sqlite3KeyInfoUnref (select.c)
+pub safe func keyInfoUnref(p0: Option[KeyInfo]): void {
+    match (p0) {
+        Some(p) => {
+            let q = p;
+            q.nRef -= 1;
+            if (q.nRef == 0) { dbFree(Some(q.db), q.charge); }
+        }
+        None => {}
+    }
+}
+
+# Adds a reference.
+# C: sqlite3KeyInfoRef (select.c)
+pub safe func keyInfoRef(p0: Option[KeyInfo]): Option[KeyInfo] {
+    match (p0) {
+        Some(p) => {
+            let q = p;
+            q.nRef += 1;
+        }
+        None => {}
+    }
+    return p0;
+}
+
+# ---- struct UnpackedRecord (sqliteInt.h) ----
+
+# A record parsed into its fields, for comparisons. r1 and r2 are what to return if this key is less than or
+# greater than a key in the b-tree; defaultRc is returned when the keys are equal; eqSeen is set if an
+# equality was ever seen. u.z and u.i cache aMem[0] for the fast comparators.
+# C: struct UnpackedRecord
+pub class UnpackedRecord {
+    pub var pKeyInfo: KeyInfo;          # Collation and sort-order information
+    pub var aMem: list[Mem] = [];       # Values
+    pub var uZ: ByteBuf = noBuf();      # u.z: cache of aMem[0].z for vdbeRecordCompareString()
+    pub var uZOff: int = 0;
+    pub var uI: int = 0;                # u.i: cache of aMem[0].u.i for vdbeRecordCompareInt()
+    pub var n: int = 0;                 # Cache of aMem[0].n used by vdbeRecordCompareString()
+    pub var nField: int = 0;            # Number of entries in apMem[]
+    pub var defaultRc: int = 0;         # Comparison result if keys are equal
+    pub var errCode: int = 0;           # Error detected by xRecordCompare (CORRUPT or NOMEM)
+    pub var r1: int = 0;                # Value to return if (lhs < rhs)
+    pub var r2: int = 0;                # Value to return if (lhs > rhs)
+    pub var eqSeen: bool = false;       # True if an equality comparison has been seen
+    pub var charge: int = 0;            # The allocation's charge (the record and its Mems)
+
+    new(pKeyInfo: KeyInfo) {
+        this.pKeyInfo = pKeyInfo;
+    }
+}
+
+# ---- vdbeaux.c ----
+
+# The sizes for serial types less than 128.
+# C: sqlite3SmallTypeSizes
+const SMALL_TYPE_SIZES: list[int] = [
+    0, 1, 2, 3, 4, 6, 8, 8, 0, 0,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3,
+    4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+    9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+    19, 19, 20, 20, 21, 21, 22, 22, 23, 23,
+    24, 24, 25, 25, 26, 26, 27, 27, 28, 28,
+    29, 29, 30, 30, 31, 31, 32, 32, 33, 33,
+    34, 34, 35, 35, 36, 36, 37, 37, 38, 38,
+    39, 39, 40, 40, 41, 41, 42, 42, 43, 43,
+    44, 44, 45, 45, 46, 46, 47, 47, 48, 48,
+    49, 49, 50, 50, 51, 51, 52, 52, 53, 53,
+    54, 54, 55, 55, 56, 56, 57, 57
+];
+
+# The length of the data for a serial type.
+# C: sqlite3VdbeSerialTypeLen
+pub func serialTypeLen(serialType: int): int {
+    if (serialType >= 128) {
+        return (serialType - 12) / 2;
+    }
+    return SMALL_TYPE_SIZES[serialType];
+}
+
+# The length of the data for a serial type below 128.
+# C: sqlite3VdbeOneByteSerialTypeLen
+pub func oneByteSerialTypeLen(serialType: int): int {
+    return SMALL_TYPE_SIZES[serialType];
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func floatBits(f: float): uint64 {
+    return reinterpret[float, uint64](f);
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func floatFromBits(b: uint64): float {
+    return reinterpret[uint64, float](b);
+}
+
+# The bits of a uint64 as a signed 64-bit integer, and back (C: *(i64*)&x).
+func bitsToI64(u: uint64): int {
+    return ((u as wrapping uint64) as wrapping int64) as int;
+}
+
+func i64ToBits(i: int): uint64 {
+    return ((i as wrapping int64) as wrapping uint64) as uint64;
+}
+
+# C: IsNaN
+func isNaNBits(x: uint64): bool {
+    let exp: uint64 = 0x7ff0000000000000;
+    let man: uint64 = 0x000fffffffffffff;
+    return (x & exp) == exp && (x & man) != 0;
+}
+
+# Big-endian two's-complement integers of a record's data.
+# C: ONE_BYTE_INT, TWO_BYTE_INT, THREE_BYTE_INT, FOUR_BYTE_UINT, FOUR_BYTE_INT
+func oneByteInt(b: ByteBuf, off: int): int {
+    let v = getByte(b, off);
+    return if (v >= 128) { v - 256 } else { v };
+}
+
+func twoByteInt(b: ByteBuf, off: int): int {
+    return oneByteInt(b, off) * 256 + getByte(b, off + 1);
+}
+
+func threeByteInt(b: ByteBuf, off: int): int {
+    return oneByteInt(b, off) * 65536 + (getByte(b, off + 1) << 8) + getByte(b, off + 2);
+}
+
+func fourByteUint(b: ByteBuf, off: int): int {
+    return getBE(b, off, 4) as int;
+}
+
+func fourByteInt(b: ByteBuf, off: int): int {
+    return oneByteInt(b, off) * 16777216 + (getByte(b, off + 1) << 16) + (getByte(b, off + 2) << 8) +
+           getByte(b, off + 3);
+}
+
+# The 6-byte integer of serial type 5.
+func sixByteInt(b: ByteBuf, off: int): int {
+    return fourByteUint(b, off + 2) + 4294967296 * twoByteInt(b, off);
+}
+
+# Reads serial type 6 or 7 (an 8-byte integer or an IEEE double) at buf[off] into pMem. A NaN is NULL.
+# C: serialGet
+func serialGet67(buf: ByteBuf, off: int, serialType: int, edits pMem: Mem): void {
+    let x = getBE(buf, off, 8);
+    if (serialType == 6) {
+        pMem.i = bitsToI64(x);
+        pMem.flags = MEM_Int;
+    } else {
+        pMem.r = floatFromBits(x);
+        pMem.flags = if (isNaNBits(x)) { MEM_Null } else { MEM_Real };
+    }
+}
+
+# Reads the double at buf[off] into pMem: true if it is a NaN (pMem is then NULL).
+# C: serialGet7
+func serialGet7(buf: ByteBuf, off: int, edits pMem: Mem): bool {
+    let x = getBE(buf, off, 8);
+    pMem.r = floatFromBits(x);
+    if (isNaNBits(x)) {
+        pMem.flags = MEM_Null;
+        return true;
+    }
+    pMem.flags = MEM_Real;
+    return false;
+}
+
+# Deserializes the value of serial type serialType at buf[off] into pMem. A text or blob points into buf.
+# C: sqlite3VdbeSerialGet
+pub func serialGet(buf: ByteBuf, off: int, serialType: int, edits pMem: Mem): void {
+    if (serialType == 10) {
+        # Internal use only: NULL with virtual table UPDATE no-change flag set
+        pMem.flags = MEM_Null | MEM_Zero;
+        pMem.n = 0;
+        pMem.i = 0;
+    } else if (serialType == 11 || serialType == 0) {
+        # Reserved for future use, and NULL
+        pMem.flags = MEM_Null;
+    } else if (serialType == 1) {
+        pMem.i = oneByteInt(buf, off);
+        pMem.flags = MEM_Int;
+    } else if (serialType == 2) {
+        pMem.i = twoByteInt(buf, off);
+        pMem.flags = MEM_Int;
+    } else if (serialType == 3) {
+        pMem.i = threeByteInt(buf, off);
+        pMem.flags = MEM_Int;
+    } else if (serialType == 4) {
+        pMem.i = fourByteInt(buf, off);
+        pMem.flags = MEM_Int;
+    } else if (serialType == 5) {
+        pMem.i = sixByteInt(buf, off);
+        pMem.flags = MEM_Int;
+    } else if (serialType == 6 || serialType == 7) {
+        serialGet67(buf, off, serialType, edits: pMem);
+    } else if (serialType == 8 || serialType == 9) {
+        pMem.i = serialType - 8;
+        pMem.flags = MEM_Int;
+    } else {
+        # A BLOB of (N-12)/2 bytes for even N, a string of (N-13)/2 bytes for odd N.
+        pMem.z = buf;
+        pMem.zOff = off;
+        pMem.n = (serialType - 12) / 2;
+        pMem.flags = if ((serialType & 1) == 1) { MEM_Str | MEM_Ephem } else { MEM_Blob | MEM_Ephem };
+    }
+}
+
+# An UnpackedRecord with room for pKeyInfo's key fields and the rowid, charged as C allocates it (the record
+# and its Mems together); None if that fails.
+# C: sqlite3VdbeAllocUnpackedRecord
+pub safe func allocUnpackedRecord(pKeyInfo: KeyInfo): Option[UnpackedRecord] {
+    let charge = dbMallocRaw(Some(pKeyInfo.db), UNPACKED_SIZE + MEM_SIZE * (pKeyInfo.nKeyField + 1));
+    if (charge == 0) { return None; }
+    let p = UnpackedRecord(pKeyInfo);
+    p.charge = charge;
+    var k = 0;
+    while (k < pKeyInfo.nKeyField + 1) {
+        let m = memInit(None, MEM_Null);
+        m.flags = 0;
+        p.aMem.push(m);
+        k += 1;
+    }
+    p.nField = pKeyInfo.nKeyField + 1;
+    return Some(p);
+}
+
+# Frees an UnpackedRecord made by allocUnpackedRecord.
+# C: sqlite3DbFree(db, pUnpacked)
+pub safe func freeUnpackedRecord(p: UnpackedRecord): void {
+    dbFree(Some(p.pKeyInfo.db), p.charge);
+}
+
+# Fills p with the fields of the nKey-byte record at aKey[keyOff], at most p.nField of them.
+# C: sqlite3VdbeRecordUnpack
+pub safe func recordUnpack(pKeyInfo: KeyInfo, nKey: int, aKey: ByteBuf, keyOff: int, p: UnpackedRecord): void {
+    let pr = p;
+    pr.defaultRc = 0;
+    let (n0, szHdr) = getVarint32(aKey, keyOff);
+    var idx = n0;                   # Offset in aKey[] to read from
+    var d = szHdr;
+    var u = 0;                      # Unsigned loop counter
+    while (idx < szHdr && d <= nKey) {
+        let (nb, serialType) = getVarint32(aKey, keyOff + idx);
+        idx += nb;
+        var pMem = pr.aMem[u];
+        pMem.enc = pKeyInfo.enc;
+        pMem.db = Some(pKeyInfo.db);
+        pMem.szMalloc = 0;
+        pMem.z = noBuf();
+        pMem.zOff = 0;
+        serialGet(aKey, keyOff + d, serialType, edits: pMem);
+        d += serialTypeLen(serialType);
+        u += 1;
+        if (u >= pr.nField) { break; }
+    }
+    if (d > nKey && u > 0) {
+        # In a corrupt record entry, the last pMem might have been set up using uninitialized memory.
+        var last = pr.aMem[u - 1];
+        memSetNull(edits: last);
+    }
+    pr.nField = u;
+}
+
+# The integer of serial type 1 to 9 (not 7) at aKey[off].
+# C: vdbeRecordDecodeInt
+func recordDecodeInt(serialType: int, aKey: ByteBuf, off: int): int {
+    if (serialType == 0 || serialType == 1) { return oneByteInt(aKey, off); }
+    if (serialType == 2) { return twoByteInt(aKey, off); }
+    if (serialType == 3) { return threeByteInt(aKey, off); }
+    if (serialType == 4) { return fourByteInt(aKey, off); }
+    if (serialType == 5) { return sixByteInt(aKey, off); }
+    if (serialType == 6) { return bitsToI64(getBE(aKey, off, 8)); }
+    return serialType - 8;
+}
+
+# Compares the nKey1-byte record at aKey1[off1] with the unpacked record pPKey2: negative, zero or positive.
+# If all the fields both keys have are equal, returns pPKey2.defaultRc. With bSkip, the caller has found the
+# first fields equal. Corruption sets pPKey2.errCode to SQLITE_CORRUPT and returns 0; a failed conversion
+# sets it to SQLITE_NOMEM.
+# C: sqlite3VdbeRecordCompareWithSkip
+pub safe func recordCompareWithSkip(nKey1: int, aKey1: ByteBuf, off1: int, pPKey2: UnpackedRecord,
+                                    bSkip: bool): int {
+    let p2 = pPKey2;
+    var d1 = 0;                     # Offset into aKey[] of next data element
+    var i = 0;                      # Index of next field to compare
+    var szHdr1 = 0;                 # Size of record header in bytes
+    var idx1 = 0;                   # Offset of first type in header
+    var rc = 0;                     # Return value
+    var iRhs = 0;                   # Next field of pPKey2 to compare
+    var mem1 = memInit(None, MEM_Null);
+
+    # If bSkip is true, then the caller has already determined that the first two elements in the keys are
+    # equal. Fix the various stack variables so that this routine begins comparing at the second field.
+    if (bSkip) {
+        var s1 = getByte(aKey1, off1 + 1);
+        if (s1 < 0x80) {
+            idx1 = 2;
+        } else {
+            let (nb, v) = getVarint32(aKey1, off1 + 1);
+            s1 = v;
+            idx1 = 1 + nb;
+        }
+        szHdr1 = getByte(aKey1, off1);
+        d1 = szHdr1 + serialTypeLen(s1);
+        i = 1;
+        iRhs = 1;
+    } else {
+        szHdr1 = getByte(aKey1, off1);
+        if (szHdr1 < 0x80) {
+            idx1 = 1;
+        } else {
+            let (nb, v) = getVarint32(aKey1, off1);
+            szHdr1 = v;
+            idx1 = nb;
+        }
+        d1 = szHdr1;
+        i = 0;
+    }
+    if (d1 > nKey1) {
+        p2.errCode = SQLITE_CORRUPT;
+        return 0;   # Corruption
+    }
+
+    while (true) {
+        let pRhs = p2.aMem[iRhs];
+        var serialType = 0;
+
+        if ((pRhs.flags & (MEM_Int | MEM_IntReal)) != 0) {
+            # RHS is an integer
+            serialType = getByte(aKey1, off1 + idx1);
+            if (serialType >= 10) {
+                rc = if (serialType == 10) { -1 } else { 1 };
+            } else if (serialType == 0) {
+                rc = -1;
+            } else if (serialType == 7) {
+                serialGet7(aKey1, off1 + d1, edits: mem1);
+                rc = -intFloatCompare(pRhs.i, mem1.r);
+            } else {
+                let lhs = recordDecodeInt(serialType, aKey1, off1 + d1);
+                let rhs = pRhs.i;
+                if (lhs < rhs) {
+                    rc = -1;
+                } else if (lhs > rhs) {
+                    rc = 1;
+                }
+            }
+        } else if ((pRhs.flags & MEM_Real) != 0) {
+            # RHS is real
+            serialType = getByte(aKey1, off1 + idx1);
+            if (serialType >= 10) {
+                # Serial types 12 or greater are strings and blobs (greater than numbers). Types 10 and 11 are
+                # currently "reserved for future use".
+                rc = if (serialType == 10) { -1 } else { 1 };
+            } else if (serialType == 0) {
+                rc = -1;
+            } else if (serialType == 7) {
+                if (serialGet7(aKey1, off1 + d1, edits: mem1)) {
+                    rc = -1;   # mem1 is a NaN
+                } else if (mem1.r < pRhs.r) {
+                    rc = -1;
+                } else if (mem1.r > pRhs.r) {
+                    rc = 1;
+                }
+            } else {
+                serialGet(aKey1, off1 + d1, serialType, edits: mem1);
+                rc = intFloatCompare(mem1.i, pRhs.r);
+            }
+        } else if ((pRhs.flags & MEM_Str) != 0) {
+            # RHS is a string
+            let (_, st) = getVarint32(aKey1, off1 + idx1);
+            serialType = st;
+            if (serialType < 12) {
+                rc = -1;
+            } else if ((serialType & 0x01) == 0) {
+                rc = 1;
+            } else {
+                mem1.n = (serialType - 12) / 2;
+                let pKeyInfo = p2.pKeyInfo;
+                if (d1 + mem1.n > nKey1 || pKeyInfo.nAllField <= i) {
+                    p2.errCode = SQLITE_CORRUPT;
+                    return 0;   # Corruption
+                }
+                match (pKeyInfo.aColl[i]) {
+                    Some(coll) => {
+                        mem1.enc = pKeyInfo.enc;
+                        mem1.db = Some(pKeyInfo.db);
+                        mem1.flags = MEM_Str;
+                        mem1.z = aKey1;
+                        mem1.zOff = off1 + d1;
+                        var err: list[int] = [p2.errCode];
+                        rc = vdbeCompareMemString(mem1, pRhs, coll, edits: err);
+                        p2.errCode = err[0];
+                    }
+                    None => {
+                        let nCmp = if (mem1.n < pRhs.n) { mem1.n } else { pRhs.n };
+                        rc = compare(aKey1, off1 + d1, pRhs.z, pRhs.zOff, nCmp);
+                        if (rc == 0) { rc = mem1.n - pRhs.n; }
+                    }
+                }
+            }
+        } else if ((pRhs.flags & MEM_Blob) != 0) {
+            # RHS is a blob
+            let (_, st) = getVarint32(aKey1, off1 + idx1);
+            serialType = st;
+            if (serialType < 12 || (serialType & 0x01) != 0) {
+                rc = -1;
+            } else {
+                let nStr = (serialType - 12) / 2;
+                if (d1 + nStr > nKey1) {
+                    p2.errCode = SQLITE_CORRUPT;
+                    return 0;   # Corruption
+                } else if ((pRhs.flags & MEM_Zero) != 0) {
+                    if (!isAllZero(aKey1, off1 + d1, nStr)) {
+                        rc = 1;
+                    } else {
+                        rc = nStr - pRhs.i;
+                    }
+                } else {
+                    let nCmp = if (nStr < pRhs.n) { nStr } else { pRhs.n };
+                    rc = compare(aKey1, off1 + d1, pRhs.z, pRhs.zOff, nCmp);
+                    if (rc == 0) { rc = nStr - pRhs.n; }
+                }
+            }
+        } else {
+            # RHS is null
+            serialType = getByte(aKey1, off1 + idx1);
+            if (serialType == 0 || serialType == 10 || (serialType == 7 && serialGet7(aKey1, off1 + d1, edits: mem1))) {
+                # equal
+            } else {
+                rc = 1;
+            }
+        }
+
+        if (rc != 0) {
+            let sortFlags = p2.pKeyInfo.aSortFlags[i];
+            if (sortFlags != 0) {
+                let nullSide = if (serialType == 0 || (pRhs.flags & MEM_Null) != 0) { 1 } else { 0 };
+                if ((sortFlags & KEYINFO_ORDER_BIGNULL) == 0 || (sortFlags & KEYINFO_ORDER_DESC) != nullSide) {
+                    rc = -rc;
+                }
+            }
+            return rc;
+        }
+
+        i += 1;
+        if (i == p2.nField) { break; }
+        iRhs += 1;
+        d1 += serialTypeLen(serialType);
+        if (d1 > nKey1) { break; }
+        idx1 += varintLen(serialType as uint64);
+        if (idx1 >= szHdr1) {
+            p2.errCode = SQLITE_CORRUPT;
+            return 0;   # Corrupt index
+        }
+    }
+
+    # rc==0 here means that one or both of the keys ran out of fields and all the fields up to that point were
+    # equal. Return the default_rc value.
+    p2.eqSeen = true;
+    return p2.defaultRc;
+}
+
+# C: sqlite3VdbeRecordCompare
+pub safe func recordCompare(nKey1: int, aKey1: ByteBuf, off1: int, pPKey2: UnpackedRecord): int {
+    return recordCompareWithSkip(nKey1, aKey1, off1, pPKey2, false);
+}
+
+# recordCompare when the first field of pPKey2 is an integer and the record's header size fits one byte (63
+# or less: the comparator reads the first value at the header size masked to 6 bits).
+# C: vdbeRecordCompareInt
+pub safe func vdbeRecordCompareInt(nKey1: int, pKey1: ByteBuf, off1: int, pPKey2: UnpackedRecord): int {
+    let p2 = pPKey2;
+    let aKey = off1 + (getByte(pKey1, off1) & 0x3F);
+    let serialType = getByte(pKey1, off1 + 1);
+    var lhs = 0;
+    if (serialType == 1) {
+        lhs = oneByteInt(pKey1, aKey);
+    } else if (serialType == 2) {
+        lhs = twoByteInt(pKey1, aKey);
+    } else if (serialType == 3) {
+        lhs = threeByteInt(pKey1, aKey);
+    } else if (serialType == 4) {
+        lhs = fourByteInt(pKey1, aKey);
+    } else if (serialType == 5) {
+        lhs = sixByteInt(pKey1, aKey);
+    } else if (serialType == 6) {
+        lhs = bitsToI64(getBE(pKey1, aKey, 8));
+    } else if (serialType == 8) {
+        lhs = 0;
+    } else if (serialType == 9) {
+        lhs = 1;
+    } else {
+        return recordCompare(nKey1, pKey1, off1, pPKey2);
+    }
+
+    let v = p2.uI;
+    var res = 0;
+    if (v > lhs) {
+        res = p2.r1;
+    } else if (v < lhs) {
+        res = p2.r2;
+    } else if (p2.nField > 1) {
+        # The first fields of the two keys are equal. Compare the trailing fields.
+        res = recordCompareWithSkip(nKey1, pKey1, off1, pPKey2, true);
+    } else {
+        # The first fields of the two keys are equal and there are no trailing fields.
+        res = p2.defaultRc;
+        p2.eqSeen = true;
+    }
+    return res;
+}
+
+# recordCompare when the first field of pPKey2 is a string compared with BINARY and the record's header size
+# fits one byte.
+# C: vdbeRecordCompareString
+pub safe func vdbeRecordCompareString(nKey1: int, pKey1: ByteBuf, off1: int, pPKey2: UnpackedRecord): int {
+    let p2 = pPKey2;
+    var serialType = oneByteInt(pKey1, off1 + 1);
+    var res = 0;
+    while (true) {
+        if (serialType < 12) {
+            if (serialType < 0) {
+                let (_, st) = getVarint32(pKey1, off1 + 1);
+                # C reads the u32 into an int: types from 2^31 are negative.
+                serialType = if (st >= 0x80000000) { st - 0x100000000 } else { st };
+                if (serialType >= 12) { continue; }
+            }
+            res = p2.r1;      # (pKey1/nKey1) is a number or a null
+        } else if ((serialType & 0x01) == 0) {
+            res = p2.r2;      # (pKey1/nKey1) is a blob
+        } else {
+            let szHdr = getByte(pKey1, off1);
+            let nStr = (serialType - 12) / 2;
+            if (szHdr + nStr > nKey1) {
+                p2.errCode = SQLITE_CORRUPT;
+                return 0;     # Corruption
+            }
+            let nCmp = if (p2.n < nStr) { p2.n } else { nStr };
+            res = compare(pKey1, off1 + szHdr, p2.uZ, p2.uZOff, nCmp);
+            if (res > 0) {
+                res = p2.r2;
+            } else if (res < 0) {
+                res = p2.r1;
+            } else {
+                res = nStr - p2.n;
+                if (res == 0) {
+                    if (p2.nField > 1) {
+                        res = recordCompareWithSkip(nKey1, pKey1, off1, pPKey2, true);
+                    } else {
+                        res = p2.defaultRc;
+                        p2.eqSeen = true;
+                    }
+                } else if (res > 0) {
+                    res = p2.r2;
+                } else {
+                    res = p2.r1;
+                }
+            }
+        }
+        break;
+    }
+    return res;
+}
+
+# Which comparator suits p (0 recordCompare, 1 vdbeRecordCompareInt, 2 vdbeRecordCompareString), after
+# setting p.r1, p.r2 and the cache of aMem[0] that comparator uses. The fast comparators assume a header of
+# 63 bytes or less, which 13 fields or fewer guarantee.
+# C: sqlite3VdbeFindCompare
+pub safe func findCompareKind(p: UnpackedRecord): int {
+    let pr = p;
+    let pKeyInfo = pr.pKeyInfo;
+    if (pKeyInfo.nAllField <= 13) {
+        let flags = pr.aMem[0].flags;
+        if (pKeyInfo.aSortFlags[0] != 0) {
+            if ((pKeyInfo.aSortFlags[0] & KEYINFO_ORDER_BIGNULL) != 0) {
+                return 0;
+            }
+            pr.r1 = 1;
+            pr.r2 = -1;
+        } else {
+            pr.r1 = -1;
+            pr.r2 = 1;
+        }
+        if ((flags & MEM_Int) != 0) {
+            pr.uI = pr.aMem[0].i;
+            return 1;
+        }
+        var binary = false;
+        match (pKeyInfo.aColl[0]) {
+            Some(_) => {}
+            None => { binary = true; }
+        }
+        if ((flags & (MEM_Real | MEM_IntReal | MEM_Null | MEM_Blob)) == 0 && binary) {
+            pr.uZ = pr.aMem[0].z;
+            pr.uZOff = pr.aMem[0].zOff;
+            pr.n = pr.aMem[0].n;
+            return 2;
+        }
+    }
+    return 0;
+}
+
+# A comparator suited to p, compatible with recordCompare.
+# C: sqlite3VdbeFindCompare
+pub safe func findCompare(p: UnpackedRecord): fn(int, ByteBuf, int, UnpackedRecord): int {
+    let k = findCompareKind(p);
+    if (k == 1) { return vdbeRecordCompareInt; }
+    if (k == 2) { return vdbeRecordCompareString; }
+    return recordCompare;
+}
+
+# ---- vdbe.c: OP_MakeRecord ----
+
+# Encodes the nField registers aMem[iData0...] into a record in pOut (C: OP_MakeRecord P1=iData0 P2=nField
+# P3=pOut P4=zAffinity). zAffinity, if not empty, holds an affinity for each of the first fields; it is applied
+# first. A file format below 4 stores 0 and 1 in a byte. A trailing zero-blob stays a MEM_Zero tail of the
+# record. SQLITE_ENABLE_NULL_TRIM is off. Returns SQLITE_OK, SQLITE_TOOBIG or SQLITE_NOMEM.
+# C: OP_MakeRecord (vdbe.c)
+pub safe func makeRecord(aMem: list[Mem], iData0: int, nField: int, zAffinity: list[int], encoding: int,
+                         minWriteFileFormat: int, edits pOut: Mem, db: Sqlite3): int {
+    var nData = 0;          # Number of bytes of data space
+    var nHdr = 0;           # Number of bytes of header space
+    var nZero = 0;          # Number of zero bytes at the end of the record
+    let iLast = iData0 + nField - 1;
+
+    # Apply the requested affinity to all inputs
+    var k = 0;
+    while (k < zAffinity.len()) {
+        var pRec = aMem[iData0 + k];
+        applyAffinity(edits: pRec, zAffinity[k], encoding);
+        if (zAffinity[k] == SQLITE_AFF_REAL && (pRec.flags & MEM_Int) != 0) {
+            pRec.flags = pRec.flags | MEM_IntReal;
+            pRec.flags = pRec.flags & bnot MEM_Int;
+        }
+        k += 1;
+    }
+
+    # Loop through the elements that will make up the record to figure out how much space is required for the
+    # new record. After this loop, the Mem.uTemp field of each term holds its serial type.
+    var j = iLast;
+    while (true) {
+        var pRec = aMem[j];
+        if ((pRec.flags & MEM_Null) != 0) {
+            # MEM_Null and MEM_Zero: an unchanging virtual table column (serial type 10, internal use only)
+            pRec.uTemp = if ((pRec.flags & MEM_Zero) != 0) { 10 } else { 0 };
+            nHdr += 1;
+        } else if ((pRec.flags & (MEM_Int | MEM_IntReal)) != 0) {
+            # Figure out whether to use 1, 2, 4, 6 or 8 bytes.
+            let i = pRec.i;
+            # ~i for a negative i, written -(i + 1): the interpreter's bnot overflows on the smallest int64 (B9)
+            let uu = if (i < 0) { -(i + 1) } else { i };
+            nHdr += 1;
+            if (uu <= 127) {
+                if ((i & 1) == i && minWriteFileFormat >= 4) {
+                    pRec.uTemp = 8 + uu;
+                } else {
+                    nData += 1;
+                    pRec.uTemp = 1;
+                }
+            } else if (uu <= 32767) {
+                nData += 2;
+                pRec.uTemp = 2;
+            } else if (uu <= 8388607) {
+                nData += 3;
+                pRec.uTemp = 3;
+            } else if (uu <= 2147483647) {
+                nData += 4;
+                pRec.uTemp = 4;
+            } else if (uu <= 140737488355327) {
+                nData += 6;
+                pRec.uTemp = 5;
+            } else {
+                nData += 8;
+                if ((pRec.flags & MEM_IntReal) != 0) {
+                    # An IntReal that takes 8 bytes as an integer might as well be an 8-byte float
+                    pRec.r = pRec.i as float;
+                    pRec.flags = pRec.flags & bnot MEM_IntReal;
+                    pRec.flags = pRec.flags | MEM_Real;
+                    pRec.uTemp = 7;
+                } else {
+                    pRec.uTemp = 6;
+                }
+            }
+        } else if ((pRec.flags & MEM_Real) != 0) {
+            nHdr += 1;
+            nData += 8;
+            pRec.uTemp = 7;
+        } else {
+            var len = pRec.n;
+            var serialType = len * 2 + 12 + (if ((pRec.flags & MEM_Str) != 0) { 1 } else { 0 });
+            if ((pRec.flags & MEM_Zero) != 0) {
+                serialType += pRec.i * 2;
+                if (nData != 0) {
+                    if (memExpandBlob(edits: pRec) != SQLITE_OK) {
+                        oomFault(db);
+                        return SQLITE_NOMEM;
+                    }
+                    len += pRec.i;
+                } else {
+                    nZero += pRec.i;
+                }
+            }
+            nData += len;
+            nHdr += varintLen(serialType as uint64);
+            pRec.uTemp = serialType;
+        }
+        if (j == iData0) { break; }
+        j -= 1;
+    }
+
+    # The header begins with a single varint which determines the total number of bytes in the header,
+    # including the size varint itself.
+    if (nHdr <= 126) {
+        nHdr += 1;
+    } else {
+        let nVarint = varintLen(nHdr as uint64);
+        nHdr += nVarint;
+        if (nVarint < varintLen(nHdr as uint64)) { nHdr += 1; }
+    }
+    let nByte = nHdr + nData;
+
+    # Make sure the output register has a buffer large enough to store the new record.
+    if (nByte + nZero <= pOut.szMalloc) {
+        pOut.z = pOut.zMalloc;
+        pOut.zOff = 0;
+    } else {
+        if (nByte + nZero > db.aLimit[SQLITE_LIMIT_LENGTH]) {
+            return SQLITE_TOOBIG;
+        }
+        if (memClearAndResize(edits: pOut, nByte) != SQLITE_OK) {
+            oomFault(db);
+            return SQLITE_NOMEM;
+        }
+    }
+    pOut.n = nByte;
+    pOut.flags = MEM_Blob;
+    if (nZero != 0) {
+        pOut.i = nZero;
+        pOut.flags = pOut.flags | MEM_Zero;
+    }
+    var zHdr = 0;           # Where to write next byte of the header
+    var zPayload = nHdr;    # Where to write next byte of the payload
+
+    # Write the record
+    if (nHdr < 0x80) {
+        putByte(edits: pOut.z, zHdr, nHdr);
+        zHdr += 1;
+    } else {
+        zHdr += putVarint(edits: pOut.z, zHdr, nHdr as uint64);
+    }
+    j = iData0;
+    while (true) {
+        let pRec = aMem[j];
+        let serialType = pRec.uTemp;
+        if (serialType <= 7) {
+            putByte(edits: pOut.z, zHdr, serialType);
+            zHdr += 1;
+            if (serialType != 0) {
+                let v = if (serialType == 7) { floatBits(pRec.r) } else { i64ToBits(pRec.i) };
+                let len = SMALL_TYPE_SIZES[serialType];
+                putBE(edits: pOut.z, zPayload, len, v);
+                zPayload += len;
+            }
+        } else if (serialType < 0x80) {
+            putByte(edits: pOut.z, zHdr, serialType);
+            zHdr += 1;
+            if (serialType >= 14 && pRec.n > 0) {
+                copy(edits: pOut.z, zPayload, pRec.z, pRec.zOff, pRec.n);
+                zPayload += pRec.n;
+            }
+        } else {
+            zHdr += putVarint(edits: pOut.z, zHdr, serialType as uint64);
+            if (pRec.n != 0) {
+                copy(edits: pOut.z, zPayload, pRec.z, pRec.zOff, pRec.n);
+                zPayload += pRec.n;
+            }
+        }
+        if (j == iLast) { break; }
+        j += 1;
+    }
+    return SQLITE_OK;
+}
+
+# ---- vdbe.c: OP_Column ----
+
+# What OP_Column keeps of a cursor's current record: the record (szRow bytes of a payloadSize-byte payload),
+# the serial types and offsets parsed so far, and where header parsing stopped. aType and aOffset have room
+# for nField columns.
+# C: the VdbeCursor fields aRow, szRow, payloadSize, cacheStatus, nHdrParsed, iHdrOffset, aType, aOffset
+pub class RecordCursor {
+    pub var aRow: ByteBuf;
+    pub var rowOff: int;
+    pub var szRow: int;
+    pub var payloadSize: int;
+    pub var cacheValid: bool = false;        # C: cacheStatus==p->cacheCtr
+    pub var nHdrParsed: int = 0;             # Number of aType[] entries that are valid
+    pub var iHdrOffset: int = 0;             # Offset to next unparsed byte of the header
+    pub var aType: list[int] = [];           # Type values for all entries in the record
+    pub var aOffset: list[int] = [];         # Pointer to aType[nField]: offsets of the values
+
+    new(aRow: ByteBuf, rowOff: int, n: int, nField: int) {
+        this.aRow = aRow;
+        this.rowOff = rowOff;
+        this.szRow = n;
+        this.payloadSize = n;
+        var k = 0;
+        while (k < nField) {
+            this.aType.push(0);
+            this.aOffset.push(0);
+            k += 1;
+        }
+        this.aOffset.push(0);
+    }
+}
+
+# Reads column p2 of pC's record into pDest. A record with fewer columns gives pDefault (a shallow copy,
+# MEM_Static), or NULL. Text and blobs are copied into pDest's own buffer, with two zero bytes after. Returns
+# SQLITE_OK, SQLITE_CORRUPT, SQLITE_TOOBIG or SQLITE_NOMEM; after an error, pDest may be half set (TOOBIG
+# leaves the new length on the old buffer) and must be released.
+# C: OP_Column (vdbe.c), for a record held whole in memory
+pub safe func recordColumn(pC: RecordCursor, p2: int, edits pDest: Mem, pDefault: Option[Mem], encoding: int,
+                           db: Sqlite3): int {
+    let c = pC;
+    var t = 0;              # A type code from the record header
+    var readHeader = false;
+    if (!c.cacheValid) {
+        c.cacheValid = true;
+        let b0 = getByte(c.aRow, c.rowOff);
+        if (b0 < 0x80) {
+            c.aOffset[0] = b0;
+            c.iHdrOffset = 1;
+        } else {
+            let (nb, v) = getVarint32(c.aRow, c.rowOff);
+            c.aOffset[0] = v;
+            c.iHdrOffset = nb;
+        }
+        c.nHdrParsed = 0;
+        if (c.szRow < c.aOffset[0]) {
+            # The header is not all in aRow: with no b-tree behind the record, it is corrupt.
+            return SQLITE_CORRUPT;
+        }
+        readHeader = true;
+    }
+
+    # Make sure at least the first p2+1 entries of the header have been parsed.
+    if (readHeader || c.nHdrParsed <= p2) {
+        if (readHeader || c.iHdrOffset < c.aOffset[0]) {
+            # Fill in aType[i] and aOffset[i] values through the p2-th field.
+            var i = c.nHdrParsed;
+            var offset64 = c.aOffset[i];
+            var zHdr = c.iHdrOffset;
+            let zEndHdr = c.aOffset[0];
+            while (true) {
+                t = getByte(c.aRow, c.rowOff + zHdr);
+                if (t < 0x80) {
+                    c.aType[i] = t;
+                    zHdr += 1;
+                    offset64 += oneByteSerialTypeLen(t);
+                } else {
+                    let (nb, v) = getVarint32(c.aRow, c.rowOff + zHdr);
+                    t = v;
+                    zHdr += nb;
+                    c.aType[i] = t;
+                    offset64 += serialTypeLen(t);
+                }
+                i += 1;
+                c.aOffset[i] = offset64 & 0xffffffff;
+                if (!(i <= p2 && zHdr < zEndHdr)) { break; }
+            }
+
+            # The record is corrupt if (1) the bytes of the header extend past the declared header size, (2) the
+            # entire header was used but not all data was used, or (3) the end of the data extends beyond the
+            # end of the record.
+            if ((zHdr >= zEndHdr && (zHdr > zEndHdr || offset64 != c.payloadSize)) || offset64 > c.payloadSize) {
+                if (c.aOffset[0] == 0) {
+                    i = 0;
+                    zHdr = zEndHdr;
+                } else {
+                    return SQLITE_CORRUPT;
+                }
+            }
+            c.nHdrParsed = i;
+            c.iHdrOffset = zHdr;
+        } else {
+            t = 0;
+        }
+
+        # The record has fewer than p2 columns: the result is the default value or a NULL.
+        if (c.nHdrParsed <= p2) {
+            match (pDefault) {
+                Some(d) => { memShallowCopy(edits: pDest, d, MEM_Static); }
+                None => { memSetNull(edits: pDest); }
+            }
+            return SQLITE_OK;
+        }
+    } else {
+        t = c.aType[p2];
+    }
+
+    # Extract the content for the p2+1-th column.
+    if ((pDest.flags & (MEM_Agg | MEM_Dyn)) != 0) {
+        memSetNull(edits: pDest);
+    }
+    if (c.szRow >= c.aOffset[p2 + 1]) {
+        let zData = c.rowOff + c.aOffset[p2];
+        if (t < 12) {
+            serialGet(c.aRow, zData, t, edits: pDest);
+        } else {
+            # A string needs a persistent value, not MEM_Ephem: copy it.
+            let len = (t - 12) / 2;
+            pDest.n = len;
+            pDest.enc = encoding;
+            if (pDest.szMalloc < len + 2) {
+                if (len > db.aLimit[SQLITE_LIMIT_LENGTH]) { return SQLITE_TOOBIG; }
+                pDest.flags = MEM_Null;
+                if (memGrow(edits: pDest, len + 2, false) != SQLITE_OK) {
+                    oomFault(db);
+                    return SQLITE_NOMEM;
+                }
+            } else {
+                pDest.z = pDest.zMalloc;
+                pDest.zOff = 0;
+            }
+            copy(edits: pDest.z, pDest.zOff, c.aRow, zData, len);
+            putByte(edits: pDest.z, pDest.zOff + len, 0);
+            putByte(edits: pDest.z, pDest.zOff + len + 1, 0);
+            pDest.flags = if ((t & 1) == 1) { MEM_Str | MEM_Term } else { MEM_Blob };
+        }
+    } else {
+        # The value is on overflow pages, which a record held in memory does not have.
+        return SQLITE_INTERNAL;
+    }
+    return SQLITE_OK;
+}

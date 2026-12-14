@@ -1692,6 +1692,813 @@ static void kmMem(int v){
   kmDb = 0;
 }
 
+/* Record format known answers (E09 s2): records built from random values by the body of OP_MakeRecord, then
+** unpacked (sqlite3VdbeRecordUnpack), compared (sqlite3VdbeRecordCompare and the comparator
+** sqlite3VdbeFindCompare picks) and read column by column (the in-memory part of OP_Column). OP_MakeRecord and
+** OP_Column are inlined in sqlite3VdbeExec, so their bodies are copied below (sqlite3.c 3.46.0, vdbe.c), with
+** the cursor and overflow parts that need a b-tree left out and the error labels turned into return codes. */
+static int katMakeRecord(Mem *pData0, int nField, const char *zAffinity, u8 encoding, int minWriteFileFormat,
+                         Mem *pOut, sqlite3 *db){
+  Mem *pRec; u64 nData; int nHdr; i64 nByte; i64 nZero; int nVarint; u32 serial_type; Mem *pLast;
+  u32 len; u8 *zHdr; u8 *zPayload;
+  nData = 0; nHdr = 0; nZero = 0;
+  pLast = &pData0[nField-1];
+  if( zAffinity ){
+    pRec = pData0;
+    do{
+      applyAffinity(pRec, zAffinity[0], encoding);
+      if( zAffinity[0]==SQLITE_AFF_REAL && (pRec->flags & MEM_Int) ){
+        pRec->flags |= MEM_IntReal;
+        pRec->flags &= ~(MEM_Int);
+      }
+      zAffinity++;
+      pRec++;
+    }while( zAffinity[0] );
+  }
+  pRec = pLast;
+  do{
+    if( pRec->flags & MEM_Null ){
+      if( pRec->flags & MEM_Zero ){
+        pRec->uTemp = 10;
+      }else{
+        pRec->uTemp = 0;
+      }
+      nHdr++;
+    }else if( pRec->flags & (MEM_Int|MEM_IntReal) ){
+      i64 i = pRec->u.i;
+      u64 uu;
+      if( i<0 ){ uu = ~i; }else{ uu = i; }
+      nHdr++;
+      if( uu<=127 ){
+        if( (i&1)==i && minWriteFileFormat>=4 ){
+          pRec->uTemp = 8+(u32)uu;
+        }else{
+          nData++;
+          pRec->uTemp = 1;
+        }
+      }else if( uu<=32767 ){
+        nData += 2; pRec->uTemp = 2;
+      }else if( uu<=8388607 ){
+        nData += 3; pRec->uTemp = 3;
+      }else if( uu<=2147483647 ){
+        nData += 4; pRec->uTemp = 4;
+      }else if( uu<=140737488355327LL ){
+        nData += 6; pRec->uTemp = 5;
+      }else{
+        nData += 8;
+        if( pRec->flags & MEM_IntReal ){
+          pRec->u.r = (double)pRec->u.i;
+          pRec->flags &= ~MEM_IntReal;
+          pRec->flags |= MEM_Real;
+          pRec->uTemp = 7;
+        }else{
+          pRec->uTemp = 6;
+        }
+      }
+    }else if( pRec->flags & MEM_Real ){
+      nHdr++;
+      nData += 8;
+      pRec->uTemp = 7;
+    }else{
+      len = (u32)pRec->n;
+      serial_type = (len*2) + 12 + ((pRec->flags & MEM_Str)!=0);
+      if( pRec->flags & MEM_Zero ){
+        serial_type += pRec->u.nZero*2;
+        if( nData ){
+          if( sqlite3VdbeMemExpandBlob(pRec) ){ sqlite3OomFault(db); return SQLITE_NOMEM; }
+          len += pRec->u.nZero;
+        }else{
+          nZero += pRec->u.nZero;
+        }
+      }
+      nData += len;
+      nHdr += sqlite3VarintLen(serial_type);
+      pRec->uTemp = serial_type;
+    }
+    if( pRec==pData0 ) break;
+    pRec--;
+  }while(1);
+  if( nHdr<=126 ){
+    nHdr += 1;
+  }else{
+    nVarint = sqlite3VarintLen(nHdr);
+    nHdr += nVarint;
+    if( nVarint<sqlite3VarintLen(nHdr) ) nHdr++;
+  }
+  nByte = nHdr+nData;
+  if( nByte+nZero<=pOut->szMalloc ){
+    pOut->z = pOut->zMalloc;
+  }else{
+    if( nByte+nZero>db->aLimit[SQLITE_LIMIT_LENGTH] ){
+      return SQLITE_TOOBIG;
+    }
+    if( sqlite3VdbeMemClearAndResize(pOut, (int)nByte) ){
+      sqlite3OomFault(db); return SQLITE_NOMEM;
+    }
+  }
+  pOut->n = (int)nByte;
+  pOut->flags = MEM_Blob;
+  if( nZero ){
+    pOut->u.nZero = nZero;
+    pOut->flags |= MEM_Zero;
+  }
+  zHdr = (u8 *)pOut->z;
+  zPayload = zHdr + nHdr;
+  if( nHdr<0x80 ){
+    *(zHdr++) = nHdr;
+  }else{
+    zHdr += sqlite3PutVarint(zHdr,nHdr);
+  }
+  pRec = pData0;
+  while( 1 ){
+    serial_type = pRec->uTemp;
+    if( serial_type<=7 ){
+      *(zHdr++) = serial_type;
+      if( serial_type==0 ){
+      }else{
+        u64 v;
+        if( serial_type==7 ){
+          memcpy(&v, &pRec->u.r, sizeof(v));
+        }else{
+          v = pRec->u.i;
+        }
+        len = sqlite3SmallTypeSizes[serial_type];
+        switch( len ){
+          default: zPayload[7] = (u8)(v&0xff); v >>= 8;
+                   zPayload[6] = (u8)(v&0xff); v >>= 8;
+                   /* no break */ deliberate_fall_through
+          case 6:  zPayload[5] = (u8)(v&0xff); v >>= 8;
+                   zPayload[4] = (u8)(v&0xff); v >>= 8;
+                   /* no break */ deliberate_fall_through
+          case 4:  zPayload[3] = (u8)(v&0xff); v >>= 8;
+                   /* no break */ deliberate_fall_through
+          case 3:  zPayload[2] = (u8)(v&0xff); v >>= 8;
+                   /* no break */ deliberate_fall_through
+          case 2:  zPayload[1] = (u8)(v&0xff); v >>= 8;
+                   /* no break */ deliberate_fall_through
+          case 1:  zPayload[0] = (u8)(v&0xff);
+        }
+        zPayload += len;
+      }
+    }else if( serial_type<0x80 ){
+      *(zHdr++) = serial_type;
+      if( serial_type>=14 && pRec->n>0 ){
+        memcpy(zPayload, pRec->z, pRec->n);
+        zPayload += pRec->n;
+      }
+    }else{
+      zHdr += sqlite3PutVarint(zHdr, serial_type);
+      if( pRec->n ){
+        memcpy(zPayload, pRec->z, pRec->n);
+        zPayload += pRec->n;
+      }
+    }
+    if( pRec==pLast ) break;
+    pRec++;
+  }
+  return SQLITE_OK;
+}
+
+/* The fields of VdbeCursor that OP_Column uses for a record held whole in memory (szRow==payloadSize). */
+#define KR_MAXCOL 72
+typedef struct KatCsr KatCsr;
+struct KatCsr {
+  const u8 *aRow;
+  u32 szRow, payloadSize;
+  int cacheValid;
+  u16 nHdrParsed;
+  u32 iHdrOffset;
+  u32 aType[KR_MAXCOL];
+  u32 aOffset[KR_MAXCOL+1];
+};
+static int katColumn(KatCsr *pC, u32 p2, Mem *pDest, Mem *pDefault, u8 encoding, sqlite3 *db){
+  u32 *aOffset = pC->aOffset;
+  int len; int i; const u8 *zData; const u8 *zHdr; const u8 *zEndHdr; u64 offset64; u32 t;
+  if( !pC->cacheValid ){
+    pC->cacheValid = 1;
+    if( (aOffset[0] = pC->aRow[0])<0x80 ){
+      pC->iHdrOffset = 1;
+    }else{
+      pC->iHdrOffset = sqlite3GetVarint32(pC->aRow, aOffset);
+    }
+    pC->nHdrParsed = 0;
+    if( pC->szRow<aOffset[0] ){
+      /* the header is not all in aRow: with no b-tree behind it, the record is corrupt */
+      return SQLITE_CORRUPT;
+    }else{
+      zData = pC->aRow;
+      goto op_column_read_header;
+    }
+  }
+  if( pC->nHdrParsed<=p2 ){
+    if( pC->iHdrOffset<aOffset[0] ){
+      zData = pC->aRow;
+    op_column_read_header:
+      i = pC->nHdrParsed;
+      offset64 = aOffset[i];
+      zHdr = zData + pC->iHdrOffset;
+      zEndHdr = zData + aOffset[0];
+      do{
+        if( (pC->aType[i] = t = zHdr[0])<0x80 ){
+          zHdr++;
+          offset64 += sqlite3VdbeOneByteSerialTypeLen(t);
+        }else{
+          zHdr += sqlite3GetVarint32(zHdr, &t);
+          pC->aType[i] = t;
+          offset64 += sqlite3VdbeSerialTypeLen(t);
+        }
+        aOffset[++i] = (u32)(offset64 & 0xffffffff);
+      }while( (u32)i<=p2 && zHdr<zEndHdr );
+      if( (zHdr>=zEndHdr && (zHdr>zEndHdr || offset64!=pC->payloadSize))
+       || (offset64 > pC->payloadSize)
+      ){
+        if( aOffset[0]==0 ){
+          i = 0;
+          zHdr = zEndHdr;
+        }else{
+          return SQLITE_CORRUPT;
+        }
+      }
+      pC->nHdrParsed = i;
+      pC->iHdrOffset = (u32)(zHdr - zData);
+    }else{
+      t = 0;
+    }
+    if( pC->nHdrParsed<=p2 ){
+      if( pDefault ){
+        sqlite3VdbeMemShallowCopy(pDest, pDefault, MEM_Static);
+      }else{
+        sqlite3VdbeMemSetNull(pDest);
+      }
+      return SQLITE_OK;
+    }
+  }else{
+    t = pC->aType[p2];
+  }
+  if( VdbeMemDynamic(pDest) ){
+    sqlite3VdbeMemSetNull(pDest);
+  }
+  if( pC->szRow>=aOffset[p2+1] ){
+    zData = pC->aRow + aOffset[p2];
+    if( t<12 ){
+      sqlite3VdbeSerialGet(zData, t, pDest);
+    }else{
+      static const u16 aFlag[] = { MEM_Blob, MEM_Str|MEM_Term };
+      pDest->n = len = (t-12)/2;
+      pDest->enc = encoding;
+      if( pDest->szMalloc < len+2 ){
+        if( len>db->aLimit[SQLITE_LIMIT_LENGTH] ) return SQLITE_TOOBIG;
+        pDest->flags = MEM_Null;
+        if( sqlite3VdbeMemGrow(pDest, len+2, 0) ){ sqlite3OomFault(db); return SQLITE_NOMEM; }
+      }else{
+        pDest->z = pDest->zMalloc;
+      }
+      memcpy(pDest->z, zData, len);
+      pDest->z[len] = 0;
+      pDest->z[len+1] = 0;
+      pDest->flags = aFlag[t&1];
+    }
+  }else{
+    /* content past szRow is on overflow pages: unreachable when szRow==payloadSize */
+    return SQLITE_INTERNAL;
+  }
+  return SQLITE_OK;
+}
+
+#define KR_RECS 8
+#define KR_PAD 160
+#define KR_BUFSZ 4096
+static u8 aKrBuf[KR_RECS][KR_BUFSZ+KR_PAD];   /* records, zero padded: the fast comparators read ahead */
+static int aKrLen[KR_RECS];
+static int aKrFields[KR_RECS];
+static Mem aKrOut[KR_RECS];                    /* the OP_MakeRecord output registers */
+static Mem aKrIn[KR_MAXCOL];
+static Mem aKrDest[4];                         /* OP_Column destinations */
+static Mem krDefault;
+static sqlite3 *krDb;
+static sqlite3_int64 krBase;
+static void krState(const char *zTag, int s, Mem *p){
+  printf("= %s%d %x", zTag, s, p->flags);
+  if( p->flags & (MEM_Str|MEM_Blob) ) printf(" n%d", p->n);
+  printf(" %d", p->enc);
+  if( p->flags & (MEM_Int|MEM_IntReal) ) printf(" i%lld", p->u.i);
+  if( p->flags & MEM_Real ){ u64 b; memcpy(&b, &p->u.r, 8); printf(" r%016llx", (unsigned long long)b); }
+  if( p->flags & MEM_Zero ) printf(" z%d", p->u.nZero);
+  if( (p->flags & (MEM_Str|MEM_Blob))!=0 && p->z!=0 ){
+    printf(" s");
+    hexOut((const u8*)p->z, p->n);
+    if( p->flags & MEM_Term ){
+      printf(" t%02x", (u8)p->z[p->n]);
+      if( p->enc!=SQLITE_UTF8 ) printf("%02x", (u8)p->z[p->n+1]);
+    }
+  }
+  printf(" m%d\n", p->szMalloc);
+}
+static void krGlobal(void){
+  printf("g %lld %d\n", (long long)(sqlite3_memory_used() - krBase), krDb->mallocFailed);
+}
+/* Random content for a text or blob value: n bytes (n even for UTF-16 text). */
+static int krBytes(u8 *z, int maxN, int utf16){
+  static const u8 aByte[] = { 'a', 'b', 'A', 'B', 'z', ' ', '0', '1', 0x00, 0xC3, 0xA9, 0xFF, 0x80 };
+  u64 r = katNext();
+  int n = (int)(r%4==0 ? (r>>8)%maxN : (r>>8)%12), i;
+  if( utf16 ) n &= ~1;
+  for(i=0; i<n; i++){
+    u64 q = katNext();
+    if( utf16 && (i&1)==1 ){ z[i] = (q%5==0) ? (u8)(q>>8) : 0; continue; }   /* mostly ASCII code units */
+    z[i] = (q%3==0) ? (u8)(q>>8) : aByte[(q>>8)%sizeof(aByte)];
+  }
+  return n;
+}
+static void krValue(int k, u8 enc){
+  Mem *p = &aKrIn[k];
+  u64 r = katNext();
+  int kind = (int)(r%16);
+  u8 z[600];
+  int n;
+  sqlite3VdbeMemSetNull(p);
+  if( kind==0 ){
+    printf("f %d n\n", k);
+  }else if( kind==1 ){
+    printf("f %d N\n", k);
+    p->flags = MEM_Null|MEM_Zero; p->n = 0; p->u.nZero = 0;
+  }else if( kind<=5 ){
+    static const i64 aEdge[] = { 0, 1, 2, -1, 127, 128, -128, -129, 32767, 32768, -32768, -32769, 8388607,
+      8388608, -8388608, -8388609, 2147483647LL, 2147483648LL, -2147483648LL, -2147483649LL, 140737488355327LL,
+      140737488355328LL, -140737488355328LL, -140737488355329LL, LARGEST_INT64, SMALLEST_INT64 };
+    i64 x = kind<=3 ? (i64)((u64)aEdge[(r>>8)%(sizeof(aEdge)/sizeof(aEdge[0]))] + (r>>16)%3 - 1)
+                    : (i64)katNext() >> ((r>>8)%64);
+    if( kind==5 && (r>>20)%2 ){ printf("f %d j %lld\n", k, x); p->u.i = x; p->flags = MEM_IntReal; }
+    else{ printf("f %d i %lld\n", k, x); sqlite3VdbeMemSetInt64(p, x); }
+  }else if( kind<=7 ){
+    double d = kmDouble(); u64 b; memcpy(&b, &d, 8);
+    printf("f %d r %016llx\n", k, (unsigned long long)b);
+    sqlite3VdbeMemSetDouble(p, d);
+  }else if( kind<=11 ){
+    /* text in the record's encoding; sometimes a number, for the affinities */
+    static const char *azNum[] = { "12", "-7", "3.5", "1e3", " 42 ", "0x10", "9223372036854775808", "abc", "" };
+    if( (r>>8)%3==0 ){
+      const char *zN = azNum[(r>>12)%(sizeof(azNum)/sizeof(azNum[0]))];
+      int j, m = (int)strlen(zN);
+      if( enc==SQLITE_UTF8 ){ memcpy(z, zN, m); n = m; }
+      else{
+        for(j=0; j<m; j++){
+          z[2*j+(enc==SQLITE_UTF16LE?0:1)] = (u8)zN[j]; z[2*j+(enc==SQLITE_UTF16LE?1:0)] = 0;
+        }
+        n = 2*m;
+      }
+    }else{
+      n = krBytes(z, (r>>16)%5==0 ? 300 : 40, enc!=SQLITE_UTF8);
+    }
+    printf("f %d s ", k); hexStr((const char*)z, n); printf("\n");
+    sqlite3VdbeMemSetStr(p, (const char*)z, n, enc, SQLITE_TRANSIENT);
+  }else{
+    int nz = 0;
+    n = krBytes(z, (r>>16)%5==0 ? 300 : 30, 0);
+    if( kind>=14 ) nz = (int)((r>>24)%20);
+    printf("f %d b ", k); hexStr((const char*)z, n); printf(" %d\n", nz);
+    sqlite3VdbeMemSetStr(p, (const char*)z, n, 0, SQLITE_TRANSIENT);
+    if( nz ){ p->flags |= MEM_Zero; p->u.nZero = nz; }
+  }
+  krState("f", k, p);
+}
+static CollSeq aKrColl[4];
+static int krLastN;                            /* fields of the last record made: the registers in use */
+/* OP_MakeRecord over registers 0..nField-1 (already logged by "M" and "f" lines) into slot s. */
+static void krMakeTail(int s, int nField, const char *zAff, int ff, u8 enc){
+  int i, rc;
+  rc = katMakeRecord(aKrIn, nField, zAff[0] ? zAff : 0, enc, ff, &aKrOut[s], krDb);
+  printf("r %d\n", rc);
+  for(i=0; i<nField; i++) krState("f", i, &aKrIn[i]);
+  krState("o", s, &aKrOut[s]);
+  krLastN = nField;
+  if( rc==SQLITE_OK ){
+    Mem *pO = &aKrOut[s];
+    int n = pO->n + ((pO->flags & MEM_Zero) ? pO->u.nZero : 0);
+    if( n<=KR_BUFSZ ){
+      memset(aKrBuf[s], 0, sizeof(aKrBuf[s]));
+      memcpy(aKrBuf[s], pO->z, pO->n);
+      aKrLen[s] = n;
+      aKrFields[s] = nField;
+      printf("w %d %d\n", s, n);
+    }
+  }
+}
+/* Compares record a with the registers 0..nField-1 as an unpacked key (as OP_Found and OP_IdxGT do). */
+static void krCompareRegs(int a, int nField, int nKey, int x, const char *zSort, const char *zColl, int dflt){
+  KeyInfo *pKI;
+  UnpackedRecord r;
+  RecordCompare xCmp;
+  int i, kind, res1, res2, e1, e2, q1, q2;
+  printf("R %d %d %d %d %s %s %d\n", a, nField, nKey, x, zSort, zColl, dflt);
+  pKI = sqlite3KeyInfoAlloc(krDb, nKey, x);
+  if( pKI==0 ){ printf("r f\n"); return; }
+  for(i=0; i<nKey+x; i++){
+    pKI->aSortFlags[i] = (u8)(zSort[i]-'0');
+    pKI->aColl[i] = (zColl[i]=='-' || zColl[i]=='4') ? 0 : &aKrColl[zColl[i]-'0'];
+  }
+  memset(&r, 0, sizeof(r));
+  r.pKeyInfo = pKI;
+  r.aMem = aKrIn;
+  r.nField = (u16)nField;
+  r.default_rc = (i8)dflt;
+  res1 = sqlite3VdbeRecordCompare(aKrLen[a], aKrBuf[a], &r);
+  e1 = r.errCode; q1 = r.eqSeen;
+  r.errCode = 0; r.eqSeen = 0;
+  xCmp = sqlite3VdbeFindCompare(&r);
+  kind = xCmp==vdbeRecordCompareInt ? 1 : xCmp==vdbeRecordCompareString ? 2 : 0;
+  res2 = xCmp(aKrLen[a], aKrBuf[a], &r);
+  e2 = r.errCode; q2 = r.eqSeen;
+  printf("r %d %d %d\n", res1<0 ? -1 : res1>0, e1, q1);
+  printf("q %d %d %d\n", kind, r.r1, r.r2);
+  printf("r %d %d %d\n", res2<0 ? -1 : res2>0, e2, q2);
+  sqlite3KeyInfoUnref(pKI);
+}
+static void krDestructor(void *p){
+  int d;
+  for(d=0; d<4; d++){ if( aKrDest[d].z==p ) break; }
+  printf("x %d\n", d);
+  sqlite3_free(p);
+}
+/* A raw record into slot s. */
+static void krRaw(int s, const u8 *z, int n){
+  memset(aKrBuf[s], 0, sizeof(aKrBuf[s]));
+  memcpy(aKrBuf[s], z, n);
+  aKrLen[s] = n;
+  aKrFields[s] = 1;
+  printf("B %d ", s); hexStr((const char*)z, n); printf("\n");
+}
+static void krRead(int s, int nCol, int p2, int d, int dk){
+  KatCsr csr;
+  Mem *pDef = 0;
+  int rc;
+  memset(&csr, 0, sizeof(csr));
+  csr.aRow = aKrBuf[s];
+  csr.szRow = csr.payloadSize = (u32)aKrLen[s];
+  printf("L %d %d\n", s, nCol);
+  if( dk==1 ){ sqlite3VdbeMemSetInt64(&krDefault, 42); pDef = &krDefault; }
+  printf("l %d %d %d\n", p2, d, dk);
+  rc = katColumn(&csr, (u32)p2, &aKrDest[d], pDef, krDb->enc, krDb);
+  printf("r %d\n", rc);
+  if( rc ){
+    Mem *pD = &aKrDest[d];
+    printf("~ d%d %x %d %d m%d\n", d, pD->flags, pD->n, pD->enc, pD->szMalloc);
+    printf("n %d\n", d);
+    sqlite3VdbeMemSetNull(pD);
+  }
+  krState("d", d, &aKrDest[d]);
+  krGlobal();
+}
+/* Cases the random operations reach rarely. */
+static void krDirected(u8 enc){
+  int k, i;
+  u8 z[64];
+  printf("o\n"); sqlite3OomClear(krDb); krGlobal();
+  printf("T 1000000000\n"); sqlite3_limit(krDb, SQLITE_LIMIT_LENGTH, 1000000000); krGlobal();
+  /* headers of 127, 128 and 129 bytes before the size varint: 63 two-byte serial types and 0 to 2 NULLs */
+  for(k=0; k<3; k++){
+    printf("M 0 %d 4 -\n", 63+k);
+    memset(z, 'q', sizeof(z));
+    for(i=0; i<63; i++){
+      sqlite3VdbeMemSetNull(&aKrIn[i]);
+      printf("f %d b ", i); hexStr((const char*)z, 58); printf(" 0\n");
+      sqlite3VdbeMemSetStr(&aKrIn[i], (const char*)z, 58, 0, SQLITE_TRANSIENT);
+      krState("f", i, &aKrIn[i]);
+    }
+    for(i=63; i<63+k; i++){
+      sqlite3VdbeMemSetNull(&aKrIn[i]);
+      printf("f %d n\n", i);
+      krState("f", i, &aKrIn[i]);
+    }
+    krMakeTail(0, 63+k, "", 4, enc);
+    krGlobal();
+    krRead(0, 66, 62+k, 0, 0);
+  }
+  /* a text column exactly at SQLITE_LIMIT_LENGTH, then one byte over it */
+  {
+    int n = enc==SQLITE_UTF8 ? 10 : 20;
+    for(i=0; i<n; i++) z[i] = enc==SQLITE_UTF8 ? (u8)('a'+i) : (i&1)==(enc==SQLITE_UTF16LE) ? 0 : (u8)('a'+i/2);
+    printf("M 1 1 4 -\nf 0 s "); hexStr((const char*)z, n); printf("\n");
+    sqlite3VdbeMemSetNull(&aKrIn[0]);
+    sqlite3VdbeMemSetStr(&aKrIn[0], (const char*)z, n, enc, SQLITE_TRANSIENT);
+    krState("f", 0, &aKrIn[0]);
+    krMakeTail(1, 1, "", 4, enc);
+    krGlobal();
+    for(k=0; k<2; k++){
+      printf("T %d\n", n-k); sqlite3_limit(krDb, SQLITE_LIMIT_LENGTH, n-k); krGlobal();
+      printf("E 1\n"); sqlite3VdbeMemRelease(&aKrDest[1]); krState("d", 1, &aKrDest[1]); krGlobal();
+      krRead(1, 1, 0, 1, 0);
+    }
+    printf("T 1000000000\n"); sqlite3_limit(krDb, SQLITE_LIMIT_LENGTH, 1000000000); krGlobal();
+    /* compare that text record with the text in register 0, BINARY: the string fast path */
+    krCompareRegs(1, 1, 1, 1, "00", "--", 0);
+    krGlobal();
+  }
+  /* a record whose header size is 0, read with and without a default */
+  {
+    static const u8 aZero[] = { 0x00, 0x01, 0x05 };
+    krRaw(2, aZero, 3);
+    krRead(2, 2, 0, 2, 0);
+    krRead(2, 2, 1, 2, 1);
+  }
+  /* a record with a byte after its last value: corrupt once the whole header is read */
+  {
+    static const u8 aLong[] = { 0x02, 0x01, 0x05, 0x99 };
+    krRaw(6, aLong, 4);
+    krRead(6, 2, 0, 3, 0);
+  }
+  /* a stored NaN: read, unpacked, against a NULL, a real and an integer */
+  {
+    static const u8 aNaN[] = { 0x02, 0x07, 0x7f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    krRaw(3, aNaN, 10);
+    krRead(3, 1, 0, 2, 0);
+    printf("U 3 1 1\n");
+    {
+      KeyInfo *pKI = sqlite3KeyInfoAlloc(krDb, 1, 1);
+      UnpackedRecord *pU = sqlite3VdbeAllocUnpackedRecord(pKI);
+      memset(pU->aMem, 0, sizeof(Mem)*pU->nField);
+      pU->r1 = pU->r2 = 0; pU->u.i = 0; pU->n = 0; pU->errCode = 0; pU->eqSeen = 0;
+      krGlobal();
+      sqlite3VdbeRecordUnpack(pKI, aKrLen[3], aKrBuf[3], pU);
+      printf("u %d %d\n", pU->nField, pU->default_rc);
+      for(i=0; i<pU->nField; i++) krState("u", i, &pU->aMem[i]);
+      sqlite3DbFree(krDb, pU);
+      sqlite3KeyInfoUnref(pKI);
+    }
+    krGlobal();
+    for(k=0; k<3; k++){
+      sqlite3VdbeMemSetNull(&aKrIn[0]);
+      if( k==0 ){ printf("M 7 1 4 -\nf 0 n\n"); }
+      if( k==1 ){ printf("M 7 1 4 -\nf 0 r 3ff0000000000000\n"); sqlite3VdbeMemSetDouble(&aKrIn[0], 1.0); }
+      if( k==2 ){ printf("M 7 1 4 -\nf 0 i 5\n"); sqlite3VdbeMemSetInt64(&aKrIn[0], 5); }
+      krState("f", 0, &aKrIn[0]);
+      krMakeTail(7, 1, "", 4, enc);
+      krGlobal();
+      krCompareRegs(3, 1, 1, 1, "00", "--", 0);
+      krGlobal();
+    }
+  }
+  /* a first serial type of 2^31 (a 5-byte varint), against a text key: C's int reads it negative */
+  {
+    static const u8 aBig[] = { 0x06, 0x88, 0x80, 0x80, 0x80, 0x00 };
+    static const u8 aU8[] = { 'a', 'b' }, aLe[] = { 'a', 0, 'b', 0 }, aBe[] = { 0, 'a', 0, 'b' };   /* "ab" */
+    const u8 *zT = enc==SQLITE_UTF8 ? aU8 : enc==SQLITE_UTF16LE ? aLe : aBe;
+    int nT = enc==SQLITE_UTF8 ? 2 : 4;
+    printf("M 7 1 4 -\nf 0 s "); hexStr((const char*)zT, nT); printf("\n");
+    sqlite3VdbeMemSetNull(&aKrIn[0]);
+    sqlite3VdbeMemSetStr(&aKrIn[0], (const char*)zT, nT, enc, SQLITE_TRANSIENT);
+    krState("f", 0, &aKrIn[0]);
+    krMakeTail(7, 1, "", 4, enc);
+    krGlobal();
+    krRaw(4, aBig, 6);
+    krCompareRegs(4, 1, 1, 1, "00", "--", 0);
+    krGlobal();
+  }
+  /* a zero-blob key (MEM_Zero, no bytes) against blobs of zeros and not */
+  {
+    static const u8 aZb[] = { 0x02, 0x16, 0, 0, 0, 0, 0 };
+    static const u8 aNz[] = { 0x02, 0x16, 0, 0, 1, 0, 0 };
+    printf("M 7 1 4 -\nf 0 b - 5\n");
+    sqlite3VdbeMemSetNull(&aKrIn[0]);
+    sqlite3VdbeMemSetStr(&aKrIn[0], "", 0, 0, SQLITE_TRANSIENT);
+    aKrIn[0].flags |= MEM_Zero; aKrIn[0].u.nZero = 5;
+    krState("f", 0, &aKrIn[0]);
+    krMakeTail(7, 1, "", 4, enc);
+    krGlobal();
+    for(k=0; k<3; k++){
+      if( k<2 ){ krRaw(5, k==0 ? aZb : aNz, 7); }else{ static const u8 aZ3[] = { 0x02, 0x12, 0, 0, 0 }; krRaw(5, aZ3, 5); }
+      krCompareRegs(5, 1, 1, 1, "00", "--", 0);
+      krGlobal();
+    }
+  }
+  /* a column read into a register holding a MEM_Dyn value: its destructor runs first */
+  {
+    char *zDyn = sqlite3_mprintf("dyn!");
+    printf("D 2\n");
+    sqlite3VdbeMemSetStr(&aKrDest[2], zDyn, 4, SQLITE_UTF8, krDestructor);
+    krState("d", 2, &aKrDest[2]);
+    krGlobal();
+    krRead(1, 1, 0, 2, 0);
+  }
+}
+static void krRecord(int v){
+  int k, nOp = 2000;
+  u8 enc = (u8)(1 + v);
+  katState ^= (u64)(v+11) * 0xD1B54A32D192ED03ULL;
+  if( sqlite3_open(":memory:", &krDb)!=SQLITE_OK ){ printf("open failed\n"); exit(1); }
+  sqlite3_db_config(krDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
+  krDb->enc = enc;
+  printf("V %d\n", enc);
+  memset(aKrOut, 0, sizeof(aKrOut));
+  memset(aKrIn, 0, sizeof(aKrIn));
+  memset(aKrDest, 0, sizeof(aKrDest));
+  memset(aKrBuf, 0, sizeof(aKrBuf));
+  for(k=0; k<KR_RECS; k++){ sqlite3VdbeMemInit(&aKrOut[k], krDb, MEM_Null); aKrLen[k] = 0; aKrFields[k] = 0; }
+  for(k=0; k<KR_MAXCOL; k++) sqlite3VdbeMemInit(&aKrIn[k], krDb, MEM_Null);
+  for(k=0; k<4; k++) sqlite3VdbeMemInit(&aKrDest[k], krDb, MEM_Null);
+  memset(&krDefault, 0, sizeof(krDefault));
+  sqlite3VdbeMemInit(&krDefault, krDb, MEM_Null);
+  memset(aKrColl, 0, sizeof(aKrColl));
+  aKrColl[0].enc = enc; aKrColl[0].xCmp = binCollFunc;
+  aKrColl[1].enc = SQLITE_UTF8; aKrColl[1].xCmp = nocaseCollatingFunc;
+  aKrColl[2].enc = SQLITE_UTF8; aKrColl[2].xCmp = rtrimCollFunc;
+  aKrColl[3].enc = SQLITE_UTF8; aKrColl[3].xCmp = binCollFunc;
+  krBase = sqlite3_memory_used();
+  for(k=0; k<nOp; k++){
+    u64 r = katNext();
+    int op = (int)(r%16);
+    if( op<=4 ){
+      /* make a record into slot s */
+      int s = (int)((r>>8)%KR_RECS), nField, ff, i, rc;
+      char zAff[KR_MAXCOL+1];
+      nField = (r>>12)%8==0 ? 1 + (int)((r>>16)%KR_MAXCOL) : 1 + (int)((r>>16)%6);
+      ff = (r>>24)%6==0 ? 1 : 4;
+      zAff[0] = 0;
+      if( (r>>28)%2 ){
+        int nAff = 1 + (int)((r>>32)%nField);
+        for(i=0; i<nAff; i++) zAff[i] = (char)(SQLITE_AFF_BLOB + katNext()%5);
+        zAff[nAff] = 0;
+      }
+      printf("M %d %d %d %s\n", s, nField, ff, zAff[0] ? zAff : "-");
+      for(i=0; i<nField; i++) krValue(i, enc);
+      krMakeTail(s, nField, zAff, ff, enc);
+      (void)rc;
+    }else if( op<=6 ){
+      /* corrupt a record: change one byte, or cut it short */
+      int s = (int)((r>>8)%KR_RECS);
+      if( aKrLen[s]==0 ) continue;
+      if( (r>>12)%2 ){
+        int at = (int)((r>>16)%aKrLen[s]);
+        int b = (int)((r>>32)%256);
+        printf("X %d %d %d\n", s, at, b);
+        aKrBuf[s][at] = (u8)b;
+      }else{
+        int n = (int)((r>>16)%(aKrLen[s]+1));
+        printf("Y %d %d\n", s, n);
+        aKrLen[s] = n;
+        memset(&aKrBuf[s][n], 0, KR_BUFSZ+KR_PAD-n);
+      }
+    }else if( op<=8 ){
+      /* unpack a record */
+      int s = (int)((r>>8)%KR_RECS), nKey = (int)((r>>16)%(1+KR_MAXCOL)), x = 1 + (int)((r>>24)%3), i;
+      KeyInfo *pKI;
+      UnpackedRecord *pU;
+      if( aKrLen[s]==0 ) continue;
+      if( nKey==0 ) nKey = 1;
+      printf("U %d %d %d\n", s, nKey, x);
+      pKI = sqlite3KeyInfoAlloc(krDb, nKey, x);
+      if( pKI==0 ){ printf("r f\n"); krGlobal(); continue; }
+      pU = sqlite3VdbeAllocUnpackedRecord(pKI);
+      if( pU==0 ){ printf("r f\n"); sqlite3KeyInfoUnref(pKI); krGlobal(); continue; }
+      /* the allocation is not zeroed: clear what a caller leaves unset (r1 and r2 when FindCompare picks
+      ** the general comparator, the Mems' unused fields) */
+      memset(pU->aMem, 0, sizeof(Mem)*pU->nField);
+      pU->r1 = pU->r2 = 0; pU->u.i = 0; pU->n = 0; pU->errCode = 0; pU->eqSeen = 0;
+      krGlobal();
+      sqlite3VdbeRecordUnpack(pKI, aKrLen[s], aKrBuf[s], pU);
+      printf("u %d %d\n", pU->nField, pU->default_rc);
+      for(i=0; i<pU->nField; i++) krState("u", i, &pU->aMem[i]);
+      sqlite3DbFree(krDb, pU);
+      sqlite3KeyInfoUnref(pKI);
+    }else if( op==11 ){
+      /* compare a record with the registers of the last record made */
+      int a = (int)((r>>8)%KR_RECS), n = krLastN, i, nF, x;
+      char zSort[KR_MAXCOL+4], zColl[KR_MAXCOL+4];
+      if( aKrLen[a]==0 || n==0 ) continue;
+      for(i=0; i<n; i++){
+        if( (aKrIn[i].flags & MEM_Zero) && aKrIn[i].n>0 ) break;   /* never a register key (asserted in C) */
+      }
+      if( i<n ) continue;
+      nF = 1 + (int)((r>>12)%n);
+      x = 1 + (int)((r>>20)%3);
+      for(i=0; i<n+x; i++){
+        u64 q = katNext();
+        zSort[i] = (char)('0' + (q%3==0 ? (q>>8)%4 : 0));
+        zColl[i] = (char)((q>>16)%3==0 ? '0' + (q>>20)%5 : '-');
+      }
+      zSort[n+x] = 0; zColl[n+x] = 0;
+      krCompareRegs(a, nF, n, x, zSort, zColl, (int)((r>>32)%3) - 1);
+    }else if( op<=10 ){
+      /* compare record a with record b unpacked */
+      int a = (int)((r>>8)%KR_RECS), b = (int)((r>>12)%KR_RECS), nKey, x, i, nF, dflt;
+      int kind, res1, res2, e1, e2, q1, q2;
+      KeyInfo *pKI;
+      UnpackedRecord *pU;
+      RecordCompare xCmp;
+      char zSort[KR_MAXCOL+4], zColl[KR_MAXCOL+4];
+      if( aKrLen[a]==0 || aKrLen[b]==0 ) continue;
+      nKey = (r>>16)%3==0 ? 1 + (int)((r>>18)%KR_MAXCOL) : 1 + (int)((r>>18)%(aKrFields[b]>0 ? aKrFields[b] : 1));
+      x = 1 + (int)((r>>26)%3);
+      for(i=0; i<nKey+x; i++){
+        u64 q = katNext();
+        zSort[i] = (char)('0' + (q%3==0 ? (q>>8)%4 : 0));
+        zColl[i] = (char)((q>>16)%3==0 ? '0' + (q>>20)%5 : '-');
+      }
+      zSort[nKey+x] = 0; zColl[nKey+x] = 0;
+      dflt = (int)((r>>32)%3) - 1;
+      printf("C %d %d %d %d %s %s %d\n", a, b, nKey, x, zSort, zColl, dflt);
+      pKI = sqlite3KeyInfoAlloc(krDb, nKey, x);
+      if( pKI==0 ){ printf("r f\n"); krGlobal(); continue; }
+      for(i=0; i<nKey+x; i++){
+        pKI->aSortFlags[i] = (u8)(zSort[i]-'0');
+        pKI->aColl[i] = zColl[i]=='-' ? 0 : &aKrColl[(zColl[i]-'0')%4];
+        if( zColl[i]=='4' ) pKI->aColl[i] = 0;
+      }
+      pU = sqlite3VdbeAllocUnpackedRecord(pKI);
+      if( pU==0 ){ printf("r f\n"); sqlite3KeyInfoUnref(pKI); krGlobal(); continue; }
+      /* the allocation is not zeroed: clear what a caller leaves unset (r1 and r2 when FindCompare picks
+      ** the general comparator, the Mems' unused fields) */
+      memset(pU->aMem, 0, sizeof(Mem)*pU->nField);
+      pU->r1 = pU->r2 = 0; pU->u.i = 0; pU->n = 0; pU->errCode = 0; pU->eqSeen = 0;
+      sqlite3VdbeRecordUnpack(pKI, aKrLen[b], aKrBuf[b], pU);
+      nF = pU->nField;
+      if( nF==0 ){ printf("u 0\n"); sqlite3DbFree(krDb, pU); sqlite3KeyInfoUnref(pKI); krGlobal(); continue; }
+      if( (r>>40)%3==0 ) nF = 1 + (int)((r>>44)%nF);
+      pU->nField = (u16)nF;
+      pU->default_rc = (i8)dflt;
+      printf("u %d\n", nF);
+      pU->errCode = 0; pU->eqSeen = 0;
+      res1 = sqlite3VdbeRecordCompare(aKrLen[a], aKrBuf[a], pU);
+      e1 = pU->errCode; q1 = pU->eqSeen;
+      pU->errCode = 0; pU->eqSeen = 0;
+      xCmp = sqlite3VdbeFindCompare(pU);
+      kind = xCmp==vdbeRecordCompareInt ? 1 : xCmp==vdbeRecordCompareString ? 2 : 0;
+      res2 = xCmp(aKrLen[a], aKrBuf[a], pU);
+      e2 = pU->errCode; q2 = pU->eqSeen;
+      printf("r %d %d %d\n", res1<0 ? -1 : res1>0, e1, q1);
+      printf("q %d %d %d\n", kind, pU->r1, pU->r2);
+      printf("r %d %d %d\n", res2<0 ? -1 : res2>0, e2, q2);
+      sqlite3DbFree(krDb, pU);
+      sqlite3KeyInfoUnref(pKI);
+    }else if( op<=13 ){
+      /* read columns of a record, in random order, through one cursor */
+      int s = (int)((r>>8)%KR_RECS), nCol, j, nRead;
+      KatCsr csr;
+      if( aKrLen[s]==0 ) continue;
+      nCol = 1 + (int)((r>>12)%KR_MAXCOL);
+      nRead = 1 + (int)((r>>20)%6);
+      printf("L %d %d\n", s, nCol);
+      memset(&csr, 0, sizeof(csr));
+      csr.aRow = aKrBuf[s];
+      csr.szRow = csr.payloadSize = (u32)aKrLen[s];
+      for(j=0; j<nRead; j++){
+        u64 q = katNext();
+        int p2 = (int)(q%nCol), d = (int)((q>>8)%4), dk = (int)((q>>12)%3), rc;
+        Mem *pDef = 0;
+        if( dk==1 ){ sqlite3VdbeMemSetInt64(&krDefault, 42); pDef = &krDefault; }
+        if( dk==2 ){ sqlite3VdbeMemSetStr(&krDefault, "dflt", 4, SQLITE_UTF8, SQLITE_STATIC); pDef = &krDefault; }
+        printf("l %d %d %d\n", p2, d, dk);
+        rc = katColumn(&csr, (u32)p2, &aKrDest[d], pDef, enc, krDb);
+        printf("r %d\n", rc);
+        if( rc ){
+          /* a failed read leaves the register half set (TOOBIG: the new length on the old buffer); the VDBE's
+          ** abort releases it */
+          Mem *pD = &aKrDest[d];
+          printf("~ d%d %x %d %d m%d\n", d, pD->flags, pD->n, pD->enc, pD->szMalloc);
+          printf("n %d\n", d);
+          sqlite3VdbeMemSetNull(pD);
+          krState("d", d, pD);
+          break;
+        }
+        krState("d", d, &aKrDest[d]);
+      }
+      /* the destinations may point into the record: make them their own, as the next opcode would */
+      for(j=0; j<4; j++){
+        if( aKrDest[j].flags & (MEM_Ephem|MEM_Static) ){
+          printf("m %d\n", j);
+          printf("r %d\n", sqlite3VdbeMemMakeWriteable(&aKrDest[j]));
+          krState("d", j, &aKrDest[j]);
+        }
+      }
+    }else if( op==14 ){
+      sqlite3_int64 lim = (r>>8)%3 ? 0 : sqlite3_memory_used() + (sqlite3_int64)((r>>12)%600);
+      printf("H %lld\n", lim ? (long long)(lim - krBase) : 0LL);
+      sqlite3_hard_heap_limit64(lim);
+    }else{
+      if( (r>>8)%2 ){
+        printf("o\n");
+        sqlite3OomClear(krDb);
+      }else{
+        int lim = (r>>12)%3 ? 1000000000 : (int)((r>>16)%200);
+        printf("T %d\n", lim);
+        sqlite3_limit(krDb, SQLITE_LIMIT_LENGTH, lim);
+      }
+    }
+    krGlobal();
+  }
+  sqlite3_hard_heap_limit64(0);
+  printf("H 0\n");
+  krDirected(enc);
+  for(k=0; k<KR_RECS; k++) sqlite3VdbeMemRelease(&aKrOut[k]);
+  for(k=0; k<KR_MAXCOL; k++) sqlite3VdbeMemRelease(&aKrIn[k]);
+  for(k=0; k<4; k++) sqlite3VdbeMemRelease(&aKrDest[k]);
+  sqlite3VdbeMemRelease(&krDefault);
+  printf("e\n");
+  krGlobal();
+  sqlite3_close(krDb);
+  krDb = 0;
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -1713,6 +2520,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
   if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
   if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
+  if( strcmp(argv[1], "record")==0 ){ krRecord(0); krRecord(1); krRecord(2); return 0; }
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);

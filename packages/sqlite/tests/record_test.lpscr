@@ -1,0 +1,548 @@
+@mode(host.scripted)
+
+# Tests of sqlite.vdbe.record: the record format of vdbeaux.c, OP_MakeRecord and OP_Column's record reader.
+# Known answers come from C SQLite 3.46.0 (tests/data/record.kat, made by oracle/kat/kat.c record), once per
+# text encoding: records built from random values, some then corrupted or cut short, unpacked, compared with
+# each other under random key orders and collations, and read column by column. Every result, value, record
+# byte and memory figure must match C.
+
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, RecordCursor, keyInfoAlloc, keyInfoUnref,
+                                allocUnpackedRecord, freeUnpackedRecord, recordUnpack, recordCompare,
+                                findCompareKind, findCompare, makeRecord, recordColumn, serialTypeLen);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Int, MEM_Real, MEM_IntReal, MEM_Str, MEM_Blob, MEM_Zero,
+                                 MEM_Term, memInit, memSetNull, memSetInt64, memSetDouble, memSetStr,
+                                 memMakeWriteable, memRelease, xdelTransient, xdelStatic, xdelFunc, noBuf);
+from sqlite.collseq import (CollSeq, newBinaryColl, newNocaseColl, newRtrimColl);
+from sqlite.db import (Sqlite3, newConnection);
+from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64, dbMallocRaw, dbFree);
+from sqlite.util.bytes import (ByteBuf, getByte, putByte, copy, fill, putList, fromList, textBytes);
+from sqlite.consts import (SQLITE_OK, SQLITE_UTF8, SQLITE_LIMIT_LENGTH);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+class Replay {
+    pub var lines: list[string] = [];
+    pub var pos: int = 0;
+
+    pub modifier func next(): list[string] {
+        let f = this.lines[this.pos].split(" ");
+        this.pos += 1;
+        return f;
+    }
+
+    pub func peek(): string {
+        return if (this.pos < this.lines.len()) { this.lines[this.pos] } else { "" };
+    }
+}
+
+const HEX: string = "0123456789abcdef";
+const NREC: int = 8;
+const BUFSZ: int = 4096 + 160;
+const MAXCOL: int = 72;
+
+func hexDigit(v: int): string {
+    return HEX.substring(v, v + 1);
+}
+
+func hexOf(b: ByteBuf, off: int, n: int): string {
+    var s = "";
+    var i = 0;
+    while (i < n) {
+        let v = getByte(b, off + i);
+        s = s + hexDigit(v >> 4) + hexDigit(v & 15);
+        i += 1;
+    }
+    return s;
+}
+
+func hexInt(v0: int): string {
+    if (v0 == 0) { return "0"; }
+    var v = v0;
+    var s = "";
+    while (v > 0) {
+        s = hexDigit(v & 15) + s;
+        v = v >> 4;
+    }
+    return s;
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func bitsOf(f: float): uint64 {
+    return reinterpret[float, uint64](f);
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func floatOf(b: uint64): float {
+    return reinterpret[uint64, float](b);
+}
+
+func hex64(b: uint64): string {
+    var s = "";
+    var k = 60;
+    while (k >= 0) {
+        s = s + hexDigit(((b >> (k as uint64)) & 15) as int);
+        k -= 4;
+    }
+    return s;
+}
+
+func parseHex64(s: string): uint64 {
+    var v: uint64 = 0;
+    var i = 0;
+    while (i < s.len()) {
+        v = (v << 4) | (HEX.indexOf(s.substring(i, i + 1)) as uint64);
+        i += 1;
+    }
+    return v;
+}
+
+# The bytes of a kat hex field ("-" is empty).
+func parseHexBytes(s: string): list[uint8] {
+    var out: list[uint8] = [];
+    if (s == "-") { return out; }
+    var i = 0;
+    while (i + 1 < s.len()) {
+        out.push((HEX.indexOf(s.substring(i, i + 1)) * 16 + HEX.indexOf(s.substring(i + 1, i + 2))) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+# The kat's state line for a Mem: tag is "f", "o", "u" or "d", then its index.
+func stateOf(tag: string, p: Mem): string {
+    var t = "= " + tag + " " + hexInt(p.flags);
+    if ((p.flags & (MEM_Str | MEM_Blob)) != 0) { t = t + " n" + str(p.n); }
+    t = t + " " + str(p.enc);
+    if ((p.flags & (MEM_Int | MEM_IntReal)) != 0) { t = t + " i" + str(p.i); }
+    if ((p.flags & MEM_Real) != 0) { t = t + " r" + hex64(bitsOf(p.r)); }
+    if ((p.flags & MEM_Zero) != 0) { t = t + " z" + str(p.i); }
+    if ((p.flags & (MEM_Str | MEM_Blob)) != 0 && p.z != noBuf()) {
+        t = t + " s" + hexOf(p.z, p.zOff, p.n);
+        if ((p.flags & MEM_Term) != 0) {
+            t = t + " t" + hexOf(p.z, p.zOff + p.n, 1);
+            if (p.enc != SQLITE_UTF8) { t = t + hexOf(p.z, p.zOff + p.n + 1, 1); }
+        }
+    }
+    return t + " m" + str(p.szMalloc);
+}
+
+func sign(v: int): int {
+    return if (v < 0) { -1 } else if (v > 0) { 1 } else { 0 };
+}
+
+func b2i(b: bool): int {
+    return if (b) { 1 } else { 0 };
+}
+
+safe func newMems(db: Sqlite3, n: int): list[Mem] {
+    var out: list[Mem] = [];
+    var k = 0;
+    while (k < n) {
+        out.push(memInit(Some(db), MEM_Null));
+        k += 1;
+    }
+    return out;
+}
+
+# The state of the test: one connection's registers, records and collations.
+class Rig {
+    pub var r: Replay = Replay();
+    pub var db: Sqlite3 = newConnection();
+    pub var enc: int = SQLITE_UTF8;
+    pub var aOut: list[Mem] = [];
+    pub var aIn: list[Mem] = [];
+    pub var aDest: list[Mem] = [];
+    pub var dflt: Mem = memInit(None, MEM_Null);
+    pub var bufs: list[ByteBuf] = [];
+    pub var lens: list[int] = [];
+    pub var colls: list[CollSeq] = [];
+    pub var base: int = 0;
+    pub var nChecks: int = 0;
+}
+
+# The next line is "r <want...>".
+safe func expectRes(g0: Rig, got: string, what: string): void {
+    let g = g0;
+    let line = g.r.peek();
+    g.r.pos += 1;
+    g.nChecks += 1;
+    expectEq("r " + got, line, what + " (line " + str(g.r.pos) + ")");
+}
+
+# The next line is the state of p.
+safe func expectState(g0: Rig, tag: string, p: Mem): void {
+    let g = g0;
+    let line = g.r.peek();
+    g.r.pos += 1;
+    g.nChecks += 1;
+    expectEq(stateOf(tag, p), line, "state at line " + str(g.r.pos));
+}
+
+safe func expectMemory(g0: Rig): void {
+    let g = g0;
+    let line = g.r.peek();
+    g.r.pos += 1;
+    expectEq("g " + str(memoryUsed() - g.base) + " " + str(b2i(g.db.mallocFailed)), line,
+             "memory at line " + str(g.r.pos));
+}
+
+# "f k kind ...": sets input register k as C did.
+safe func setValue(g0: Rig, f: list[string]): void {
+    let g = g0;
+    var p = g.aIn[f[1].toInt()];
+    memSetNull(edits: p);
+    let kind = f[2];
+    if (kind == "n") {
+    } else if (kind == "N") {
+        p.flags = MEM_Null | MEM_Zero;
+        p.n = 0;
+        p.i = 0;
+    } else if (kind == "i") {
+        memSetInt64(edits: p, f[3].toInt());
+    } else if (kind == "j") {
+        p.i = f[3].toInt();
+        p.flags = MEM_IntReal;
+    } else if (kind == "r") {
+        memSetDouble(edits: p, floatOf(parseHex64(f[3])));
+    } else if (kind == "s") {
+        let b = parseHexBytes(f[3]);
+        memSetStr(edits: p, Some(fromList(b)), 0, b.len(), g.enc, xdelTransient());
+    } else if (kind == "b") {
+        let b = parseHexBytes(f[3]);
+        memSetStr(edits: p, Some(fromList(b)), 0, b.len(), 0, xdelTransient());
+        let nz = f[4].toInt();
+        if (nz != 0) {
+            p.flags = p.flags | MEM_Zero;
+            p.i = nz;
+        }
+    } else {
+        panic("unknown value kind: " + kind);
+    }
+    expectState(g, "f" + f[1], p);
+}
+
+# "M s nField ff aff": OP_MakeRecord into register s.
+safe func doMake(g0: Rig, f: list[string]): void {
+    let g = g0;
+    let s = f[1].toInt();
+    let nField = f[2].toInt();
+    var aff: list[int] = [];
+    if (f[4] != "-") {
+        for (c in textBytes(f[4])) { aff.push(c as int); }
+    }
+    var k = 0;
+    while (k < nField) {
+        setValue(g, g.r.next());
+        k += 1;
+    }
+    var out = g.aOut[s];
+    let rc = makeRecord(g.aIn, 0, nField, aff, g.enc, f[3].toInt(), edits: out, g.db);
+    expectRes(g, str(rc), "makeRecord");
+    k = 0;
+    while (k < nField) {
+        expectState(g, "f" + str(k), g.aIn[k]);
+        k += 1;
+    }
+    expectState(g, "o" + str(s), out);
+    if (g.r.peek().startsWith("w ")) {
+        let w = g.r.next();
+        let n = w[2].toInt();
+        var b = g.bufs[s];
+        fill(edits: b, 0, BUFSZ, 0);
+        copy(edits: b, 0, out.z, out.zOff, out.n);
+        g.lens[s] = n;
+    }
+}
+
+# "U s nKey x": unpack record s.
+safe func doUnpack(g0: Rig, f: list[string]): void {
+    let g = g0;
+    let s = f[1].toInt();
+    let ki0 = keyInfoAlloc(g.db, f[2].toInt(), f[3].toInt());
+    match (ki0) {
+        Some(ki) => {
+            match (allocUnpackedRecord(ki)) {
+                Some(p) => {
+                    expectMemory(g);
+                    recordUnpack(ki, g.lens[s], g.bufs[s], 0, p);
+                    let u = g.r.next();
+                    expectEq("u " + str(p.nField) + " " + str(p.defaultRc), u[0] + " " + u[1] + " " + u[2], "unpack");
+                    var k = 0;
+                    while (k < p.nField) {
+                        expectState(g, "u" + str(k), p.aMem[k]);
+                        k += 1;
+                    }
+                    freeUnpackedRecord(p);
+                }
+                None => { expectRes(g, "f", "allocUnpackedRecord"); }
+            }
+            keyInfoUnref(ki0);
+        }
+        None => { expectRes(g, "f", "keyInfoAlloc"); }
+    }
+}
+
+# Sets a KeyInfo's sort flags and collations from the kat's digit strings ("-" or "4": none).
+safe func setKeyOrder(g: Rig, ki0: KeyInfo, sortText: string, collText: string): void {
+    let ki = ki0;
+    let sorts = textBytes(sortText);
+    let cs = textBytes(collText);
+    var k = 0;
+    while (k < sorts.len()) {
+        ki.aSortFlags[k] = (sorts[k] as int) - 0x30;
+        let c = (cs[k] as int) - 0x30;
+        ki.aColl[k] = if (c >= 0 && c < 4) { Some(g.colls[c]) } else { None };
+        k += 1;
+    }
+}
+
+# Compares record a with p by recordCompare, then by the comparator findCompare picks; checks both against the
+# kat's "r", "q", "r" lines.
+safe func compareBoth(g0: Rig, a: int, p0: UnpackedRecord, dflt: int): void {
+    let g = g0;
+    let p = p0;
+    p.defaultRc = dflt;
+    p.errCode = 0;
+    p.eqSeen = false;
+    let res1 = recordCompare(g.lens[a], g.bufs[a], 0, p);
+    let got1 = str(sign(res1)) + " " + str(p.errCode) + " " + str(b2i(p.eqSeen));
+    p.errCode = 0;
+    p.eqSeen = false;
+    let kind = findCompareKind(p);
+    let xCmp = findCompare(p);
+    let res2 = xCmp(g.lens[a], g.bufs[a], 0, p);
+    expectRes(g, got1, "recordCompare");
+    let q = g.r.next();
+    expectEq("q " + str(kind) + " " + str(p.r1) + " " + str(p.r2), q[0] + " " + q[1] + " " + q[2] + " " + q[3],
+             "findCompare");
+    expectRes(g, str(sign(res2)) + " " + str(p.errCode) + " " + str(b2i(p.eqSeen)), "comparator " + str(kind));
+}
+
+# "R a nField nKey x sortFlags colls default": compare record a with registers 0..nField-1 as the key.
+safe func doCompareRegs(g0: Rig, f: list[string]): void {
+    let g = g0;
+    let ki0 = keyInfoAlloc(g.db, f[3].toInt(), f[4].toInt());
+    match (ki0) {
+        Some(ki) => {
+            setKeyOrder(g, ki, f[5], f[6]);
+            let p = UnpackedRecord(ki);
+            p.aMem = g.aIn;
+            p.nField = f[2].toInt();
+            compareBoth(g, f[1].toInt(), p, f[7].toInt());
+            keyInfoUnref(ki0);
+        }
+        None => { expectRes(g, "f", "keyInfoAlloc"); }
+    }
+}
+
+# A destructor for register d's MEM_Dyn value, which C allocated with sqlite3_mprintf (charged): its call must
+# be the kat's next line, "x d", and it frees the value (sqlite3_free).
+func destructorFor(g0: Rig, d: int, charge: int): fn(ByteBuf): void {
+    let g = g0;
+    return func(b: ByteBuf): void {
+        var f: list[string] = [];
+        safe {
+            let gg = g;
+            f = gg.r.next();
+            dbFree(None, charge);
+        }
+        expectEq(f[0] + " " + f[1], "x " + str(d), "destructor call");
+    };
+}
+
+# "C a b nKey x sortFlags colls default": compare record a with record b unpacked.
+safe func doCompare(g0: Rig, f: list[string]): void {
+    let g = g0;
+    let a = f[1].toInt();
+    let b = f[2].toInt();
+    let ki0 = keyInfoAlloc(g.db, f[3].toInt(), f[4].toInt());
+    match (ki0) {
+        Some(ki) => {
+            setKeyOrder(g, ki, f[5], f[6]);
+            match (allocUnpackedRecord(ki)) {
+                Some(p) => {
+                    recordUnpack(ki, g.lens[b], g.bufs[b], 0, p);
+                    let u = g.r.next();
+                    if (p.nField == 0) {
+                        expectEq("u 0", u[0] + " " + u[1], "nothing unpacked");
+                    } else {
+                        let nF = u[1].toInt();
+                        expectEq(nF <= p.nField, true, "fields to compare");
+                        p.nField = nF;
+                        compareBoth(g, a, p, f[7].toInt());
+                    }
+                    freeUnpackedRecord(p);
+                }
+                None => { expectRes(g, "f", "allocUnpackedRecord"); }
+            }
+            keyInfoUnref(ki0);
+        }
+        None => { expectRes(g, "f", "keyInfoAlloc"); }
+    }
+}
+
+# "L s nCol", then "l p2 d dk" lines: read columns of record s through one cursor.
+safe func doColumns(g0: Rig, f: list[string], dfltText: ByteBuf): void {
+    let g = g0;
+    let s = f[1].toInt();
+    let cur = RecordCursor(g.bufs[s], 0, g.lens[s], f[2].toInt());
+    while (g.r.peek().startsWith("l ")) {
+        let l = g.r.next();
+        let d = l[2].toInt();
+        let dk = l[3].toInt();
+        var pDef: Option[Mem] = None;
+        var dm = g.dflt;
+        if (dk == 1) {
+            memSetInt64(edits: dm, 42);
+            pDef = Some(g.dflt);
+        } else if (dk == 2) {
+            memSetStr(edits: dm, Some(dfltText), 0, 4, SQLITE_UTF8, xdelStatic());
+            pDef = Some(g.dflt);
+        }
+        var dest = g.aDest[d];
+        let rc = recordColumn(cur, l[1].toInt(), edits: dest, pDef, g.enc, g.db);
+        expectRes(g, str(rc), "recordColumn");
+        if (rc != SQLITE_OK) {
+            let half = g.r.next();
+            expectEq("~ d" + str(d) + " " + hexInt(dest.flags) + " " + str(dest.n) + " " + str(dest.enc) + " m" +
+                     str(dest.szMalloc), half[0] + " " + half[1] + " " + half[2] + " " + half[3] + " " + half[4] +
+                     " " + half[5], "failed read");
+            g.r.next();     # "n d"
+            memSetNull(edits: dest);
+            expectState(g, "d" + str(d), dest);
+            break;
+        }
+        expectState(g, "d" + str(d), dest);
+    }
+    while (g.r.peek().startsWith("m ")) {
+        let m = g.r.next();
+        let j = m[1].toInt();
+        var dest = g.aDest[j];
+        expectRes(g, str(memMakeWriteable(edits: dest)), "makeWriteable");
+        expectState(g, "d" + str(j), dest);
+    }
+}
+
+func test_record_known_answers(): void {
+    var g = Rig();
+    safe { g.r.lines = katLines("record.kat"); }
+    let dfltText = fromList(textBytes("dflt"));
+    var nVariant = 0;
+    var nOps = 0;
+    while (g.r.pos < g.r.lines.len()) {
+        var f: list[string] = [];
+        safe { f = g.r.next(); }
+        let op = f[0];
+        safe {
+            if (op == "V") {
+                nVariant += 1;
+                hardHeapLimit64(0);
+                g.db = newConnection();
+                g.enc = f[1].toInt();
+                let d = g.db;
+                d.enc = g.enc;
+                g.aOut = newMems(g.db, NREC);
+                g.aIn = newMems(g.db, MAXCOL);
+                g.aDest = newMems(g.db, 4);
+                g.dflt = memInit(Some(g.db), MEM_Null);
+                g.bufs = [];
+                g.lens = [];
+                var k = 0;
+                while (k < NREC) {
+                    g.bufs.push(ByteBuf(BUFSZ));
+                    g.lens.push(0);
+                    k += 1;
+                }
+                g.colls = [newBinaryColl(g.enc), newNocaseColl(SQLITE_UTF8), newRtrimColl(SQLITE_UTF8),
+                           newBinaryColl(SQLITE_UTF8)];
+                g.base = memoryUsed();
+            } else if (op == "g") {
+                nOps += 1;
+                g.r.pos -= 1;
+                expectMemory(g);
+            } else if (op == "M") {
+                doMake(g, f);
+            } else if (op == "X") {
+                var b = g.bufs[f[1].toInt()];
+                putByte(edits: b, f[2].toInt(), f[3].toInt());
+            } else if (op == "Y") {
+                let s = f[1].toInt();
+                let n = f[2].toInt();
+                g.lens[s] = n;
+                var b = g.bufs[s];
+                fill(edits: b, n, BUFSZ - n, 0);
+            } else if (op == "U") {
+                doUnpack(g, f);
+            } else if (op == "R") {
+                doCompareRegs(g, f);
+            } else if (op == "B") {
+                let s = f[1].toInt();
+                let bytes = parseHexBytes(f[2]);
+                var b = g.bufs[s];
+                fill(edits: b, 0, BUFSZ, 0);
+                putList(edits: b, 0, bytes);
+                g.lens[s] = bytes.len();
+            } else if (op == "E") {
+                let d = f[1].toInt();
+                var m = g.aDest[d];
+                memRelease(edits: m);
+                expectState(g, "d" + str(d), m);
+            } else if (op == "D") {
+                let d = f[1].toInt();
+                var m = g.aDest[d];
+                memSetStr(edits: m, Some(fromList(textBytes("dyn!"))), 0, 4, SQLITE_UTF8, xdelFunc(destructorFor(g, d, dbMallocRaw(None, 5))));
+                expectState(g, "d" + str(d), m);
+            } else if (op == "C") {
+                doCompare(g, f);
+            } else if (op == "L") {
+                doColumns(g, f, dfltText);
+            } else if (op == "H") {
+                let n = f[1].toInt();
+                hardHeapLimit64(if (n != 0) { g.base + n } else { 0 });
+            } else if (op == "o") {
+                let d = g.db;
+                d.mallocFailed = false;
+            } else if (op == "T") {
+                var v = f[1].toInt();
+                if (v < 1) { v = 1; }
+                let d = g.db;
+                d.aLimit[SQLITE_LIMIT_LENGTH] = v;
+            } else if (op == "e") {
+                var k = 0;
+                while (k < NREC) { var m = g.aOut[k]; memRelease(edits: m); k += 1; }
+                k = 0;
+                while (k < MAXCOL) { var m = g.aIn[k]; memRelease(edits: m); k += 1; }
+                k = 0;
+                while (k < 4) { var m = g.aDest[k]; memRelease(edits: m); k += 1; }
+                var m = g.dflt;
+                memRelease(edits: m);
+            } else {
+                panic("unknown kat line " + str(g.r.pos) + ": " + g.r.lines[g.r.pos - 1]);
+            }
+        }
+    }
+    safe { hardHeapLimit64(0); }
+    expectEq(nVariant, 3, "variants");
+    expectEq(nOps, 5854, "operations");
+}
+
+# Serial type lengths, from the file format's table.
+func test_serial_type_lengths(): void {
+    let want = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2];
+    var t = 0;
+    while (t < want.len()) {
+        expectEq(serialTypeLen(t), want[t], "serial type " + str(t));
+        t += 1;
+    }
+    expectEq(serialTypeLen(127), 57, "type 127");
+    expectEq(serialTypeLen(128), 58, "type 128");
+    expectEq(serialTypeLen(1000013), 500000, "a long text");
+}
