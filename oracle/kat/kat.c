@@ -221,8 +221,65 @@ static void katInt64ToText(void){
   }
 }
 
+/* "<a> <b> <add rc> <add value> <sub rc> <sub value> <mul rc> <mul value>" from sqlite3AddInt64,
+** sqlite3SubInt64 and sqlite3MulInt64 (gcc's __builtin_*_overflow, which stores the wrapped result). */
+static void katArith(void){
+  i64 aV[80];
+  int n = 0, i, j;
+  i64 fixed[] = { 0, 1, -1, 2, -2, 3, 10, -10, 4294967295LL, 4294967296LL, -4294967296LL,
+                  3037000499LL, 3037000500LL, -3037000500LL, 9223372036854775807LL, 9223372036854775806LL,
+                  -9223372036854775807LL-1, -9223372036854775807LL, 4611686018427387904LL, -4611686018427387904LL };
+  for(i=0; i<(int)(sizeof(fixed)/sizeof(fixed[0])); i++) aV[n++] = fixed[i];
+  while( n<40 ){ i64 v = (i64)(katNext() >> (katNext()%63)); aV[n++] = (n&1) ? v : -v; }
+  printf("# sqlite3AddInt64/SubInt64/MulInt64 known answers (oracle/kat): a b addrc add subrc sub mulrc mul\n");
+  for(i=0; i<n; i++) for(j=0; j<n; j++){
+    i64 a1 = aV[i], a2 = aV[i], a3 = aV[i];
+    int r1 = sqlite3AddInt64(&a1, aV[j]);
+    int r2 = sqlite3SubInt64(&a2, aV[j]);
+    int r3 = sqlite3MulInt64(&a3, aV[j]);
+    printf("%lld %lld %d %lld %d %lld %d %lld\n", (long long)aV[i], (long long)aV[j],
+           r1, (long long)a1, r2, (long long)a2, r3, (long long)a3);
+  }
+}
+
+/* LogEst known answers: "l <u64> <LogEst>", "a <a> <b> <LogEstAdd>", "t <LogEst> <LogEstToInt>",
+** "d <double bits> <LogEstFromDouble>", "b <int> <AbsInt32>". */
+static void katLogEst(void){
+  int i, j;
+  printf("# LogEst known answers (oracle/kat): l x LogEst; a a b LogEstAdd; t x LogEstToInt; "
+         "d bits LogEstFromDouble; b x AbsInt32\n");
+  for(i=0; i<300; i++){
+    u64 x = i<100 ? (u64)i : (i<164 ? ((u64)1)<<(i-100) : katNext() >> (katNext()%64));
+    printf("l %llu %d\n", (unsigned long long)x, sqlite3LogEst(x));
+    if( i>=164 && i<228 ){ x = (((u64)1)<<(i-164)) - 1; printf("l %llu %d\n", (unsigned long long)x, sqlite3LogEst(x)); }
+  }
+  for(i=-20; i<=120; i+=3) for(j=-20; j<=120; j+=7){
+    printf("a %d %d %d\n", i, j, sqlite3LogEstAdd((LogEst)i, (LogEst)j));
+  }
+  for(i=0; i<=700; i++){
+    printf("t %d %llu\n", i, (unsigned long long)sqlite3LogEstToInt((LogEst)i));
+  }
+  {
+    double ad[] = { -1.0, 0.0, 0.5, 1.0, 1.5, 2.0, 7.9, 8.0, 1000.0, 2000000000.0, 2000000001.0, 1e10,
+                    1e18, 1e19, 1e100, 1e300, 1.7976931348623157e308 };
+    for(i=0; i<(int)(sizeof(ad)/sizeof(ad[0])); i++){
+      u64 b; memcpy(&b, &ad[i], 8);
+      printf("d %016llx %d\n", (unsigned long long)b, sqlite3LogEstFromDouble(ad[i]));
+    }
+    for(i=0; i<60; i++){
+      double r = (double)(katNext()%1000000) * (double)(1ULL<<(katNext()%50));
+      u64 b; memcpy(&b, &r, 8);
+      printf("d %016llx %d\n", (unsigned long long)b, sqlite3LogEstFromDouble(r));
+    }
+  }
+  {
+    int ai[] = { 0, 1, -1, 2147483647, -2147483647, (int)0x80000000, 12345, -12345 };
+    for(i=0; i<(int)(sizeof(ai)/sizeof(ai[0])); i++) printf("b %d %d\n", ai[i], sqlite3AbsInt32(ai[i]));
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -231,6 +288,8 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "atoi")==0 ){ katAtoi(); return 0; }
   if( strcmp(argv[1], "fpdecode")==0 ){ katFpDecode(); return 0; }
   if( strcmp(argv[1], "int64totext")==0 ){ katInt64ToText(); return 0; }
+  if( strcmp(argv[1], "arith")==0 ){ katArith(); return 0; }
+  if( strcmp(argv[1], "logest")==0 ){ katLogEst(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

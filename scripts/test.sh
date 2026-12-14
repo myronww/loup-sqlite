@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run every loup-sqlite gate: type-check the package, run its tests, rerun the platform probes, and check
-# the oracle's goldens against reference SQLite (when oracle/build.sh has run).
+# Run every loup-sqlite gate: type-check the package, run its tests (interpreted and native), rerun the platform
+# probes, and check the oracle's goldens against reference SQLite (when oracle/build.sh has run).
 #
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
@@ -26,6 +26,10 @@ else echo "ok"; fi
 
 step "loup test (packages/sqlite)"
 (cd "$ROOT/packages/sqlite" && "$LOUP" test) || fail=1
+
+step "native tests (packages/sqlite)"
+# The same tests, built natively: the port ships as native code, and the interpreter is a separate lane.
+LOUP="$LOUP" python3 "$ROOT/scripts/native-tests.py" | grep -v "^PASS " || fail=1
 
 if [[ "${1:-}" != "--unit" ]]; then
     for probe in "$ROOT"/probes/*/; do

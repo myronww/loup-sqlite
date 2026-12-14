@@ -119,6 +119,8 @@ one mutex implementation (decision 0001).
 - **Check that a new test can fail:** break the code on purpose once and watch the test catch it.
 - **Once statements run end to end**, every module is covered by the oracle corpus (`oracle/run.py check --impl`).
   Add a corpus script when a feature lands, and record its golden with the reference build.
+- **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same
+  files natively and runs them. So a test file must also be valid `host.dual`: declarations only at module scope.
 - **Every gate runs through `scripts/test.sh`**, which CI also runs.
 
 ## 9. Before a module is done
