@@ -160,14 +160,77 @@ static void katAtoi(void){
   }
 }
 
+/* "<double bits> <iRound> <mxRound> <sign> <isSpecial> <n> <iDP> <digits>" from sqlite3FpDecode. */
+static void katFpDecode(void){
+  static const double aFixed[] = {
+    0.0, 1.0, -1.0, 0.1, 0.5, 0.25, 1.5, 2.5, 9.5, 99.5, 0.05, 0.95, 123.456, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e22, 1e23, 1e100, 1e-100, 1e300, 1e-300, 1e308, 1e-307, 1e-323, 5e-324, 2.2250738585072014e-308,
+    1.7976931348623157e308, 3.141592653589793, 2.718281828459045, 9.223372036854774784e18,
+    9.223372036854775807e18, 18446744073709551616.0, 0.3, 2.0/3.0, 1.0/3.0, 999999999999999.9,
+    9999999999999999.0, 0.000123456789, 4.35, 1.005, 2.675, 1234567.0, 9.999999999999999e22
+  };
+  static const int aRound[][2] = { {0,16}, {0,26}, {1,16}, {2,16}, {5,16}, {15,16}, {16,16}, {17,16},
+                                   {17,26}, {20,26}, {-1,16}, {-2,16}, {-5,26}, {-20,26} };
+  int i, k, nCase = 0;
+  double aVal[700];
+  u64 inf = 0x7ff0000000000000ULL, nan = 0x7ff8000000000000ULL, ninf = 0xfff0000000000000ULL;
+  for(i=0; i<(int)(sizeof(aFixed)/sizeof(aFixed[0])); i++) aVal[nCase++] = aFixed[i];
+  memcpy(&aVal[nCase++], &inf, 8); memcpy(&aVal[nCase++], &nan, 8); memcpy(&aVal[nCase++], &ninf, 8);
+  aVal[nCase++] = -0.0;
+  for(i=0; i<300; i++){
+    u64 b = katNext();
+    double r;
+    memcpy(&r, &b, 8);
+    if( r!=r || r-r!=0.0 ) continue;   /* NaN and infinity are covered above */
+    aVal[nCase++] = r;
+  }
+  for(i=0; i<200; i++){
+    double r = (double)(katNext()%100000000) / (double)(1 + katNext()%100000);
+    aVal[nCase++] = (i&1) ? r : -r;
+  }
+  printf("# sqlite3FpDecode known answers (oracle/kat), 64-bit path: bits iRound mxRound sign isSpecial n iDP digits\n");
+  for(i=0; i<nCase; i++){
+    for(k=0; k<(int)(sizeof(aRound)/sizeof(aRound[0])); k++){
+      FpDecode s;
+      u64 bits;
+      memcpy(&bits, &aVal[i], 8);
+      sqlite3FpDecode(&s, aVal[i], aRound[k][0], aRound[k][1]);
+      printf("%016llx %d %d %c %d %d %d ", (unsigned long long)bits, aRound[k][0], aRound[k][1],
+             s.sign, s.isSpecial, s.n, s.iDP);
+      if( s.n>0 ) printf("%.*s\n", s.n, s.z); else printf("-\n");
+    }
+  }
+}
+
+/* "<value> <text>" from sqlite3Int64ToText. */
+static void katInt64ToText(void){
+  i64 aFixed[] = { 0, 1, -1, 9, 10, -10, 99, 100, 2147483647, -2147483648LL, 4294967296LL,
+                   9223372036854775807LL, -9223372036854775807LL-1, -9223372036854775807LL };
+  int i;
+  printf("# sqlite3Int64ToText known answers (oracle/kat): value text\n");
+  for(i=0; i<(int)(sizeof(aFixed)/sizeof(aFixed[0])); i++){
+    char z[30]; int n = sqlite3Int64ToText(aFixed[i], z);
+    printf("%lld %s %d\n", (long long)aFixed[i], z, n);
+  }
+  for(i=0; i<100; i++){
+    i64 v = (i64)(katNext() >> (katNext()%63));
+    char z[30]; int n;
+    if( i&1 ) v = -v;
+    n = sqlite3Int64ToText(v, z);
+    printf("%lld %s %d\n", (long long)v, z, n);
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
   if( strcmp(argv[1], "varint")==0 ){ katVarint(); return 0; }
   if( strcmp(argv[1], "atof")==0 ){ katAtoF(); return 0; }
   if( strcmp(argv[1], "atoi")==0 ){ katAtoi(); return 0; }
+  if( strcmp(argv[1], "fpdecode")==0 ){ katFpDecode(); return 0; }
+  if( strcmp(argv[1], "int64totext")==0 ){ katInt64ToText(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
