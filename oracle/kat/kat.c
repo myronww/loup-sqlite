@@ -589,8 +589,110 @@ static void katRowSet(void){
   sqlite3_close(db);
 }
 
+/* sqlite3_complete and the string helpers. "c hex r" sqlite3_complete; "w hex r" sqlite3_complete16 on the
+** UTF-16LE of the same text; "q hex out" sqlite3Dequote; "k hex n off" sqlite3DequoteToken (new length and
+** offset); "u hex ok v" sqlite3GetUInt32; "x hex blob" sqlite3HexToBlob; "l hex n" sqlite3Strlen30. Hex of an
+** empty string is "-". */
+static void hexOrDash(const char *z, int n){
+  if( n==0 ) printf("-"); else hexStr(z, n);
+}
+static void katComplete(void){
+  static const char *azPiece[] = { ";", " ", "\n", "\t", "\r\f", "--c\n", "--c", "-", "/", "/*x*/", "/*x;*/", "/*x",
+    "[a;]", "[a", "'s;'", "'s", "\"d\"", "\"d", "`g;`", "create", "CREATE", "Create", "temp", "TEMPORARY", "trigger",
+    "TRIGGER", "end", "END", "explain", "EXPLAIN", "select", "x", "t1", "1", "begin", "tr", "creates", "ende",
+    "\xc3\xa9", "_", "(", ")", "*", "on", "for", "each", "row", "insert", "into", "values", "case", "when", "then",
+    "e", "c", "t", "create trigger", "CREATE TEMP TRIGGER", "create temporary trigger", "explain create trigger",
+    "begin select 1;", "end;", "end", "; end" };
+  static const char *azSql[] = {
+    "", ";", "select 1", "select 1;", "select 1; ", "select 1;--x", "select 1;--x\n", "select 1 /* ; */",
+    "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END;", "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END",
+    "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1;", "create temp trigger t before delete on x begin delete from y; end ;",
+    "EXPLAIN CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END;", "explain select 1;", "create table t(x);",
+    "CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT CASE WHEN 1 THEN 2 END; END;", "create trigger end;",
+    "select 'abc;", "select \"a;\";", "select [a;b];", "select `a;`;", "/* only a comment */", "-- just\n;",
+    "create temporary table t(x); create trigger r after update on t begin select 1; end;", ";;;",
+    "CREATE TEMP TRIGGER t AFTER INSERT ON x BEGIN SELECT 1;", "create temporary trigger t after insert on x begin select 1;",
+    "create temp temp trigger t begin select 1;", "explain create temp trigger t begin select 1;",
+    "explain explain select 1;", "create temp table t(x);", "create trigger t begin select 1; end; select 2;",
+    "create trigger t begin select 1; end end;", "create trigger t begin select 1; end x;" };
+  int nPiece = (int)(sizeof(azPiece)/sizeof(azPiece[0]));
+  int i, k;
+  printf("# sqlite3_complete and string helper known answers (oracle/kat): c hex r; w hex r; q hex out; "
+         "k hex n off; u hex ok v; x hex blob; l hex n\n");
+  for(i=0; i<(int)(sizeof(azSql)/sizeof(azSql[0])) + 1500; i++){
+    char z[400];
+    int n = 0;
+    if( i<(int)(sizeof(azSql)/sizeof(azSql[0])) ){
+      n = (int)strlen(azSql[i]); memcpy(z, azSql[i], n);
+    }else{
+      int nP = 1 + (int)(katNext()%12);
+      for(k=0; k<nP; k++){
+        const char *zP = azPiece[katNext()%nPiece];
+        int m = (int)strlen(zP);
+        memcpy(&z[n], zP, m); n += m;
+        if( katNext()%3==0 ) z[n++] = ' ';
+      }
+      if( katNext()%2==0 ) z[n++] = ';';   /* about half end in a semicolon */
+    }
+    z[n] = 0;
+    printf("c "); hexOrDash(z, n); printf(" %d\n", sqlite3_complete(z));
+    if( i%5==0 ){
+      u16 w[800];
+      int nw = 0, j = 0;
+      while( j<n ){
+        u32 c = (u8)z[j++];
+        if( c>=0xc0 ){ c = (c==0xc3) ? (0xc0 | ((u8)z[j++] & 0x3f)) : c; }
+        w[nw++] = (u16)c;
+      }
+      w[nw] = 0;
+      printf("w "); hexOrDash(z, n); printf(" %d\n", sqlite3_complete16(w));
+    }
+  }
+  {
+    static const char *azQ[] = { "abc", "'abc'", "'a''b'", "\"x\"\"y\"", "[a]]b]", "`g``h`", "'unterminated", "''",
+      "\"\"", "[]", "'a'b'", "[a''b]", "'it''s'", "\"\"\"\"", "x'41'", "'\xc3\xa9'" };
+    for(i=0; i<(int)(sizeof(azQ)/sizeof(azQ[0])); i++){
+      char z[40]; Token t;
+      strcpy(z, azQ[i]);
+      if( i!=6 ){   /* sqlite3Dequote needs the closing quote */
+        sqlite3Dequote(z);
+        printf("q "); hexOrDash(azQ[i], (int)strlen(azQ[i])); printf(" "); hexOrDash(z, (int)strlen(z)); printf("\n");
+      }
+      t.z = azQ[i]; t.n = (unsigned)strlen(azQ[i]);
+      sqlite3DequoteToken(&t);
+      printf("k "); hexOrDash(azQ[i], (int)strlen(azQ[i])); printf(" %u %d\n", t.n, (int)(t.z - azQ[i]));
+    }
+  }
+  {
+    static const char *azU[] = { "0", "1", "42", "4294967295", "4294967296", "4294967297", "99999999999", "", "12a",
+      "-1", " 1", "007", "18446744073709551616", "4294967296000" };
+    for(i=0; i<(int)(sizeof(azU)/sizeof(azU[0])) + 200; i++){
+      char z[24]; u32 v = 7; int ok;
+      if( i<(int)(sizeof(azU)/sizeof(azU[0])) ) strcpy(z, azU[i]);
+      else snprintf(z, sizeof(z), "%llu", (unsigned long long)(katNext() >> (katNext()%64)));
+      ok = sqlite3GetUInt32(z, &v);
+      printf("u "); hexOrDash(z, (int)strlen(z)); printf(" %d %u\n", ok, v);
+    }
+  }
+  sqlite3 *db;
+  sqlite3_open(":memory:", &db);   /* sqlite3HexToBlob allocates from a connection */
+  for(i=0; i<100; i++){
+    char z[64]; int n = (int)(katNext()%30), j; u8 *b;
+    for(j=0; j<n; j++) z[j] = "0123456789abcdefABCDEF"[katNext()%22];
+    z[n] = 0;
+    b = sqlite3HexToBlob(db, z, n);
+    printf("x "); hexOrDash(z, n); printf(" "); hexOrDash((char*)b, n/2); printf("\n");
+    sqlite3DbFree(db, b);
+  }
+  sqlite3_close(db);
+  {
+    static const char *azL[] = { "", "a", "hello", "\xc3\xa9t\xc3\xa9" };
+    for(i=0; i<4; i++){ printf("l "); hexOrDash(azL[i], (int)strlen(azL[i])); printf(" %d\n", sqlite3Strlen30(azL[i])); }
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -607,6 +709,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "keyword")==0 ){ katKeyword(); return 0; }
   if( strcmp(argv[1], "bitvec")==0 ){ katBitvec(); return 0; }
   if( strcmp(argv[1], "rowset")==0 ){ katRowSet(); return 0; }
+  if( strcmp(argv[1], "complete")==0 ){ katComplete(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
