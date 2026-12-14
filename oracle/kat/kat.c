@@ -394,8 +394,49 @@ static void katRandom(void){
   }
 }
 
+/* Hash table known answers. "h <key> <strHash>" for strHash; then operations on one table:
+** "i <key> <data> <old>" sqlite3HashInsert (data 0 deletes), "f <key> <data>" sqlite3HashFind,
+** "o <htsize> <count> <key>:<data> ..." the iteration order (sqliteHashFirst/Next). Data are small integers. */
+static void katHash(void){
+  static const char *azWord[] = { "main", "temp", "sqlite_master", "sqlite_schema", "t1", "T1", "users",
+    "Users", "orders", "idx_orders_date", "x", "y", "z", "a_very_long_table_name_with_many_characters", "", "\xc3\xa9t\xc3\xa9",
+    "\xc3\x89T\xc3\x89", "abc", "ABC", "AbC", "sqlite_sequence", "sqlite_stat1", "trig", "view1" };
+  int nWord = (int)(sizeof(azWord)/sizeof(azWord[0])), i, k;
+  static char azKey[400][24];
+  Hash h;
+  printf("# hash.c known answers (oracle/kat): h key strHash; i key data old; f key data; o htsize count key:data...\n");
+  for(i=0; i<nWord; i++){ printf("h "); hexStr(azWord[i], (int)strlen(azWord[i])); printf(" %u\n", strHash(azWord[i])); }
+  for(i=0; i<400; i++){
+    if( i<nWord ) strcpy(azKey[i], azWord[i]);
+    else sprintf(azKey[i], "%c%x", 'a' + (int)(katNext()%26), (unsigned)(katNext()%5000));
+  }
+  sqlite3HashInit(&h);
+  for(k=0; k<1500; k++){
+    u64 r = katNext();
+    const char *zKey = azKey[(r>>8) % ((k<600) ? 400 : 60)];
+    int op = (int)(r%10);
+    if( op<6 ){
+      intptr_t d = (op<5) ? (intptr_t)(1 + (r>>32)%1000) : 0;   /* about 1 in 6 inserts deletes */
+      void *old = sqlite3HashInsert(&h, zKey, (void*)d);
+      printf("i "); hexStr(zKey, (int)strlen(zKey)); printf(" %d %d\n", (int)d, (int)(intptr_t)old);
+    }else if( op<9 ){
+      void *v = sqlite3HashFind(&h, zKey);
+      printf("f "); hexStr(zKey, (int)strlen(zKey)); printf(" %d\n", (int)(intptr_t)v);
+    }else{
+      HashElem *e;
+      printf("o %u %u", h.htsize, h.count);
+      for(e=sqliteHashFirst(&h); e; e=sqliteHashNext(e)){
+        printf(" "); hexStr(e->pKey, (int)strlen(e->pKey));
+        printf(":%d", (int)(intptr_t)sqliteHashData(e));
+      }
+      printf("\n");
+    }
+  }
+  sqlite3HashClear(&h);
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -408,6 +449,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "logest")==0 ){ katLogEst(); return 0; }
   if( strcmp(argv[1], "utf")==0 ){ katUtf(); return 0; }
   if( strcmp(argv[1], "random")==0 ){ katRandom(); return 0; }
+  if( strcmp(argv[1], "hash")==0 ){ katHash(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
