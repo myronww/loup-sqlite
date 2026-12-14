@@ -42,5 +42,5 @@ Porting rule: every C expression that relies on unsigned wraparound must use a `
 | Pointers | None in hosted modes; `reinterpret` and raw loads/stores exist only in the libOS seam | Pages, cells and records live in byte buffers (E0P task wi_1CD0AEGTQ59D) |
 | Freestanding mode | No exceptions, no growable collections, no heap without `@allocator` | The SQLite core is **not** written freestanding; see `docs/decisions/0001-hosted-core-helios-seam.md` |
 | `portable` mode | No heap state | Cannot hold the core; fine for pure helpers |
-| C FFI | `extern native "sqlite3"` in native builds | Makes an interim driver possible (wi_VDZ9AMW749SP) |
+| C FFI | `extern native "sqlite3"` in native builds | Works on the libc runtime with a C shim for out-parameters and `char *` (`probes/ffi`); not interpreted, not on libos. Decision 0003 |
 | Package dependencies | Path dependencies, resolved by `loup build`/`loup check` but not `loup run` | Tests run through `loup test` inside the package |

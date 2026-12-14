@@ -24,7 +24,14 @@ step "loup test (packages/sqlite)"
 if [[ "${1:-}" != "--unit" ]]; then
     for probe in "$ROOT"/probes/*/; do
         step "probe $(basename "$probe")"
-        if (cd "$probe" && "$LOUP" run main.loup | diff -u expected.txt -); then echo "ok"; else fail=1; fi
+        # A probe with its own run.sh is built natively (extern native does not run interpreted);
+        # run.sh exits 77 to skip when what it links is missing.
+        if [[ -x "$probe/run.sh" ]]; then
+            set +e; out="$(LOUP="$LOUP" "$probe/run.sh")"; rc=$?; set -e
+            if [[ $rc -eq 77 ]]; then echo "skipped"
+            elif [[ $rc -eq 0 ]] && diff -u "$probe/expected.txt" - <<<"$out"; then echo "ok"
+            else fail=1; fi
+        elif (cd "$probe" && "$LOUP" run main.loup | diff -u expected.txt -); then echo "ok"; else fail=1; fi
     done
 fi
 
