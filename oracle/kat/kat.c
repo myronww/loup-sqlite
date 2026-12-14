@@ -64,9 +64,110 @@ static void katVarint(void){
   }
 }
 
+
+/* Number-parsing inputs: hand-picked edge cases, then generated ones. */
+static const char *azNumCase[] = {
+  "", " ", "0", "-0", "+0", "00", "0.0", "-0.0", ".5", "5.", ".", "-", "+", "e5", "1e", "1e+", "1e-", "1e5x",
+  "1.5e", "1.5e+", " 12 ", "12abc", "12 abc", "abc", "1.2.3", "--1", "+-1", "1e-5", "1E5", "1e+5", "1e0",
+  "0x10", "0X1f", "0x", "0xg", "0x8000000000000000", "0xffffffffffffffff", "0x1ffffffffffffffff",
+  "0x00000000000000000001", "0x7fffffff", "0x80000000", "0xFFFFFFFF",
+  "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+  "9223372036854775809", "18446744073709551615", "18446744073709551616", "99999999999999999999",
+  "00000000000000000000009223372036854775807", "922337203685477580", "9223372036854775800",
+  "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967296", "12345678901", "+42", "-42x",
+  "18446744073709551599", "1844674407370955159", "18446744073709551599e5", "1.8446744073709551599",
+  "123456789012345678901234567890", "0.000000000000000000000000000001", "1e308", "1.7976931348623157e308",
+  "1.7976931348623159e308", "1e309", "1e-307", "2.2250738585072014e-308", "4.9406564584124654e-324",
+  "2.4703282292062327e-324", "1e-400", "1e99999", "-1e99999", "1e-99999", "0e99999", "3.141592653589793",
+  "0.1", "0.2", "0.3", "1e-300", "1e300", "123456789012345680.0", "1.5e-7", "1e15", "1e16", "1e22", "1e23",
+  "9007199254740993", "9007199254740992.5", "\t\n\v\f\r 7", "7\t\n\v\f\r ", "1_000", "1,5", "١",
+  0
+};
+
+static char azGen[400][64];
+
+static int numCases(const char ***pOut){
+  static const char *az[600];
+  int n = 0, i;
+  for(i=0; azNumCase[i]; i++) az[n++] = azNumCase[i];
+  for(i=0; i<300; i++){
+    char *z = azGen[i];
+    int nd = 1 + (int)(katNext()%22), j, k = 0;
+    if( katNext()%4==0 ) z[k++] = '-';
+    for(j=0; j<nd; j++) z[k++] = '0' + (char)(katNext()%10);
+    if( katNext()%2 ){
+      int nf = (int)(katNext()%18);
+      z[k++] = '.';
+      for(j=0; j<nf; j++) z[k++] = '0' + (char)(katNext()%10);
+    }
+    if( katNext()%2 ){
+      k += sprintf(z+k, "e%d", (int)(katNext()%700) - 350);
+    }
+    z[k] = 0;
+    az[n++] = z;
+  }
+  *pOut = az;
+  return n;
+}
+
+static void hexStr(const char *z, int n){ hexOut((const u8*)z, n); if( n==0 ) printf("-"); }
+
+/* "<input hex> <enc> <rc> <double bits>" for UTF-8, UTF-16LE and UTF-16BE copies of each input. */
+static void katAtoF(void){
+  const char **az;
+  int n = numCases(&az), i, enc;
+  printf("# sqlite3AtoF known answers (oracle/kat): input-hex(utf8, '-' if empty) enc rc result-bits\n");
+  for(i=0; i<n; i++){
+    for(enc=1; enc<=3; enc++){
+      char buf[200]; int len = (int)strlen(az[i]), j, m = 0;
+      double r; u64 bits; int rc;
+      if( enc==1 ){ memcpy(buf, az[i], len); m = len; }
+      else for(j=0; j<len; j++){
+        if( enc==2 ){ buf[m++] = az[i][j]; buf[m++] = 0; } else { buf[m++] = 0; buf[m++] = az[i][j]; }
+      }
+      rc = sqlite3AtoF(buf, &r, m, (u8)enc);
+      memcpy(&bits, &r, 8);
+      hexStr(az[i], len);
+      printf(" %d %d %016llx\n", enc, rc, (unsigned long long)bits);
+    }
+  }
+}
+
+/* "<input hex> <enc> <rc> <value>" from sqlite3Atoi64, then "x <input hex> <rc> <value>" from
+** sqlite3DecOrHexToI64 and "g <input hex> <ok> <value>" from sqlite3GetInt32. */
+static void katAtoi(void){
+  const char **az;
+  int n = numCases(&az), i, enc;
+  printf("# sqlite3Atoi64 (a), sqlite3DecOrHexToI64 (x), sqlite3GetInt32 (g) known answers (oracle/kat)\n");
+  for(i=0; i<n; i++){
+    int len = (int)strlen(az[i]), j, m, rc, v32 = 0;
+    i64 v;
+    for(enc=1; enc<=3; enc++){
+      char buf[200]; m = 0;
+      if( enc==1 ){ memcpy(buf, az[i], len); m = len; }
+      else for(j=0; j<len; j++){
+        if( enc==2 ){ buf[m++] = az[i][j]; buf[m++] = 0; } else { buf[m++] = 0; buf[m++] = az[i][j]; }
+      }
+      v = 0;
+      rc = sqlite3Atoi64(buf, &v, m, (u8)enc);
+      printf("a "); hexStr(az[i], len); printf(" %d %d %lld\n", enc, rc, (long long)v);
+    }
+    v = 0;
+    rc = sqlite3DecOrHexToI64(az[i], &v);
+    printf("x "); hexStr(az[i], len); printf(" %d %lld\n", rc, (long long)v);
+    rc = sqlite3GetInt32(az[i], &v32);
+    printf("g "); hexStr(az[i], len); printf(" %d %d\n", rc, v32);
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi\n"); return 2; }
+  /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
+  sqlite3_initialize();
+  sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
   if( strcmp(argv[1], "varint")==0 ){ katVarint(); return 0; }
+  if( strcmp(argv[1], "atof")==0 ){ katAtoF(); return 0; }
+  if( strcmp(argv[1], "atoi")==0 ){ katAtoi(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

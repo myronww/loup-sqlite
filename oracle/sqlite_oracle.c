@@ -106,6 +106,13 @@ int main(int argc, char **argv){
   sql = read_file(script);
   /* Deterministic random() and randomblob(): seed the PRNG with a fixed value. */
   sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
+  /* Text-to-float and float-to-text without 80-bit long double: the port has only 64-bit doubles, and
+  ** SQLite's double-double path is what it ports. sqlite3_initialize() resets the flag, so run it first. */
+  sqlite3_initialize();
+  if( sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0)!=0 ){
+    fprintf(stderr, "could not turn off long double\n");
+    return 2;
+  }
   if( sqlite3_open(dbpath, &db)!=SQLITE_OK ){
     fprintf(stderr, "open %s: %s\n", dbpath, sqlite3_errmsg(db));
     return 2;

@@ -13,7 +13,7 @@ if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$ORACLE/vendor/sqlite3.c" -nt "
 fi
 OUT="$ORACLE/../packages/sqlite/tests/data"
 mkdir -p "$OUT"
-for k in varint; do
+for k in varint atof atoi; do
     "$BIN" "$k" > "$OUT/$k.kat"
     echo "wrote tests/data/$k.kat ($(wc -l < "$OUT/$k.kat") lines)"
 done

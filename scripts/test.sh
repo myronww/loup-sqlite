@@ -18,6 +18,12 @@ step() { printf '\n== %s\n' "$1"; }
 step "loup check (packages/sqlite)"
 (cd "$ROOT/packages/sqlite" && "$LOUP" check --no-color --format short) || fail=1
 
+step "lint (packages/sqlite)"
+# Destructuring assignment to existing variables is a silent no-op in Loup 1.36.1 (ask ak_KK43KH59X70D).
+if grep -rnE '^\s*\([A-Za-z_][A-Za-z0-9_]*\s*,[^)]*\)\s*=[^=]' "$ROOT/packages" --include='*.lphc' --include='*.lpscr' --include='*.loup'; then
+    echo "destructuring assignment found: write let (a, b) = ...; x = a; y = b; instead"; fail=1
+else echo "ok"; fi
+
 step "loup test (packages/sqlite)"
 (cd "$ROOT/packages/sqlite" && "$LOUP" test) || fail=1
 

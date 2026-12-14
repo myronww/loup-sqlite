@@ -86,6 +86,7 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 | `for(i=0; i<n; i++)` | `for (var i = 0; i < n; i = i + 1)` or `for (i in 0..n)` |
 | `a ? b : c` | `if (a) { b } else { c }` (an expression) |
 | `x++` inside an expression | A separate statement before or after |
+| A function returning two values into existing variables | `let (m0, m1) = f(); r0 = m0; r1 = m1;`. **Never** `(r0, r1) = f();`: Loup 1.36.1 accepts it and silently does nothing (ask ak_KK43KH59X70D). `scripts/test.sh` refuses it |
 | Assignment inside a condition (`while( (rc = step())==SQLITE_ROW )`) | Assign first, then test: `rc = step(); while (rc == SQLITE_ROW) { ...; rc = step(); }` |
 
 ## 6. Errors
