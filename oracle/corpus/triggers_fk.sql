@@ -1,0 +1,20 @@
+-- Triggers and foreign keys (E18)
+PRAGMA foreign_keys = ON;
+CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE ch(id INTEGER PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE SET NULL);
+CREATE TABLE log(msg TEXT);
+CREATE TRIGGER p_ins AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('ins ' || new.name); END;
+CREATE TRIGGER p_upd BEFORE UPDATE OF name ON p WHEN new.name = 'bad' BEGIN SELECT RAISE(ABORT, 'bad name'); END;
+INSERT INTO p VALUES (1, 'one'), (2, 'two');
+INSERT INTO ch VALUES (10, 1), (11, 1), (12, 2);
+INSERT INTO ch VALUES (13, 99);
+UPDATE p SET name = 'bad' WHERE id = 1;
+UPDATE p SET id = 20 WHERE id = 2;
+DELETE FROM p WHERE id = 1;
+SELECT * FROM ch ORDER BY id;
+SELECT * FROM log;
+PRAGMA foreign_key_check;
+CREATE VIEW v AS SELECT id, name FROM p;
+CREATE TRIGGER v_ins INSTEAD OF INSERT ON v BEGIN INSERT INTO p VALUES (new.id, upper(new.name)); END;
+INSERT INTO v VALUES (5, 'five');
+SELECT * FROM p ORDER BY id;

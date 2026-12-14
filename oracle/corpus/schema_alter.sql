@@ -1,0 +1,21 @@
+-- Schema introspection and ALTER TABLE (E13, E21)
+CREATE TABLE t(a INT, b TEXT DEFAULT 'x', c REAL);
+CREATE INDEX t_b ON t(b);
+CREATE UNIQUE INDEX t_ac ON t(a, c DESC) WHERE a > 0;
+CREATE INDEX t_expr ON t(lower(b));
+CREATE VIEW tv AS SELECT a, b FROM t;
+SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;
+PRAGMA table_info(t);
+PRAGMA table_xinfo(t);
+PRAGMA index_list(t);
+PRAGMA index_xinfo(t_ac);
+ALTER TABLE t RENAME COLUMN b TO bb;
+ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 0;
+ALTER TABLE t DROP COLUMN c;
+ALTER TABLE t RENAME TO t2;
+SELECT name, sql FROM sqlite_schema ORDER BY name;
+SELECT * FROM pragma_table_info('t2');
+DROP INDEX t_expr;
+DROP VIEW tv;
+DROP TABLE t2;
+SELECT count(*) FROM sqlite_schema;

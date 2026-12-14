@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run every loup-sqlite gate: type-check the package, run its tests, and rerun the platform probes.
+# Run every loup-sqlite gate: type-check the package, run its tests, rerun the platform probes, and check
+# the oracle's goldens against reference SQLite (when oracle/build.sh has run).
 #
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
@@ -25,6 +26,15 @@ if [[ "${1:-}" != "--unit" ]]; then
         step "probe $(basename "$probe")"
         if (cd "$probe" && "$LOUP" run main.loup | diff -u expected.txt -); then echo "ok"; else fail=1; fi
     done
+fi
+
+if [[ "${1:-}" != "--unit" ]]; then
+    step "oracle goldens"
+    if [[ -x "$ROOT/oracle/build/sqlite-oracle" ]]; then
+        python3 "$ROOT/oracle/run.py" check || fail=1
+    else
+        echo "skipped: oracle not built (run oracle/build.sh)"
+    fi
 fi
 
 if [[ $fail -ne 0 ]]; then echo; echo "test.sh: FAILED"; exit 1; fi

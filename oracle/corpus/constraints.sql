@@ -1,0 +1,26 @@
+-- Constraints and conflict resolution, UPSERT, RETURNING (E13, E14)
+CREATE TABLE c(id INTEGER PRIMARY KEY AUTOINCREMENT, u TEXT UNIQUE, n INT NOT NULL DEFAULT 7, k INT CHECK (k >= 0));
+INSERT INTO c(u, k) VALUES ('a', 1);
+INSERT INTO c(u, k) VALUES ('a', 2);
+INSERT OR IGNORE INTO c(u, k) VALUES ('a', 3);
+INSERT OR REPLACE INTO c(u, k) VALUES ('a', 4);
+INSERT INTO c(u, n, k) VALUES ('b', NULL, 1);
+INSERT INTO c(u, k) VALUES ('c', -1);
+INSERT INTO c(u, k) VALUES ('a', 5) ON CONFLICT(u) DO UPDATE SET k = excluded.k + 100;
+INSERT INTO c(u, k) VALUES ('d', 1) ON CONFLICT DO NOTHING RETURNING id, u, n, k;
+UPDATE c SET k = k + 1 WHERE u = 'a' RETURNING *;
+DELETE FROM c WHERE u = 'd' RETURNING id;
+SELECT * FROM c ORDER BY id;
+SELECT * FROM sqlite_sequence;
+CREATE TABLE st(a INTEGER, b TEXT, c ANY) STRICT;
+INSERT INTO st VALUES (1, 'x', 1.5);
+INSERT INTO st VALUES ('abc', 'x', 1);
+INSERT INTO st VALUES ('12', 3, x'00');
+SELECT typeof(a), typeof(b), typeof(c) FROM st;
+CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+INSERT INTO wr VALUES ('b', 2), ('a', 1);
+INSERT INTO wr VALUES ('a', 3);
+SELECT * FROM wr;
+CREATE TABLE gc(a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL, c INT AS (a + 1) STORED);
+INSERT INTO gc(a) VALUES (5);
+SELECT * FROM gc;

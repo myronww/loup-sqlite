@@ -1,0 +1,121 @@
+# Porting guide: SQLite C to Loup
+
+How to translate SQLite 3.46.0 into the `sqlite` Loup package (roadmap task wi_DBEKWEPPEZSA). Every port agent
+follows it, so that a module ported by one agent reads like a module ported by another, and both read like the C
+they came from. Language facts come from Loup 1.36.1 as measured in `docs/platform/loup-1.36-findings.md`. Decisions
+behind the rules are in `docs/decisions/`.
+
+## 1. Source and traceability
+
+- **The source of truth is the 3.46.0 amalgamation**, pinned by `oracle/fetch.sh` (`oracle/vendor/sqlite3.c` after
+  `oracle/build.sh`). Never port from another version or from memory.
+- **One Loup module per C source file**, in the same order as the C file, with the same function order, so a
+  reviewer can read the two side by side.
+- **Each module starts with a header** naming its source: `# Port of btree.c (SQLite 3.46.0 amalgamation)`.
+- **Each ported function carries its C name** on the line above it: `# C: sqlite3BtreeInsert`. `grep "# C: "`
+  then maps the whole port back to C, and it shows what is still missing.
+- **Keep SQLite's comments that explain why.** Drop comments that only describe C mechanics.
+- **Keep magic numbers and error strings byte-identical.** Error messages are part of the observable behaviour the
+  oracle checks.
+
+## 2. Package layout
+
+Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). Import by full name:
+`from sqlite.btree.btree import (...)`.
+
+| Directory | C sources | Epic |
+|---|---|---|
+| `util/` | util.c, utf.c, printf.c, hash.c, random.c, bitvec.c, rowset.c, complete.c, and the byte-buffer module `bytes` | E01 |
+| `mem/` | malloc.c, status.c, fault.c | E02 |
+| `os/` | os.c, os_unix.c, memdb.c, memjournal.c, and the Helios VFS | E03 |
+| `mutex/` | mutex.c, mutex_unix.c, mutex_noop.c, threads.c, notify.c | E04 |
+| `pager/` | pcache.c, pcache1.c, pager.c, wal.c | E05, E06, E07 |
+| `btree/` | btree.c, btmutex.c | E08 |
+| `vdbe/` | vdbemem.c, vdbeaux.c, vdbe.c, vdbeapi.c, vdbesort.c, vdbeblob.c, vdbetrace.c | E09, E10 |
+| `parse/` | tokenize.c, the parser (from parse.y), keywordhash | E11 |
+| `compile/` | resolve.c, walker.c, expr.c, callback.c, auth.c, build.c, prepare.c, alter.c, attach.c, insert.c, update.c, delete.c, upsert.c, select.c, window.c, where*.c, trigger.c, fkey.c, analyze.c, vacuum.c, pragma.c | E12 to E22 |
+| `func/` | func.c, date.c, json.c | E19, E20 |
+| `vtab/` | vtab.c, dbstat.c, dbpage.c, vdbevtab.c | E22, E23 |
+| `api/` | main.c, legacy.c, table.c, backup.c, and the idiomatic Loup API | E24 |
+| `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
+
+Tests live in `packages/sqlite/tests/<module>_test.lpscr`. Each test function is `func test_<what>(): void`, and
+assertions use `debug.assert` (`expectEq(actual, expected, context)`).
+
+## 3. Types
+
+| C | Loup | Notes |
+|---|---|---|
+| `i64`, `sqlite3_int64` | `int64` (or `int`, which is 64-bit) | Checked: an overflow raises, so a C overflow test (`sqlite3AddInt64`) becomes `int64.checkedAdd(a, b)` |
+| `u64` | `uint64` | |
+| `int` used as a count, index, size or boolean result | `int` | Loup `int` is 64-bit. Where C relies on 32-bit truncation, write it out explicitly |
+| `u32` page numbers, sizes read from disk | `uint32` at the byte boundary, `int` in arithmetic | Convert where the value leaves `sqlite.util.bytes` |
+| `u8`, `u16` flags and fields | `uint8`, `uint16`, or `int` for flag words | Flag words that are only tested with `&` may stay `int` |
+| Unsigned arithmetic that relies on wraparound (checksums, hashes, PRNG) | `wrapping uint32` / `wrapping uint64` | Never wrap anything else: a trap means a translation error |
+| `double` | `float` | Bits through `reinterpret[float, uint64]` under `@unsafe("...")` |
+| `char*` SQL text | `list[uint8]` (UTF-8 bytes) | The tokenizer, error offsets and `sqlite3_error_offset` count bytes, as C does. Convert to `string` only at the public API |
+| TEXT and BLOB values | `ByteBuf` (bytes plus encoding) | TEXT may hold invalid UTF-8, or UTF-16; it is never a Loup `string` inside the engine |
+| Pointer into a buffer (`u8 *aData`, `pCell`) | `(ByteBuf, offset: int)` | Pointer arithmetic becomes offset arithmetic. Store the pair in fields where C stores a pointer |
+| Struct with identity, mutated through pointers (`Btree`, `BtCursor`, `Pager`, `PgHdr`, `Vdbe`, `Mem`, `Expr`, `Select`) | `class` | Shared by reference (ARC). Mutating methods are `modifier`, and callers use `safe { ... }` |
+| Small value struct copied by value in C (`Token`, `IdxCover`, a `LogEst` pair) | `struct` | Copies are cheap and intended |
+| Linked list or tree pointer (`pNext`, `pLeft`) | `Option[T]` field (`T?`) | `None` replaces `NULL` |
+| Table of function pointers (`sqlite3_vfs`, `sqlite3_io_methods`, `sqlite3_pcache_methods2`, `sqlite3_mutex_methods`, `sqlite3_module`) | `interface` | One implementing class per C implementation |
+| Single callback (`xDel`, `xCompare`, `xFunc`) | `fn(...)` type | |
+| `#define` constant | `pub const` | Keep the C name: `pub const SQLITE_OK: int = 0;` |
+| Function-like macro | `func` | Name it as the macro, camel-cased: `get4byte` becomes `get4byte` in `sqlite.util.bytes` |
+| `SQLITE_ENABLE_*` / `SQLITE_OMIT_*` | `pub const` booleans in `sqlite.config`, generated from `oracle/compile-options.txt` | `if (ENABLE_STAT4) { ... }`. Keep the code for options the profile turns off only when a later epic needs it |
+
+## 4. Bytes
+
+All byte access goes through `sqlite.util.bytes` (decision 0002): `get2/get4/put2/put4`, `getVarint/putVarint`,
+`copy`, `move`, `fill`, `compare`. No other module indexes a `ByteBuf`'s list directly. Pages are never copied
+implicitly. A function that needs a copy calls `copy` and says why.
+
+## 5. Control flow
+
+| C | Loup |
+|---|---|
+| `goto end` / `goto abort` to a cleanup block | Put the body in a labeled `do { ... } while (false)` (or a labeled loop) and `break` out of it to the cleanup that follows. When the cleanup only frees, ARC already does it, so return directly |
+| `goto` back to retry (`goto restart`) | A labeled `while (true)` with `continue restart` |
+| `switch` with fall-through | `if` / `else if` chains, or `match` on an int with arms that call a shared helper for the fall-through part |
+| VDBE's big opcode `switch` in `sqlite3VdbeExec` | `match pOp.opcode { ... }` over the opcode consts. If one function becomes too large for the toolchain, split it by opcode group (record that in the module header) |
+| `for(i=0; i<n; i++)` | `for (var i = 0; i < n; i = i + 1)` or `for (i in 0..n)` |
+| `a ? b : c` | `if (a) { b } else { c }` (an expression) |
+| `x++` inside an expression | A separate statement before or after |
+| Assignment inside a condition (`while( (rc = step())==SQLITE_ROW )`) | Assign first, then test: `rc = step(); while (rc == SQLITE_ROW) { ...; rc = step(); }` |
+
+## 6. Errors
+
+- **Result codes stay result codes.** Internal functions return the C `int` rc (`SQLITE_OK`, `SQLITE_CORRUPT_BKPT`,
+  ...) exactly as in C. That keeps the port mechanical and its error paths reviewable line by line against C.
+  Out-parameters become returned tuples or fields: `(rc, value)`.
+- **Exceptions are for bugs only.** A broken invariant may `panic("...")` where C has `assert()`. SQL-level and I/O
+  errors never throw.
+- **Out of memory.** The libOS heap is fatal when it cannot grow, so most `mallocFailed` paths cannot happen.
+  Keep the flags where the C behaviour after OOM is observable (`SQLITE_NOMEM` from limits such as
+  `SQLITE_MAX_LENGTH`); drop pure allocation-failure branches, with a `# C: OOM path dropped` note.
+- **The public API (E24)** maps rc codes to Loup `Result` and exceptions for callers, in one place.
+
+## 7. Platform
+
+The core calls the platform only through three interfaces: **VFS**, **mutex** and **memory/status**. A module
+outside `os/` and `mutex/` never imports `io.*`, `system.*` or `sync.*`. That keeps the Helios port to one VFS and
+one mutex implementation (decision 0001).
+
+## 8. Tests
+
+- **Port behaviour, not structure, into tests.** For each module, write known-answer tests whose expected values
+  come from C SQLite, not from reading the code. `oracle/build/sqlite3` answers most questions directly:
+  `oracle/build/sqlite3 :memory: "select hex(...)"`.
+- **Once statements run end to end**, every module is covered by the oracle corpus (`oracle/run.py check --impl`).
+  Add a corpus script when a feature lands, and record its golden with the reference build.
+- **Every gate runs through `scripts/test.sh`**, which CI also runs.
+
+## 9. Before a module is done
+
+- [ ] Header names the C file; every function has its `# C: name` line; function order follows C.
+- [ ] Every wraparound is a `wrapping` type; everything else is checked.
+- [ ] No byte access outside `sqlite.util.bytes`; no platform import outside `os/` and `mutex/`.
+- [ ] Error codes and messages are byte-identical to C.
+- [ ] Known-answer tests exist and pass under `loup test`; `scripts/test.sh` passes.
+- [ ] Anything left out is listed in the module header with the reason.

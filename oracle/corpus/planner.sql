@@ -1,0 +1,14 @@
+-- Query plans (E16): EXPLAIN QUERY PLAN must match C SQLite
+CREATE TABLE o(id INTEGER PRIMARY KEY, cust INT, total REAL, day TEXT);
+CREATE INDEX o_cust ON o(cust);
+CREATE INDEX o_day_total ON o(day, total);
+CREATE TABLE cu(id INTEGER PRIMARY KEY, name TEXT);
+EXPLAIN QUERY PLAN SELECT * FROM o WHERE id = 5;
+EXPLAIN QUERY PLAN SELECT * FROM o WHERE cust = 3;
+EXPLAIN QUERY PLAN SELECT day, total FROM o WHERE day > '2024' ORDER BY day;
+EXPLAIN QUERY PLAN SELECT * FROM o WHERE cust = 1 OR total > 5;
+EXPLAIN QUERY PLAN SELECT cu.name, sum(o.total) FROM cu JOIN o ON o.cust = cu.id GROUP BY cu.name;
+EXPLAIN QUERY PLAN SELECT * FROM o WHERE cust IN (1, 2, 3) ORDER BY total;
+EXPLAIN QUERY PLAN SELECT * FROM o WHERE total > (SELECT avg(total) FROM o);
+ANALYZE;
+SELECT tbl, idx FROM sqlite_stat1 ORDER BY tbl, idx;
