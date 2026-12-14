@@ -5,10 +5,20 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 
 | # | To | Roadmap task | Status |
 |---|---|---|---|
-| L1 | loup | wi_CDDH7DEVQCQW | filed 2026-12-13 as ak_XPWWY460NSZS; open |
-| L2 | loup | wi_YJT7GZFPMSHS | filed 2026-12-13 as ak_ZZMN9PMH3QSE; open |
-| L3 | loup | wi_19JQ6DEAVWJS | filed 2026-12-13 as ak_QTEGTDTZ14GT; open |
-| H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; open |
+| L1 | loup | wi_CDDH7DEVQCQW | filed 2026-12-13 as ak_XPWWY460NSZS; **accepted** 2026-12-13, after loup's bug burn-down |
+| L2 | loup | wi_YJT7GZFPMSHS | filed 2026-12-13 as ak_ZZMN9PMH3QSE; **accepted** 2026-12-13, after loup's bug burn-down |
+| L3 | loup | wi_19JQ6DEAVWJS | filed 2026-12-13 as ak_QTEGTDTZ14GT; **accepted** 2026-12-13, after loup's bug burn-down |
+| H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; received, not decided |
+
+## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)
+
+- **Usable today:** `Thread`, `Mutex` (holds an `int`; works as a plain lock) and `Atomic` (64-bit, seq-cst) are
+  built-in names on both native routes; `io.fs.remove`, `exists` and `canonical` work on both routes.
+- **The blocker:** the file handle exists only on the libos route, and `--lib` builds only on libc. The maintainer
+  decided to port `io.fs` `FileHandle` and `io.buffer` to the default libc runtime.
+- **Order of work:** route, then the full file handle (read-write, create, exclusive, truncate, pwrite), then bulk
+  byte copy and big-endian load/store, then fsync and byte-range locks, then condition variable, recursive lock
+  and 32-bit atomics, and mmap last. It starts after loup's open-issue burn-down, spec first.
 
 ## L1: Random-access file I/O, durability, locking and fast byte buffers
 

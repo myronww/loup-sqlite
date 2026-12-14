@@ -6,7 +6,7 @@
 
 ## Key findings that shape the plan
 
-- **Loup gaps block the VFS.** Hosted `io.fs` has no positioned writes, fsync, truncate or file locks; `sys.contract` declares them but is interface-only. Thread, mutex and atomic modules are absent. Epic E0P raises these with the loup project as asks.
+- **Loup gaps block the VFS.** Hosted `io.fs` has no positioned writes, fsync, truncate or file locks; `sys.contract` declares them but is interface-only. `Thread`, `Mutex` and `Atomic` exist as built-ins, but there is no recursive mutex, condition variable or 32-bit atomic. Epic E0P raises these with the loup project as asks.
 - **Helios userspace is freestanding Loup.** The core must stay mode-agnostic, with platform code behind the VFS, mutex and allocator interfaces. Helios already has pread/pwrite, fsync, ftruncate and RangeLock, but its shim doesn't expose range locks, and its allocator never frees.
 - **No pointer types in hosted Loup.** Pages, cells and records use byte buffers; the representation gets chosen and benchmarked before the b-tree and record work starts.
 - **`loup.db` is specified but unbuilt.** The port ships the `loup.db.sqlite` driver (E24).
