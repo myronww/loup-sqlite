@@ -2499,6 +2499,185 @@ static void krRecord(int v){
   krDb = 0;
 }
 
+/* ---- tokenize.c: sqlite3GetToken, the token loop of sqlite3RunParser, sqlite3Normalize ---- */
+
+/* The token loop of sqlite3RunParser, with the parser replaced by a log of the tokens it would get; the parser
+** "fails" (pParse->rc!=SQLITE_OK) after nStop tokens (never when nStop<0). The interrupt check and the error
+** message are left out: an unrecognized token logs its offset and length. */
+static void ktRun(const char *zSql0, int n0, int mxSqlLen0, int nStop){
+  const char *zSql = zSql0;
+  int mxSqlLen = mxSqlLen0;
+  int n = 0, tokenType, lastTokenParsed = -1, nTok = 0, rc = 0, errOff = 0, errN = 0;
+  char aLog[20000]; int nLog = 0;
+  aLog[0] = 0;
+  while( 1 ){
+    n = sqlite3GetToken((u8*)zSql, &tokenType);
+    mxSqlLen -= n;
+    if( mxSqlLen<0 ){ rc = SQLITE_TOOBIG; break; }
+    if( tokenType>=TK_WINDOW ){
+      if( tokenType==TK_SPACE ){ zSql += n; continue; }
+      if( zSql[0]==0 ){
+        if( lastTokenParsed==TK_SEMI ){
+          tokenType = 0;
+        }else if( lastTokenParsed==0 ){
+          break;
+        }else{
+          tokenType = TK_SEMI;
+        }
+        n = 0;
+      }else if( tokenType==TK_WINDOW ){
+        tokenType = analyzeWindowKeyword((const u8*)&zSql[6]);
+      }else if( tokenType==TK_OVER ){
+        tokenType = analyzeOverKeyword((const u8*)&zSql[4], lastTokenParsed);
+      }else if( tokenType==TK_FILTER ){
+        tokenType = analyzeFilterKeyword((const u8*)&zSql[6], lastTokenParsed);
+      }else if( tokenType!=TK_QNUMBER ){
+        rc = SQLITE_ERROR; errOff = (int)(zSql - zSql0); errN = n;
+        break;
+      }
+    }
+    nLog += snprintf(&aLog[nLog], sizeof(aLog)-nLog, " %d,%d,%d", tokenType, (int)(zSql - zSql0), n);
+    nTok++;
+    lastTokenParsed = tokenType;
+    zSql += n;
+    if( nStop>=0 && nTok>=nStop ) break;
+  }
+  printf("r "); hexOrDash(zSql0, n0);
+  printf(" %d %d %d %d %d %d%s\n", mxSqlLen0, nStop, rc, (int)(zSql - zSql0), errOff, errN, aLog);
+}
+
+/* Every token of z[0..n) as sqlite3GetToken splits it: "type,length" pairs, until the NUL. */
+static void ktTokens(const char *z, int n){
+  int i = 0;
+  printf("g "); hexOrDash(z, n);
+  while( 1 ){
+    int t, m = sqlite3GetToken((const u8*)&z[i], &t);
+    printf(" %d,%d", t, m);
+    if( m==0 ) break;
+    i += m;
+  }
+  printf("\n");
+}
+
+/* sqlite3Normalize of z with the statement's double-quoted strings azDbl (nDbl of them) and the length limit. */
+static void ktNormalize(sqlite3 *db, const char *z, int n, const char **azDbl, int nDbl, int mxLen){
+  Vdbe v;
+  char *zOut;
+  int i;
+  memset(&v, 0, sizeof(v));
+  v.db = db;
+  for(i=0; i<nDbl; i++) sqlite3VdbeAddDblquoteStr(db, &v, azDbl[i]);
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, mxLen);
+  zOut = sqlite3Normalize(&v, z);
+  printf("n "); hexOrDash(z, n);
+  printf(" %d", mxLen);
+  if( nDbl==0 ) printf(" -");
+  for(i=0; i<nDbl; i++){ printf(i ? "," : " "); hexOrDash(azDbl[i], (int)strlen(azDbl[i])); }
+  printf(" "); if( zOut ) hexOrDash(zOut, (int)strlen(zOut)); else printf("!");
+  printf("\n");
+  sqlite3_free(zOut);
+  while( v.pDblStr ){ DblquoteStr *p = v.pDblStr; v.pDblStr = p->pNextStr; sqlite3DbFree(db, p); }
+}
+
+static void katToken(void){
+  static const char *azPiece[] = {
+    /* spaces and comments */
+    " ", "\t", "\n", "\r\f", "\v", "--c\n", "--c", "-- x", "/*x*/", "/**/", "/*", "/*x", "/*x*", "/*x**/", "/* a */",
+    "\xef\xbb\xbf", "\xef\xbb", "\xef",
+    /* operators */
+    "-", "->", "->>", "-->", "(", ")", ";", "+", "*", "/", "%", "=", "==", "<", "<=", "<>", "<<", ">", ">=", ">>",
+    "!", "!=", "|", "||", ",", "&", "~", ".", "^", "\\", "{", "}",
+    /* quotes */
+    "'s'", "'it''s'", "'s", "''", "\"d\"", "\"d\"\"e\"", "\"d", "`g`", "`g``h`", "`g", "[a]", "[a", "[]", "[a]]",
+    "[x]", "`abc`", "\"select\"", "\"Sel ect\"", "\"x\"", "\"abc\"", "\"window\"", "'sel'", "[Over]", "\"a\"\"b\"",
+    /* blobs and x */
+    "x'0a'", "X'AbCd'", "x''", "x'abc'", "x'0g'", "x'0a", "x", "X", "xy", "x1",
+    /* numbers */
+    "1", "123", "1.5", ".5", "1.", "1e5", "1E+5", "1e-3", "1e", "1e+", "1ex", "0x1F", "0X1f", "0x", "0xg", "0x_1",
+    "1_000", "1__0", "1_", "0x1_F", "1.2_3", "1e1_0", "12abc", "1.2.3", "007", "1\xc3\xa9", "1$", "0x1fz", "._1",
+    /* variables */
+    "?", "?12", "?a", ":a", ":", "@b", "@", "$c", "$", "#d", "#", "$a(b c)", "$a(x)", "$a(", "$a()", "$a::b", "$a:b",
+    ":a::", "$::", "@1",
+    /* identifiers and keywords */
+    "select", "SELECT", "SeLeCt", "from", "where", "t1", "_x", "a_b", "a$b", "abc", "selects", "sel", "\xc3\xa9t\xc3\xa9",
+    "t\xc3\xa9", "s\xc3\xa9", "\xe2\x82\xac", "\x80", "\xff", "\x01", "\x7f", "rowid", "join", "LEFT", "natural",
+    "as", "AS", "window", "WINDOW", "over", "OVER", "filter", "FILTER", "partition", "by", "order", "range",
+    "explain", "replace", "abort", "key", "null", "NULL", "is", "not", "in", "IN", "values", "_", "__",
+    "sum(x)", "count(*)", "w", "w1",
+    /* window phrases */
+    "window w as (", "WINDOW w AS (partition by x)", "sum(x) over (", "sum(x) over w", "sum(x) over",
+    "count(*) filter (where x)", "count(*) filter", ") over (", ") filter (", ") over w", ") over select",
+    "window 'w' as", "window [w] as", "window join as", "window window as", "window over as", "window select as",
+    "window w join", "window replace as", ") over replace", ") over 'w'", ") over ;", "over (", "filter (",
+  };
+  static const char *azSql[] = {
+    "", ";", " ", "select 1", "SELECT * FROM t1 WHERE x=1;", "select 'a''b', x'0102', 1.5e3, ?1, :n, @v, $t(x)",
+    "SELECT sum(x) OVER (PARTITION BY y) FROM t WINDOW w AS (ORDER BY z)", "select count(*) filter (where x>1) from t",
+    "select x over from t", "select over from t", "select filter from t", "create table window(x)",
+    "select x as window from t", "select 1 window", "select 1 -- c", "select 1 /* c", "select 1 /*", "x->'a'->>'b'",
+    "select 0x7fffffffffffffff, 1_000_000, 0x_1", "select 1_", "select \"a\" from \"t\"", "select [a b] from [t]",
+    "select `a` from `t`", "\xef\xbb\xbfselect 1", "select \xc3\xa9", "select !", "select 1 !", "select #", "?", "$",
+    "select 'abc", "select \"abc", "select [abc", "select x'abc'", "select x'0g'", "select 12abc", "select 1.2.3",
+    "select a from t where b in (1,2,3)", "select a from t where b in (select c from d)",
+    "select a from t where b in (1, (2), 3) and c in (4)", "SELECT * FROM t WHERE x IS NULL AND y IS NOT NULL",
+    "SELECT * FROM t WHERE x = NULL", "select NOT NULL", "SELECT \"x\" FROM t", "select \"select\" from \"a b\"",
+    "select \"abc\" from t", "select \"x\"\"y\"", "select [Mixed] from \"UPPER\"", "insert into t values (1, 'a', x'00')",
+    "select ;; select", "select 1;", "select 1; ", "select 1 ;", "select(1)", "select-1", "select a.b.c from x.y",
+    "select\ta\nfrom\rt", "SELECT \"\xc3\xa9\" FROM t", "select 1\x01", "select \x80\x81", "select a in (b",
+    "select a in (b))", "select ((a in (1,2)))", "select a in ()", "select x from t where a in (1) or b in (2,3,4)",
+    "select [x], `abc`, \"y\" from t", "select `x` from [abc]", "select 1 where 2 in (select 3)",
+    "select 1 where 2 in (select *)", "select 1 where 2 in (values(1))", "select a in (select 1) in (2, 3)",
+  };
+  static const char *azDbl[] = { "x", "abc", "select", "a b", "\xc3\xa9", "y" };
+  int nPiece = (int)(sizeof(azPiece)/sizeof(azPiece[0]));
+  int nSql = (int)(sizeof(azSql)/sizeof(azSql[0]));
+  int i, k;
+  sqlite3 *db = 0;
+  printf("# tokenize.c known answers (oracle/kat): g hex type,len...; "
+         "r hex mxLen nStop rc tail errOff errN type,off,len...; n hex mxLen dbl,... out\n");
+  sqlite3_open(":memory:", &db);
+  for(i=0; i<nSql + nPiece + 2500; i++){
+    char z[600];
+    int n = 0;
+    if( i<nSql ){
+      n = (int)strlen(azSql[i]); memcpy(z, azSql[i], n);
+    }else if( i<nSql + nPiece ){
+      n = (int)strlen(azPiece[i-nSql]); memcpy(z, azPiece[i-nSql], n);
+    }else if( i%7==0 ){
+      /* random bytes, NUL included */
+      int m = 1 + (int)(katNext()%24);
+      for(k=0; k<m; k++){
+        u64 r = katNext();
+        z[n++] = (char)(r%4==0 ? " '\"`[]x0.e_-/*$:(?"[(r>>8)%18] : (r>>16)&0xff);
+      }
+    }else{
+      int nP = 1 + (int)(katNext()%14);
+      for(k=0; k<nP; k++){
+        const char *zP = azPiece[katNext()%nPiece];
+        int m = (int)strlen(zP);
+        memcpy(&z[n], zP, m); n += m;
+        if( katNext()%3==0 ) z[n++] = ' ';
+      }
+      if( katNext()%4==0 ) z[n++] = ';';
+    }
+    z[n] = 0;
+    ktTokens(z, n);
+    {
+      int mx = (katNext()%5==0) ? (int)(katNext()%(n+2)) : 1000000000;
+      int nStop = (katNext()%6==0) ? (int)(katNext()%6) : -1;
+      ktRun(z, n, mx, nStop);
+    }
+    if( i<nSql || i%2==0 ){
+      const char *az[4];
+      int nDbl = (int)(katNext()%3), mxLen = 1000000000;
+      for(k=0; k<nDbl; k++) az[k] = azDbl[katNext()%(sizeof(azDbl)/sizeof(azDbl[0]))];
+      if( katNext()%8==0 ) mxLen = (int)(katNext()%(n+4));
+      ktNormalize(db, z, n, az, nDbl, mxLen);
+    }
+  }
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -2521,6 +2700,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "printf")==0 ){ katPrintf(); return 0; }
   if( strcmp(argv[1], "malloc")==0 ){ katMalloc(); return 0; }
   if( strcmp(argv[1], "record")==0 ){ krRecord(0); krRecord(1); krRecord(2); return 0; }
+  if( strcmp(argv[1], "token")==0 ){ katToken(); return 0; }
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);

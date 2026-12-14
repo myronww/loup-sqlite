@@ -1,0 +1,592 @@
+@mode(host.native)
+
+# Port of tokenize.c (SQLite 3.46.0 amalgamation): splits SQL text into tokens for the parser. The keyword
+# lookup it includes (keywordhash.h) is sqlite.parse.keywordhash.
+#
+# SQL text is a (ByteBuf, offset): C's NUL-terminated string. The tokenizer stops at a zero byte, and a byte past
+# the end of the buffer reads as one, so a buffer needs no terminator.
+#
+# sqlite3RunParser is split in two: its token loop is runParserTokens here, which hands each token to the parser
+# through a callback; the parser engine, the Parse object and the error message come with the grammar (E11 s2),
+# whose sqlite3RunParser drives this loop. The interrupt check comes with the connection's interrupt flag (E24).
+# sqlite3Normalize (SQLITE_ENABLE_NORMALIZE) takes the statement's double-quoted strings as a list, where C reads
+# them from the Vdbe (sqlite3VdbeUsesDoubleQuotedString).
+# sqlite3IsIdChar (IdChar) is sqlite.util.ctype.isIdChar. Left out: the EBCDIC tables.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_TOOBIG, SQLITE_ERROR);
+from sqlite.parse.tokens import (TK_SPACE, TK_MINUS, TK_PTR, TK_LP, TK_RP, TK_SEMI, TK_PLUS, TK_STAR, TK_SLASH,
+                                 TK_REM, TK_EQ, TK_LE, TK_NE, TK_LSHIFT, TK_LT, TK_GE, TK_RSHIFT, TK_GT,
+                                 TK_ILLEGAL, TK_BITOR, TK_CONCAT, TK_COMMA, TK_BITAND, TK_BITNOT, TK_STRING,
+                                 TK_ID, TK_DOT, TK_INTEGER, TK_FLOAT, TK_QNUMBER, TK_VARIABLE, TK_BLOB,
+                                 TK_JOIN_KW, TK_WINDOW, TK_OVER, TK_FILTER, TK_AS, TK_NULL, TK_IS, TK_NOT, TK_IN,
+                                 TK_SELECT, parserFallback);
+from sqlite.parse.keywordhash import (keywordCodeOf);
+from sqlite.util.bytes import (ByteBuf, getByte, fromList);
+from sqlite.util.ctype import (isSpace, isDigit, isXdigit, isIdChar, isQuote, toLower, toUpper);
+from sqlite.util.util import (dequote);
+from sqlite.util.printf import (StrAccum, PrintfArg);
+
+# Character classes for tokenizing.
+# C: CC_X ... CC_BOM
+const CC_X: int = 0;           # The letter 'x', or start of BLOB literal
+const CC_KYWD0: int = 1;       # First letter of a keyword
+const CC_KYWD: int = 2;        # Alphabetics or '_'.  Usable in a keyword
+const CC_DIGIT: int = 3;       # Digits
+const CC_DOLLAR: int = 4;      # '$'
+const CC_VARALPHA: int = 5;    # '@', '#', ':'.  Alphabetic SQL variables
+const CC_VARNUM: int = 6;      # '?'.  Numeric SQL variables
+const CC_SPACE: int = 7;       # Space characters
+const CC_QUOTE: int = 8;       # '"', '\'', or '`'.  String literals, quoted ids
+const CC_QUOTE2: int = 9;      # '['.   [...] style quoted ids
+const CC_PIPE: int = 10;       # '|'.   Bitwise OR or concatenate
+const CC_MINUS: int = 11;      # '-'.  Minus or SQL-style comment
+const CC_LT: int = 12;         # '<'.  Part of < or <= or <>
+const CC_GT: int = 13;         # '>'.  Part of > or >=
+const CC_EQ: int = 14;         # '='.  Part of = or ==
+const CC_BANG: int = 15;       # '!'.  Part of !=
+const CC_SLASH: int = 16;      # '/'.  / or c-style comment
+const CC_LP: int = 17;         # '('
+const CC_RP: int = 18;         # ')'
+const CC_SEMI: int = 19;       # ';'
+const CC_PLUS: int = 20;       # '+'
+const CC_STAR: int = 21;       # '*'
+const CC_PERCENT: int = 22;    # '%'
+const CC_COMMA: int = 23;      # ','
+const CC_AND: int = 24;        # '&'
+const CC_TILDA: int = 25;      # '~'
+const CC_DOT: int = 26;        # '.'
+const CC_ID: int = 27;         # unicode characters usable in IDs
+const CC_ILLEGAL: int = 28;    # Illegal character
+const CC_NUL: int = 29;        # 0x00
+const CC_BOM: int = 30;        # First byte of UTF8 BOM:  0xEF 0xBB 0xBF
+
+# C: aiClass (ASCII)
+const AI_CLASS: list[int] = [
+    29, 28, 28, 28, 28, 28, 28, 28, 28,  7,  7, 28,  7,  7, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+     7, 15,  8,  5,  4, 22, 24,  8, 17, 18, 21, 20, 23, 11, 26, 16,
+     3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  5, 19, 12, 14, 13,  6,
+     5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2,  9, 28, 28, 28,  2,
+     8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 28, 10, 28, 25, 28,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 30,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27
+];
+
+# C: SQLITE_DIGIT_SEPARATOR
+const SQLITE_DIGIT_SEPARATOR: int = 0x5F;    # '_'
+
+# The byte at z[i]; 0 past the end (C's terminator).
+func at(z: ByteBuf, i: int): int {
+    if (i >= z.len()) { return 0; }
+    return getByte(z, i);
+}
+
+func cls(c: int): int {
+    return AI_CLASS[c];
+}
+
+# The length of the token that begins at z[off], and its type.
+# C: sqlite3GetToken
+pub func getToken(z: ByteBuf, off: int): (int, int) {
+    let c0 = at(z, off);
+    let cc = cls(c0);
+    var i = 0;
+    if (cc == CC_SPACE) {
+        i = 1;
+        while (isSpace(at(z, off + i))) { i += 1; }
+        return (i, TK_SPACE);
+    } else if (cc == CC_MINUS) {
+        let c1 = at(z, off + 1);
+        if (c1 == 0x2D) {
+            i = 2;
+            while (true) {
+                let c = at(z, off + i);
+                if (c == 0 || c == 0x0A) { break; }
+                i += 1;
+            }
+            return (i, TK_SPACE);       # IMP: R-22934-25134
+        } else if (c1 == 0x3E) {
+            return (2 + (if (at(z, off + 2) == 0x3E) { 1 } else { 0 }), TK_PTR);
+        }
+        return (1, TK_MINUS);
+    } else if (cc == CC_LP) {
+        return (1, TK_LP);
+    } else if (cc == CC_RP) {
+        return (1, TK_RP);
+    } else if (cc == CC_SEMI) {
+        return (1, TK_SEMI);
+    } else if (cc == CC_PLUS) {
+        return (1, TK_PLUS);
+    } else if (cc == CC_STAR) {
+        return (1, TK_STAR);
+    } else if (cc == CC_SLASH) {
+        if (at(z, off + 1) != 0x2A || at(z, off + 2) == 0) {
+            return (1, TK_SLASH);
+        }
+        i = 3;
+        var c = at(z, off + 2);
+        while (true) {
+            if (c == 0x2A && at(z, off + i) == 0x2F) { break; }
+            c = at(z, off + i);
+            if (c == 0) { break; }
+            i += 1;
+        }
+        if (c != 0) { i += 1; }
+        return (i, TK_SPACE);           # IMP: R-22934-25134
+    } else if (cc == CC_PERCENT) {
+        return (1, TK_REM);
+    } else if (cc == CC_EQ) {
+        return (1 + (if (at(z, off + 1) == 0x3D) { 1 } else { 0 }), TK_EQ);
+    } else if (cc == CC_LT) {
+        let c = at(z, off + 1);
+        if (c == 0x3D) { return (2, TK_LE); }
+        if (c == 0x3E) { return (2, TK_NE); }
+        if (c == 0x3C) { return (2, TK_LSHIFT); }
+        return (1, TK_LT);
+    } else if (cc == CC_GT) {
+        let c = at(z, off + 1);
+        if (c == 0x3D) { return (2, TK_GE); }
+        if (c == 0x3E) { return (2, TK_RSHIFT); }
+        return (1, TK_GT);
+    } else if (cc == CC_BANG) {
+        if (at(z, off + 1) != 0x3D) { return (1, TK_ILLEGAL); }
+        return (2, TK_NE);
+    } else if (cc == CC_PIPE) {
+        if (at(z, off + 1) != 0x7C) { return (1, TK_BITOR); }
+        return (2, TK_CONCAT);
+    } else if (cc == CC_COMMA) {
+        return (1, TK_COMMA);
+    } else if (cc == CC_AND) {
+        return (1, TK_BITAND);
+    } else if (cc == CC_TILDA) {
+        return (1, TK_BITNOT);
+    } else if (cc == CC_QUOTE) {
+        let delim = c0;
+        var c = 0;
+        i = 1;
+        while (true) {
+            c = at(z, off + i);
+            if (c == 0) { break; }
+            if (c == delim) {
+                if (at(z, off + i + 1) == delim) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if (c == 0x27) { return (i + 1, TK_STRING); }
+        if (c != 0) { return (i + 1, TK_ID); }
+        return (i, TK_ILLEGAL);
+    } else if ((cc == CC_DOT && isDigit(at(z, off + 1))) || cc == CC_DIGIT) {
+        # A number; one that begins with "." if the next character is a digit.
+        var t = TK_INTEGER;
+        if (c0 == 0x30 && (at(z, off + 1) == 0x78 || at(z, off + 1) == 0x58) && isXdigit(at(z, off + 2))) {
+            i = 3;
+            while (true) {
+                if (!isXdigit(at(z, off + i))) {
+                    if (at(z, off + i) == SQLITE_DIGIT_SEPARATOR) {
+                        t = TK_QNUMBER;
+                    } else {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            i = 0;
+            while (true) {
+                if (!isDigit(at(z, off + i))) {
+                    if (at(z, off + i) == SQLITE_DIGIT_SEPARATOR) {
+                        t = TK_QNUMBER;
+                    } else {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if (at(z, off + i) == 0x2E) {
+                if (t == TK_INTEGER) { t = TK_FLOAT; }
+                i += 1;
+                while (true) {
+                    if (!isDigit(at(z, off + i))) {
+                        if (at(z, off + i) == SQLITE_DIGIT_SEPARATOR) {
+                            t = TK_QNUMBER;
+                        } else {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            let e = at(z, off + i);
+            let e1 = at(z, off + i + 1);
+            if ((e == 0x65 || e == 0x45) &&
+                (isDigit(e1) || ((e1 == 0x2B || e1 == 0x2D) && isDigit(at(z, off + i + 2))))) {
+                if (t == TK_INTEGER) { t = TK_FLOAT; }
+                i += 2;
+                while (true) {
+                    if (!isDigit(at(z, off + i))) {
+                        if (at(z, off + i) == SQLITE_DIGIT_SEPARATOR) {
+                            t = TK_QNUMBER;
+                        } else {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        while (isIdChar(at(z, off + i))) {
+            t = TK_ILLEGAL;
+            i += 1;
+        }
+        return (i, t);
+    } else if (cc == CC_DOT) {
+        return (1, TK_DOT);
+    } else if (cc == CC_QUOTE2) {
+        var c = c0;
+        i = 1;
+        while (c != 0x5D) {
+            c = at(z, off + i);
+            if (c == 0) { break; }
+            i += 1;
+        }
+        return (i, if (c == 0x5D) { TK_ID } else { TK_ILLEGAL });
+    } else if (cc == CC_VARNUM) {
+        i = 1;
+        while (isDigit(at(z, off + i))) { i += 1; }
+        return (i, TK_VARIABLE);
+    } else if (cc == CC_DOLLAR || cc == CC_VARALPHA) {
+        var n = 0;
+        var t = TK_VARIABLE;
+        i = 1;
+        while (true) {
+            var c = at(z, off + i);
+            if (c == 0) { break; }
+            if (isIdChar(c)) {
+                n += 1;
+            } else if (c == 0x28 && n > 0) {
+                # A TCL variable: $name(...)
+                while (true) {
+                    i += 1;
+                    c = at(z, off + i);
+                    if (c == 0 || isSpace(c) || c == 0x29) { break; }
+                }
+                if (c == 0x29) {
+                    i += 1;
+                } else {
+                    t = TK_ILLEGAL;
+                }
+                break;
+            } else if (c == 0x3A && at(z, off + i + 1) == 0x3A) {
+                i += 1;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if (n == 0) { t = TK_ILLEGAL; }
+        return (i, t);
+    } else if (cc == CC_KYWD0) {
+        if (cls(at(z, off + 1)) > CC_KYWD) {
+            i = 1;
+        } else {
+            i = 2;
+            while (cls(at(z, off + i)) <= CC_KYWD) { i += 1; }
+            if (!isIdChar(at(z, off + i))) {
+                return (i, keywordCodeOf(z, off, i));
+            }
+            # This token started out using characters that can appear in keywords, but z[i] is a character
+            # not allowed within keywords, so this must be an identifier instead.
+            i += 1;
+        }
+    } else if (cc == CC_X && at(z, off + 1) == 0x27) {
+        # A BLOB literal: x'...'
+        var t = TK_BLOB;
+        i = 2;
+        while (isXdigit(at(z, off + i))) { i += 1; }
+        if (at(z, off + i) != 0x27 || i % 2 == 1) {
+            t = TK_ILLEGAL;
+            while (at(z, off + i) != 0 && at(z, off + i) != 0x27) { i += 1; }
+        }
+        if (at(z, off + i) != 0) { i += 1; }
+        return (i, t);
+    } else if (cc == CC_X || cc == CC_KYWD || cc == CC_ID) {
+        # Not a BLOB literal: an identifier, since no SQL keyword starts with the letter 'x'.
+        i = 1;
+    } else if (cc == CC_BOM) {
+        if (at(z, off + 1) == 0xBB && at(z, off + 2) == 0xBF) {
+            return (3, TK_SPACE);
+        }
+        i = 1;
+    } else if (cc == CC_NUL) {
+        return (0, TK_ILLEGAL);
+    } else {
+        return (1, TK_ILLEGAL);
+    }
+    while (isIdChar(at(z, off + i))) { i += 1; }
+    return (i, TK_ID);
+}
+
+# The next token after z[off] that is not a space, and the offset after it. Identifiers, strings, JOIN
+# keywords, WINDOW, OVER and keywords that can serve as identifiers are all TK_ID.
+# C: getToken
+func nextTokenAsId(z: ByteBuf, off: int): (int, int) {
+    var p = off;
+    var t = 0;
+    while (true) {
+        let (n, tt) = getToken(z, p);
+        p += n;
+        t = tt;
+        if (t != TK_SPACE) { break; }
+    }
+    if (t == TK_ID || t == TK_STRING || t == TK_JOIN_KW || t == TK_WINDOW || t == TK_OVER ||
+        parserFallback(t) == TK_ID) {
+        t = TK_ID;
+    }
+    return (p, t);
+}
+
+# Whether WINDOW, at z[off] just after it, is a keyword: when an identifier and then AS follow.
+# C: analyzeWindowKeyword
+pub func analyzeWindowKeyword(z: ByteBuf, off: int): int {
+    let (p1, t1) = nextTokenAsId(z, off);
+    if (t1 != TK_ID) { return TK_ID; }
+    let (_, t2) = nextTokenAsId(z, p1);
+    if (t2 != TK_AS) { return TK_ID; }
+    return TK_WINDOW;
+}
+
+# Whether OVER is a keyword: after a ")" and before "(" or an identifier.
+# C: analyzeOverKeyword
+pub func analyzeOverKeyword(z: ByteBuf, off: int, lastToken: int): int {
+    if (lastToken == TK_RP) {
+        let (_, t) = nextTokenAsId(z, off);
+        if (t == TK_LP || t == TK_ID) { return TK_OVER; }
+    }
+    return TK_ID;
+}
+
+# Whether FILTER is a keyword: after a ")" and before "(".
+# C: analyzeFilterKeyword
+pub func analyzeFilterKeyword(z: ByteBuf, off: int, lastToken: int): int {
+    if (lastToken == TK_RP) {
+        let (_, t) = nextTokenAsId(z, off);
+        if (t == TK_LP) { return TK_FILTER; }
+    }
+    return TK_ID;
+}
+
+# How runParserTokens ended: rc is SQLITE_OK (the input ran out, or the parser stopped), SQLITE_TOOBIG (past
+# the SQL length limit) or SQLITE_ERROR (an unrecognized token, at errOff, errN bytes); tail is the offset of the
+# first byte not consumed.
+pub class TokenRun {
+    pub var rc: int = SQLITE_OK;
+    pub var errOff: int = 0;
+    pub var errN: int = 0;
+    pub var tail: int = 0;
+}
+
+# The token loop of sqlite3RunParser over the SQL at z[off]: hands the parser each token (type, offset, length)
+# through xParse, which returns false to stop (C: pParse->rc!=SQLITE_OK). Spaces are skipped; at the end of the
+# input the parser gets TK_SEMI (unless the last token was one) and then 0. WINDOW, OVER and FILTER become
+# TK_ID where they are not keywords. mxSqlLen is the connection's SQLITE_LIMIT_SQL_LENGTH.
+# C: sqlite3RunParser (its loop)
+pub func runParserTokens(z: ByteBuf, off: int, mxSqlLen0: int, xParse: fn(int, int, int): bool): TokenRun {
+    let res = TokenRun();
+    var mxSqlLen = mxSqlLen0;
+    var p = off;
+    var lastTokenParsed = -1;
+    while (true) {
+        var (n, tokenType) = getToken(z, p);
+        mxSqlLen -= n;
+        if (mxSqlLen < 0) {
+            safe { res.rc = SQLITE_TOOBIG; }
+            break;
+        }
+        if (tokenType >= TK_WINDOW) {
+            if (tokenType == TK_SPACE) {
+                p += n;
+                continue;
+            }
+            if (at(z, p) == 0) {
+                # Upon reaching the end of input, call the parser two more times with tokens TK_SEMI and 0, in
+                # that order.
+                if (lastTokenParsed == TK_SEMI) {
+                    tokenType = 0;
+                } else if (lastTokenParsed == 0) {
+                    break;
+                } else {
+                    tokenType = TK_SEMI;
+                }
+                n = 0;
+            } else if (tokenType == TK_WINDOW) {
+                tokenType = analyzeWindowKeyword(z, p + 6);
+            } else if (tokenType == TK_OVER) {
+                tokenType = analyzeOverKeyword(z, p + 4, lastTokenParsed);
+            } else if (tokenType == TK_FILTER) {
+                tokenType = analyzeFilterKeyword(z, p + 6, lastTokenParsed);
+            } else if (tokenType != TK_QNUMBER) {
+                # C: sqlite3ErrorMsg(pParse, "unrecognized token: \"%T\"", &x)
+                safe {
+                    res.rc = SQLITE_ERROR;
+                    res.errOff = p;
+                    res.errN = n;
+                }
+                break;
+            }
+        }
+        let more = xParse(tokenType, p, n);
+        lastTokenParsed = tokenType;
+        p += n;
+        if (!more) { break; }
+    }
+    safe { res.tail = p; }
+    return res;
+}
+
+# Appends a space if the text so far ends with an identifier character.
+# C: addSpaceSeparator
+safe func addSpaceSeparator(pStr: StrAccum): void {
+    let s = pStr;
+    if (s.text.len() > 0 && isIdChar(s.text[s.text.len() - 1] as int)) {
+        s.append([0x20 as uint8], 0, 1);
+    }
+}
+
+# True if the double-quoted identifier zId (dequoted) is one the statement took as a string literal.
+# C: sqlite3VdbeUsesDoubleQuotedString (vdbeaux.c)
+func usesDoubleQuotedString(aDblStr: list[list[uint8]], zId: list[uint8]): bool {
+    for (s in aDblStr) {
+        if (s == zId) { return true; }
+    }
+    return false;
+}
+
+# The bytes of z from off up to its zero terminator (or the buffer's end), at most n of them.
+func bytesOf(z: ByteBuf, off: int, n: int): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i < n) {
+        out.push(at(z, off + i) as uint8);
+        i += 1;
+    }
+    return out;
+}
+
+# The length of a C string held in a list: up to its first zero byte.
+func strlen30(z: list[uint8]): int {
+    var i = 0;
+    while (i < z.len() && z[i] != 0) { i += 1; }
+    return i & 0x3fffffff;
+}
+
+# A normalization of the SQL at z[off]: literals become "?", a list after IN becomes "(?,?,?)", identifiers
+# are lower-cased (quoted only when they must be), keywords upper-cased, spaces and comments dropped, and a
+# ";" ends it. aDblStr holds the statement's double-quoted identifiers that were taken as strings (they become
+# "?"); limit is the connection's SQLITE_LIMIT_LENGTH. None if the text grows past it.
+# C: sqlite3Normalize
+pub safe func normalize(z: ByteBuf, off: int, aDblStr: list[list[uint8]], limit: int): Option[list[uint8]] {
+    var tokenType = -1;
+    var prevType = 0;       # Previous non-whitespace token
+    var nParen = 0;         # Number of nested levels of parentheses
+    var iStartIN = 0;       # Start of RHS of IN operator in z[]
+    var nParenAtIN = 0;     # Value of nParent at start of RHS of IN operator
+    let pStr = StrAccum(0, limit);
+    var i = off;
+    while (at(z, i) != 0 && pStr.accError == 0) {
+        if (tokenType != TK_SPACE) {
+            prevType = tokenType;
+        }
+        let (n, tt) = getToken(z, i);
+        tokenType = tt;
+        if (n <= 0) { break; }
+        var literal = false;
+        if (tokenType == TK_SPACE) {
+            # nothing
+        } else if (tokenType == TK_NULL) {
+            if (prevType == TK_IS || prevType == TK_NOT) {
+                pStr.append([0x20 as uint8, 0x4E as uint8, 0x55 as uint8, 0x4C as uint8, 0x4C as uint8], 0, 5);
+            } else {
+                literal = true;
+            }
+        } else if (tokenType == TK_STRING || tokenType == TK_INTEGER || tokenType == TK_FLOAT ||
+                   tokenType == TK_VARIABLE || tokenType == TK_BLOB) {
+            literal = true;
+        } else if (tokenType == TK_LP) {
+            nParen += 1;
+            if (prevType == TK_IN) {
+                iStartIN = pStr.text.len();
+                nParenAtIN = nParen;
+            }
+            pStr.append([0x28 as uint8], 0, 1);
+        } else if (tokenType == TK_RP) {
+            if (iStartIN > 0 && nParen == nParenAtIN) {
+                while (pStr.text.len() > iStartIN + 1) { pStr.text.pop(); }
+                pStr.append(textQ3(), 0, 5);
+                iStartIN = 0;
+            }
+            nParen -= 1;
+            pStr.append([0x29 as uint8], 0, 1);
+        } else if (tokenType == TK_ID) {
+            iStartIN = 0;
+            var j = pStr.text.len();
+            if (isQuote(at(z, i))) {
+                # C: sqlite3DbStrNDup and sqlite3Dequote
+                let zId0 = dequote(bytesOf(z, i, n));
+                let zId = zId0[0 : strlen30(zId0)];
+                if (at(z, i) == 0x22 && usesDoubleQuotedString(aDblStr, zId)) {
+                    pStr.append([0x3F as uint8], 0, 1);
+                    i += n;
+                    continue;
+                }
+                let nId = zId.len();
+                let idBuf = fromList(zId);
+                let (nTok, eType) = getToken(idBuf, 0);
+                if (nTok == nId && eType == TK_ID) {
+                    addSpaceSeparator(pStr);
+                    pStr.append(zId, 0, nId);
+                } else {
+                    pStr.appendf("\"%w\"", [PrintfArg.Text(zId)]);
+                }
+            } else {
+                addSpaceSeparator(pStr);
+                pStr.append(bytesOf(z, i, n), 0, n);
+            }
+            while (j < pStr.text.len()) {
+                pStr.text[j] = toLower(pStr.text[j] as int) as uint8;
+                j += 1;
+            }
+        } else {
+            if (tokenType == TK_SELECT) { iStartIN = 0; }
+            if (isIdChar(at(z, i))) { addSpaceSeparator(pStr); }
+            var j = pStr.text.len();
+            pStr.append(bytesOf(z, i, n), 0, n);
+            while (j < pStr.text.len()) {
+                pStr.text[j] = toUpper(pStr.text[j] as int) as uint8;
+                j += 1;
+            }
+        }
+        if (literal) {
+            pStr.append([0x3F as uint8], 0, 1);
+        }
+        i += n;
+    }
+    if (tokenType != TK_SEMI) { pStr.append([0x3B as uint8], 0, 1); }
+    return pStr.finish();
+}
+
+# "?,?,?"
+func textQ3(): list[uint8] {
+    return [0x3F as uint8, 0x2C as uint8, 0x3F as uint8, 0x2C as uint8, 0x3F as uint8];
+}

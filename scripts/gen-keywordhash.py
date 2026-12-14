@@ -2,7 +2,7 @@
 """Generate the parser token codes and the keyword hash from the pinned amalgamation.
 
 Writes:
-  packages/sqlite/parse/tokens.lphc       the TK_* codes of parse.h
+  packages/sqlite/parse/tokens.lphc       the TK_* codes of parse.h, and parse.c's fallback table
   packages/sqlite/parse/keywordhash.lphc  keywordhash.h: its tables and keywordCode
 
 Both C files are generated in SQLite too (by lemon and tool/mkkeywordhash.c); this copies their output, so the
@@ -50,6 +50,22 @@ lines = [
     "",
 ]
 lines += [f"pub const {n}: int = {v};" for n, v in tokens]
+# parse.c: lemon's %fallback table, for sqlite3ParserFallback
+fallback = c_array(section("Begin file parse.c", "End of parse.c"), "yyFallback")
+lines += [
+    "",
+    "# For each token code, the token the parser takes it as when it cannot use it (0: none): keywords that may",
+    "# serve as identifiers fall back to TK_ID.",
+    "# C: yyFallback (parse.c)",
+    "const YY_FALLBACK: list[int] = [",
+    wrap(fallback),
+    "];",
+    "",
+    "# C: sqlite3ParserFallback",
+    "pub func parserFallback(iToken: int): int {",
+    "    return YY_FALLBACK[iToken];",
+    "}",
+]
 (OUT).mkdir(parents=True, exist_ok=True)
 (OUT / "tokens.lphc").write_text("\n".join(lines) + "\n")
 
