@@ -470,8 +470,75 @@ static void katKeyword(void){
   }
 }
 
+/* Bitvec known answers, one table per "c <sz>": "+ i" sqlite3BitvecSet, "- i" sqlite3BitvecClear, "t i r"
+** sqlite3BitvecTest, "x iDivisor nSet" the root's shape, "d count fnv" over Test(1..sz) when sz<=300000 (FNV-1a
+** of the set indices as decimal text, each followed by a space). "b sz rc op..." sqlite3BitvecBuiltinTest with
+** the PRNG seeded 1. */
+static void katBitvecDigest(Bitvec *p, u32 sz){
+  u32 i, n = 0;
+  u64 h = 0xcbf29ce484222325ULL;
+  char buf[16];
+  for(i=1; i<=sz; i++){
+    if( sqlite3BitvecTest(p, i) ){
+      int k, m = snprintf(buf, sizeof(buf), "%u ", i);
+      n++;
+      for(k=0; k<m; k++){ h ^= (u8)buf[k]; h *= 0x100000001b3ULL; }
+    }
+  }
+  printf("d %u %llu\n", n, (unsigned long long)h);
+}
+static void katBitvec(void){
+  static const u32 aSz[] = { 100, 3968, 3969, 4000, 20000, 300000, 4000000000u };
+  static const int aOps[] = { 150, 400, 400, 300, 900, 1200, 900 };
+  static const int aProg[][12] = {
+    { 400, 1, 400, 1, 1, 0 }, { 4000, 1, 4000, 1, 1, 0 }, { 40000, 1, 40000, 1, 1, 0 },
+    { 400, 1, 400, 1, 1, 2, 400, 1, 1, 0 }, { 5000, 3, 20, 4, 0 }, { 40000, 1, 300, 1, 1, 2, 100, 3, 3, 0 },
+    { 5000, 5, 100, 1, 1, 3, 200, 0 }, { 4000, 1, 4000, 1, 1, 2, 4000, 1, 1, 0 },
+  };
+  u8 tmp[BITVEC_SZ];
+  int c, k;
+  printf("# bitvec.c known answers (oracle/kat): c sz; + i; - i; t i r; x iDivisor nSet; d count fnv; b sz rc op...\n");
+  for(c=0; c<(int)(sizeof(aSz)/sizeof(aSz[0])); c++){
+    u32 sz = aSz[c];
+    Bitvec *p = sqlite3BitvecCreate(sz);
+    u32 aSeen[1500]; int nSeen = 0;
+    printf("c %u\n", sz);
+    for(k=0; k<aOps[c]; k++){
+      u64 r = katNext();
+      u32 i;
+      if( (r%4)==0 && nSeen>0 ) i = aSeen[(r>>8)%nSeen];
+      else if( (r%4)==1 ) i = 1 + (u32)((r>>16)%(sz<200 ? sz : 200));
+      else i = 1 + (u32)((r>>16)%sz);
+      if( ((r>>40)%5)<4 ){
+        sqlite3BitvecSet(p, i); printf("+ %u\n", i);
+        if( nSeen<1500 ) aSeen[nSeen++] = i;
+      }else{
+        sqlite3BitvecClear(p, i, tmp); printf("- %u\n", i);
+      }
+      if( (k%50)==49 ) printf("x %u %u\n", p->iDivisor, p->nSet);
+    }
+    for(k=0; k<nSeen; k+=3){ printf("t %u %d\n", aSeen[k], sqlite3BitvecTest(p, aSeen[k])); }
+    for(k=0; k<60; k++){ u32 i = 1 + (u32)(katNext()%sz); printf("t %u %d\n", i, sqlite3BitvecTest(p, i)); }
+    printf("t 0 %d\nt %u %d\n", sqlite3BitvecTest(p, 0), sz, sqlite3BitvecTest(p, sz));
+    printf("x %u %u\n", p->iDivisor, p->nSet);
+    if( sz<=300000 ) katBitvecDigest(p, sz);
+    sqlite3BitvecDestroy(p);
+  }
+  for(c=0; c<(int)(sizeof(aProg)/sizeof(aProg[0])); c++){
+    int aOp[12], n = 0, rc;
+    while( aProg[c][1+n]!=0 || n==0 ){ n++; if( 1+n>=12 ) break; }
+    memcpy(aOp, &aProg[c][1], sizeof(int)*11);
+    aOp[11] = 0;
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);   /* not 0: seed 0 means OS randomness */
+    rc = sqlite3BitvecBuiltinTest(aProg[c][0], aOp);
+    printf("b %d %d", aProg[c][0], rc);
+    for(k=1; k<12 && aProg[c][k]; k++) printf(" %d", aProg[c][k]);
+    printf("\n");
+  }
+}
+
 int main(int argc, char **argv){
-  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword\n"); return 2; }
+  if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
@@ -486,6 +553,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "random")==0 ){ katRandom(); return 0; }
   if( strcmp(argv[1], "hash")==0 ){ katHash(); return 0; }
   if( strcmp(argv[1], "keyword")==0 ){ katKeyword(); return 0; }
+  if( strcmp(argv[1], "bitvec")==0 ){ katBitvec(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

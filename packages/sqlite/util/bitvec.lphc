@@ -1,0 +1,243 @@
+@mode(host.native)
+
+# Port of bitvec.c (SQLite 3.46.0 amalgamation): a set of integers 1..iSize, used by the pager to track pages
+# (journalled, in a savepoint, ...). It is small when few values are set however large iSize is.
+#
+# The shape is C's, because it sets the memory used for large databases: a node of iSize <= 3968 is a bitmap of
+# 496 bytes; a larger one is an open-addressed hash of up to 124 values, which, once it holds 62 or more and an
+# insert collides, splits into 62 sub-nodes of iDivisor values each. C keeps the three in a union of 496 bytes;
+# here a node holds only the list its shape uses. The sizes come from BITVEC_SZ = 512 on a 64-bit build.
+#
+# Differs from C: iDivisor is computed without C's u32 wraparound. For iSize > 0xFFFFFFC2, C's
+# (iSize + 61) / 62 wraps to 0 and the split recurses without end; the port splits correctly.
+
+from sqlite.util.random import (randomness);
+
+# C: BITVEC_NELEM, BITVEC_NBIT, BITVEC_NINT, BITVEC_MXHASH, BITVEC_NPTR (BITVEC_SZ 512, 8-byte pointers)
+const BITVEC_NELEM: int = 496;
+const BITVEC_NBIT: int = 3968;
+const BITVEC_NINT: int = 124;
+const BITVEC_MXHASH: int = 62;
+const BITVEC_NPTR: int = 62;
+
+# C: struct Bitvec
+pub class Bitvec {
+    # C: Bitvec.iSize, the largest value; nSet, the values in aHash (a hash node only); iDivisor, the values
+    # each sub-node handles (a split node only, else 0)
+    pub var iSize: int = 0;
+    pub var nSet: int = 0;
+    pub var iDivisor: int = 0;
+    # C: Bitvec.u, one of: aBitmap (iSize <= BITVEC_NBIT), aHash (iDivisor == 0), apSub
+    var aBitmap: list[uint8] = [];
+    var aHash: list[int] = [];
+    var apSub: list[Option[Bitvec]] = [];
+
+    # C: sqlite3BitvecCreate
+    pub new(iSize: int) {
+        this.iSize = iSize;
+        if (iSize <= BITVEC_NBIT) {
+            this.aBitmap = zeros8(BITVEC_NELEM);
+        } else {
+            this.aHash = zeros(BITVEC_NINT);
+        }
+    }
+
+    # True if value i is set; false for i outside 1..iSize.
+    # C: sqlite3BitvecTestNotNull
+    pub func test(i0: int): bool {
+        var i = i0 - 1;
+        if (i < 0 || i >= this.iSize) { return false; }
+        if (this.iDivisor != 0) {
+            let bin = i / this.iDivisor;
+            match (this.apSub[bin]) {
+                Some(sub) => { return sub.test(i % this.iDivisor + 1); }
+                None => { return false; }
+            }
+        }
+        if (this.iSize <= BITVEC_NBIT) {
+            return ((this.aBitmap[i / 8] as int) & (1 << (i & 7))) != 0;
+        }
+        var h = i % BITVEC_NINT;
+        i += 1;
+        while (this.aHash[h] != 0) {
+            if (this.aHash[h] == i) { return true; }
+            h = (h + 1) % BITVEC_NINT;
+        }
+        return false;
+    }
+
+    # Sets value i (1 <= i <= iSize). Returns SQLITE_OK (0); C's SQLITE_NOMEM cannot happen here.
+    # C: sqlite3BitvecSet
+    pub modifier func set(i0: int): int {
+        var i = i0 - 1;
+        if (this.iSize > BITVEC_NBIT && this.iDivisor != 0) {
+            let bin = i / this.iDivisor;
+            i = i % this.iDivisor;
+            var rc = 0;
+            match (this.apSub[bin]) {
+                Some(sub) => { safe { rc = sub.set(i + 1); } }
+                None => {
+                    let sub = Bitvec(this.iDivisor);
+                    this.apSub[bin] = Some(sub);
+                    safe { rc = sub.set(i + 1); }
+                }
+            }
+            return rc;
+        }
+        if (this.iSize <= BITVEC_NBIT) {
+            this.aBitmap[i / 8] = this.aBitmap[i / 8] | ((1 << (i & 7)) as uint8);
+            return 0;
+        }
+        var h = i % BITVEC_NINT;
+        i += 1;
+        # No collision, and the hash would not fill: add without checking the limit (as C does).
+        var rehash = true;
+        if (this.aHash[h] == 0) {
+            rehash = this.nSet >= BITVEC_NINT - 1;
+        } else {
+            # A collision: already present, or find the first free spot.
+            while (true) {
+                if (this.aHash[h] == i) { return 0; }
+                h += 1;
+                if (h >= BITVEC_NINT) { h = 0; }
+                if (this.aHash[h] == 0) { break; }
+            }
+        }
+        if (rehash && this.nSet >= BITVEC_MXHASH) {
+            # Too full: split into sub-nodes and set every value again.
+            let values = this.aHash;
+            this.aHash = [];
+            var k = 0;
+            while (k < BITVEC_NPTR) {
+                this.apSub.push(None);
+                k += 1;
+            }
+            this.iDivisor = (this.iSize + BITVEC_NPTR - 1) / BITVEC_NPTR;
+            var rc = this.set(i);
+            for (v in values) {
+                if (v != 0) { rc = rc | this.set(v); }
+            }
+            return rc;
+        }
+        this.nSet += 1;
+        this.aHash[h] = i;
+        return 0;
+    }
+
+    # Clears value i (1 <= i <= iSize).
+    # C: sqlite3BitvecClear (its scratch buffer is not needed)
+    pub modifier func clear(i0: int): void {
+        let i = i0 - 1;
+        if (this.iDivisor != 0) {
+            let bin = i / this.iDivisor;
+            match (this.apSub[bin]) {
+                Some(sub) => { safe { sub.clear(i % this.iDivisor + 1); } }
+                None => {}
+            }
+            return;
+        }
+        if (this.iSize <= BITVEC_NBIT) {
+            this.aBitmap[i / 8] = this.aBitmap[i / 8] & ((bnot (1 << (i & 7))) as wrapping uint8);
+            return;
+        }
+        # Rebuild the hash without i.
+        let values = this.aHash;
+        this.aHash = zeros(BITVEC_NINT);
+        this.nSet = 0;
+        for (v in values) {
+            if (v != 0 && v != i + 1) {
+                var h = (v - 1) % BITVEC_NINT;
+                this.nSet += 1;
+                while (this.aHash[h] != 0) {
+                    h += 1;
+                    if (h >= BITVEC_NINT) { h = 0; }
+                }
+                this.aHash[h] = v;
+            }
+        }
+    }
+
+    # C: sqlite3BitvecSize
+    pub func size(): int {
+        return this.iSize;
+    }
+}
+
+func zeros(n: int): list[int] {
+    var out: list[int] = [];
+    var k = 0;
+    while (k < n) {
+        out.push(0);
+        k += 1;
+    }
+    return out;
+}
+
+func zeros8(n: int): list[uint8] {
+    var out: list[uint8] = [];
+    var k = 0;
+    while (k < n) {
+        out.push(0);
+        k += 1;
+    }
+    return out;
+}
+
+# C: sqlite3BitvecTest (a NULL Bitvec is None)
+pub func bitvecTest(p: Option[Bitvec], i: int): bool {
+    match (p) {
+        Some(b) => { return b.test(i); }
+        None => { return false; }
+    }
+}
+
+# Runs a program of operations on a Bitvec of size sz and on a plain bitmap, and compares them: 0 if they agree,
+# else the first value that differs. The program is a list of opcodes, each followed by its operands, ending in 0:
+#   1 N X Y   set N values X, X+Y, X+2Y, ...      2 N X Y   clear them      5 N X Y   set them in the bitmap only
+#   3 N       set N random values                  4 N       clear N random values
+# Values are taken modulo sz. The program is changed as it runs (as in C). Used by the bitvec tests and
+# SQLITE_TESTCTRL_BITVEC_TEST.
+# C: sqlite3BitvecBuiltinTest
+pub safe func bitvecBuiltinTest(sz: int, edits aOp: list[int]): int {
+    let bv = Bitvec(sz);
+    var v = zeros8(sz / 8 + 2);
+    var pc = 0;
+    var i = 0;
+    while (aOp[pc] != 0) {
+        let op = aOp[pc];
+        var nx = 2;
+        if (op == 1 || op == 2 || op == 5) {
+            nx = 4;
+            i = aOp[pc + 2] - 1;
+            aOp[pc + 2] = aOp[pc + 2] + aOp[pc + 3];
+        } else {
+            let r = randomness(4);
+            i = (r[0] as int) | ((r[1] as int) << 8) | ((r[2] as int) << 16) | ((r[3] as int) << 24);
+        }
+        aOp[pc + 1] = aOp[pc + 1] - 1;
+        if (aOp[pc + 1] > 0) { nx = 0; }
+        pc += nx;
+        i = (i & 0x7fffffff) % sz;
+        let bit = i + 1;
+        if ((op & 1) != 0) {
+            v[bit >> 3] = v[bit >> 3] | ((1 << (bit & 7)) as uint8);
+            if (op != 5) {
+                if (bv.set(bit) != 0) { return -1; }
+            }
+        } else {
+            v[bit >> 3] = v[bit >> 3] & ((bnot (1 << (bit & 7))) as wrapping uint8);
+            bv.clear(bit);
+        }
+    }
+    # C adds tests of the edges, all zero when right: Test(NULL, 0), Test(sz+1), Test(0) and Size() - sz.
+    var rc = 0;
+    if (bv.test(sz + 1)) { rc += 1; }
+    if (bv.test(0)) { rc += 1; }
+    rc += bv.size() - sz;
+    var k = 1;
+    while (k <= sz) {
+        if ((((v[k >> 3] as int) >> (k & 7)) & 1 != 0) != bv.test(k)) { return k; }
+        k += 1;
+    }
+    return rc;
+}
