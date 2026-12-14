@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Run every loup-sqlite gate: type-check the package, run its tests, and rerun the platform probes.
+#
+#   scripts/test.sh            # everything
+#   scripts/test.sh --unit     # package check + tests only
+#
+# Needs `loup` (1.36.1 or later) on PATH, or LOUP=/path/to/loup.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LOUP="${LOUP:-loup}"
+export LOUPPATH="$ROOT/packages${LOUPPATH:+:$LOUPPATH}"
+command -v "$LOUP" >/dev/null || { echo "test.sh: loup not found (install: docs/platform/loup-1.36-findings.md)"; exit 2; }
+
+fail=0
+step() { printf '\n== %s\n' "$1"; }
+
+step "loup check (packages/sqlite)"
+(cd "$ROOT/packages/sqlite" && "$LOUP" check --no-color --format short) || fail=1
+
+step "loup test (packages/sqlite)"
+(cd "$ROOT/packages/sqlite" && "$LOUP" test) || fail=1
+
+if [[ "${1:-}" != "--unit" ]]; then
+    for probe in "$ROOT"/probes/*/; do
+        step "probe $(basename "$probe")"
+        if (cd "$probe" && "$LOUP" run main.loup | diff -u expected.txt -); then echo "ok"; else fail=1; fi
+    done
+fi
+
+if [[ $fail -ne 0 ]]; then echo; echo "test.sh: FAILED"; exit 1; fi
+echo; echo "test.sh: all gates passed"
