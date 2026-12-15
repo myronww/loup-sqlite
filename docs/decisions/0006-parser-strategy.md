@@ -76,7 +76,8 @@ The amalgamation already holds lemon's output for the pinned version, as it held
    No schema is needed: nothing that reads one runs. `tests/data/ast.kat` holds, per statement, the SQL, the
    record and the outcome (result code, error count, tail, error offset, message). The inputs are the
    parser's corpus (`oracle/kat/parse_corpus.h`, shared with `kat.c`), statements for each builder and its
-   errors, and statements at the limits of a FROM clause, an expression's depth and a SET list.
+   errors, and statements at the limits of a FROM clause, an expression's depth, a SET list and a compound
+   SELECT.
    `tests/ast_test.lpscr` parses every other statement from inside a larger buffer, which checks that the
    offsets the actions keep count from the statement.
 

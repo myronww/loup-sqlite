@@ -291,13 +291,15 @@ int main(void){
   for(i=0; i<sizeof(azParseErr)/sizeof(azParseErr[0]); i++) runOne(db, azParseErr[i]);
   for(i=0; i<sizeof(azAstSql)/sizeof(azAstSql[0]); i++) runOne(db, azAstSql[i]);
   /* The limits: a FROM clause of up to SQLITE_MAX_SRCLIST terms, an expression of up to SQLITE_MAX_EXPR_DEPTH
-  ** levels, a SET list of up to SQLITE_MAX_COLUMN columns. The deep expressions end the statement early
+  ** levels, a SET list of up to SQLITE_MAX_COLUMN columns, a compound SELECT of up to
+  ** SQLITE_MAX_COMPOUND_SELECT terms (a VALUES list of more rows is not one). The deep expressions end the statement early
   ** ("incomplete input"), so that no tree of them is printed: their record would be megabytes. */
   {
     static char z[40000];
     static const int aFrom[] = { 64, 199, 200, 201 };
     static const int aDepth[] = { 998, 999, 1000, 1001 };
     static const int aSet[] = { 2000, 2001 };
+    static const int aCompound[] = { 500, 501 };
     int k, j, n;
     for(k=0; k<(int)(sizeof(aFrom)/sizeof(aFrom[0])); k++){
       n = snprintf(z, sizeof(z), "select * from t0");
@@ -320,6 +322,14 @@ int main(void){
     for(k=0; k<(int)(sizeof(aSet)/sizeof(aSet[0])); k++){
       n = snprintf(z, sizeof(z), "update t set c0=0");
       for(j=1; j<aSet[k]; j++) n += snprintf(&z[n], sizeof(z)-n, ",c%d=%d", j, j%10);
+      runOne(db, z);
+    }
+    for(k=0; k<(int)(sizeof(aCompound)/sizeof(aCompound[0])); k++){
+      n = snprintf(z, sizeof(z), "select 0");
+      for(j=1; j<aCompound[k]; j++) n += snprintf(&z[n], sizeof(z)-n, j%3 ? " union all select %d" : " union select %d", j%10);
+      runOne(db, z);
+      n = snprintf(z, sizeof(z), "values(0)");
+      for(j=1; j<aCompound[k]; j++) n += snprintf(&z[n], sizeof(z)-n, ",(%d)", j%10);
       runOne(db, z);
     }
   }
