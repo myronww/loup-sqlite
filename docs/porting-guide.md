@@ -39,6 +39,12 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `api/` | main.c, legacy.c, table.c, backup.c, and the idiomatic Loup API | E24 |
 | `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
 
+Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
+(`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the
+functions over it are in modules named after their C files. A builder that would import a module importing
+its own (expr.c's `sqlite3ExprListToValues` calls select.c's `sqlite3SelectNew`) keeps a local copy of the
+small function it needs, with a comment naming the original.
+
 Tests live in `packages/sqlite/tests/<module>_test.lpscr`. Each test function is `func test_<what>(): void`, and
 assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 
@@ -58,7 +64,7 @@ assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 | Pointer into a buffer (`u8 *aData`, `pCell`) | `(ByteBuf, offset: int)` | Pointer arithmetic becomes offset arithmetic. Store the pair in fields where C stores a pointer |
 | Struct with identity, mutated through pointers (`Btree`, `BtCursor`, `Pager`, `PgHdr`, `Vdbe`, `Mem`, `Expr`, `Select`) | `class` | Shared by reference (ARC). Mutating methods are `modifier`, and callers use `safe { ... }` |
 | Small value struct copied by value in C (`IdxCover`, a `LogEst` pair) | `struct` | Copies are cheap and intended, but only for fields of value types: a struct cannot hold a class, and one holding a list copies the list as an enum payload, which leaks natively (ask B10, ak_F9N54AYT8KQG). Such a struct, as `Token` (text, offset, length), becomes a class whose instances are never changed: where C changes a copy, make a new one |
-| Linked list or tree pointer (`pNext`, `pLeft`) | `Option[T]` field (`T?`) | `None` replaces `NULL` |
+| Linked list or tree pointer (`pNext`, `pLeft`) | `Option[T]` field (`T?`) | `None` replaces `NULL`. Natively, `p = Some(b)` into a local `Option` declared outside the block that made `b` can leave `p` pointing at freed memory after the block (ask B11): make the object at the function's top level and `return Some(b)`, or link it into a field |
 | Table of function pointers (`sqlite3_vfs`, `sqlite3_io_methods`, `sqlite3_pcache_methods2`, `sqlite3_mutex_methods`, `sqlite3_module`) | `interface` | One implementing class per C implementation. Declare interface methods plain and implement them with `modifier` methods: `modifier func` in an interface does not parse in 1.36.1 (ask ak_P6DHJXPR2WAH). Natively, `r = Some(i)` into a local `Option` of the interface takes no reference (ask ak_4JY38CDR4DKA): return `Some(i)` directly, or store into a field |
 | Single callback (`xDel`, `xCompare`, `xFunc`) | `fn(...)` type | Keep a stored callback in a plain `fn` field with a no-op default, not `Option[fn]`: natively, `Some(f)` of a closure parameter takes no reference (ask ak_A4AWT06P4GZ1) |
 | Several results (`int sqlite3Foo(..., T **ppOut)`) | A tuple | Natively, a class value bound by destructuring (`let (rc, p) = f()`) is lost when stored in a list or `Option` (ask ak_KSKZKZDK50VT): keep the tuple whole (`t.0`, `t.1`) when the class value is kept |

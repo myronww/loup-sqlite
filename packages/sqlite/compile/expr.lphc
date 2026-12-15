@@ -1,0 +1,1241 @@
+@mode(host.native)
+
+# sqlite.compile.expr: expr.c (SQLite 3.46.0), the parts the parser needs (E11): building expressions and
+# expression lists, their heights and flags, parameters' numbers, the constant test, and copying parse trees
+# (sqlite3ExprDup and its family, with sqlite3WindowDup and sqlite3WindowListDup of window.c, which the copy
+# needs and which cannot live in sqlite.compile.window without an import cycle). Code generation for
+# expressions comes with E12.
+#
+# C frees parse trees explicitly (sqlite3ExprDelete, sqlite3ExprListDelete, ...); here ARC does, so those calls
+# are left out of the translation, as are sqlite3ParserAddCleanup and sqlite3ExprDeferredDelete. Allocation
+# cannot fail (small objects are not charged, decision 0005), so a function returns None only where C returns
+# NULL for another reason; the out-of-memory branches are left out.
+#
+# Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them
+# (sqlite3RenameTokenMap); that mode comes with alter.c, and until then is never set, so those branches are
+# left out with a note.
+#
+# A copy made with EXPRDUP_REDUCE (EP_Reduced, EP_TokenOnly) keeps C's flags; the fields C does not allocate
+# for such a node read 0 here, where C's memory holds whatever follows the node.
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG,
+                           SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_COLUMN);
+from sqlite.db import (Sqlite3);
+from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, TK_SELECT_COLUMN, TK_VECTOR,
+                                 TK_REGISTER, TK_COLLATE, TK_TRUEFALSE, TK_ID, TK_COLUMN, TK_AGG_FUNCTION,
+                                 TK_AGG_COLUMN, TK_IF_NULL_ROW, TK_DOT, TK_RAISE, TK_VARIABLE, TK_NULL,
+                                 TK_AND, TK_ASTERISK, TK_ALL, TK_FLOAT);
+from sqlite.parse.token import (Token, tokenText);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgExpr, recordErrorOffsetOfExpr);
+from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdListItem, SrcList, SrcItem, Select,
+                                    With, Cte, Window, EP_IntValue, EP_Leaf, EP_IsTrue, EP_IsFalse, EP_Quoted,
+                                    EP_DblQuoted, EP_Propagate, EP_xIsSelect, EP_Subquery, EP_OuterON,
+                                    EP_InnerON, EP_HasFunc, EP_Distinct, EP_FullSize, EP_Collate, EP_Skip,
+                                    EP_Unlikely, EP_TokenOnly, EP_Reduced, EP_Static, EP_WinFunc, EP_ConstFunc,
+                                    EP_FixedCol, EP_FromDDL, EP_Immutable, EXPRDUP_REDUCE, KEYINFO_ORDER_BIGNULL,
+                                    SQLITE_SO_UNDEFINED, SQLITE_SO_ASC, ENAME_SPAN, EU4_EXPR, SF_UsesEphemeral, SF_Distinct,
+                                    SF_Values, SF_MultiValue,
+                                    isWindowFunc);
+from sqlite.compile.walker import (Walker, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
+                                   WRC_Prune, WRC_Abort);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.ctype import (isQuote, isDigit, isXdigit, isSpace);
+from sqlite.util.util import (dequote, getInt32, atoi64, strICmp);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.vlist import (vlistAdd, vlistNumToName, vlistNameToNum);
+
+# C: SQLITE_DIGIT_SEPARATOR
+const DIGIT_SEPARATOR: int = 0x5F;
+
+# ---- Text helpers ----
+
+# The text of a token as a C string (C: sqlite3DbStrNDup(db, t.z, t.n)): None where t.z is NULL.
+pub func tokenStr(t: Token): Option[list[uint8]] {
+    if (t.zNull) { return None; }
+    return Some(tokenText(t));
+}
+
+# A name from a token: its text, dequoted; None where the token's z is NULL.
+# C: sqlite3NameFromToken
+pub func nameFromToken(t: Token): Option[list[uint8]] {
+    if (t.zNull) { return None; }
+    return Some(dequote(tokenText(t)));
+}
+
+# The text of the SQL being parsed from offset zStart to zEnd, without the spaces at either end.
+# C: sqlite3DbSpanDup (zStart and zEnd are pointers into the statement's text; here, offsets into pParse.zSql)
+pub func dbSpanDup(pParse: Parse, zStart0: int, zEnd: int): list[uint8] {
+    let z = pParse.zSql.d;
+    var zStart = zStart0;
+    while (zStart < z.len() && isSpace(z[zStart] as int)) { zStart += 1; }
+    var n = zEnd - zStart;
+    while (n > 0 && isSpace(z[zStart + n - 1] as int)) { n -= 1; }
+    return z[zStart : zStart + n];
+}
+
+# The byte z[i] of a C string held as a list: 0 past its end.
+func zAt(z: list[uint8], i: int): int {
+    if (i >= z.len()) { return 0; }
+    return z[i] as int;
+}
+
+# ---- Making expressions ----
+
+# A new expression node for op, with the text of pToken if any: an integer that fits in 32 bits is stored as
+# a value (EP_IntValue), other text as zToken, dequoted if dequote is set and it is quoted.
+# C: sqlite3ExprAlloc
+pub safe func exprAlloc(db: Sqlite3, op: int, pToken: Option[Token], dequote: bool): Expr {
+    let pNew = Expr(op);
+    pNew.iAgg = -1;
+    match (pToken) {
+        Some(t) => {
+            var intValue = false;
+            var iValue = 0;
+            if (op == TK_INTEGER && !t.zNull) {
+                let r = getInt32(fromList(tokenText(t)), 0, t.n);
+                intValue = r.0;
+                iValue = r.1;
+            }
+            if (intValue) {
+                pNew.flags = pNew.flags | EP_IntValue | EP_Leaf | (if (iValue != 0) { EP_IsTrue } else { EP_IsFalse });
+                pNew.iValue = iValue;
+            } else {
+                var z: list[uint8] = [];
+                if (t.n > 0) { z = tokenText(t); }
+                pNew.zToken = Some(z);
+                if (dequote && isQuote(zAt(z, 0))) {
+                    dequoteExpr(pNew);
+                }
+            }
+        }
+        None => {}
+    }
+    pNew.nHeight = 1;
+    return pNew;
+}
+
+# A new expression node for op with the text zToken (C: a NUL-terminated string, or NULL).
+# C: sqlite3Expr
+pub safe func exprStr(db: Sqlite3, op: int, zToken: Option[list[uint8]]): Expr {
+    var t = Token(fromList([]), 0, 0);
+    match (zToken) {
+        Some(z) => { t = Token(fromList(z), 0, z.len()); }
+        None => { safe { let q = t; q.zNull = true; } }
+    }
+    return exprAlloc(db, op, Some(t), false);
+}
+
+# Removes the quotes from an expression's token, noting that it was quoted.
+# C: sqlite3DequoteExpr
+pub safe func dequoteExpr(p0: Expr): void {
+    let p = p0;
+    let z = p.zToken.unwrap();
+    if (zAt(z, 0) == 0x22) {
+        p.flags = p.flags | EP_Quoted | EP_DblQuoted;
+    } else {
+        p.flags = p.flags | EP_Quoted;
+    }
+    p.zToken = Some(dequote(z));
+}
+
+# Attaches the subtrees pLeft and pRight to pRoot, setting its height and propagated flags.
+# C: sqlite3ExprAttachSubtrees
+pub safe func exprAttachSubtrees(db: Sqlite3, pRoot0: Option[Expr], pLeft: Option[Expr], pRight: Option[Expr]): void {
+    if (pRoot0 == None) { return; }
+    let pRoot = pRoot0.unwrap();
+    match (pRight) {
+        Some(r) => {
+            pRoot.pRight = pRight;
+            pRoot.flags = pRoot.flags | (EP_Propagate & r.flags);
+            pRoot.nHeight = r.nHeight + 1;
+        }
+        None => { pRoot.nHeight = 1; }
+    }
+    match (pLeft) {
+        Some(l) => {
+            pRoot.pLeft = pLeft;
+            pRoot.flags = pRoot.flags | (EP_Propagate & l.flags);
+            if (l.nHeight >= pRoot.nHeight) {
+                pRoot.nHeight = l.nHeight + 1;
+            }
+        }
+        None => {}
+    }
+}
+
+# A new node for op with the subtrees pLeft and pRight; an error if the tree grows too high.
+# C: sqlite3PExpr
+pub safe func pExpr(pParse: Parse, op: int, pLeft: Option[Expr], pRight: Option[Expr]): Option[Expr] {
+    let p = Expr(op & 0xff);
+    p.iAgg = -1;
+    exprAttachSubtrees(pParse.db, Some(p), pLeft, pRight);
+    exprCheckHeight(pParse, p.nHeight);
+    return Some(p);
+}
+
+# Makes pSelect the SELECT of pExpr (IN, EXISTS, a subquery).
+# C: sqlite3PExprAddSelect
+pub safe func pExprAddSelect(pParse: Parse, pExpr: Option[Expr], pSelect: Option[Select]): void {
+    match (pExpr) {
+        Some(e0) => {
+            let e = e0;
+            e.pSelect = pSelect;
+            e.flags = e.flags | EP_xIsSelect | EP_Subquery;
+            exprSetHeightAndFlags(pParse, e);
+        }
+        None => {}
+    }
+}
+
+# pLeft AND pRight, either of which may be missing; a constant FALSE where one side is a constant FALSE.
+# C: sqlite3ExprAnd
+pub safe func exprAnd(pParse: Parse, pLeft: Option[Expr], pRight: Option[Expr]): Option[Expr] {
+    if (pLeft == None) { return pRight; }
+    if (pRight == None) { return pLeft; }
+    let f = pLeft.unwrap().flags | pRight.unwrap().flags;
+    if ((f & (EP_OuterON | EP_InnerON | EP_IsFalse)) == EP_IsFalse) {
+        # C: and not IN_RENAME_OBJECT, which is never set until alter.c (see the module comment)
+        return Some(exprStr(pParse.db, TK_INTEGER, Some(textBytes("0"))));
+    }
+    return pExpr(pParse, TK_AND, pLeft, pRight);
+}
+
+# A function call: the function named by pToken with the arguments pList.
+# C: sqlite3ExprFunction
+pub safe func exprFunction(pParse: Parse, pList: Option[ExprList], pToken: Token, eDistinct: int): Option[Expr] {
+    let pNew = exprAlloc(pParse.db, TK_FUNCTION, Some(pToken), true);
+    pNew.w = pToken.off - pParse.zTail;
+    match (pList) {
+        Some(l) => {
+            if (l.a.len() > pParse.db.aLimit[SQLITE_LIMIT_FUNCTION_ARG] && pParse.nested == 0) {
+                errorMsgT(pParse, "too many arguments on function %T", pToken);
+            }
+        }
+        None => {}
+    }
+    pNew.pList = pList;
+    pNew.flags = pNew.flags | EP_HasFunc;
+    exprSetHeightAndFlags(pParse, pNew);
+    if (eDistinct == SF_Distinct) { pNew.flags = pNew.flags | EP_Distinct; }
+    return Some(pNew);
+}
+
+# The error for ORDER BY on a function that is not an aggregate.
+# C: sqlite3ExprOrderByAggregateError
+pub safe func exprOrderByAggregateError(pParse: Parse, p: Expr): void {
+    errorMsgExpr(pParse, "ORDER BY may not be used with non-aggregate %s()", [PrintfArg.Text(p.zToken.unwrap())], p);
+}
+
+# Attaches an ORDER BY clause to the aggregate function call pExpr, as a TK_ORDER node in pLeft.
+# C: sqlite3ExprAddFunctionOrderBy
+pub safe func exprAddFunctionOrderBy(pParse: Parse, pExpr0: Option[Expr], pOrderBy: Option[ExprList]): void {
+    if (pOrderBy == None) { return; }
+    if (pExpr0 == None) { return; }
+    let pExpr = pExpr0.unwrap();
+    if (pExpr.pList == None || pExpr.pList.unwrap().a.len() == 0) {
+        # Ignore ORDER BY on zero-argument aggregates
+        return;
+    }
+    if (isWindowFunc(pExpr)) {
+        exprOrderByAggregateError(pParse, pExpr);
+        return;
+    }
+    let pOB = exprAlloc(pParse.db, TK_ORDER, None, false);
+    pOB.pList = pOrderBy;
+    pExpr.pLeft = Some(pOB);
+    pOB.flags = pOB.flags | EP_FullSize;
+}
+
+# Numbers the parameter pExpr (TK_VARIABLE, whose token is n bytes): "?" takes the next number, "?NNN" the
+# number NNN, and a named one (":aaa", "$aaa", "@aaa") the number of the name's first appearance.
+# C: sqlite3ExprAssignVarNumber
+pub safe func exprAssignVarNumber(pParse0: Parse, pExpr0: Option[Expr], n: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (pExpr0 == None) { return; }
+    let pExpr = pExpr0.unwrap();
+    let z = pExpr.zToken.unwrap();
+    var x = 0;
+    if (zAt(z, 1) == 0) {
+        # Wildcard of the form "?". Assign the next variable number
+        pParse.nVar += 1;
+        x = pParse.nVar;
+    } else {
+        var doAdd = false;
+        if (zAt(z, 0) == 0x3F) {
+            # Wildcard of the form "?nnn". Convert "nnn" to an integer and use it as the variable number
+            var i = 0;
+            var bOk = false;
+            if (n == 2) {
+                i = zAt(z, 1) - 0x30;
+                bOk = true;
+            } else {
+                let r = atoi64(fromList(z), 1, n - 1, SQLITE_UTF8);
+                bOk = r.0 == 0;
+                i = r.1;
+            }
+            if (!bOk || i < 1 || i > db.aLimit[SQLITE_LIMIT_VARIABLE_NUMBER]) {
+                errorMsg(pParse, "variable number must be between ?1 and ?%d",
+                         [PrintfArg.Int(db.aLimit[SQLITE_LIMIT_VARIABLE_NUMBER])]);
+                recordErrorOffsetOfExpr(db, Some(pExpr));
+                return;
+            }
+            x = i;
+            if (x > pParse.nVar) {
+                pParse.nVar = x;
+                doAdd = true;
+            } else if (vlistNumToName(pParse.pVList, x) == None) {
+                doAdd = true;
+            }
+        } else {
+            # Wildcards like ":aaa", "$aaa" or "@aaa". Reuse the same variable number as the prior appearance
+            # of the same name, or if the name has never appeared before, reuse the same variable number
+            x = vlistNameToNum(pParse.pVList, z, n);
+            if (x == 0) {
+                pParse.nVar += 1;
+                x = pParse.nVar;
+                doAdd = true;
+            }
+        }
+        if (doAdd) {
+            pParse.pVList = Some(vlistAdd(pParse.pVList, z, n, x));
+        }
+    }
+    pExpr.iColumn = x;
+    if (x > db.aLimit[SQLITE_LIMIT_VARIABLE_NUMBER]) {
+        errorMsg(pParse, "too many SQL variables", []);
+        recordErrorOffsetOfExpr(db, Some(pExpr));
+    }
+}
+
+# ---- Heights ----
+
+# An error if nHeight is past the limit on expression depth: SQLITE_ERROR, else SQLITE_OK.
+# C: sqlite3ExprCheckHeight
+pub safe func exprCheckHeight(pParse: Parse, nHeight: int): int {
+    let mxHeight = pParse.db.aLimit[SQLITE_LIMIT_EXPR_DEPTH];
+    if (nHeight > mxHeight) {
+        errorMsg(pParse, "Expression tree is too large (maximum depth %d)", [PrintfArg.Int(mxHeight)]);
+        return 1;
+    }
+    return 0;
+}
+
+# C: heightOfExpr
+func heightOfExpr(p: Option[Expr], h: int): int {
+    match (p) {
+        Some(e) => { if (e.nHeight > h) { return e.nHeight; } }
+        None => {}
+    }
+    return h;
+}
+
+# C: heightOfExprList
+func heightOfExprList(p: Option[ExprList], h0: int): int {
+    var h = h0;
+    match (p) {
+        Some(l) => {
+            var i = 0;
+            while (i < l.a.len()) {
+                h = heightOfExpr(l.a[i].pExpr, h);
+                i += 1;
+            }
+        }
+        None => {}
+    }
+    return h;
+}
+
+# C: heightOfSelect
+func heightOfSelect(pSelect: Option[Select], h0: int): int {
+    var h = h0;
+    var p = pSelect;
+    while (p != None) {
+        let s = p.unwrap();
+        h = heightOfExpr(s.pWhere, h);
+        h = heightOfExpr(s.pHaving, h);
+        h = heightOfExpr(s.pLimit, h);
+        h = heightOfExprList(s.pEList, h);
+        h = heightOfExprList(s.pGroupBy, h);
+        h = heightOfExprList(s.pOrderBy, h);
+        p = s.pPrior;
+    }
+    return h;
+}
+
+# The OR of the flags of a list's expressions.
+# C: sqlite3ExprListFlags
+pub func exprListFlags(pList: ExprList): int {
+    var m = 0;
+    var i = 0;
+    while (i < pList.a.len()) {
+        m = m | pList.a[i].pExpr.unwrap().flags;
+        i += 1;
+    }
+    return m;
+}
+
+# Sets p's height from its subtrees and list, and the flags its list propagates.
+# C: exprSetHeight
+safe func exprSetHeight(p0: Expr): void {
+    let p = p0;
+    var nHeight = 0;
+    match (p.pLeft) {
+        Some(l) => { nHeight = l.nHeight; }
+        None => {}
+    }
+    match (p.pRight) {
+        Some(r) => { if (r.nHeight > nHeight) { nHeight = r.nHeight; } }
+        None => {}
+    }
+    if ((p.flags & EP_xIsSelect) != 0) {
+        nHeight = heightOfSelect(p.pSelect, nHeight);
+    } else {
+        match (p.pList) {
+            Some(l) => {
+                nHeight = heightOfExprList(p.pList, nHeight);
+                p.flags = p.flags | (EP_Propagate & exprListFlags(l));
+            }
+            None => {}
+        }
+    }
+    p.nHeight = nHeight + 1;
+}
+
+# Sets p's height and propagated flags, and checks the height, unless the statement already has an error.
+# C: sqlite3ExprSetHeightAndFlags
+pub safe func exprSetHeightAndFlags(pParse: Parse, p: Expr): void {
+    if (pParse.nErr != 0) { return; }
+    exprSetHeight(p);
+    exprCheckHeight(pParse, p.nHeight);
+}
+
+# Sets the offset of pExpr's token, for error messages.
+# C: sqlite3ExprSetErrorOffset
+pub safe func exprSetErrorOffset(pExpr: Option[Expr], iOfst: int): void {
+    match (pExpr) {
+        Some(e0) => {
+            let e = e0;
+            if ((e.flags & (EP_InnerON | EP_OuterON)) != 0) { return; }
+            e.w = iOfst;
+        }
+        None => {}
+    }
+}
+
+# ---- Expression lists ----
+
+# Appends pExpr to pList (a new list when None), and returns the list.
+# C: sqlite3ExprListAppend (with sqlite3ExprListAppendNew and sqlite3ExprListAppendGrow)
+pub safe func exprListAppend(pParse: Parse, pList: Option[ExprList], pExpr: Option[Expr]): Option[ExprList] {
+    match (pList) {
+        Some(l0) => {
+            let l = l0;
+            if (l.nAlloc < l.a.len() + 1) {
+                l.nAlloc = l.nAlloc * 2;
+            }
+            l.a.push(ExprListItem(pExpr));
+            return pList;
+        }
+        None => {}
+    }
+    let l = ExprList();
+    l.nAlloc = 4;
+    l.a.push(ExprListItem(pExpr));
+    return Some(l);
+}
+
+# Appends the vector assignment (a, b, ...) = pExpr of an UPDATE's SET clause: one item per column, each
+# taking its field of the vector.
+# C: sqlite3ExprListAppendVector
+pub safe func exprListAppendVector(pParse: Parse, pList0: Option[ExprList], pColumns: Option[IdList],
+                                   pExpr0: Option[Expr]): Option[ExprList] {
+    var pList = pList0;
+    var iFirst = 0;
+    match (pList) {
+        Some(l) => { iFirst = l.a.len(); }
+        None => {}
+    }
+    if (pColumns == None) { return pList; }
+    if (pExpr0 == None) { return pList; }
+    let cols = pColumns.unwrap();
+    let pExpr = pExpr0.unwrap();
+    let nId = cols.a.len();
+    if (pExpr.op != TK_SELECT) {
+        let n = exprVectorSize(pExpr);
+        if (nId != n) {
+            errorMsg(pParse, "%d columns assigned %d values", [PrintfArg.Int(nId), PrintfArg.Int(n)]);
+            return pList;
+        }
+    }
+    var i = 0;
+    while (i < nId) {
+        let pSubExpr = exprForVectorField(pParse, pExpr, i, nId);
+        pList = exprListAppend(pParse, pList, Some(pSubExpr));
+        let l = pList.unwrap();
+        l.a[l.a.len() - 1].zEName = cols.a[i].zName;
+        cols.a[i].zName = None;
+        i += 1;
+    }
+    if (!pParse.db.mallocFailed && pExpr.op == TK_SELECT) {
+        let pFirst = pList.unwrap().a[iFirst].pExpr.unwrap();
+        # Store the SELECT statement in pRight so it will be deleted when sqlite3ExprListDelete() is called
+        pFirst.pRight = Some(pExpr);
+        # Remember the size of the LHS in iTable so that we can check that the RHS and LHS sizes match during
+        # code generation.
+        pFirst.iTable = nId;
+    }
+    return pList;
+}
+
+# Sets the sort order (SQLITE_SO_*) and NULLS order of the last item of p.
+# C: sqlite3ExprListSetSortOrder
+pub safe func exprListSetSortOrder(p: Option[ExprList], iSortOrder0: int, eNulls: int): void {
+    if (p == None) { return; }
+    let l = p.unwrap();
+    let pItem = l.a[l.a.len() - 1];
+    var iSortOrder = iSortOrder0;
+    if (iSortOrder == SQLITE_SO_UNDEFINED) {
+        iSortOrder = SQLITE_SO_ASC;
+    }
+    pItem.sortFlags = iSortOrder & 0xff;
+    if (eNulls != SQLITE_SO_UNDEFINED) {
+        pItem.bNulls = true;
+        if (iSortOrder != eNulls) {
+            pItem.sortFlags = pItem.sortFlags | KEYINFO_ORDER_BIGNULL;
+        }
+    }
+}
+
+# Names the last item of pList with pName's text, dequoted if dequote is set.
+# C: sqlite3ExprListSetName
+pub safe func exprListSetName(pParse: Parse, pList: Option[ExprList], pName: Token, dequoteIt: bool): void {
+    match (pList) {
+        Some(l) => {
+            let pItem = l.a[l.a.len() - 1];
+            var z = tokenStr(pName);
+            if (dequoteIt) {
+                match (z) {
+                    Some(t) => { z = Some(dequote(t)); }
+                    None => {}
+                }
+                # C: and under IN_RENAME_OBJECT, sqlite3RenameTokenMap (see the module comment)
+            }
+            pItem.zEName = z;
+        }
+        None => {}
+    }
+}
+
+# Gives the last item of pList the text from zStart to zEnd as its span, unless it has a name.
+# C: sqlite3ExprListSetSpan
+pub safe func exprListSetSpan(pParse: Parse, pList: Option[ExprList], zStart: int, zEnd: int): void {
+    match (pList) {
+        Some(l) => {
+            let pItem = l.a[l.a.len() - 1];
+            if (pItem.zEName == None) {
+                pItem.zEName = Some(dbSpanDup(pParse, zStart, zEnd));
+                pItem.eEName = ENAME_SPAN;
+            }
+        }
+        None => {}
+    }
+}
+
+# An error if pEList has more items than the column limit; zObject names the list.
+# C: sqlite3ExprListCheckLength
+pub safe func exprListCheckLength(pParse: Parse, pEList: Option[ExprList], zObject: string): void {
+    let mx = pParse.db.aLimit[SQLITE_LIMIT_COLUMN];
+    match (pEList) {
+        Some(l) => {
+            if (l.a.len() > mx) {
+                errorMsg(pParse, "too many columns in %s", [PrintfArg.Text(textBytes(zObject))]);
+            }
+        }
+        None => {}
+    }
+}
+
+# ---- TRUE and FALSE ----
+
+# EP_IsTrue for "true", EP_IsFalse for "false" (any case), else 0.
+# C: sqlite3IsTrueOrFalse
+pub func isTrueOrFalse(zIn: list[uint8]): int {
+    if (strICmp(zIn, textBytes("true")) == 0) { return EP_IsTrue; }
+    if (strICmp(zIn, textBytes("false")) == 0) { return EP_IsFalse; }
+    return 0;
+}
+
+# Turns an unquoted identifier TRUE or FALSE into a TK_TRUEFALSE node; true if it did.
+# C: sqlite3ExprIdToTrueFalse
+pub safe func exprIdToTrueFalse(pExpr0: Expr): bool {
+    let pExpr = pExpr0;
+    if ((pExpr.flags & (EP_Quoted | EP_IntValue)) == 0) {
+        let v = isTrueOrFalse(pExpr.zToken.unwrap());
+        if (v != 0) {
+            pExpr.op = TK_TRUEFALSE;
+            pExpr.flags = pExpr.flags | v;
+            return true;
+        }
+    }
+    return false;
+}
+
+# Skips COLLATE operators and likely()/unlikely() calls above an expression.
+# C: sqlite3ExprSkipCollateAndLikely
+pub func exprSkipCollateAndLikely(pExpr0: Option[Expr]): Option[Expr] {
+    var pExpr = pExpr0;
+    while (pExpr != None) {
+        let e = pExpr.unwrap();
+        if ((e.flags & (EP_Skip | EP_Unlikely)) == 0) { break; }
+        if ((e.flags & EP_Unlikely) != 0) {
+            pExpr = e.pList.unwrap().a[0].pExpr;
+        } else if (e.op == TK_COLLATE) {
+            pExpr = e.pLeft;
+        } else {
+            break;
+        }
+    }
+    return pExpr;
+}
+
+# 1 for a TK_TRUEFALSE node that is TRUE, 0 for FALSE.
+# C: sqlite3ExprTruthValue
+pub func exprTruthValue(pExpr0: Expr): int {
+    let pExpr = exprSkipCollateAndLikely(Some(pExpr0)).unwrap();
+    let z = pExpr.zToken.unwrap();
+    return if (zAt(z, 4) == 0) { 1 } else { 0 };
+}
+
+# ---- COLLATE ----
+
+# pExpr COLLATE pCollName, unless the name is empty.
+# C: sqlite3ExprAddCollateToken
+pub safe func exprAddCollateToken(pParse: Parse, pExpr: Option[Expr], pCollName: Token, dequoteIt: bool): Option[Expr] {
+    if (pCollName.n > 0) {
+        let pNew = exprAlloc(pParse.db, TK_COLLATE, Some(pCollName), dequoteIt);
+        pNew.pLeft = pExpr;
+        pNew.flags = pNew.flags | EP_Collate | EP_Skip;
+        return Some(pNew);
+    }
+    return pExpr;
+}
+
+# ---- Vectors ----
+
+# The number of fields of a vector expression, 1 for a scalar.
+# C: sqlite3ExprVectorSize
+pub func exprVectorSize(pExpr: Expr): int {
+    var op = pExpr.op;
+    if (op == TK_REGISTER) { op = pExpr.op2; }
+    if (op == TK_VECTOR) {
+        return pExpr.pList.unwrap().a.len();
+    } else if (op == TK_SELECT) {
+        return pExpr.pSelect.unwrap().pEList.unwrap().a.len();
+    }
+    return 1;
+}
+
+# An expression for field iField of the vector pVector, of nField fields: a TK_SELECT_COLUMN for a subquery,
+# else a copy of the field.
+# C: sqlite3ExprForVectorField
+pub safe func exprForVectorField(pParse: Parse, pVector0: Expr, iField: int, nField: int): Expr {
+    var pVector = pVector0;
+    if (pVector.op == TK_SELECT) {
+        let pRet = pExpr(pParse, TK_SELECT_COLUMN, None, None).unwrap();
+        pRet.flags = pRet.flags | EP_FullSize;
+        pRet.iTable = nField;
+        pRet.iColumn = iField;
+        pRet.pLeft = Some(pVector);
+        return pRet;
+    }
+    if (pVector.op == TK_VECTOR) {
+        pVector = pVector.pList.unwrap().a[iField].pExpr.unwrap();
+        # C: under IN_RENAME_OBJECT the field itself is returned (see the module comment)
+    }
+    return exprDup(pParse.db, Some(pVector), 0).unwrap();
+}
+
+# ---- The constant test ----
+
+# The function registry arrives with E19 (func.c): until then no function is found, so a function call is
+# never constant here. The oracle build makes C's sqlite3FindFunction call in exprNodeIsConstantFunction
+# return NULL too (oracle/kat/ast-patch.py).
+# C: exprNodeIsConstantFunction
+safe func exprNodeIsConstantFunction(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if ((pExpr.flags & EP_TokenOnly) == 0 && pExpr.pList != None) {
+        walkExprList(pWalker, pExpr.pList);
+        if (pWalker.eCode == 0) { return WRC_Abort; }
+    }
+    # pDef = sqlite3FindFunction(db, pExpr->u.zToken, n, ENC(db), 0): none yet (see above)
+    pWalker.eCode = 0;
+    return WRC_Abort;
+}
+
+# C: exprNodeIsConstant
+safe func exprNodeIsConstant(pWalker0: Walker, pExpr0: Expr): int {
+    let pWalker = pWalker0;
+    let pExpr = pExpr0;
+    if (pWalker.eCode == 2 && (pExpr.flags & EP_OuterON) != 0) {
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    let op = pExpr.op;
+    if (op == TK_FUNCTION) {
+        if ((pWalker.eCode >= 4 || (pExpr.flags & EP_ConstFunc) != 0) && (pExpr.flags & EP_WinFunc) == 0) {
+            if (pWalker.eCode == 5) { pExpr.flags = pExpr.flags | EP_FromDDL; }
+            return WRC_Continue;
+        } else if (pWalker.pParse != None) {
+            return exprNodeIsConstantFunction(pWalker, pExpr);
+        }
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    var columnLike = false;
+    if (op == TK_ID) {
+        # Convert "true" or "false" in a DEFAULT clause into the appropriate TK_TRUEFALSE operator
+        if (exprIdToTrueFalse(pExpr)) { return WRC_Prune; }
+        columnLike = true;
+    }
+    if (columnLike || op == TK_COLUMN || op == TK_AGG_FUNCTION || op == TK_AGG_COLUMN) {
+        if ((pExpr.flags & EP_FixedCol) != 0 && pWalker.eCode != 2) { return WRC_Continue; }
+        if (pWalker.eCode == 3 && pExpr.iTable == pWalker.iCur) { return WRC_Continue; }
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    if (op == TK_IF_NULL_ROW || op == TK_REGISTER || op == TK_DOT || op == TK_RAISE) {
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    if (op == TK_VARIABLE) {
+        if (pWalker.eCode == 5) {
+            # Silently convert bound parameters that appear inside of CREATE statements into a NULL when
+            # parsing the CREATE statement text out of the sqlite_schema table
+            pExpr.op = TK_NULL;
+        } else if (pWalker.eCode == 4) {
+            # A bound parameter in a CREATE statement that originates from sqlite3_prepare() causes an error
+            pWalker.eCode = 0;
+            return WRC_Abort;
+        }
+    }
+    return WRC_Continue;
+}
+
+# C: exprIsConst
+safe func exprIsConst(pParse: Option[Parse], p: Option[Expr], initFlag: int): int {
+    let w = Walker();
+    w.eCode = initFlag;
+    w.pParse = pParse;
+    w.xExprCallback = exprNodeIsConstant;
+    w.xSelectCallback = selectWalkFail;
+    w.hasSelectCallback = true;
+    walkExpr(w, p);
+    return w.eCode;
+}
+
+# True if p is constant: no column, subquery, parameter-free function of unknown kind, ... (pParse may be
+# None, as C's NULL, which counts every function call as not constant).
+# C: sqlite3ExprIsConstant
+pub safe func exprIsConstant(pParse: Option[Parse], p: Option[Expr]): bool {
+    return exprIsConst(pParse, p, 1) != 0;
+}
+
+# ---- Copies ----
+
+# The flags a copy of p gets for its size: 0 for a full-size node, else EP_Reduced or EP_TokenOnly.
+# C: dupedExprStructSize (the size itself is implied by the flag)
+func dupedExprStructSize(p: Expr, flags: int): int {
+    if (flags == 0 || (p.flags & EP_FullSize) != 0) { return 0; }
+    if (p.pLeft != None || p.pList != None || p.pSelect != None) { return EP_Reduced; }
+    return EP_TokenOnly;
+}
+
+# C: exprStructSize, as the flag of the size: 0 (EXPR_FULLSIZE), EP_Reduced or EP_TokenOnly
+func exprStructSize(p: Expr): int {
+    if ((p.flags & EP_TokenOnly) != 0) { return EP_TokenOnly; }
+    if ((p.flags & EP_Reduced) != 0) { return EP_Reduced; }
+    return 0;
+}
+
+# Copies p's fields that a node of the given size holds (0 for all, EP_Reduced for those before iTable,
+# EP_TokenOnly for those before pLeft) into pNew; the others stay 0.
+func copyExprFields(pNew0: Expr, p: Expr, size: int): void {
+    let pNew = pNew0;
+    safe {
+        pNew.op = p.op;
+        pNew.affExpr = p.affExpr;
+        pNew.op2 = p.op2;
+        pNew.vvaFlags = p.vvaFlags;
+        pNew.flags = p.flags;
+        pNew.zToken = p.zToken;
+        pNew.iValue = p.iValue;
+        if (size == EP_TokenOnly) { return; }
+        pNew.pLeft = p.pLeft;
+        pNew.pRight = p.pRight;
+        pNew.pList = p.pList;
+        pNew.pSelect = p.pSelect;
+        pNew.nHeight = p.nHeight;
+        if (size == EP_Reduced) { return; }
+        pNew.iTable = p.iTable;
+        pNew.iColumn = p.iColumn;
+        pNew.iAgg = p.iAgg;
+        pNew.w = p.w;
+        pNew.pWin = p.pWin;
+        pNew.subAddr = p.subAddr;
+        pNew.subRegReturn = p.subRegReturn;
+    }
+}
+
+# A copy of p and its subtrees. With EXPRDUP_REDUCE the copy's nodes are reduced (C allocates the whole
+# reduced tree in one block, its nodes after the first marked EP_Static). staticFlag is EP_Static for such a
+# node.
+# C: exprDup
+safe func exprDupNode(p: Expr, dupFlags: int, staticFlag: int): Expr {
+    let pNew = Expr(0);
+    let nStructSize = dupedExprStructSize(p, dupFlags);
+    if (dupFlags != 0) {
+        copyExprFields(pNew, p, nStructSize);
+    } else {
+        copyExprFields(pNew, p, exprStructSize(p));
+    }
+    # Set the EP_Reduced, EP_TokenOnly, and EP_Static flags appropriately.
+    pNew.flags = pNew.flags & (bnot (EP_Reduced | EP_TokenOnly | EP_Static));
+    pNew.flags = pNew.flags | nStructSize;
+    pNew.flags = pNew.flags | staticFlag;
+    pNew.vvaFlags = 0;
+    if (dupFlags != 0) {
+        pNew.vvaFlags = pNew.vvaFlags | EP_Immutable;
+    }
+    if (((p.flags | pNew.flags) & (EP_TokenOnly | EP_Leaf)) == 0) {
+        # Fill in the pNew->x.pSelect or pNew->x.pList member.
+        if ((p.flags & EP_xIsSelect) != 0) {
+            pNew.pSelect = selectDup(p.pSelect, dupFlags);
+        } else {
+            pNew.pList = exprListDup(p.pList, if (p.op != TK_ORDER) { dupFlags } else { 0 });
+        }
+        if ((p.flags & EP_WinFunc) != 0) {
+            pNew.pWin = windowDup(Some(pNew), p.pWin);
+        }
+        # Fill in pNew->pLeft and pNew->pRight.
+        if (p.op == TK_SELECT_COLUMN) {
+            pNew.pLeft = p.pLeft;
+        } else {
+            match (p.pLeft) {
+                Some(l) => {
+                    if (dupFlags != 0) {
+                        pNew.pLeft = Some(exprDupNode(l, EXPRDUP_REDUCE, EP_Static));
+                    } else {
+                        pNew.pLeft = Some(exprDupNode(l, 0, 0));
+                    }
+                }
+                None => { pNew.pLeft = None; }
+            }
+        }
+        match (p.pRight) {
+            Some(r) => {
+                if (dupFlags != 0) {
+                    pNew.pRight = Some(exprDupNode(r, EXPRDUP_REDUCE, EP_Static));
+                } else {
+                    pNew.pRight = Some(exprDupNode(r, 0, 0));
+                }
+            }
+            None => { pNew.pRight = None; }
+        }
+    }
+    return pNew;
+}
+
+# A copy of p (flags 0 or EXPRDUP_REDUCE).
+# C: sqlite3ExprDup
+pub safe func exprDup(db: Sqlite3, p: Option[Expr], flags: int): Option[Expr] {
+    match (p) {
+        Some(e) => { return Some(exprDupNode(e, flags, 0)); }
+        None => {}
+    }
+    return None;
+}
+
+# A copy of an expression list.
+# C: sqlite3ExprListDup
+pub safe func exprListDup(p0: Option[ExprList], flags: int): Option[ExprList] {
+    if (p0 == None) { return None; }
+    let p = p0.unwrap();
+    let pNew = ExprList();
+    pNew.nAlloc = p.nAlloc;
+    var pPriorSelectColOld: Option[Expr] = None;
+    var pPriorSelectColNew: Option[Expr] = None;
+    var i = 0;
+    while (i < p.a.len()) {
+        let pOldItem = p.a[i];
+        let pItem = ExprListItem(None);
+        var pNewExpr: Option[Expr] = None;
+        match (pOldItem.pExpr) {
+            Some(e) => { pNewExpr = Some(exprDupNode(e, flags, 0)); }
+            None => {}
+        }
+        pItem.pExpr = pNewExpr;
+        match (pOldItem.pExpr) {
+            Some(pOldExpr) => {
+                if (pOldExpr.op == TK_SELECT_COLUMN && pNewExpr != None) {
+                    let ne = pNewExpr.unwrap();
+                    if (ne.pRight != None) {
+                        pPriorSelectColOld = pOldExpr.pRight;
+                        pPriorSelectColNew = ne.pRight;
+                        ne.pLeft = ne.pRight;
+                    } else {
+                        if (!sameExpr(pOldExpr.pLeft, pPriorSelectColOld)) {
+                            pPriorSelectColOld = pOldExpr.pLeft;
+                            pPriorSelectColNew = exprDupOpt(pPriorSelectColOld, flags);
+                            ne.pRight = pPriorSelectColNew;
+                        }
+                        ne.pLeft = pPriorSelectColNew;
+                    }
+                }
+            }
+            None => {}
+        }
+        pItem.zEName = pOldItem.zEName;
+        pItem.sortFlags = pOldItem.sortFlags;
+        pItem.eEName = pOldItem.eEName;
+        pItem.done = false;
+        pItem.reusable = pOldItem.reusable;
+        pItem.bSorterRef = pOldItem.bSorterRef;
+        pItem.bNulls = pOldItem.bNulls;
+        pItem.bUsed = pOldItem.bUsed;
+        pItem.bUsingTerm = pOldItem.bUsingTerm;
+        pItem.bNoExpand = pOldItem.bNoExpand;
+        pItem.iOrderByCol = pOldItem.iOrderByCol;
+        pItem.iAlias = pOldItem.iAlias;
+        pItem.iConstExprReg = pOldItem.iConstExprReg;
+        pNew.a.push(pItem);
+        i += 1;
+    }
+    return Some(pNew);
+}
+
+# True if a and b are the same node, or both None (C compares the pointers).
+func sameExpr(a: Option[Expr], b: Option[Expr]): bool {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => { return x == y; }
+                None => { return false; }
+            }
+        }
+        None => { return b == None; }
+    }
+    return false;
+}
+
+safe func exprDupOpt(p: Option[Expr], flags: int): Option[Expr] {
+    match (p) {
+        Some(e) => { return Some(exprDupNode(e, flags, 0)); }
+        None => {}
+    }
+    return None;
+}
+
+# A copy of a FROM clause.
+# C: sqlite3SrcListDup
+pub safe func srcListDup(p0: Option[SrcList], flags: int): Option[SrcList] {
+    if (p0 == None) { return None; }
+    let p = p0.unwrap();
+    let pNew = SrcList();
+    pNew.nAlloc = p.a.len();
+    var i = 0;
+    while (i < p.a.len()) {
+        let pOldItem = p.a[i];
+        let pNewItem = SrcItem();
+        pNewItem.zDatabase = pOldItem.zDatabase;
+        pNewItem.zName = pOldItem.zName;
+        pNewItem.zAlias = pOldItem.zAlias;
+        pNewItem.jointype = pOldItem.jointype;
+        pNewItem.notIndexed = pOldItem.notIndexed;
+        pNewItem.isIndexedBy = pOldItem.isIndexedBy;
+        pNewItem.isTabFunc = pOldItem.isTabFunc;
+        pNewItem.isCorrelated = pOldItem.isCorrelated;
+        pNewItem.isMaterialized = pOldItem.isMaterialized;
+        pNewItem.viaCoroutine = pOldItem.viaCoroutine;
+        pNewItem.isRecursive = pOldItem.isRecursive;
+        pNewItem.fromDDL = pOldItem.fromDDL;
+        pNewItem.isCte = pOldItem.isCte;
+        pNewItem.notCte = pOldItem.notCte;
+        pNewItem.isUsing = pOldItem.isUsing;
+        pNewItem.isOn = pOldItem.isOn;
+        pNewItem.isSynthUsing = pOldItem.isSynthUsing;
+        pNewItem.isNestedFrom = pOldItem.isNestedFrom;
+        pNewItem.rowidUsed = pOldItem.rowidUsed;
+        pNewItem.iCursor = pOldItem.iCursor;
+        pNewItem.addrFillSub = pOldItem.addrFillSub;
+        pNewItem.regReturn = pOldItem.regReturn;
+        pNewItem.regResult = pOldItem.regResult;
+        if (pNewItem.isIndexedBy) {
+            pNewItem.zIndexedBy = pOldItem.zIndexedBy;
+        } else if (pNewItem.isTabFunc) {
+            pNewItem.pFuncArg = exprListDup(pOldItem.pFuncArg, flags);
+        } else {
+            pNewItem.nRow = pOldItem.nRow;
+        }
+        # C: u2 (pIBIndex, pCteUse; nUse++ for a CTE) and pTab (nTabRef++) come with E12 and E15
+        pNewItem.pSelect = selectDup(pOldItem.pSelect, flags);
+        if (pOldItem.isUsing) {
+            pNewItem.pUsing = idListDup(pOldItem.pUsing);
+        } else {
+            pNewItem.pOn = exprDupOpt(pOldItem.pOn, flags);
+        }
+        pNewItem.colUsed = pOldItem.colUsed;
+        pNew.a.push(pNewItem);
+        i += 1;
+    }
+    return Some(pNew);
+}
+
+# A copy of an identifier list.
+# C: sqlite3IdListDup
+pub safe func idListDup(p0: Option[IdList]): Option[IdList] {
+    if (p0 == None) { return None; }
+    let p = p0.unwrap();
+    let pNew = IdList();
+    pNew.eU4 = p.eU4;
+    var i = 0;
+    while (i < p.a.len()) {
+        let pNewItem = IdListItem(p.a[i].zName);
+        pNewItem.idx = p.a[i].idx;
+        pNewItem.pExpr = p.a[i].pExpr;
+        pNew.a.push(pNewItem);
+        i += 1;
+    }
+    return Some(pNew);
+}
+
+# A copy of a SELECT and its compound terms.
+# C: sqlite3SelectDup
+pub safe func selectDup(pDup: Option[Select], flags: int): Option[Select] {
+    var pRet: Option[Select] = None;
+    var pLast: Option[Select] = None;
+    var pNext: Option[Select] = None;
+    var p = pDup;
+    while (p != None) {
+        let s = p.unwrap();
+        let pNew = Select();
+        pNew.pEList = exprListDup(s.pEList, flags);
+        pNew.pSrc = srcListDup(s.pSrc, flags);
+        pNew.pWhere = exprDupOpt(s.pWhere, flags);
+        pNew.pGroupBy = exprListDup(s.pGroupBy, flags);
+        pNew.pHaving = exprDupOpt(s.pHaving, flags);
+        pNew.pOrderBy = exprListDup(s.pOrderBy, flags);
+        pNew.op = s.op;
+        pNew.pNext = pNext;
+        pNew.pPrior = None;
+        pNew.pLimit = exprDupOpt(s.pLimit, flags);
+        pNew.iLimit = 0;
+        pNew.iOffset = 0;
+        pNew.selFlags = s.selFlags & (bnot SF_UsesEphemeral);
+        pNew.addrOpenEphm0 = -1;
+        pNew.addrOpenEphm1 = -1;
+        pNew.nSelectRow = s.nSelectRow;
+        pNew.pWith = withDup(s.pWith);
+        pNew.pWin = None;
+        pNew.pWinDefn = windowListDup(s.pWinDefn);
+        if (s.pWin != None) {
+            # C: gatherSelectWindows(pNew), which links the copy's window functions with sqlite3WindowLink.
+            # Select.pWin is set by name resolution (E12), never while parsing; window.c's comparison of
+            # windows, which sqlite3WindowLink needs, comes with E17.
+            panic("sqlite.compile.expr: copying a SELECT with window functions needs sqlite3WindowLink (E17)");
+        }
+        pNew.selId = s.selId;
+        match (pLast) {
+            Some(l) => { safe { let q = l; q.pPrior = Some(pNew); } }
+            None => { pRet = Some(pNew); }
+        }
+        pLast = Some(pNew);
+        pNext = Some(pNew);
+        p = s.pPrior;
+    }
+    return pRet;
+}
+
+# A copy of a WITH clause.
+# C: sqlite3WithDup
+pub safe func withDup(p0: Option[With]): Option[With] {
+    if (p0 == None) { return None; }
+    let p = p0.unwrap();
+    let pRet = With();
+    var i = 0;
+    while (i < p.a.len()) {
+        let c = Cte();
+        c.pSelect = selectDup(p.a[i].pSelect, 0);
+        c.pCols = exprListDup(p.a[i].pCols, 0);
+        c.zName = p.a[i].zName;
+        c.eM10d = p.a[i].eM10d;
+        pRet.a.push(c);
+        i += 1;
+    }
+    return Some(pRet);
+}
+
+# A copy of a window, attached to pOwner.
+# C: sqlite3WindowDup (window.c)
+pub safe func windowDup(pOwner: Option[Expr], p0: Option[Window]): Option[Window] {
+    if (p0 == None) { return None; }
+    let p = p0.unwrap();
+    let pNew = Window();
+    pNew.zName = p.zName;
+    pNew.zBase = p.zBase;
+    pNew.pFilter = exprDupOpt(p.pFilter, 0);
+    pNew.pPartition = exprListDup(p.pPartition, 0);
+    pNew.pOrderBy = exprListDup(p.pOrderBy, 0);
+    pNew.eFrmType = p.eFrmType;
+    pNew.eEnd = p.eEnd;
+    pNew.eStart = p.eStart;
+    pNew.eExclude = p.eExclude;
+    pNew.regResult = p.regResult;
+    pNew.regAccum = p.regAccum;
+    pNew.iArgCol = p.iArgCol;
+    pNew.iEphCsr = p.iEphCsr;
+    pNew.bExprArgs = p.bExprArgs;
+    pNew.pStart = exprDupOpt(p.pStart, 0);
+    pNew.pEnd = exprDupOpt(p.pEnd, 0);
+    pNew.pOwner = pOwner;
+    pNew.bImplicitFrame = p.bImplicitFrame;
+    return Some(pNew);
+}
+
+# A copy of a list of windows (linked by pNextWin).
+# C: sqlite3WindowListDup (window.c)
+pub safe func windowListDup(p: Option[Window]): Option[Window] {
+    var pRet: Option[Window] = None;
+    var pLast: Option[Window] = None;
+    var pWin = p;
+    while (pWin != None) {
+        let w = pWin.unwrap();
+        let c = windowDup(None, Some(w)).unwrap();
+        match (pLast) {
+            Some(l) => { safe { let q = l; q.pNextWin = Some(c); } }
+            None => { pRet = Some(c); }
+        }
+        pLast = Some(c);
+        pWin = w.pNextWin;
+    }
+    return pRet;
+}
+
+# ---- Lists of rows ----
+
+# The rows of an IN list of vectors, each nElem terms, as a VALUES clause (a compound SELECT of UNION ALL).
+# C: sqlite3ExprListToValues
+pub safe func exprListToValues(pParse: Parse, nElem: int, pEList: ExprList): Option[Select] {
+    var pRet: Option[Select] = None;
+    var ii = 0;
+    while (ii < pEList.a.len()) {
+        let pExpr = pEList.a[ii].pExpr.unwrap();
+        var nExprElem = 1;
+        if (pExpr.op == TK_VECTOR) {
+            nExprElem = pExpr.pList.unwrap().a.len();
+        }
+        if (nExprElem != nElem) {
+            errorMsg(pParse, "IN(...) element has %d term%s - expected %d",
+                     [PrintfArg.Int(nExprElem), PrintfArg.Text(textBytes(if (nExprElem > 1) { "s" } else { "" })),
+                      PrintfArg.Int(nElem)]);
+            break;
+        }
+        let pSel = selectNewValues(pParse, pExpr.pList);
+        safe { let q = pExpr; q.pList = None; }
+        match (pRet) {
+            Some(r) => {
+                pSel.op = TK_ALL;
+                pSel.pPrior = pRet;
+            }
+            None => {}
+        }
+        pRet = Some(pSel);
+        ii += 1;
+    }
+    match (pRet) {
+        Some(r0) => {
+            let r = r0;
+            if (r.pPrior != None) { r.selFlags = r.selFlags | SF_MultiValue; }
+        }
+        None => {}
+    }
+    return pRet;
+}
+
+# sqlite3SelectNew(pParse, pEList, 0, 0, 0, 0, 0, SF_Values, 0), which lives in sqlite.compile.select; that
+# module imports this one, so the call is made here (C: sqlite3SelectNew).
+safe func selectNewValues(pParse0: Parse, pEList0: Option[ExprList]): Select {
+    let pParse = pParse0;
+    var pEList = pEList0;
+    if (pEList == None) {
+        pEList = exprListAppend(pParse, None, Some(exprStr(pParse.db, TK_ASTERISK, None)));
+    }
+    let pNew = Select();
+    pNew.pEList = pEList;
+    pNew.op = TK_SELECT;
+    pNew.selFlags = SF_Values;
+    pParse.nSelect += 1;
+    pNew.selId = pParse.nSelect;
+    pNew.pSrc = Some(SrcList());
+    return pNew;
+}
+
+# C frees p; under IN_RENAME_OBJECT it first unmaps its tokens (alter.c), which is never set until then.
+# C: sqlite3ExprUnmapAndDelete
+pub safe func exprUnmapAndDelete(pParse: Parse, p: Option[Expr]): void {
+}
+
+# Removes the digit separators ("_") of a number, which makes it TK_INTEGER, or TK_FLOAT where it has an
+# exponent or a point; an error for a separator not between two digits.
+# C: sqlite3DequoteNumber
+pub safe func dequoteNumber(pParse: Parse, p0: Option[Expr]): void {
+    if (p0 == None) { return; }
+    let p = p0.unwrap();
+    # C works in place, in the token's NUL-terminated text: buf holds it, and an error message prints the text as
+    # it stands then.
+    var buf = p.zToken.unwrap();
+    buf.push(0 as uint8);
+    let bHex = zAt(buf, 0) == 0x30 && (zAt(buf, 1) == 0x78 || zAt(buf, 1) == 0x58);
+    p.op = TK_INTEGER;
+    var iIn = 0;
+    var iOut = 0;
+    while (true) {
+        let c = buf[iIn] as int;
+        if (c != DIGIT_SEPARATOR) {
+            buf[iOut] = c as uint8;
+            iOut += 1;
+            if (c == 0x65 || c == 0x45 || c == 0x2E) { p.op = TK_FLOAT; }
+        } else {
+            let prev = buf[iIn - 1] as int;
+            let next = buf[iIn + 1] as int;
+            if ((!bHex && (!isDigit(prev) || !isDigit(next))) || (bHex && (!isXdigit(prev) || !isXdigit(next)))) {
+                var z: list[uint8] = [];
+                var k = 0;
+                while (buf[k] != 0) {
+                    z.push(buf[k]);
+                    k += 1;
+                }
+                errorMsg(pParse, "unrecognized token: \"%s\"", [PrintfArg.Text(z)]);
+            }
+        }
+        iIn += 1;
+        if (c == 0) { break; }
+    }
+    if (bHex) { p.op = TK_INTEGER; }
+    var zOut: list[uint8] = [];
+    var k = 0;
+    while (buf[k] != 0) {
+        zOut.push(buf[k]);
+        k += 1;
+    }
+    p.zToken = Some(zOut);
+    # tag-20240227-a: If after dequoting, the number is an integer that fits in 32 bits, then it must be
+    # converted into EP_IntValue. Other parts of the code expect this. See also tag-20240227-b.
+    if (p.op == TK_INTEGER) {
+        let r = getInt32(fromList(zOut), 0, zOut.len());
+        if (r.0) {
+            p.iValue = r.1;
+            p.flags = p.flags | EP_IntValue;
+        }
+    }
+}

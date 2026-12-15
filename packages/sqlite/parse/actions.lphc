@@ -1,18 +1,1922 @@
 @mode(host.native)
 
 # sqlite.parse.actions: the reduce actions of parse.y (SQLite 3.46.0), the C blocks lemon puts in yy_reduce's
-# switch, one arm per rule (decision 0006). An arm reads the right-hand side's values from the stack, whose
-# top is the rule's last symbol (C: yymsp[0]), and leaves the left-hand side's value where the rule's first
-# symbol was (C: yymsp[1-n]); the driver then pops the stack to it.
+# switch, one arm per rule (decision 0006), and the helpers of parse.y's %include section. An arm reads the
+# right-hand side's values from the stack, whose top is the rule's last symbol (C: yymsp[0]), and leaves the
+# left-hand side's value where the rule's first symbol was (C: yymsp[1-n]); the driver then pops the stack to
+# it. Each arm names its rule as lemon does.
 #
-# The actions arrive with the AST (E11 s2); until then every rule reduces without one, as lemon's rules
-# numbered YYNRULE_WITH_ACTION and up do.
+# C reads a slot of the stack through the member of YYMINORTYPE its symbol's %type names; here the slot holds
+# a Minor whose case is that type, read by the accessors below. A slot that holds no value yet (a symbol
+# whose rule has no action and no type) reads as C's zeroed memory would.
+#
+# Pointers into the statement's text (a token's z, scanpt's value) are offsets into pParse.zSql. Tokens are
+# never changed once made (sqlite.parse.token): where C changes a token on the stack, a new one replaces it.
+#
+# Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
+# with alter.c and is never set until then, so those branches are left out.
 
-from sqlite.parse.stack import (YyParser);
-from sqlite.parse.token import (Token);
+from sqlite.consts import (SQLITE_LIMIT_COMPOUND_SELECT);
+from sqlite.parse.tokens import (TK_DEFERRED, TK_ASTERISK, TK_DOT, TK_ID, TK_LIMIT, TK_ALL, TK_STRING, TK_INTEGER,
+                                 TK_VARIABLE, TK_REGISTER, TK_CAST, TK_VECTOR, TK_NOT, TK_NOTNULL, TK_IS, TK_ISNOT,
+                                 TK_ISNULL, TK_UPLUS, TK_PLUS, TK_BETWEEN, TK_EQ, TK_IN, TK_SELECT, TK_EXISTS,
+                                 TK_CASE, TK_UMINUS, TK_INSTEAD, TK_BEFORE, TK_UPDATE, TK_RAISE, TK_UNBOUNDED,
+                                 TK_CURRENT, TK_FILTER, TK_NULL);
+from sqlite.parse.stack import (YyParser, Minor, minorAt, setMinorAt);
+from sqlite.parse.token import (Token, tokenText, tokenByte, nullToken, noToken, tokenWithN);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgTok, errorMsgT);
+from sqlite.compile.objects import (Expr, ExprList, IdList, SrcList, SrcItem, OnOrUsing, Select, With, Cte, Window,
+                                    Upsert, TriggerStep, EP_Leaf, EP_Propagate, EP_InfixFunc, TF_WithoutRowid,
+                                    TF_NoVisibleRowid, TF_Strict, SF_Distinct, SF_All, SF_Values, SF_MultiValue,
+                                    SF_NestedFrom, SF_Compound, SQLITE_SO_ASC, SQLITE_SO_DESC, SQLITE_SO_UNDEFINED,
+                                    OE_None, OE_SetNull, OE_SetDflt, OE_Cascade, OE_Restrict, OE_Default, OE_Ignore,
+                                    OE_Replace, OE_Abort, OE_Rollback, OE_Fail, SAVEPOINT_BEGIN, SAVEPOINT_RELEASE,
+                                    SAVEPOINT_ROLLBACK, SQLITE_IDXTYPE_UNIQUE, SQLITE_IDXTYPE_APPDEF, JT_INNER,
+                                    M10d_Any, M10d_Yes, M10d_No, SRT_Output);
+from sqlite.compile.expr import (exprAlloc, exprStr, dequoteExpr, exprAttachSubtrees, pExpr, pExprAddSelect, exprAnd,
+                                 exprFunction, exprAddFunctionOrderBy, exprAssignVarNumber, exprSetHeightAndFlags,
+                                 exprSetErrorOffset, exprListAppend, exprListAppendVector, exprListSetSortOrder,
+                                 exprListSetName, exprListSetSpan, exprListCheckLength, exprIdToTrueFalse,
+                                 exprAddCollateToken, exprIsConstant, exprListToValues, exprUnmapAndDelete,
+                                 dequoteNumber, nameFromToken);
+from sqlite.compile.select import (selectNew, joinType, selectOpName, withPush, select);
+from sqlite.compile.build import (srcListAppend, srcListAppendFromTerm, srcListIndexedBy, srcListAppendList,
+                                  srcListFuncArgs, srcListShiftJoinType, idListAppend, cteNew, withAdd, finishCoding,
+                                  beginTransaction, endTransaction, savepoint, startTable, endTable, addColumn,
+                                  addDefaultValue, addNotNull, addPrimaryKey, createIndex, addCheckConstraint,
+                                  createForeignKey, deferForeignKey, addCollateType, addGenerated, dropTable,
+                                  createView, dropIndex, reindex, addReturning);
+from sqlite.compile.window import (windowAlloc, windowAssemble, windowChain, windowAttach);
+from sqlite.compile.upsert import (upsertNew);
+from sqlite.compile.trigger import (triggerSelectStep, triggerInsertStep, triggerUpdateStep, triggerDeleteStep,
+                                    beginTrigger, finishTrigger, dropTrigger);
+from sqlite.compile.insert import (multiValues, multiValuesEnd, insert);
+from sqlite.compile.delete import (deleteFrom);
+from sqlite.compile.update import (update);
+from sqlite.compile.pragma import (pragma);
+from sqlite.compile.attach import (attach, detach);
+from sqlite.compile.vacuum import (vacuum);
+from sqlite.compile.analyze import (analyze);
+from sqlite.compile.alter import (alterRenameTable, alterFinishAddColumn, alterDropColumn, alterBeginAddColumn,
+                                  alterRenameColumn);
+from sqlite.compile.vtab import (vtabBeginParse, vtabFinishParse, vtabArgInit, vtabArgExtend);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.ctype import (isDigit, isQuote);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strNICmp, getInt32);
+
+# When set, reductions run no action: the parser's trace tests (parser_test) compare the bare automaton with C's.
+var gActionsOff: bool = false;
+
+# Turns the grammar's actions off (true) or on.
+pub safe func setActionsOff(off: bool): void {
+    gActionsOff = off;
+}
+
+# ---- The values on the stack ----
+
+# C: yymsp[k].minor.yy0
+func tk(p: YyParser, k: int): Token {
+    match (minorAt(p, k)) {
+        Minor.Tok(t) => { return t; }
+        Minor.Empty => { return noToken(); }
+        _ => { panic("sqlite.parse.actions: a token was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy144 (also yy462, yy391, and yy168 as an offset)
+func iv(p: YyParser, k: int): int {
+    match (minorAt(p, k)) {
+        Minor.Int(v) => { return v; }
+        Minor.Empty => { return 0; }
+        _ => { panic("sqlite.parse.actions: an int was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy454
+func ex(p: YyParser, k: int): Option[Expr] {
+    match (minorAt(p, k)) {
+        Minor.Ex(e) => { return e; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: an Expr was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy14
+func el(p: YyParser, k: int): Option[ExprList] {
+    match (minorAt(p, k)) {
+        Minor.EList(l) => { return l; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: an ExprList was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy132
+func idl(p: YyParser, k: int): Option[IdList] {
+    match (minorAt(p, k)) {
+        Minor.IdL(l) => { return l; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: an IdList was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy203
+func src(p: YyParser, k: int): Option[SrcList] {
+    match (minorAt(p, k)) {
+        Minor.Src(l) => { return l; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a SrcList was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy555
+func sel(p: YyParser, k: int): Option[Select] {
+    match (minorAt(p, k)) {
+        Minor.Sel(s) => { return s; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a Select was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy59
+func wth(p: YyParser, k: int): Option[With] {
+    match (minorAt(p, k)) {
+        Minor.Wth(w) => { return w; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a With was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy67
+func cte(p: YyParser, k: int): Option[Cte] {
+    match (minorAt(p, k)) {
+        Minor.Ct(c) => { return c; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a Cte was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy211
+func win(p: YyParser, k: int): Option[Window] {
+    match (minorAt(p, k)) {
+        Minor.Win(w) => { return w; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a Window was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy122
+func ups(p: YyParser, k: int): Option[Upsert] {
+    match (minorAt(p, k)) {
+        Minor.Ups(u) => { return u; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: an Upsert was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy427
+func stp(p: YyParser, k: int): Option[TriggerStep] {
+    match (minorAt(p, k)) {
+        Minor.Step(s) => { return s; }
+        Minor.Empty => { return None; }
+        _ => { panic("sqlite.parse.actions: a TriggerStep was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy269
+func onUsing(p: YyParser, k: int): OnOrUsing {
+    match (minorAt(p, k)) {
+        Minor.OnUsing(pOn, pUsing) => { return OnOrUsing(pOn, pUsing); }
+        Minor.Empty => { return OnOrUsing(None, None); }
+        _ => { panic("sqlite.parse.actions: an OnOrUsing was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy286.a and .b
+func trigEventA(p: YyParser, k: int): int {
+    match (minorAt(p, k)) {
+        Minor.TrigEvent(a, b) => { return a; }
+        _ => { panic("sqlite.parse.actions: a TrigEvent was expected on the stack"); }
+    }
+}
+
+func trigEventB(p: YyParser, k: int): Option[IdList] {
+    match (minorAt(p, k)) {
+        Minor.TrigEvent(a, b) => { return b; }
+        _ => { panic("sqlite.parse.actions: a TrigEvent was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy383.value and .mask
+func vmValue(p: YyParser, k: int): int {
+    match (minorAt(p, k)) {
+        Minor.ValMask(v, m) => { return v; }
+        _ => { panic("sqlite.parse.actions: a value and mask were expected on the stack"); }
+    }
+}
+
+func vmMask(p: YyParser, k: int): int {
+    match (minorAt(p, k)) {
+        Minor.ValMask(v, m) => { return m; }
+        _ => { panic("sqlite.parse.actions: a value and mask were expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].minor.yy509.eType and .pExpr
+func boundType(p: YyParser, k: int): int {
+    match (minorAt(p, k)) {
+        Minor.Bound(t, e) => { return t; }
+        _ => { panic("sqlite.parse.actions: a FrameBound was expected on the stack"); }
+    }
+}
+
+func boundExpr(p: YyParser, k: int): Option[Expr] {
+    match (minorAt(p, k)) {
+        Minor.Bound(t, e) => { return e; }
+        _ => { panic("sqlite.parse.actions: a FrameBound was expected on the stack"); }
+    }
+}
+
+# C: yymsp[k].major
+func major(p: YyParser, k: int): int {
+    return p.major[p.tos + k];
+}
+
+# Setters: C's yymsp[k].minor.yyNNN = v.
+safe func sTk(p: YyParser, k: int, t: Token): void { setMinorAt(p, k, Minor.Tok(t)); }
+safe func sIv(p: YyParser, k: int, v: int): void { setMinorAt(p, k, Minor.Int(v)); }
+safe func sEx(p: YyParser, k: int, e: Option[Expr]): void { setMinorAt(p, k, Minor.Ex(e)); }
+safe func sEl(p: YyParser, k: int, l: Option[ExprList]): void { setMinorAt(p, k, Minor.EList(l)); }
+safe func sIdl(p: YyParser, k: int, l: Option[IdList]): void { setMinorAt(p, k, Minor.IdL(l)); }
+safe func sSrc(p: YyParser, k: int, l: Option[SrcList]): void { setMinorAt(p, k, Minor.Src(l)); }
+safe func sSel(p: YyParser, k: int, s: Option[Select]): void { setMinorAt(p, k, Minor.Sel(s)); }
+safe func sWth(p: YyParser, k: int, w: Option[With]): void { setMinorAt(p, k, Minor.Wth(w)); }
+safe func sCte(p: YyParser, k: int, c: Option[Cte]): void { setMinorAt(p, k, Minor.Ct(c)); }
+safe func sWin(p: YyParser, k: int, w: Option[Window]): void { setMinorAt(p, k, Minor.Win(w)); }
+safe func sUps(p: YyParser, k: int, u: Option[Upsert]): void { setMinorAt(p, k, Minor.Ups(u)); }
+safe func sStp(p: YyParser, k: int, s: Option[TriggerStep]): void { setMinorAt(p, k, Minor.Step(s)); }
+
+# The end of a token in the statement's text: C's &t.z[t.n].
+func tokEnd(t: Token): int {
+    return t.off + t.n;
+}
+
+# ---- The helpers of parse.y's %include section ----
+
+# Lookaside is not ported (decision 0005); the statement only counts the request.
+# C: disableLookaside
+safe func disableLookaside(pParse0: Parse): void {
+    let pParse = pParse0;
+    pParse.disableLookaside += 1;
+}
+
+# For a compound SELECT statement, make sure p.pPrior.pNext == p for all elements in the list, and that the
+# list's length does not exceed SQLITE_LIMIT_COMPOUND_SELECT.
+# C: parserDoubleLinkSelect
+safe func parserDoubleLinkSelect(pParse: Parse, p: Select): void {
+    if (p.pPrior == None) { return; }
+    var pNext: Option[Select] = None;
+    var pLoop = p;
+    var cnt = 1;
+    while (true) {
+        let q = pLoop;
+        q.pNext = pNext;
+        q.selFlags = q.selFlags | SF_Compound;
+        pNext = Some(q);
+        match (q.pPrior) {
+            Some(pr) => { pLoop = pr; }
+            None => { break; }
+        }
+        cnt += 1;
+        if (pLoop.pOrderBy != None || pLoop.pLimit != None) {
+            errorMsg(pParse, "%s clause should come after %s not before",
+                     [PrintfArg.Text(textBytes(if (pLoop.pOrderBy != None) { "ORDER BY" } else { "LIMIT" })),
+                      PrintfArg.Text(textBytes(selectOpName(pNext.unwrap().op)))]);
+            break;
+        }
+    }
+    let mxSelect = pParse.db.aLimit[SQLITE_LIMIT_COMPOUND_SELECT];
+    if ((p.selFlags & SF_MultiValue) == 0 && mxSelect > 0 && cnt > mxSelect) {
+        errorMsg(pParse, "too many terms in compound SELECT", []);
+    }
+}
+
+# Attaches a WITH clause to the SELECT it prefixes.
+# C: attachWithToSelect
+safe func attachWithToSelect(pParse: Parse, pSelect: Option[Select], pWith: Option[With]): Option[Select] {
+    match (pSelect) {
+        Some(s0) => {
+            let s = s0;
+            s.pWith = pWith;
+            parserDoubleLinkSelect(pParse, s);
+        }
+        None => {}
+    }
+    return pSelect;
+}
+
+# A new expression from a single token.
+# C: tokenExpr
+safe func tokenExpr(pParse: Parse, op: int, t: Token): Option[Expr] {
+    let p = Expr(op);
+    p.flags = EP_Leaf;
+    p.zToken = Some(tokenText(t));
+    p.w = t.off - pParse.zTail;
+    if (isQuote(tokenByte(t, 0))) {
+        dequoteExpr(p);
+    }
+    p.nHeight = 1;
+    return Some(p);
+}
+
+# Turns a binary TK_IS or TK_ISNOT expression whose right side is NULL into a unary TK_ISNULL or TK_NOTNULL.
+# C: binaryToUnaryIfNull
+safe func binaryToUnaryIfNull(pParse: Parse, pY: Option[Expr], pA: Option[Expr], op: int): void {
+    match (pA) {
+        Some(a0) => {
+            match (pY) {
+                Some(y) => {
+                    if (y.op == TK_NULL) {
+                        let a = a0;
+                        a.op = op;
+                        a.pRight = None;
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# Adds a term to an ExprList used as a list of identifiers; an error if it has a COLLATE clause or an ASC or
+# DESC keyword, except while parsing a legacy schema.
+# C: parserAddExprIdListTerm
+safe func parserAddExprIdListTerm(pParse: Parse, pPrior: Option[ExprList], pIdToken: Token, hasCollate: int,
+                                  sortOrder: int): Option[ExprList] {
+    let p = exprListAppend(pParse, pPrior, None);
+    if ((hasCollate != 0 || sortOrder != SQLITE_SO_UNDEFINED) && pParse.db.initBusy == 0) {
+        errorMsg(pParse, "syntax error after column name \"%s\"", [PrintfArg.Text(tokenText(pIdToken))]);
+    }
+    exprListSetName(pParse, p, pIdToken, true);
+    return p;
+}
+
+# A new, empty window (C: sqlite3DbMallocZero(db, sizeof(Window))).
+func newWindow(): Window {
+    return Window();
+}
+
+# ---- The actions ----
 
 # Runs the action of rule yyruleno. yyLookahead is the lookahead token's code (YYNOCODE when it was consumed)
 # and yyLookaheadToken its token.
 # C: the switch in yy_reduce
 pub safe func reduceAction(p: YyParser, yyruleno: int, yyLookahead: int, yyLookaheadToken: Token): void {
+    if (gActionsOff) { return; }
+    let pParse = p.pParse;
+    if (yyruleno < 100) {
+        reduce0(p, pParse, yyruleno, yyLookaheadToken);
+    } else if (yyruleno < 200) {
+        reduce100(p, pParse, yyruleno);
+    } else if (yyruleno < 260) {
+        reduce200(p, pParse, yyruleno);
+    } else {
+        reduce260(p, pParse, yyruleno);
+    }
+}
+
+# Rules 0 to 99.
+safe func reduce0(p: YyParser, pParse0: Parse, yyruleno: int, yyLookaheadToken: Token): void {
+    let pParse = pParse0;
+    match (yyruleno) {
+        0 => {
+            # explain ::= EXPLAIN
+            if (!pParse.pReprepare) { pParse.explain = 1; }
+        }
+        1 => {
+            # explain ::= EXPLAIN QUERY PLAN
+            if (!pParse.pReprepare) { pParse.explain = 2; }
+        }
+        2 => {
+            # cmdx ::= cmd
+            finishCoding(pParse);
+        }
+        3 => {
+            # cmd ::= BEGIN transtype trans_opt
+            beginTransaction(pParse, iv(p, -1));
+        }
+        4 => {
+            # transtype ::=
+            sIv(p, 1, TK_DEFERRED);
+        }
+        5 => { sIv(p, 0, major(p, 0)); }   # transtype ::= DEFERRED
+        6 => { sIv(p, 0, major(p, 0)); }   # transtype ::= IMMEDIATE
+        7 => { sIv(p, 0, major(p, 0)); }   # transtype ::= EXCLUSIVE
+        8 => { endTransaction(pParse, major(p, -1)); }   # cmd ::= COMMIT|END trans_opt
+        9 => { endTransaction(pParse, major(p, -1)); }   # cmd ::= ROLLBACK trans_opt
+        10 => {
+            # cmd ::= SAVEPOINT nm
+            savepoint(pParse, SAVEPOINT_BEGIN, tk(p, 0));
+        }
+        11 => {
+            # cmd ::= RELEASE savepoint_opt nm
+            savepoint(pParse, SAVEPOINT_RELEASE, tk(p, 0));
+        }
+        12 => {
+            # cmd ::= ROLLBACK trans_opt TO savepoint_opt nm
+            savepoint(pParse, SAVEPOINT_ROLLBACK, tk(p, 0));
+        }
+        13 => {
+            # create_table ::= createkw temp TABLE ifnotexists nm dbnm
+            startTable(pParse, tk(p, -1), tk(p, 0), iv(p, -4), 0, 0, iv(p, -2));
+        }
+        14 => {
+            # createkw ::= CREATE
+            disableLookaside(pParse);
+        }
+        15 => { sIv(p, 1, 0); }   # ifnotexists ::=
+        18 => { sIv(p, 1, 0); }   # temp ::=
+        47 => { sIv(p, 1, 0); }   # autoinc ::=
+        62 => { sIv(p, 1, 0); }   # init_deferred_pred_opt ::=
+        72 => { sIv(p, 1, 0); }   # defer_subclause_opt ::=
+        81 => { sIv(p, 1, 0); }   # ifexists ::=
+        16 => {
+            # ifnotexists ::= IF NOT EXISTS
+            sIv(p, -2, 1);
+        }
+        17 => {
+            # temp ::= TEMP
+            sIv(p, 0, if (pParse.db.initBusy == 0) { 1 } else { 0 });
+        }
+        19 => {
+            # create_table_args ::= LP columnlist conslist_opt RP table_option_set
+            endTable(pParse, Some(tk(p, -2)), Some(tk(p, -1)), iv(p, 0), None);
+        }
+        20 => {
+            # create_table_args ::= AS select
+            endTable(pParse, None, None, 0, sel(p, 0));
+        }
+        21 => {
+            # table_option_set ::=
+            sIv(p, 1, 0);
+        }
+        22 => {
+            # table_option_set ::= table_option_set COMMA table_option
+            sIv(p, -2, iv(p, -2) | iv(p, 0));
+        }
+        23 => {
+            # table_option ::= WITHOUT nm
+            let t = tk(p, 0);
+            if (t.n == 5 && strNICmp(tokenText(t), textBytes("rowid"), 5) == 0) {
+                sIv(p, -1, TF_WithoutRowid | TF_NoVisibleRowid);
+            } else {
+                sIv(p, -1, 0);
+                errorMsg(pParse, "unknown table option: %s", [PrintfArg.Text(tokenText(t))]);
+            }
+        }
+        24 => {
+            # table_option ::= nm
+            let t = tk(p, 0);
+            if (t.n == 6 && strNICmp(tokenText(t), textBytes("strict"), 6) == 0) {
+                sIv(p, 0, TF_Strict);
+            } else {
+                sIv(p, 0, 0);
+                errorMsg(pParse, "unknown table option: %s", [PrintfArg.Text(tokenText(t))]);
+            }
+        }
+        25 => {
+            # columnname ::= nm typetoken
+            addColumn(pParse, tk(p, -1), tk(p, 0));
+        }
+        26 => { sTk(p, 1, nullToken(0)); }   # typetoken ::=
+        65 => { sTk(p, 1, nullToken(0)); }   # conslist_opt ::=
+        27 => {
+            # typetoken ::= typename LP signed RP
+            let a = tk(p, -3);
+            sTk(p, -3, tokenWithN(a, tokEnd(tk(p, 0)) - a.off));
+        }
+        28 => {
+            # typetoken ::= typename LP signed COMMA signed RP
+            let a = tk(p, -5);
+            sTk(p, -5, tokenWithN(a, tokEnd(tk(p, 0)) - a.off));
+        }
+        29 => {
+            # typename ::= typename ID|STRING
+            let a = tk(p, -1);
+            let y = tk(p, 0);
+            sTk(p, -1, tokenWithN(a, y.n + (y.off - a.off)));
+        }
+        30 => {
+            # scanpt ::=
+            sIv(p, 1, yyLookaheadToken.off);
+        }
+        31 => {
+            # scantok ::=
+            sTk(p, 1, yyLookaheadToken);
+        }
+        32 => { pParse.constraintName = tk(p, 0); }   # ccons ::= CONSTRAINT nm
+        67 => { pParse.constraintName = tk(p, 0); }   # tcons ::= CONSTRAINT nm
+        33 => {
+            # ccons ::= DEFAULT scantok term
+            let x = tk(p, -1);
+            addDefaultValue(pParse, ex(p, 0), x.off, tokEnd(x));
+        }
+        34 => {
+            # ccons ::= DEFAULT LP expr RP
+            addDefaultValue(pParse, ex(p, -1), tk(p, -2).off + 1, tk(p, 0).off);
+        }
+        35 => {
+            # ccons ::= DEFAULT PLUS scantok term
+            addDefaultValue(pParse, ex(p, 0), tk(p, -2).off, tokEnd(tk(p, -1)));
+        }
+        36 => {
+            # ccons ::= DEFAULT MINUS scantok term
+            let e = pExpr(pParse, TK_UMINUS, ex(p, 0), None);
+            addDefaultValue(pParse, e, tk(p, -2).off, tokEnd(tk(p, -1)));
+        }
+        37 => {
+            # ccons ::= DEFAULT scantok ID|INDEXED
+            let x = tk(p, 0);
+            let e = tokenExpr(pParse, TK_STRING, x);
+            match (e) {
+                Some(ee) => { exprIdToTrueFalse(ee); }
+                None => {}
+            }
+            addDefaultValue(pParse, e, x.off, tokEnd(x));
+        }
+        38 => {
+            # ccons ::= NOT NULL onconf
+            addNotNull(pParse, iv(p, 0));
+        }
+        39 => {
+            # ccons ::= PRIMARY KEY sortorder onconf autoinc
+            addPrimaryKey(pParse, None, iv(p, -1), iv(p, 0), iv(p, -2));
+        }
+        40 => {
+            # ccons ::= UNIQUE onconf
+            createIndex(pParse, None, None, None, None, iv(p, 0), None, None, 0, 0, SQLITE_IDXTYPE_UNIQUE);
+        }
+        41 => {
+            # ccons ::= CHECK LP expr RP
+            addCheckConstraint(pParse, ex(p, -1), tk(p, -2).off, tk(p, 0).off);
+        }
+        42 => {
+            # ccons ::= REFERENCES nm eidlist_opt refargs
+            createForeignKey(pParse, None, tk(p, -2), el(p, -1), iv(p, 0));
+        }
+        43 => {
+            # ccons ::= defer_subclause
+            deferForeignKey(pParse, iv(p, 0));
+        }
+        44 => {
+            # ccons ::= COLLATE ID|STRING
+            addCollateType(pParse, tk(p, 0));
+        }
+        45 => {
+            # generated ::= LP expr RP
+            addGenerated(pParse, ex(p, -1), None);
+        }
+        46 => {
+            # generated ::= LP expr RP ID
+            addGenerated(pParse, ex(p, -2), Some(tk(p, 0)));
+        }
+        48 => {
+            # autoinc ::= AUTOINCR
+            sIv(p, 0, 1);
+        }
+        49 => {
+            # refargs ::=
+            sIv(p, 1, OE_None * 0x0101);
+        }
+        50 => {
+            # refargs ::= refargs refarg
+            sIv(p, -1, (iv(p, -1) & (bnot vmMask(p, 0))) | vmValue(p, 0));
+        }
+        51 => {
+            # refarg ::= MATCH nm
+            setMinorAt(p, -1, Minor.ValMask(0, 0x000000));
+        }
+        52 => {
+            # refarg ::= ON INSERT refact
+            setMinorAt(p, -2, Minor.ValMask(0, 0x000000));
+        }
+        53 => {
+            # refarg ::= ON DELETE refact
+            setMinorAt(p, -2, Minor.ValMask(iv(p, 0), 0x0000ff));
+        }
+        54 => {
+            # refarg ::= ON UPDATE refact
+            setMinorAt(p, -2, Minor.ValMask(iv(p, 0) << 8, 0x00ff00));
+        }
+        55 => { sIv(p, -1, OE_SetNull); }   # refact ::= SET NULL
+        56 => { sIv(p, -1, OE_SetDflt); }   # refact ::= SET DEFAULT
+        57 => { sIv(p, 0, OE_Cascade); }    # refact ::= CASCADE
+        58 => { sIv(p, 0, OE_Restrict); }   # refact ::= RESTRICT
+        59 => { sIv(p, -1, OE_None); }      # refact ::= NO ACTION
+        60 => {
+            # defer_subclause ::= NOT DEFERRABLE init_deferred_pred_opt
+            sIv(p, -2, 0);
+        }
+        61 => { sIv(p, -1, iv(p, 0)); }   # defer_subclause ::= DEFERRABLE init_deferred_pred_opt
+        76 => { sIv(p, -1, iv(p, 0)); }   # orconf ::= OR resolvetype
+        63 => { sIv(p, -1, 1); }   # init_deferred_pred_opt ::= INITIALLY DEFERRED
+        80 => { sIv(p, -1, 1); }   # ifexists ::= IF EXISTS
+        64 => {
+            # init_deferred_pred_opt ::= INITIALLY IMMEDIATE
+            sIv(p, -1, 0);
+        }
+        66 => {
+            # tconscomma ::= COMMA
+            pParse.constraintName = tokenWithN(pParse.constraintName, 0);
+        }
+        68 => {
+            # tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf
+            addPrimaryKey(pParse, el(p, -3), iv(p, 0), iv(p, -2), 0);
+        }
+        69 => {
+            # tcons ::= UNIQUE LP sortlist RP onconf
+            createIndex(pParse, None, None, None, el(p, -2), iv(p, 0), None, None, 0, 0, SQLITE_IDXTYPE_UNIQUE);
+        }
+        70 => {
+            # tcons ::= CHECK LP expr RP onconf
+            addCheckConstraint(pParse, ex(p, -2), tk(p, -3).off, tk(p, -1).off);
+        }
+        71 => {
+            # tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm eidlist_opt refargs defer_subclause_opt
+            createForeignKey(pParse, el(p, -6), tk(p, -3), el(p, -2), iv(p, -1));
+            deferForeignKey(pParse, iv(p, 0));
+        }
+        73 => { sIv(p, 1, OE_Default); }   # onconf ::=
+        75 => { sIv(p, 1, OE_Default); }   # orconf ::=
+        74 => {
+            # onconf ::= ON CONFLICT resolvetype
+            sIv(p, -2, iv(p, 0));
+        }
+        77 => {
+            # resolvetype ::= IGNORE
+            sIv(p, 0, OE_Ignore);
+        }
+        78 => { sIv(p, 0, OE_Replace); }   # resolvetype ::= REPLACE
+        79 => {
+            # cmd ::= DROP TABLE ifexists fullname
+            dropTable(pParse, src(p, 0), 0, iv(p, -1));
+        }
+        82 => {
+            # cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select
+            createView(pParse, tk(p, -8), tk(p, -4), tk(p, -3), el(p, -2), sel(p, 0), iv(p, -7), iv(p, -5));
+        }
+        83 => {
+            # cmd ::= DROP VIEW ifexists fullname
+            dropTable(pParse, src(p, 0), 1, iv(p, -1));
+        }
+        84 => {
+            # cmd ::= select
+            select(pParse, sel(p, 0), SRT_Output);
+        }
+        85 => {
+            # select ::= WITH wqlist selectnowith
+            sSel(p, -2, attachWithToSelect(pParse, sel(p, 0), wth(p, -1)));
+        }
+        86 => {
+            # select ::= WITH RECURSIVE wqlist selectnowith
+            sSel(p, -3, attachWithToSelect(pParse, sel(p, 0), wth(p, -1)));
+        }
+        87 => {
+            # select ::= selectnowith
+            match (sel(p, 0)) {
+                Some(s) => { parserDoubleLinkSelect(pParse, s); }
+                None => {}
+            }
+        }
+        88 => {
+            # selectnowith ::= selectnowith multiselect_op oneselect
+            var pRhs = sel(p, 0);
+            let pLhs = sel(p, -2);
+            match (pRhs) {
+                Some(r) => {
+                    if (r.pPrior != None) {
+                        parserDoubleLinkSelect(pParse, r);
+                        let pFrom = srcListAppendFromTerm(pParse, None, None, None, nullToken(0), pRhs, None);
+                        pRhs = selectNew(pParse, None, pFrom, None, None, None, None, 0, None);
+                    }
+                }
+                None => {}
+            }
+            match (pRhs) {
+                Some(r0) => {
+                    let r = r0;
+                    r.op = iv(p, -1) & 0xff;
+                    r.pPrior = pLhs;
+                    match (pLhs) {
+                        Some(l0) => {
+                            let l = l0;
+                            l.selFlags = l.selFlags & (bnot SF_MultiValue);
+                        }
+                        None => {}
+                    }
+                    r.selFlags = r.selFlags & (bnot SF_MultiValue);
+                    if (iv(p, -1) != TK_ALL) { pParse.hasCompound = 1; }
+                }
+                None => {}
+            }
+            sSel(p, -2, pRhs);
+        }
+        89 => { sIv(p, 0, major(p, 0)); }   # multiselect_op ::= UNION
+        91 => { sIv(p, 0, major(p, 0)); }   # multiselect_op ::= EXCEPT|INTERSECT
+        90 => {
+            # multiselect_op ::= UNION ALL
+            sIv(p, -1, TK_ALL);
+        }
+        92 => {
+            # oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt orderby_opt limit_opt
+            sSel(p, -8, selectNew(pParse, el(p, -6), src(p, -5), ex(p, -4), el(p, -3), ex(p, -2), el(p, -1),
+                                  iv(p, -7), ex(p, 0)));
+        }
+        93 => {
+            # oneselect ::= SELECT distinct selcollist from where_opt groupby_opt having_opt window_clause
+            #               orderby_opt limit_opt
+            let s = selectNew(pParse, el(p, -7), src(p, -6), ex(p, -5), el(p, -4), ex(p, -3), el(p, -1), iv(p, -8),
+                              ex(p, 0));
+            sSel(p, -9, s);
+            match (s) {
+                Some(s0) => {
+                    let q = s0;
+                    q.pWinDefn = win(p, -2);
+                }
+                None => {}
+            }
+        }
+        94 => {
+            # values ::= VALUES LP nexprlist RP
+            sSel(p, -3, selectNew(pParse, el(p, -1), None, None, None, None, None, SF_Values, None));
+        }
+        95 => {
+            # oneselect ::= mvalues
+            multiValuesEnd(pParse, sel(p, 0));
+        }
+        96 => {
+            # mvalues ::= values COMMA LP nexprlist RP
+            sSel(p, -4, multiValues(pParse, sel(p, -4).unwrap(), el(p, -1)));
+        }
+        97 => {
+            # mvalues ::= mvalues COMMA LP nexprlist RP
+            sSel(p, -4, multiValues(pParse, sel(p, -4).unwrap(), el(p, -1)));
+        }
+        98 => {
+            # distinct ::= DISTINCT
+            sIv(p, 0, SF_Distinct);
+        }
+        99 => {
+            # distinct ::= ALL
+            sIv(p, 0, SF_All);
+        }
+        _ => {}
+    }
+}
+
+# Rules 100 to 199.
+safe func reduce100(p: YyParser, pParse0: Parse, yyruleno: int): void {
+    let pParse = pParse0;
+    match (yyruleno) {
+        100 => { sIv(p, 1, 0); }   # distinct ::=
+        101 => { sEl(p, 1, None); }   # sclp ::=
+        134 => { sEl(p, 1, None); }   # orderby_opt ::=
+        144 => { sEl(p, 1, None); }   # groupby_opt ::=
+        102 => {
+            # selcollist ::= sclp scanpt expr scanpt as
+            let l = exprListAppend(pParse, el(p, -4), ex(p, -2));
+            sEl(p, -4, l);
+            if (tk(p, 0).n > 0) { exprListSetName(pParse, l, tk(p, 0), true); }
+            exprListSetSpan(pParse, l, iv(p, -3), iv(p, -1));
+        }
+        103 => {
+            # selcollist ::= sclp scanpt STAR
+            let e = exprStr(pParse.db, TK_ASTERISK, None);
+            exprSetErrorOffset(Some(e), tk(p, 0).off - pParse.zTail);
+            sEl(p, -2, exprListAppend(pParse, el(p, -2), Some(e)));
+        }
+        104 => {
+            # selcollist ::= sclp scanpt nm DOT STAR
+            let pRight = pExpr(pParse, TK_ASTERISK, None, None);
+            exprSetErrorOffset(pRight, tk(p, 0).off - pParse.zTail);
+            let pLeft = tokenExpr(pParse, TK_ID, tk(p, -2));
+            let pDot = pExpr(pParse, TK_DOT, pLeft, pRight);
+            sEl(p, -4, exprListAppend(pParse, el(p, -4), pDot));
+        }
+        105 => { sTk(p, -1, tk(p, 0)); }   # as ::= AS nm
+        117 => { sTk(p, -1, tk(p, 0)); }   # dbnm ::= DOT nm
+        106 => { sTk(p, 1, nullToken(0)); }   # as ::=
+        107 => { sSrc(p, 1, None); }   # from ::=
+        110 => { sSrc(p, 1, None); }   # stl_prefix ::=
+        108 => {
+            # from ::= FROM seltablist
+            let l = src(p, 0);
+            sSrc(p, -1, l);
+            srcListShiftJoinType(pParse, l);
+        }
+        109 => {
+            # stl_prefix ::= seltablist joinop
+            match (src(p, -1)) {
+                Some(l) => {
+                    if (l.a.len() > 0) {
+                        let it = l.a[l.a.len() - 1];
+                        it.jointype = iv(p, 0) & 0xff;
+                    }
+                }
+                None => {}
+            }
+        }
+        111 => {
+            # seltablist ::= stl_prefix nm dbnm as on_using
+            sSrc(p, -4, srcListAppendFromTerm(pParse, src(p, -4), Some(tk(p, -3)), Some(tk(p, -2)), tk(p, -1), None,
+                                              Some(onUsing(p, 0))));
+        }
+        112 => {
+            # seltablist ::= stl_prefix nm dbnm as indexed_by on_using
+            let l = srcListAppendFromTerm(pParse, src(p, -5), Some(tk(p, -4)), Some(tk(p, -3)), tk(p, -2), None,
+                                          Some(onUsing(p, 0)));
+            sSrc(p, -5, l);
+            srcListIndexedBy(pParse, l, tk(p, -1));
+        }
+        113 => {
+            # seltablist ::= stl_prefix nm dbnm LP exprlist RP as on_using
+            let l = srcListAppendFromTerm(pParse, src(p, -7), Some(tk(p, -6)), Some(tk(p, -5)), tk(p, -1), None,
+                                          Some(onUsing(p, 0)));
+            sSrc(p, -7, l);
+            srcListFuncArgs(pParse, l, el(p, -3));
+        }
+        114 => {
+            # seltablist ::= stl_prefix LP select RP as on_using
+            sSrc(p, -5, srcListAppendFromTerm(pParse, src(p, -5), None, None, tk(p, -1), sel(p, -3),
+                                              Some(onUsing(p, 0))));
+        }
+        115 => {
+            # seltablist ::= stl_prefix LP seltablist RP as on_using
+            reduceNestedSeltablist(p, pParse);
+        }
+        116 => { sTk(p, 1, nullToken(0)); }   # dbnm ::=
+        131 => { sTk(p, 1, nullToken(0)); }   # indexed_opt ::=
+        118 => {
+            # fullname ::= nm
+            sSrc(p, 0, srcListAppend(pParse, None, Some(tk(p, 0)), None));
+        }
+        119 => {
+            # fullname ::= nm DOT nm
+            sSrc(p, -2, srcListAppend(pParse, None, Some(tk(p, -2)), Some(tk(p, 0))));
+        }
+        120 => {
+            # xfullname ::= nm
+            sSrc(p, 0, srcListAppend(pParse, None, Some(tk(p, 0)), None));
+        }
+        121 => {
+            # xfullname ::= nm DOT nm
+            sSrc(p, -2, srcListAppend(pParse, None, Some(tk(p, -2)), Some(tk(p, 0))));
+        }
+        122 => {
+            # xfullname ::= nm DOT nm AS nm
+            let l = srcListAppend(pParse, None, Some(tk(p, -4)), Some(tk(p, -2)));
+            sSrc(p, -4, l);
+            match (l) {
+                Some(x) => {
+                    let it = x.a[0];
+                    it.zAlias = nameFromToken(tk(p, 0));
+                }
+                None => {}
+            }
+        }
+        123 => {
+            # xfullname ::= nm AS nm
+            let l = srcListAppend(pParse, None, Some(tk(p, -2)), None);
+            sSrc(p, -2, l);
+            match (l) {
+                Some(x) => {
+                    let it = x.a[0];
+                    it.zAlias = nameFromToken(tk(p, 0));
+                }
+                None => {}
+            }
+        }
+        124 => {
+            # joinop ::= COMMA|JOIN
+            sIv(p, 0, JT_INNER);
+        }
+        125 => {
+            # joinop ::= JOIN_KW JOIN
+            sIv(p, -1, joinType(pParse, tk(p, -1), None, None));
+        }
+        126 => {
+            # joinop ::= JOIN_KW nm JOIN
+            sIv(p, -2, joinType(pParse, tk(p, -2), Some(tk(p, -1)), None));
+        }
+        127 => {
+            # joinop ::= JOIN_KW nm nm JOIN
+            sIv(p, -3, joinType(pParse, tk(p, -3), Some(tk(p, -2)), Some(tk(p, -1))));
+        }
+        128 => {
+            # on_using ::= ON expr
+            setMinorAt(p, -1, Minor.OnUsing(ex(p, 0), None));
+        }
+        129 => {
+            # on_using ::= USING LP idlist RP
+            setMinorAt(p, -3, Minor.OnUsing(None, idl(p, -1)));
+        }
+        130 => {
+            # on_using ::=
+            setMinorAt(p, 1, Minor.OnUsing(None, None));
+        }
+        132 => {
+            # indexed_by ::= INDEXED BY nm
+            sTk(p, -2, tk(p, 0));
+        }
+        133 => {
+            # indexed_by ::= NOT INDEXED
+            sTk(p, -1, nullToken(1));
+        }
+        135 => { sEl(p, -2, el(p, 0)); }   # orderby_opt ::= ORDER BY sortlist
+        145 => { sEl(p, -2, el(p, 0)); }   # groupby_opt ::= GROUP BY nexprlist
+        136 => {
+            # sortlist ::= sortlist COMMA expr sortorder nulls
+            let l = exprListAppend(pParse, el(p, -4), ex(p, -2));
+            sEl(p, -4, l);
+            exprListSetSortOrder(l, iv(p, -1), iv(p, 0));
+        }
+        137 => {
+            # sortlist ::= expr sortorder nulls
+            let l = exprListAppend(pParse, None, ex(p, -2));
+            sEl(p, -2, l);
+            exprListSetSortOrder(l, iv(p, -1), iv(p, 0));
+        }
+        138 => { sIv(p, 0, SQLITE_SO_ASC); }   # sortorder ::= ASC
+        139 => { sIv(p, 0, SQLITE_SO_DESC); }   # sortorder ::= DESC
+        140 => { sIv(p, 1, SQLITE_SO_UNDEFINED); }   # sortorder ::=
+        143 => { sIv(p, 1, SQLITE_SO_UNDEFINED); }   # nulls ::=
+        141 => { sIv(p, -1, SQLITE_SO_ASC); }   # nulls ::= NULLS FIRST
+        142 => { sIv(p, -1, SQLITE_SO_DESC); }   # nulls ::= NULLS LAST
+        146 => { sEx(p, 1, None); }   # having_opt ::=
+        148 => { sEx(p, 1, None); }   # limit_opt ::=
+        153 => { sEx(p, 1, None); }   # where_opt ::=
+        155 => { sEx(p, 1, None); }   # where_opt_ret ::=
+        147 => { sEx(p, -1, ex(p, 0)); }   # having_opt ::= HAVING expr
+        154 => { sEx(p, -1, ex(p, 0)); }   # where_opt ::= WHERE expr
+        156 => { sEx(p, -1, ex(p, 0)); }   # where_opt_ret ::= WHERE expr
+        149 => {
+            # limit_opt ::= LIMIT expr
+            sEx(p, -1, pExpr(pParse, TK_LIMIT, ex(p, 0), None));
+        }
+        150 => {
+            # limit_opt ::= LIMIT expr OFFSET expr
+            sEx(p, -3, pExpr(pParse, TK_LIMIT, ex(p, -2), ex(p, 0)));
+        }
+        151 => {
+            # limit_opt ::= LIMIT expr COMMA expr
+            sEx(p, -3, pExpr(pParse, TK_LIMIT, ex(p, 0), ex(p, -2)));
+        }
+        152 => {
+            # cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret
+            srcListIndexedBy(pParse, src(p, -2), tk(p, -1));
+            deleteFrom(pParse, src(p, -2), ex(p, 0), None, None);
+        }
+        157 => {
+            # where_opt_ret ::= RETURNING selcollist
+            addReturning(pParse, el(p, 0));
+            sEx(p, -1, None);
+        }
+        158 => {
+            # where_opt_ret ::= WHERE expr RETURNING selcollist
+            addReturning(pParse, el(p, 0));
+            sEx(p, -3, ex(p, -2));
+        }
+        159 => {
+            # cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from where_opt_ret
+            srcListIndexedBy(pParse, src(p, -5), tk(p, -4));
+            exprListCheckLength(pParse, el(p, -2), "set list");
+            match (src(p, -1)) {
+                Some(f) => {
+                    var pFromClause = src(p, -1);
+                    if (f.a.len() > 1) {
+                        let pSubquery = selectNew(pParse, None, pFromClause, None, None, None, None, SF_NestedFrom,
+                                                  None);
+                        pFromClause = srcListAppendFromTerm(pParse, None, None, None, nullToken(0), pSubquery, None);
+                    }
+                    sSrc(p, -5, srcListAppendList(pParse, src(p, -5).unwrap(), pFromClause));
+                }
+                None => {}
+            }
+            update(pParse, src(p, -5), el(p, -2), ex(p, 0), iv(p, -6), None, None, None);
+        }
+        160 => {
+            # setlist ::= setlist COMMA nm EQ expr
+            let l = exprListAppend(pParse, el(p, -4), ex(p, 0));
+            sEl(p, -4, l);
+            exprListSetName(pParse, l, tk(p, -2), true);
+        }
+        161 => {
+            # setlist ::= setlist COMMA LP idlist RP EQ expr
+            sEl(p, -6, exprListAppendVector(pParse, el(p, -6), idl(p, -3), ex(p, 0)));
+        }
+        162 => {
+            # setlist ::= nm EQ expr
+            let l = exprListAppend(pParse, None, ex(p, 0));
+            exprListSetName(pParse, l, tk(p, -2), true);
+            sEl(p, -2, l);
+        }
+        163 => {
+            # setlist ::= LP idlist RP EQ expr
+            sEl(p, -4, exprListAppendVector(pParse, None, idl(p, -3), ex(p, 0)));
+        }
+        164 => {
+            # cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert
+            insert(pParse, src(p, -3), sel(p, -1), idl(p, -2), iv(p, -5), ups(p, 0));
+        }
+        165 => {
+            # cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES returning
+            insert(pParse, src(p, -4), None, idl(p, -3), iv(p, -6), None);
+        }
+        166 => {
+            # upsert ::=
+            sUps(p, 1, None);
+        }
+        167 => {
+            # upsert ::= RETURNING selcollist
+            sUps(p, -1, None);
+            addReturning(pParse, el(p, 0));
+        }
+        168 => {
+            # upsert ::= ON CONFLICT LP sortlist RP where_opt DO UPDATE SET setlist where_opt upsert
+            sUps(p, -11, upsertNew(pParse.db, el(p, -8), ex(p, -6), el(p, -2), ex(p, -1), ups(p, 0)));
+        }
+        169 => {
+            # upsert ::= ON CONFLICT LP sortlist RP where_opt DO NOTHING upsert
+            sUps(p, -8, upsertNew(pParse.db, el(p, -5), ex(p, -3), None, None, ups(p, 0)));
+        }
+        170 => {
+            # upsert ::= ON CONFLICT DO NOTHING returning
+            sUps(p, -4, upsertNew(pParse.db, None, None, None, None, None));
+        }
+        171 => {
+            # upsert ::= ON CONFLICT DO UPDATE SET setlist where_opt returning
+            sUps(p, -7, upsertNew(pParse.db, None, None, el(p, -2), ex(p, -1), None));
+        }
+        172 => {
+            # returning ::= RETURNING selcollist
+            addReturning(pParse, el(p, 0));
+        }
+        173 => { sIv(p, -1, iv(p, 0)); }   # insert_cmd ::= INSERT orconf
+        174 => { sIv(p, 0, OE_Replace); }   # insert_cmd ::= REPLACE
+        175 => {
+            # idlist_opt ::=
+            sIdl(p, 1, None);
+        }
+        176 => {
+            # idlist_opt ::= LP idlist RP
+            sIdl(p, -2, idl(p, -1));
+        }
+        177 => {
+            # idlist ::= idlist COMMA nm
+            sIdl(p, -2, idListAppend(pParse, idl(p, -2), tk(p, 0)));
+        }
+        178 => {
+            # idlist ::= nm
+            sIdl(p, 0, idListAppend(pParse, None, tk(p, 0)));
+        }
+        179 => {
+            # expr ::= LP expr RP
+            sEx(p, -2, ex(p, -1));
+        }
+        180 => {
+            # expr ::= ID|INDEXED|JOIN_KW
+            sEx(p, 0, tokenExpr(pParse, TK_ID, tk(p, 0)));
+        }
+        181 => {
+            # expr ::= nm DOT nm
+            let temp1 = tokenExpr(pParse, TK_ID, tk(p, -2));
+            let temp2 = tokenExpr(pParse, TK_ID, tk(p, 0));
+            sEx(p, -2, pExpr(pParse, TK_DOT, temp1, temp2));
+        }
+        182 => {
+            # expr ::= nm DOT nm DOT nm
+            let temp1 = tokenExpr(pParse, TK_ID, tk(p, -4));
+            let temp2 = tokenExpr(pParse, TK_ID, tk(p, -2));
+            let temp3 = tokenExpr(pParse, TK_ID, tk(p, 0));
+            let temp4 = pExpr(pParse, TK_DOT, temp2, temp3);
+            sEx(p, -4, pExpr(pParse, TK_DOT, temp1, temp4));
+        }
+        183 => { sEx(p, 0, tokenExpr(pParse, major(p, 0), tk(p, 0))); }   # term ::= NULL|FLOAT|BLOB
+        184 => { sEx(p, 0, tokenExpr(pParse, major(p, 0), tk(p, 0))); }   # term ::= STRING
+        185 => {
+            # term ::= INTEGER
+            let e = exprAlloc(pParse.db, TK_INTEGER, Some(tk(p, 0)), true);
+            e.w = tk(p, 0).off - pParse.zTail;
+            sEx(p, 0, Some(e));
+        }
+        186 => {
+            # expr ::= VARIABLE
+            let t = tk(p, 0);
+            if (!(tokenByte(t, 0) == 0x23 && isDigit(tokenByte(t, 1)))) {
+                let n = t.n;
+                let e = tokenExpr(pParse, TK_VARIABLE, t);
+                sEx(p, 0, e);
+                exprAssignVarNumber(pParse, e, n);
+            } else {
+                # When doing a nested parse, one can include terms in an expression that look like this: #1 #2 ...
+                # These terms refer to registers in the virtual machine. #N is the N-th register.
+                if (pParse.nested == 0) {
+                    errorMsgT(pParse, "near \"%T\": syntax error", t);
+                    sEx(p, 0, None);
+                } else {
+                    let e = pExpr(pParse, TK_REGISTER, None, None);
+                    sEx(p, 0, e);
+                    match (e) {
+                        Some(e0) => {
+                            let r = getInt32(t.z, t.off + 1, t.n - 1);
+                            if (r.0) {
+                                let q = e0;
+                                q.iTable = r.1;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        187 => {
+            # expr ::= expr COLLATE ID|STRING
+            sEx(p, -2, exprAddCollateToken(pParse, ex(p, -2), tk(p, 0), true));
+        }
+        188 => {
+            # expr ::= CAST LP expr AS typetoken RP
+            let e = exprAlloc(pParse.db, TK_CAST, Some(tk(p, -1)), true);
+            sEx(p, -5, Some(e));
+            exprAttachSubtrees(pParse.db, Some(e), ex(p, -3), None);
+        }
+        189 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP
+            sEx(p, -4, exprFunction(pParse, el(p, -1), tk(p, -4), iv(p, -2)));
+        }
+        190 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP
+            let e = exprFunction(pParse, el(p, -4), tk(p, -7), iv(p, -5));
+            exprAddFunctionOrderBy(pParse, e, el(p, -1));
+            sEx(p, -7, e);
+        }
+        191 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP STAR RP
+            sEx(p, -3, exprFunction(pParse, None, tk(p, -3), 0));
+        }
+        192 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist RP filter_over
+            let e = exprFunction(pParse, el(p, -2), tk(p, -5), iv(p, -3));
+            windowAttach(pParse, e, win(p, 0));
+            sEx(p, -5, e);
+        }
+        193 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP distinct exprlist ORDER BY sortlist RP filter_over
+            let e = exprFunction(pParse, el(p, -5), tk(p, -8), iv(p, -6));
+            windowAttach(pParse, e, win(p, 0));
+            exprAddFunctionOrderBy(pParse, e, el(p, -2));
+            sEx(p, -8, e);
+        }
+        194 => {
+            # expr ::= ID|INDEXED|JOIN_KW LP STAR RP filter_over
+            let e = exprFunction(pParse, None, tk(p, -4), 0);
+            windowAttach(pParse, e, win(p, 0));
+            sEx(p, -4, e);
+        }
+        195 => {
+            # term ::= CTIME_KW
+            sEx(p, 0, exprFunction(pParse, None, tk(p, 0), 0));
+        }
+        196 => {
+            # expr ::= LP nexprlist COMMA expr RP
+            let pList = exprListAppend(pParse, el(p, -3), ex(p, -1));
+            let e = pExpr(pParse, TK_VECTOR, None, None);
+            sEx(p, -4, e);
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    q.pList = pList;
+                    let l = pList.unwrap();
+                    if (l.a.len() > 0) {
+                        q.flags = q.flags | (l.a[0].pExpr.unwrap().flags & EP_Propagate);
+                    }
+                }
+                None => {}
+            }
+        }
+        197 => {
+            # expr ::= expr AND expr
+            sEx(p, -2, exprAnd(pParse, ex(p, -2), ex(p, 0)));
+        }
+        198 => { binaryExpr(p, pParse); }   # expr ::= expr OR expr
+        199 => { binaryExpr(p, pParse); }   # expr ::= expr LT|GT|GE|LE expr
+        _ => {}
+    }
+}
+
+# expr ::= expr OP expr, for the binary operators of rules 198 to 204.
+safe func binaryExpr(p: YyParser, pParse: Parse): void {
+    sEx(p, -2, pExpr(pParse, major(p, -1), ex(p, -2), ex(p, 0)));
+}
+
+# seltablist ::= stl_prefix LP seltablist RP as on_using (rule 115)
+safe func reduceNestedSeltablist(p: YyParser, pParse: Parse): void {
+    let ou = onUsing(p, 0);
+    if (src(p, -5) == None && tk(p, -1).n == 0 && ou.pOn == None && ou.pUsing == None) {
+        sSrc(p, -5, src(p, -3));
+    } else if (src(p, -3) != None && src(p, -3).unwrap().a.len() == 1) {
+        let l = srcListAppendFromTerm(pParse, src(p, -5), None, None, tk(p, -1), None, Some(ou));
+        sSrc(p, -5, l);
+        match (l) {
+            Some(x) => {
+                let pNew = x.a[x.a.len() - 1];
+                let pOld = src(p, -3).unwrap().a[0];
+                pNew.zName = pOld.zName;
+                pNew.zDatabase = pOld.zDatabase;
+                pNew.pSelect = pOld.pSelect;
+                match (pNew.pSelect) {
+                    Some(s) => {
+                        if ((s.selFlags & SF_NestedFrom) != 0) { pNew.isNestedFrom = true; }
+                    }
+                    None => {}
+                }
+                if (pOld.isTabFunc) {
+                    pNew.pFuncArg = pOld.pFuncArg;
+                    pOld.pFuncArg = None;
+                    pOld.isTabFunc = false;
+                    pNew.isTabFunc = true;
+                }
+                pOld.zName = None;
+                pOld.zDatabase = None;
+                pOld.pSelect = None;
+            }
+            None => {}
+        }
+    } else {
+        srcListShiftJoinType(pParse, src(p, -3));
+        let pSubquery = selectNew(pParse, None, src(p, -3), None, None, None, None, SF_NestedFrom, None);
+        sSrc(p, -5, srcListAppendFromTerm(pParse, src(p, -5), None, None, tk(p, -1), pSubquery, Some(ou)));
+    }
+}
+
+# Rules 200 to 259.
+safe func reduce200(p: YyParser, pParse0: Parse, yyruleno: int): void {
+    let pParse = pParse0;
+    match (yyruleno) {
+        200 => { binaryExpr(p, pParse); }   # expr ::= expr EQ|NE expr
+        201 => { binaryExpr(p, pParse); }   # expr ::= expr BITAND|BITOR|LSHIFT|RSHIFT expr
+        202 => { binaryExpr(p, pParse); }   # expr ::= expr PLUS|MINUS expr
+        203 => { binaryExpr(p, pParse); }   # expr ::= expr STAR|SLASH|REM expr
+        204 => { binaryExpr(p, pParse); }   # expr ::= expr CONCAT expr
+        205 => {
+            # likeop ::= NOT LIKE_KW|MATCH
+            let t = tk(p, 0);
+            sTk(p, -1, tokenWithN(t, t.n | 0x80000000));
+        }
+        206 => {
+            # expr ::= expr likeop expr
+            let t = tk(p, -1);
+            let bNot = (t.n & 0x80000000) != 0;
+            let op = tokenWithN(t, t.n & 0x7fffffff);
+            sTk(p, -1, op);
+            var pList = exprListAppend(pParse, None, ex(p, 0));
+            pList = exprListAppend(pParse, pList, ex(p, -2));
+            var e = exprFunction(pParse, pList, op, 0);
+            if (bNot) { e = pExpr(pParse, TK_NOT, e, None); }
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    q.flags = q.flags | EP_InfixFunc;
+                }
+                None => {}
+            }
+            sEx(p, -2, e);
+        }
+        207 => {
+            # expr ::= expr likeop expr ESCAPE expr
+            let t = tk(p, -3);
+            let bNot = (t.n & 0x80000000) != 0;
+            let op = tokenWithN(t, t.n & 0x7fffffff);
+            sTk(p, -3, op);
+            var pList = exprListAppend(pParse, None, ex(p, -2));
+            pList = exprListAppend(pParse, pList, ex(p, -4));
+            pList = exprListAppend(pParse, pList, ex(p, 0));
+            var e = exprFunction(pParse, pList, op, 0);
+            if (bNot) { e = pExpr(pParse, TK_NOT, e, None); }
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    q.flags = q.flags | EP_InfixFunc;
+                }
+                None => {}
+            }
+            sEx(p, -4, e);
+        }
+        208 => {
+            # expr ::= expr ISNULL|NOTNULL
+            sEx(p, -1, pExpr(pParse, major(p, 0), ex(p, -1), None));
+        }
+        209 => {
+            # expr ::= expr NOT NULL
+            sEx(p, -2, pExpr(pParse, TK_NOTNULL, ex(p, -2), None));
+        }
+        210 => {
+            # expr ::= expr IS expr
+            let e = pExpr(pParse, TK_IS, ex(p, -2), ex(p, 0));
+            sEx(p, -2, e);
+            binaryToUnaryIfNull(pParse, ex(p, 0), e, TK_ISNULL);
+        }
+        211 => {
+            # expr ::= expr IS NOT expr
+            let e = pExpr(pParse, TK_ISNOT, ex(p, -3), ex(p, 0));
+            sEx(p, -3, e);
+            binaryToUnaryIfNull(pParse, ex(p, 0), e, TK_NOTNULL);
+        }
+        212 => {
+            # expr ::= expr IS NOT DISTINCT FROM expr
+            let e = pExpr(pParse, TK_IS, ex(p, -5), ex(p, 0));
+            sEx(p, -5, e);
+            binaryToUnaryIfNull(pParse, ex(p, 0), e, TK_ISNULL);
+        }
+        213 => {
+            # expr ::= expr IS DISTINCT FROM expr
+            let e = pExpr(pParse, TK_ISNOT, ex(p, -4), ex(p, 0));
+            sEx(p, -4, e);
+            binaryToUnaryIfNull(pParse, ex(p, 0), e, TK_NOTNULL);
+        }
+        214 => { sEx(p, -1, pExpr(pParse, major(p, -1), ex(p, 0), None)); }   # expr ::= NOT expr
+        215 => { sEx(p, -1, pExpr(pParse, major(p, -1), ex(p, 0), None)); }   # expr ::= BITNOT expr
+        216 => {
+            # expr ::= PLUS|MINUS expr
+            let e = ex(p, 0);
+            let op = (major(p, -1) + (TK_UPLUS - TK_PLUS)) & 0xff;
+            var done = false;
+            match (e) {
+                Some(e0) => {
+                    if (e0.op == TK_UPLUS) {
+                        let q = e0;
+                        q.op = op;
+                        sEx(p, -1, e);
+                        done = true;
+                    }
+                }
+                None => {}
+            }
+            if (!done) {
+                sEx(p, -1, pExpr(pParse, op, e, None));
+            }
+        }
+        217 => {
+            # expr ::= expr PTR expr
+            var pList = exprListAppend(pParse, None, ex(p, -2));
+            pList = exprListAppend(pParse, pList, ex(p, 0));
+            sEx(p, -2, exprFunction(pParse, pList, tk(p, -1), 0));
+        }
+        218 => { sIv(p, 0, 0); }   # between_op ::= BETWEEN
+        221 => { sIv(p, 0, 0); }   # in_op ::= IN
+        219 => { sIv(p, -1, 1); }   # between_op ::= NOT BETWEEN
+        222 => { sIv(p, -1, 1); }   # in_op ::= NOT IN
+        220 => {
+            # expr ::= expr between_op expr AND expr
+            var pList = exprListAppend(pParse, None, ex(p, -2));
+            pList = exprListAppend(pParse, pList, ex(p, 0));
+            var e = pExpr(pParse, TK_BETWEEN, ex(p, -4), None);
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    q.pList = pList;
+                }
+                None => {}
+            }
+            if (iv(p, -3) != 0) { e = pExpr(pParse, TK_NOT, e, None); }
+            sEx(p, -4, e);
+        }
+        223 => {
+            # expr ::= expr in_op LP exprlist RP
+            reduceInList(p, pParse);
+        }
+        224 => {
+            # expr ::= LP select RP
+            let e = pExpr(pParse, TK_SELECT, None, None);
+            sEx(p, -2, e);
+            pExprAddSelect(pParse, e, sel(p, -1));
+        }
+        225 => {
+            # expr ::= expr in_op LP select RP
+            var e = pExpr(pParse, TK_IN, ex(p, -4), None);
+            pExprAddSelect(pParse, e, sel(p, -1));
+            if (iv(p, -3) != 0) { e = pExpr(pParse, TK_NOT, e, None); }
+            sEx(p, -4, e);
+        }
+        226 => {
+            # expr ::= expr in_op nm dbnm paren_exprlist
+            let pSrc = srcListAppend(pParse, None, Some(tk(p, -2)), Some(tk(p, -1)));
+            let pSelect = selectNew(pParse, None, pSrc, None, None, None, None, 0, None);
+            if (el(p, 0) != None) {
+                srcListFuncArgs(pParse, if (pSelect != None) { pSrc } else { None }, el(p, 0));
+            }
+            var e = pExpr(pParse, TK_IN, ex(p, -4), None);
+            pExprAddSelect(pParse, e, pSelect);
+            if (iv(p, -3) != 0) { e = pExpr(pParse, TK_NOT, e, None); }
+            sEx(p, -4, e);
+        }
+        227 => {
+            # expr ::= EXISTS LP select RP
+            let e = pExpr(pParse, TK_EXISTS, None, None);
+            sEx(p, -3, e);
+            pExprAddSelect(pParse, e, sel(p, -1));
+        }
+        228 => {
+            # expr ::= CASE case_operand case_exprlist case_else END
+            let e = pExpr(pParse, TK_CASE, ex(p, -3), None);
+            sEx(p, -4, e);
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    if (ex(p, -1) != None) {
+                        q.pList = exprListAppend(pParse, el(p, -2), ex(p, -1));
+                    } else {
+                        q.pList = el(p, -2);
+                    }
+                    exprSetHeightAndFlags(pParse, q);
+                }
+                None => {}
+            }
+        }
+        229 => {
+            # case_exprlist ::= case_exprlist WHEN expr THEN expr
+            var l = exprListAppend(pParse, el(p, -4), ex(p, -2));
+            l = exprListAppend(pParse, l, ex(p, 0));
+            sEl(p, -4, l);
+        }
+        230 => {
+            # case_exprlist ::= WHEN expr THEN expr
+            var l = exprListAppend(pParse, None, ex(p, -2));
+            l = exprListAppend(pParse, l, ex(p, 0));
+            sEl(p, -3, l);
+        }
+        231 => { sEx(p, -1, ex(p, 0)); }   # case_else ::= ELSE expr
+        251 => { sEx(p, -1, ex(p, 0)); }   # vinto ::= INTO expr
+        232 => { sEx(p, 1, None); }   # case_else ::=
+        233 => { sEx(p, 1, None); }   # case_operand ::=
+        252 => { sEx(p, 1, None); }   # vinto ::=
+        234 => { sEl(p, 1, None); }   # exprlist ::=
+        237 => { sEl(p, 1, None); }   # paren_exprlist ::=
+        242 => { sEl(p, 1, None); }   # eidlist_opt ::=
+        235 => {
+            # nexprlist ::= nexprlist COMMA expr
+            sEl(p, -2, exprListAppend(pParse, el(p, -2), ex(p, 0)));
+        }
+        236 => {
+            # nexprlist ::= expr
+            sEl(p, 0, exprListAppend(pParse, None, ex(p, 0)));
+        }
+        238 => { sEl(p, -2, el(p, -1)); }   # paren_exprlist ::= LP exprlist RP
+        243 => { sEl(p, -2, el(p, -1)); }   # eidlist_opt ::= LP eidlist RP
+        239 => {
+            # cmd ::= createkw uniqueflag INDEX ifnotexists nm dbnm ON nm LP sortlist RP where_opt
+            createIndex(pParse, Some(tk(p, -7)), Some(tk(p, -6)), srcListAppend(pParse, None, Some(tk(p, -4)), None),
+                        el(p, -2), iv(p, -10), Some(tk(p, -11)), ex(p, 0), SQLITE_SO_ASC, iv(p, -8),
+                        SQLITE_IDXTYPE_APPDEF);
+        }
+        240 => { sIv(p, 0, OE_Abort); }   # uniqueflag ::= UNIQUE
+        241 => {
+            # uniqueflag ::=
+            sIv(p, 1, OE_None);
+        }
+        244 => {
+            # eidlist ::= eidlist COMMA nm collate sortorder
+            sEl(p, -4, parserAddExprIdListTerm(pParse, el(p, -4), tk(p, -2), iv(p, -1), iv(p, 0)));
+        }
+        245 => {
+            # eidlist ::= nm collate sortorder
+            sEl(p, -2, parserAddExprIdListTerm(pParse, None, tk(p, -2), iv(p, -1), iv(p, 0)));
+        }
+        246 => { sIv(p, 1, 0); }   # collate ::=
+        247 => { sIv(p, -1, 1); }   # collate ::= COLLATE ID|STRING
+        248 => {
+            # cmd ::= DROP INDEX ifexists fullname
+            dropIndex(pParse, src(p, 0), iv(p, -1));
+        }
+        249 => {
+            # cmd ::= VACUUM vinto
+            vacuum(pParse, None, ex(p, 0));
+        }
+        250 => {
+            # cmd ::= VACUUM nm vinto
+            vacuum(pParse, Some(tk(p, -1)), ex(p, 0));
+        }
+        253 => {
+            # cmd ::= PRAGMA nm dbnm
+            pragma(pParse, tk(p, -1), tk(p, 0), None, 0);
+        }
+        254 => {
+            # cmd ::= PRAGMA nm dbnm EQ nmnum
+            pragma(pParse, tk(p, -3), tk(p, -2), Some(tk(p, 0)), 0);
+        }
+        255 => {
+            # cmd ::= PRAGMA nm dbnm LP nmnum RP
+            pragma(pParse, tk(p, -4), tk(p, -3), Some(tk(p, -1)), 0);
+        }
+        256 => {
+            # cmd ::= PRAGMA nm dbnm EQ minus_num
+            pragma(pParse, tk(p, -3), tk(p, -2), Some(tk(p, 0)), 1);
+        }
+        257 => {
+            # cmd ::= PRAGMA nm dbnm LP minus_num RP
+            pragma(pParse, tk(p, -4), tk(p, -3), Some(tk(p, -1)), 1);
+        }
+        258 => { sTk(p, -1, tk(p, 0)); }   # plus_num ::= PLUS INTEGER|FLOAT
+        259 => { sTk(p, -1, tk(p, 0)); }   # minus_num ::= MINUS INTEGER|FLOAT
+        _ => {}
+    }
+}
+
+# expr ::= expr in_op LP exprlist RP (rule 223)
+safe func reduceInList(p: YyParser, pParse: Parse): void {
+    let pList0 = el(p, -1);
+    if (pList0 == None) {
+        # Expressions of the form "expr1 IN ()" and "expr1 NOT IN ()" simplify to constants 0 (false) and 1
+        # (true), respectively, regardless of the value of expr1.
+        exprUnmapAndDelete(pParse, ex(p, -4));
+        let e = exprStr(pParse.db, TK_STRING, Some(textBytes(if (iv(p, -3) != 0) { "true" } else { "false" })));
+        exprIdToTrueFalse(e);
+        sEx(p, -4, Some(e));
+        return;
+    }
+    let pList = pList0.unwrap();
+    var pRHS = pList.a[0].pExpr;
+    var e = ex(p, -4);
+    if (pList.a.len() == 1 && exprIsConstant(Some(pParse), pRHS) && e.unwrap().op != TK_VECTOR) {
+        safe {
+            let item = pList.a[0];
+            item.pExpr = None;
+        }
+        pRHS = pExpr(pParse, TK_UPLUS, pRHS, None);
+        e = pExpr(pParse, TK_EQ, e, pRHS);
+    } else if (pList.a.len() == 1 && pRHS.unwrap().op == TK_SELECT) {
+        e = pExpr(pParse, TK_IN, e, None);
+        let r = pRHS.unwrap();
+        pExprAddSelect(pParse, e, r.pSelect);
+        safe {
+            let q = r;
+            q.pSelect = None;
+        }
+    } else {
+        e = pExpr(pParse, TK_IN, e, None);
+        match (e) {
+            Some(e0) => {
+                let q = e0;
+                let left = q.pLeft.unwrap();
+                if (left.op == TK_VECTOR) {
+                    let nExpr = left.pList.unwrap().a.len();
+                    let pSelectRHS = exprListToValues(pParse, nExpr, pList);
+                    match (pSelectRHS) {
+                        Some(s) => {
+                            parserDoubleLinkSelect(pParse, s);
+                            pExprAddSelect(pParse, e, pSelectRHS);
+                        }
+                        None => {}
+                    }
+                } else {
+                    q.pList = pList0;
+                    exprSetHeightAndFlags(pParse, q);
+                }
+            }
+            None => {}
+        }
+    }
+    if (iv(p, -3) != 0) { e = pExpr(pParse, TK_NOT, e, None); }
+    sEx(p, -4, e);
+}
+
+# Rules 260 and up.
+safe func reduce260(p: YyParser, pParse0: Parse, yyruleno: int): void {
+    let pParse = pParse0;
+    match (yyruleno) {
+        260 => {
+            # cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END
+            let a = tk(p, -3);
+            let z = tk(p, 0);
+            let all = Token(a.z, a.off, (z.off - a.off) + z.n);
+            finishTrigger(pParse, stp(p, -1), all);
+        }
+        261 => {
+            # trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname
+            #                  foreach_clause when_clause
+            beginTrigger(pParse, tk(p, -7), tk(p, -6), iv(p, -5), trigEventA(p, -4), trigEventB(p, -4), src(p, -2),
+                         ex(p, 0), iv(p, -10), iv(p, -8));
+            sTk(p, -10, if (tk(p, -6).n == 0) { tk(p, -7) } else { tk(p, -6) });
+        }
+        262 => {
+            # trigger_time ::= BEFORE|AFTER
+            sIv(p, 0, major(p, 0));
+        }
+        263 => {
+            # trigger_time ::= INSTEAD OF
+            sIv(p, -1, TK_INSTEAD);
+        }
+        264 => {
+            # trigger_time ::=
+            sIv(p, 1, TK_BEFORE);
+        }
+        265 => { setMinorAt(p, 0, Minor.TrigEvent(major(p, 0), None)); }   # trigger_event ::= DELETE|INSERT
+        266 => { setMinorAt(p, 0, Minor.TrigEvent(major(p, 0), None)); }   # trigger_event ::= UPDATE
+        267 => {
+            # trigger_event ::= UPDATE OF idlist
+            setMinorAt(p, -2, Minor.TrigEvent(TK_UPDATE, idl(p, 0)));
+        }
+        268 => { sEx(p, 1, None); }   # when_clause ::=
+        287 => { sEx(p, 1, None); }   # key_opt ::=
+        269 => { sEx(p, -1, ex(p, 0)); }   # when_clause ::= WHEN expr
+        288 => { sEx(p, -1, ex(p, 0)); }   # key_opt ::= KEY expr
+        270 => {
+            # trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI
+            let a = stp(p, -2).unwrap();
+            let last = a.pLast.unwrap();
+            last.pNext = stp(p, -1);
+            a.pLast = stp(p, -1);
+        }
+        271 => {
+            # trigger_cmd_list ::= trigger_cmd SEMI
+            let a = stp(p, -1).unwrap();
+            a.pLast = stp(p, -1);
+        }
+        272 => {
+            # trnm ::= nm DOT nm
+            sTk(p, -2, tk(p, 0));
+            errorMsg(pParse, "qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers", []);
+        }
+        273 => {
+            # tridxby ::= INDEXED BY nm
+            errorMsg(pParse, "the INDEXED BY clause is not allowed on UPDATE or DELETE statements within triggers", []);
+        }
+        274 => {
+            # tridxby ::= NOT INDEXED
+            errorMsg(pParse, "the NOT INDEXED clause is not allowed on UPDATE or DELETE statements within triggers", []);
+        }
+        275 => {
+            # trigger_cmd ::= UPDATE orconf trnm tridxby SET setlist from where_opt scanpt
+            sStp(p, -8, triggerUpdateStep(pParse, tk(p, -6), src(p, -2), el(p, -3), ex(p, -1), iv(p, -7),
+                                          tk(p, -8).off, iv(p, 0)));
+        }
+        276 => {
+            # trigger_cmd ::= scanpt insert_cmd INTO trnm idlist_opt select upsert scanpt
+            sStp(p, -7, triggerInsertStep(pParse, tk(p, -4), idl(p, -3), sel(p, -2), iv(p, -6), ups(p, -1), iv(p, -7),
+                                          iv(p, 0)));
+        }
+        277 => {
+            # trigger_cmd ::= DELETE FROM trnm tridxby where_opt scanpt
+            sStp(p, -5, triggerDeleteStep(pParse, tk(p, -3), ex(p, -1), tk(p, -5).off, iv(p, 0)));
+        }
+        278 => {
+            # trigger_cmd ::= scanpt select scanpt
+            sStp(p, -2, triggerSelectStep(pParse, sel(p, -1), iv(p, -2), iv(p, 0)));
+        }
+        279 => {
+            # expr ::= RAISE LP IGNORE RP
+            let e = pExpr(pParse, TK_RAISE, None, None);
+            sEx(p, -3, e);
+            match (e) {
+                Some(e0) => {
+                    let q = e0;
+                    q.affExpr = OE_Ignore;
+                }
+                None => {}
+            }
+        }
+        280 => {
+            # expr ::= RAISE LP raisetype COMMA nm RP
+            let e = exprAlloc(pParse.db, TK_RAISE, Some(tk(p, -1)), true);
+            e.affExpr = iv(p, -3) & 0xff;
+            sEx(p, -5, Some(e));
+        }
+        281 => { sIv(p, 0, OE_Rollback); }   # raisetype ::= ROLLBACK
+        282 => { sIv(p, 0, OE_Abort); }   # raisetype ::= ABORT
+        283 => { sIv(p, 0, OE_Fail); }   # raisetype ::= FAIL
+        284 => {
+            # cmd ::= DROP TRIGGER ifexists fullname
+            dropTrigger(pParse, src(p, 0), iv(p, -1));
+        }
+        285 => {
+            # cmd ::= ATTACH database_kw_opt expr AS expr key_opt
+            attach(pParse, ex(p, -3), ex(p, -1), ex(p, 0));
+        }
+        286 => {
+            # cmd ::= DETACH database_kw_opt expr
+            detach(pParse, ex(p, 0));
+        }
+        289 => {
+            # cmd ::= REINDEX
+            reindex(pParse, None, None);
+        }
+        290 => {
+            # cmd ::= REINDEX nm dbnm
+            reindex(pParse, Some(tk(p, -1)), Some(tk(p, 0)));
+        }
+        291 => {
+            # cmd ::= ANALYZE
+            analyze(pParse, None, None);
+        }
+        292 => {
+            # cmd ::= ANALYZE nm dbnm
+            analyze(pParse, Some(tk(p, -1)), Some(tk(p, 0)));
+        }
+        293 => {
+            # cmd ::= ALTER TABLE fullname RENAME TO nm
+            alterRenameTable(pParse, src(p, -3), tk(p, 0));
+        }
+        294 => {
+            # cmd ::= ALTER TABLE add_column_fullname ADD kwcolumn_opt columnname carglist
+            let a = tk(p, -1);
+            let t = tokenWithN(a, (pParse.sLastToken.off - a.off) + pParse.sLastToken.n);
+            sTk(p, -1, t);
+            alterFinishAddColumn(pParse, t);
+        }
+        295 => {
+            # cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm
+            alterDropColumn(pParse, src(p, -3), tk(p, 0));
+        }
+        296 => {
+            # add_column_fullname ::= fullname
+            disableLookaside(pParse);
+            alterBeginAddColumn(pParse, src(p, 0));
+        }
+        297 => {
+            # cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm
+            alterRenameColumn(pParse, src(p, -5), tk(p, -2), tk(p, 0));
+        }
+        298 => {
+            # cmd ::= create_vtab
+            vtabFinishParse(pParse, None);
+        }
+        299 => {
+            # cmd ::= create_vtab LP vtabarglist RP
+            vtabFinishParse(pParse, Some(tk(p, 0)));
+        }
+        300 => {
+            # create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm
+            vtabBeginParse(pParse, tk(p, -3), tk(p, -2), tk(p, 0), iv(p, -4));
+        }
+        301 => {
+            # vtabarg ::=
+            vtabArgInit(pParse);
+        }
+        302 => { vtabArgExtend(pParse, tk(p, 0)); }   # vtabargtoken ::= ANY
+        303 => { vtabArgExtend(pParse, tk(p, 0)); }   # vtabargtoken ::= lp anylist RP
+        304 => { vtabArgExtend(pParse, tk(p, 0)); }   # lp ::= LP
+        305 => { withPush(pParse, wth(p, 0), 1); }   # with ::= WITH wqlist
+        306 => { withPush(pParse, wth(p, 0), 1); }   # with ::= WITH RECURSIVE wqlist
+        307 => {
+            # wqas ::= AS
+            sIv(p, 0, M10d_Any);
+        }
+        308 => {
+            # wqas ::= AS MATERIALIZED
+            sIv(p, -1, M10d_Yes);
+        }
+        309 => {
+            # wqas ::= AS NOT MATERIALIZED
+            sIv(p, -2, M10d_No);
+        }
+        310 => {
+            # wqitem ::= withnm eidlist_opt wqas LP select RP
+            sCte(p, -5, cteNew(pParse, tk(p, -5), el(p, -4), sel(p, -1), iv(p, -3)));
+        }
+        311 => {
+            # withnm ::= nm
+            pParse.bHasWith = 1;
+        }
+        312 => {
+            # wqlist ::= wqitem
+            sWth(p, 0, withAdd(pParse, None, cte(p, 0)));
+        }
+        313 => {
+            # wqlist ::= wqlist COMMA wqitem
+            sWth(p, -2, withAdd(pParse, wth(p, -2), cte(p, 0)));
+        }
+        314 => {
+            # windowdefn_list ::= windowdefn_list COMMA windowdefn
+            let w = win(p, 0).unwrap();
+            windowChain(pParse, w, win(p, -2));
+            w.pNextWin = win(p, -2);
+            sWin(p, -2, Some(w));
+        }
+        315 => {
+            # windowdefn ::= nm AS LP window RP
+            match (win(p, -1)) {
+                Some(w0) => {
+                    let w = w0;
+                    w.zName = Some(tokenText(tk(p, -4)));
+                }
+                None => {}
+            }
+            sWin(p, -4, win(p, -1));
+        }
+        316 => {
+            # window ::= PARTITION BY nexprlist orderby_opt frame_opt
+            sWin(p, -4, windowAssemble(pParse, win(p, 0), el(p, -2), el(p, -1), None));
+        }
+        317 => {
+            # window ::= nm PARTITION BY nexprlist orderby_opt frame_opt
+            sWin(p, -5, windowAssemble(pParse, win(p, 0), el(p, -2), el(p, -1), Some(tk(p, -5))));
+        }
+        318 => {
+            # window ::= ORDER BY sortlist frame_opt
+            sWin(p, -3, windowAssemble(pParse, win(p, 0), None, el(p, -1), None));
+        }
+        319 => {
+            # window ::= nm ORDER BY sortlist frame_opt
+            sWin(p, -4, windowAssemble(pParse, win(p, 0), None, el(p, -1), Some(tk(p, -4))));
+        }
+        320 => {
+            # window ::= nm frame_opt
+            sWin(p, -1, windowAssemble(pParse, win(p, 0), None, None, Some(tk(p, -1))));
+        }
+        321 => {
+            # frame_opt ::=
+            sWin(p, 1, windowAlloc(pParse, 0, TK_UNBOUNDED, None, TK_CURRENT, None, 0));
+        }
+        322 => {
+            # frame_opt ::= range_or_rows frame_bound_s frame_exclude_opt
+            sWin(p, -2, windowAlloc(pParse, iv(p, -2), boundType(p, -1), boundExpr(p, -1), TK_CURRENT, None,
+                                    iv(p, 0)));
+        }
+        323 => {
+            # frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt
+            sWin(p, -5, windowAlloc(pParse, iv(p, -5), boundType(p, -3), boundExpr(p, -3), boundType(p, -1),
+                                    boundExpr(p, -1), iv(p, 0)));
+        }
+        324 => { sIv(p, 0, major(p, 0)); }   # range_or_rows ::= RANGE|ROWS|GROUPS
+        325 => {}   # frame_bound_s ::= frame_bound (the value stays)
+        327 => {}   # frame_bound_e ::= frame_bound (the value stays)
+        326 => { setMinorAt(p, -1, Minor.Bound(major(p, -1), None)); }   # frame_bound_s ::= UNBOUNDED PRECEDING
+        328 => { setMinorAt(p, -1, Minor.Bound(major(p, -1), None)); }   # frame_bound_e ::= UNBOUNDED FOLLOWING
+        330 => { setMinorAt(p, -1, Minor.Bound(major(p, -1), None)); }   # frame_bound ::= CURRENT ROW
+        329 => {
+            # frame_bound ::= expr PRECEDING|FOLLOWING
+            setMinorAt(p, -1, Minor.Bound(major(p, 0), ex(p, -1)));
+        }
+        331 => {
+            # frame_exclude_opt ::=
+            sIv(p, 1, 0);
+        }
+        332 => {
+            # frame_exclude_opt ::= EXCLUDE frame_exclude
+            sIv(p, -1, iv(p, 0));
+        }
+        333 => { sIv(p, -1, major(p, -1)); }   # frame_exclude ::= NO OTHERS
+        334 => { sIv(p, -1, major(p, -1)); }   # frame_exclude ::= CURRENT ROW
+        335 => {
+            # frame_exclude ::= GROUP|TIES
+            sIv(p, 0, major(p, 0));
+        }
+        336 => {
+            # window_clause ::= WINDOW windowdefn_list
+            sWin(p, -1, win(p, 0));
+        }
+        337 => {
+            # filter_over ::= filter_clause over_clause
+            match (win(p, 0)) {
+                Some(w0) => {
+                    let w = w0;
+                    w.pFilter = ex(p, -1);
+                }
+                None => {}
+            }
+            sWin(p, -1, win(p, 0));
+        }
+        338 => {
+            # filter_over ::= over_clause
+            sWin(p, 0, win(p, 0));
+        }
+        339 => {
+            # filter_over ::= filter_clause
+            let w = newWindow();
+            w.eFrmType = TK_FILTER;
+            w.pFilter = ex(p, 0);
+            sWin(p, 0, Some(w));
+        }
+        340 => {
+            # over_clause ::= OVER LP window RP
+            sWin(p, -3, win(p, -1));
+        }
+        341 => {
+            # over_clause ::= OVER nm
+            let w = newWindow();
+            w.zName = Some(tokenText(tk(p, 0)));
+            sWin(p, -1, Some(w));
+        }
+        342 => {
+            # filter_clause ::= FILTER LP WHERE expr RP
+            sEx(p, -4, ex(p, -1));
+        }
+        343 => {
+            # term ::= QNUMBER
+            let e = tokenExpr(pParse, major(p, 0), tk(p, 0));
+            dequoteNumber(pParse, e);
+            sEx(p, 0, e);
+        }
+        _ => {}
+    }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the known-answer generator against the pinned amalgamation and regenerate
-# packages/sqlite/tests/data/*.kat. Needs oracle/fetch.sh to have run. About 3 minutes to compile.
+# packages/sqlite/tests/data/*.kat. Needs oracle/fetch.sh to have run. About 3 minutes to compile, and another
+# minute for the AST oracle.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ORACLE="$DIR/.."
@@ -8,7 +9,7 @@ ORACLE="$DIR/.."
 mapfile -t OPTS < <(grep -E '^-D' "$ORACLE/compile-options.txt")
 mkdir -p "$ORACLE/build"
 BIN="$ORACLE/build/kat"
-if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$ORACLE/vendor/sqlite3.c" -nt "$BIN" ]]; then
+if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$DIR/parse_corpus.h" -nt "$BIN" || "$ORACLE/vendor/sqlite3.c" -nt "$BIN" ]]; then
     "${CC:-gcc}" -O1 -w -I"$ORACLE/vendor" "${OPTS[@]}" -o "$BIN" "$DIR/kat.c" -lm -lpthread
 fi
 OUT="$ORACLE/../packages/sqlite/tests/data"
@@ -23,3 +24,16 @@ for v in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
     "$BIN" pcache "$v" >> "$OUT/pcache.kat"
 done
 echo "wrote tests/data/pcache.kat ($(wc -l < "$OUT/pcache.kat") lines)"
+# The AST oracle (decision 0006): its own amalgamation, patched so that the grammar's actions call the hooks of
+# ast-hooks.h in place of the code generators, built with SQLITE_DEBUG for sqlite3TreeView.
+AST_SRC="$ORACLE/build/sqlite3-ast.c"
+AST_BIN="$ORACLE/build/ast"
+if [[ ! -f "$AST_SRC" || "$DIR/patch-ast.py" -nt "$AST_SRC" || "$ORACLE/vendor/sqlite3.c" -nt "$AST_SRC" ]]; then
+    python3 "$DIR/patch-ast.py" "$ORACLE/vendor/sqlite3.c" "$AST_SRC" ast-hooks.h
+fi
+if [[ ! -x "$AST_BIN" || "$AST_SRC" -nt "$AST_BIN" || "$DIR/ast.c" -nt "$AST_BIN" || "$DIR/ast-hooks.h" -nt "$AST_BIN" ||
+      "$DIR/parse_corpus.h" -nt "$AST_BIN" ]]; then
+    "${CC:-gcc}" -O1 -w -DSQLITE_DEBUG -I"$DIR" -I"$ORACLE/build" "${OPTS[@]}" -o "$AST_BIN" "$DIR/ast.c" -lm -lpthread
+fi
+"$AST_BIN" > "$OUT/ast.kat"
+echo "wrote tests/data/ast.kat ($(wc -l < "$OUT/ast.kat") lines)"

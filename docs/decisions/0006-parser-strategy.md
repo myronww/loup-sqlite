@@ -1,6 +1,7 @@
 # 0006: The parser is lemon's tables with a ported driver
 
-**Status:** proposed, 2026-12-14. Written at the start of E11 s2 (grammar and AST).
+**Status:** proposed, 2026-12-14. Written at the start of E11 s2 (grammar and AST); items 7 to 9 revised at
+its end, as built.
 
 ## Context
 
@@ -44,19 +45,40 @@ The amalgamation already holds lemon's output for the pinned version, as it held
    expr.c (`sqlite3PExpr`, `sqlite3ExprAlloc`, `sqlite3ExprFunction`, `sqlite3ExprListAppend`, ...), select.c
    (`sqlite3SelectNew`, `sqlite3JoinType`), build.c (`sqlite3SrcListAppend*`, `sqlite3IdListAppend`), with.c,
    window.c and upsert.c. They need no schema.
-7. **Code generation entry points come with their epics.** Rules for whole commands call ~60 functions
+7. **Code generation entry points come with their epics.** Rules for whole commands call 44 functions
    (`sqlite3Select`, `sqlite3Insert`, `sqlite3BeginTransaction`, `sqlite3CreateIndex`, ...) whose bodies
-   belong to E12 to E18. In E11 each exists in its final module with a body that records the call in the
-   `Parse` object (its name and the TreeView text of the AST it was given) and then frees the AST as C does
-   after code generation. Each epic replaces the body; the record is removed once the last body lands.
-8. **The oracles.** For the driver and tables: the known-answer generator runs `sqlite3Parser` with the actions
+   belong to E12 to E18. In E11 each exists in its final module (`sqlite.compile.select`, `.insert`, `.build`,
+   ...) with a stub body that records the call through `sqlite.util.treeview`: `call <C name>`, then one line
+   per argument, as `name=<int>`, `name=T(n=<length>) <text>` for a token, `name="<text>"` for a string, or
+   `name:` followed by the TreeView text of a tree (`name=NULL` when there is none). The record is a buffer
+   in that module, which a test takes with `treeviewTake()`. The stubs free nothing: ARC does. Each epic
+   replaces its bodies, and the record goes once the last body lands. `sqlite3FinishCoding` keeps one thing
+   it does: it ends a statement without errors with `SQLITE_DONE`, which stops the token loop after it.
+   `sqlite3MultiValues` takes only its `UNION ALL` path until its co-routine comes with E14.
+8. **The AST types are one module.** Expr, ExprList, Select, SrcList, IdList, With, Window, Upsert, Trigger
+   steps and their flags are in `sqlite.compile.objects`, as sqliteInt.h holds them in C. They refer to each
+   other in cycles, and Loup rejects cyclic imports. The builders are in modules named after their C files
+   (`sqlite.compile.expr`, `.select`, `.build`, `.window`, `.upsert`, `.trigger`, ...).
+9. **The oracles.** For the driver and tables: the known-answer generator runs `sqlite3Parser` with the actions
    removed, on the amalgamation's own `yy_find_shift_action`, `yy_find_reduce_action` and tables, through
    the real token loop, and logs every shift, reduce, goto, accept and syntax error
    (`tests/data/parser.kat`). The port reports the same steps through a trace callback (C's
-   `sqlite3ParserTrace`). For the actions: a second build of the generator with `SQLITE_DEBUG` prints the
-   TreeView text of each command's AST (`sqlite3TreeViewSelect`, `...Insert`, `...Update`, `...Delete`,
-   `...Trigger`); the port carries treeview.c (`sqlite.util.treeview`, a debug aid, as in C). That corpus
-   runs against a schema that defines every table it names, so C reaches the end of each statement.
+   `sqlite3ParserTrace`), and runs with its actions off for that test (`setActionsOff`).
+   For the actions: `oracle/kat/ast.c` runs the real `sqlite3RunParser`, with its actions, on a copy of the
+   amalgamation that `oracle/kat/patch-ast.py` changes in four places, each checked to apply exactly once:
+   - in `yy_reduce`, the calls to the 44 code generators go to hooks (`oracle/kat/ast-hooks.h`) that print
+     the stubs' record, byte for byte, and free what the real function would have taken;
+   - `exprNodeIsConstantFunction` finds no function, as the port finds none until the registry (E19);
+   - `sqlite3TreeView` reads the fields past a reduced node's size as 0, where C would print whatever memory
+     follows the node (the port's reduced copies have those fields, at 0);
+   - printf's `%p` prints the order in which an object was first printed since the last call, not its
+     address, so that the record does not depend on memory layout (an ASan build prints the same file).
+   No schema is needed: nothing that reads one runs. `tests/data/ast.kat` holds, per statement, the SQL, the
+   record and the outcome (result code, error count, tail, error offset, message). The inputs are the
+   parser's corpus (`oracle/kat/parse_corpus.h`, shared with `kat.c`), statements for each builder and its
+   errors, and statements at the limits of a FROM clause, an expression's depth and a SET list.
+   `tests/ast_test.lpscr` parses every other statement from inside a larger buffer, which checks that the
+   offsets the actions keep count from the statement.
 
 ## Alternatives not taken
 
@@ -73,4 +95,6 @@ The amalgamation already holds lemon's output for the pinned version, as it held
   oracle checks the driver shift by shift.
 - Actions are the bulk of the work (344 blocks). The TreeView oracle checks what they build.
 - Until E12 to E18 land, preparing a statement parses it and records its commands, but runs nothing.
+- A stub's record and its C hook must change together. An epic that replaces a stub removes its hook from
+  `patch-ast.py`'s list; the statements that called it then compare whatever that epic's tests compare.
 - `parsetables.lphc` is large generated code. It is never edited by hand: rerun the script.
