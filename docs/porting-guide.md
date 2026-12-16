@@ -45,6 +45,14 @@ functions over it are in modules named after their C files. A builder that would
 its own (expr.c's `sqlite3ExprListToValues` calls select.c's `sqlite3SelectNew`) keeps a local copy of the
 small function it needs, with a comment naming the original.
 
+Where the C compiler calls in a cycle through functions too large to copy, the call goes through a hook of
+`sqlite.compile.hooks`: resolve.c prepares the subqueries it meets with select.c's `sqlite3SelectPrep`, which
+builds on resolve.c; build.c's `sqlite3ReadSchema` calls prepare.c's `sqlite3Init`, and makes a view's columns
+with select.c's result-set functions. A hook is a module-level `fn` variable with a wrapper (`hookSelectPrep`);
+its default panics. `sqlite.compile.prepare.installCompiler()` fills them all in and must run before a statement
+is compiled, as `sqlite3_initialize` must run before a connection is used: a test that compiles statements
+calls it next to `registerBuiltinFunctions()`.
+
 Tests live in `packages/sqlite/tests/<module>_test.lpscr`. Each test function is `func test_<what>(): void`, and
 assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 

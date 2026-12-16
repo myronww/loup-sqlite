@@ -80,6 +80,14 @@ The amalgamation already holds lemon's output for the pinned version, as it held
    SELECT.
    `tests/ast_test.lpscr` parses every other statement from inside a larger buffer, which checks that the
    offsets the actions keep count from the statement.
+   The same oracle checks what E12 adds before code generation exists. `ast schema` builds real schemas
+   (the hooks pass through to the code generators while a schema is created or read) and prints what a new
+   connection reads back (`tests/data/schema.kat`, `tests/schema_test.lpscr`). `ast resolve` parses SELECTs
+   against such a schema with the hook of `sqlite3Select` doing what `sqlite3Select` starts with, the
+   authorizer's check and `sqlite3SelectPrep`, before it records the SELECT: the record is the expanded and
+   resolved tree, with the tables of its FROM clauses and their columns, and the calls of a recording
+   authorizer (`tests/data/resolve.kat`, `tests/resolve_test.lpscr`). The port's stub of `sqlite3Select` does
+   the same when `setSelectPrepMode` is on.
 
 ## Alternatives not taken
 

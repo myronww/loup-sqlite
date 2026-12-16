@@ -39,3 +39,5 @@ fi
 echo "wrote tests/data/ast.kat ($(wc -l < "$OUT/ast.kat") lines)"
 "$AST_BIN" schema "$ORACLE/build/schema-case.db" > "$OUT/schema.kat"
 echo "wrote tests/data/schema.kat ($(wc -l < "$OUT/schema.kat") lines)"
+"$AST_BIN" resolve "$ORACLE/build/resolve-case.db" > "$OUT/resolve.kat"
+echo "wrote tests/data/resolve.kat ($(wc -l < "$OUT/resolve.kat") lines)"

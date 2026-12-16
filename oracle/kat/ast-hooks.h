@@ -269,9 +269,42 @@ static void katCreateView(Parse *pParse, Token *pBegin, Token *pName1, Token *pN
   sqlite3SelectDelete(pParse->db, pSelect);
   sqlite3ExprListDelete(pParse->db, pCNames);
 }
+/* The resolve oracle (ast.c resolve): while katResolve is set, the hook of sqlite3Select does what sqlite3Select
+** starts with, the authorizer's SQLITE_SELECT check and sqlite3SelectPrep, before it records the SELECT: the
+** record is then the expanded and resolved tree. */
+static int katResolve = 0;
+
+/* The authorizer of the resolve oracle. It records each call in the record of the statement, and answers by
+** name, whatever the table: reading a column named "secret" is denied, one named "hidden" is ignored, and one
+** named "badrc" gets a code that is none of the three; so do the functions upper, lower and hex. With
+** katAuthMode 2 a SELECT is denied, with 3 it gets the bad code. */
+static int katAuthMode = 0;
+static const char *katAuthStr(const char *z){ return z ? z : "!"; }
+static int katAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *z4){
+  int rc = SQLITE_OK;
+  (void)pArg;
+  if( code==SQLITE_READ && z2 ){
+    if( strcmp(z2, "secret")==0 ) rc = SQLITE_DENY;
+    else if( strcmp(z2, "hidden")==0 ) rc = SQLITE_IGNORE;
+    else if( strcmp(z2, "badrc")==0 ) rc = 99;
+  }else if( code==SQLITE_FUNCTION && z2 ){
+    if( strcmp(z2, "upper")==0 ) rc = SQLITE_DENY;
+    else if( strcmp(z2, "lower")==0 ) rc = SQLITE_IGNORE;
+    else if( strcmp(z2, "hex")==0 ) rc = 99;
+  }else if( code==SQLITE_SELECT ){
+    if( katAuthMode==2 ) rc = SQLITE_DENY;
+    if( katAuthMode==3 ) rc = 99;
+  }
+  printf("  auth %d %s %s %s %s -> %d\n", code, katAuthStr(z1), katAuthStr(z2), katAuthStr(z3), katAuthStr(z4), rc);
+  return rc;
+}
+
 static int katSelect(Parse *pParse, Select *p, SelectDest *pDest){
   if( KAT_PASS(pParse) ) return sqlite3Select(pParse, p, pDest);
   recCall("sqlite3Select");
+  if( katResolve && p!=0 && pParse->nErr==0 && sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0)==SQLITE_OK ){
+    sqlite3SelectPrep(pParse, p, 0);
+  }
   recSelect("p", p);
   recInt("eDest", pDest->eDest);
   return 0;

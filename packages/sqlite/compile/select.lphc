@@ -1,23 +1,53 @@
 @mode(host.native)
 
-# sqlite.compile.select: select.c (SQLite 3.46.0), the parts the parser needs (E11): making a SELECT, the
-# join type of a join operator, the name of a compound operator, and pushing a WITH clause. sqlite3Select,
-# the SELECT's code generator, comes with E14: until then it is a stub that records its call (decision 0006).
+# sqlite.compile.select: select.c (SQLite 3.46.0), the parts that come before code generation: making a SELECT
+# (E11), and preparing one to be coded (E12): sqlite3SelectPrep expands it (the tables, views, subqueries and
+# common table expressions of its FROM clauses, the joins' ON and USING clauses, and the "*" of its result
+# lists), resolves its names (resolve.c) and gives the tables of its subqueries their column types.
+# sqlite3Select, the SELECT's code generator, comes with E14: until then it is a stub that records its call
+# (decision 0006).
+#
+# resolve.c and build.c call back into this module (sqlite3SelectPrep, sqlite3ResultSetOfSelect, ...): those
+# calls go through sqlite.compile.hooks, which sqlite.compile.prepare's installCompiler() fills in.
 #
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
-# with alter.c and is never set until then, so those branches are left out.
+# with alter.c and is never set until then, so sqlite3RenameTokenRemap is left out (it panics where it is due).
+# Virtual tables come with E23.
 
-from sqlite.parse.tokens import (TK_SELECT, TK_ASTERISK, TK_ALL, TK_INTERSECT, TK_EXCEPT);
-from sqlite.parse.token import (Token, tokenText);
-from sqlite.parse.context import (Parse, errorMsg, errorMsgTok);
-from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, Expr, With, SF_Values, JT_NATURAL, JT_LEFT,
-                                    JT_OUTER, JT_RIGHT, JT_INNER, JT_CROSS, JT_ERROR, SRT_Output);
-from sqlite.compile.expr import (exprListAppend, exprStr);
-from sqlite.compile.walker import (NameContext);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_COLUMN, SQLITE_SELECT);
+from sqlite.db import (Sqlite3, schemaToIndex, SQLITE_FullColNames, SQLITE_ShortColNames, SQLITE_EnableView);
+from sqlite.parse.tokens import (TK_SELECT, TK_ASTERISK, TK_ALL, TK_INTERSECT, TK_EXCEPT, TK_UNION, TK_DOT, TK_ID,
+                                 TK_COLUMN, TK_FUNCTION, TK_EQ, TK_CAST);
+from sqlite.parse.token import (Token, tokenText, tokenInit, noToken);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgTok, inRenameObject, takeTabRef);
+from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprListItem, Expr, With, Cte, CteUse,
+                                    Table, Column, Index, IdList, IdListItem, SF_Values, SF_Expanded, SF_View,
+                                    SF_NestedFrom, SF_IncludeHidden, SF_ComplexResult, SF_Compound,
+                                    SF_Converted, SF_HasTypeInfo, SF_Recursive, SF_CopyCte, JT_NATURAL,
+                                    JT_LEFT, JT_OUTER, JT_RIGHT, JT_INNER, JT_CROSS, JT_ERROR, JT_LTORJ,
+                                    SRT_Output, EP_OuterON, EP_InnerON, EP_NoReduce, EP_Collate, EP_HasFunc,
+                                    EP_Subquery, ENAME_NAME, ENAME_TAB, ENAME_ROWID, COLFLAG_NOEXPAND,
+                                    COLFLAG_NOINSERT, COLFLAG_HASTYPE, COLFLAG_HASCOLL, SQLITE_AFF_NONE,
+                                    SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC, SQLITE_AFF_FLEXNUM,
+                                    SQLITE_N_STDTYPE, stdType, stdTypeAffinity, TF_Ephemeral,
+                                    TF_NoVisibleRowid, TABTYP_VIEW, isHiddenColumn, isVirtual, isView,
+                                    isOrdinaryTable, visibleRowid, idListIndex);
+from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFunction, exprSetErrorOffset,
+                                 isTrueOrFalse, exprSkipCollateAndLikely, selectDup, exprAffinity, exprDataType,
+                                 exprCollSeq, rowidAlias);
+from sqlite.compile.walker import (NameContext, Walker, walkSelect, exprWalkNoop, selectWalkNoop, WRC_Continue,
+                                   WRC_Prune, WRC_Abort);
+from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName);
+from sqlite.compile.build import (locateTableItem, viewGetColumnNames, srcListAssignCursors,
+                                  srcListAppendFromTerm, affinityType, columnSetColl);
+from sqlite.compile.auth import (authCheck);
 from sqlite.util.bytes import (textBytes);
-from sqlite.util.printf import (PrintfArg);
-from sqlite.util.util import (strNICmp);
-from sqlite.util.treeview import (recCall, recSelect, recInt);
+from sqlite.util.ctype import (isDigit);
+from sqlite.util.hash import (Hash);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.util.random import (randomness);
+from sqlite.util.util import (strNICmp, strICmp, strIHash, strlen30);
+from sqlite.util.treeview import (recCall, recSelect, recInt, srcItemName);
 
 # A new SELECT. A missing result list is "*"; a missing FROM clause an empty one.
 # C: sqlite3SelectNew
@@ -49,6 +79,14 @@ pub safe func selectNew(pParse0: Parse, pEList0: Option[ExprList], pSrc0: Option
     pNew.pOrderBy = pOrderBy;
     pNew.pLimit = pLimit;
     return Some(pNew);
+}
+
+# The last term of the compound SELECT p is a term of.
+# C: findRightmost
+func findRightmost(p0: Select): Select {
+    var p = p0;
+    while (p.pNext != None) { p = p.pNext.unwrap(); }
+    return p;
 }
 
 # The join type (JT_*) of a join operator of one to three keywords; an error for an unknown one, which then
@@ -113,6 +151,212 @@ func optTokText(t: Option[Token]): list[uint8] {
     return [];
 }
 
+# The index of the column of pTab named zCol, -1 if it has none.
+# C: sqlite3ColumnIndex
+pub func columnIndex(pTab: Table, zCol: list[uint8]): int {
+    let h = strIHash(zCol);
+    for (i in 0..pTab.aCol.len()) {
+        let pCol = pTab.aCol[i];
+        if (pCol.hName == h && strICmp(pCol.zCnName, zCol) == 0) { return i; }
+    }
+    return -1;
+}
+
+# Marks column iCol of the subquery in the FROM clause pItem as used.
+# C: sqlite3SrcItemColumnUsed
+pub safe func srcItemColumnUsed(pItem: SrcItem, iCol: int): void {
+    if (pItem.isNestedFrom) {
+        let pResults0 = pItem.pSelect.unwrap().pEList.unwrap();
+        let pResults = pResults0;
+        let it = pResults.a[iCol];
+        it.bUsed = true;
+    }
+}
+
+# Searches the tables iStart..iEnd (inclusive) of pSrc, left to right, for one with a column named zCol
+# (hidden columns do not count with bIgnoreHidden). Returns whether there is one, with its table and column
+# index; bMark stands for C's non-NULL piTab and piCol, with which the column is also marked as used.
+# C: tableAndColumnIndex
+safe func tableAndColumnIndex(pSrc: SrcList, iStart: int, iEnd: int, zCol: list[uint8], bMark: bool,
+                              bIgnoreHidden: bool): (bool, int, int) {
+    var i = iStart;
+    while (i <= iEnd) {
+        let pTab = pSrc.a[i].pTab.unwrap();
+        let iCol = columnIndex(pTab, zCol);
+        if (iCol >= 0 && (!bIgnoreHidden || !isHiddenColumn(pTab.aCol[iCol]))) {
+            if (bMark) {
+                srcItemColumnUsed(pSrc.a[i], iCol);
+            }
+            return (true, i, iCol);
+        }
+        i += 1;
+    }
+    return (false, 0, 0);
+}
+
+# Marks every term of the expression p as part of the ON or USING clause of the join whose right table is
+# iTable: joinFlag is EP_OuterON or EP_InnerON. The terms are moved to the WHERE clause, and the outer join
+# logic must still know where they came from; w.iJoin tells the WHERE clause that the term depends on the table
+# even when it does not mention it.
+# C: sqlite3SetJoinExpr
+pub safe func setJoinExpr(p0: Option[Expr], iTable: int, joinFlag: int): void {
+    var p = p0;
+    while (p != None) {
+        let e = p.unwrap();
+        e.flags = e.flags | joinFlag;
+        e.vvaFlags = e.vvaFlags | EP_NoReduce;
+        e.w = iTable;
+        if (e.op == TK_FUNCTION) {
+            match (e.pList) {
+                Some(l) => {
+                    for (i in 0..l.a.len()) {
+                        setJoinExpr(l.a[i].pExpr, iTable, joinFlag);
+                    }
+                }
+                None => {}
+            }
+        }
+        setJoinExpr(e.pLeft, iTable, joinFlag);
+        p = e.pRight;
+    }
+}
+
+# Processes the join information of a SELECT: a NATURAL join gets the USING clause it stands for, and the ON
+# and USING clauses become terms of the WHERE clause, marked EP_OuterON or EP_InnerON. The join operator and
+# the clauses of a join are held in its right entry of pSrc. Returns the number of errors.
+# C: sqlite3ProcessJoin
+safe func processJoin(pParse: Parse, p0: Select): int {
+    let p = p0;
+    let pSrc = p.pSrc.unwrap();
+    var i = 0;
+    while (i < pSrc.a.len() - 1) {
+        let pLeft = pSrc.a[i];
+        let pRight = pSrc.a[i + 1];
+        if (pLeft.pTab == None || pRight.pTab == None) {
+            i += 1;
+            continue;
+        }
+        let pRightTab = pRight.pTab.unwrap();
+        var joinType = EP_InnerON;
+        if ((pRight.jointype & JT_OUTER) != 0) { joinType = EP_OuterON; }
+
+        # If this is a NATURAL join, synthesize an appropriate USING clause to specify which columns should be
+        # joined.
+        if ((pRight.jointype & JT_NATURAL) != 0) {
+            var pUsing: Option[IdList] = None;
+            if (pRight.isUsing || pRight.pOn != None) {
+                errorMsg(pParse, "a NATURAL join may not have an ON or USING clause", []);
+                return 1;
+            }
+            for (j in 0..pRightTab.aCol.len()) {
+                if (isHiddenColumn(pRightTab.aCol[j])) { continue; }
+                let zName = pRightTab.aCol[j].zCnName;
+                let (found, _, _) = tableAndColumnIndex(pSrc, 0, i, zName, false, true);
+                if (found) {
+                    # C: sqlite3IdListAppend with no token, then the name
+                    var l = IdList();
+                    match (pUsing) {
+                        Some(x) => { l = x; }
+                        None => {}
+                    }
+                    l.a.push(IdListItem(Some(zName)));
+                    pUsing = Some(l);
+                }
+            }
+            if (pUsing != None) {
+                pRight.isUsing = true;
+                pRight.isSynthUsing = true;
+                pRight.pUsing = pUsing;
+            }
+            if (pParse.nErr != 0) { return 1; }
+        }
+
+        # Create extra terms on the WHERE clause for each column named in the USING clause. Example: if the two
+        # tables to be joined are A and B and the USING clause names X, Y, and Z, then add this to the WHERE
+        # clause: A.X=B.X AND A.Y=B.Y AND A.Z=B.Z. Report an error if any column mentioned in the USING clause
+        # is not contained in both tables to be joined.
+        if (pRight.isUsing) {
+            let pList = pRight.pUsing.unwrap();
+            let db = pParse.db;
+            for (j in 0..pList.a.len()) {
+                let zName = pList.a[j].zName.unwrap();
+                let iRightCol = columnIndex(pRightTab, zName);
+                var iLeft = 0;
+                var iLeftCol = 0;
+                var both = iRightCol >= 0;
+                if (both) {
+                    let (found, t, c) = tableAndColumnIndex(pSrc, 0, i, zName, true, pRight.isSynthUsing);
+                    both = found;
+                    iLeft = t;
+                    iLeftCol = c;
+                }
+                if (!both) {
+                    errorMsg(pParse, "cannot join using column %s - column not present in both tables",
+                             [PrintfArg.Text(zName)]);
+                    return 1;
+                }
+                var pE1: Option[Expr] = Some(createColumnExpr(db, pSrc, iLeft, iLeftCol));
+                srcItemColumnUsed(pSrc.a[iLeft], iLeftCol);
+                if ((pSrc.a[0].jointype & JT_LTORJ) != 0) {
+                    # This branch runs if the query contains one or more RIGHT or FULL JOINs. If only a single
+                    # table on the left side of this join contains the zName column, then this branch is a
+                    # no-op. But if there are two or more tables on the left side of the join, construct a
+                    # coalesce() function that gathers all such tables. Raise an error if more than one of
+                    # those references to zName is not also within a prior USING clause.
+                    #
+                    # We really ought to raise an error if there are two or more non-USING references to zName
+                    # on the left of an INNER or LEFT JOIN. But older versions of SQLite do not do that, so we
+                    # avoid adding a new error so as to not break legacy applications.
+                    var pFuncArgs: Option[ExprList] = None;
+                    while (true) {
+                        let (found, t, c) = tableAndColumnIndex(pSrc, iLeft + 1, i, zName, true,
+                                                                pRight.isSynthUsing);
+                        if (!found) { break; }
+                        iLeft = t;
+                        iLeftCol = c;
+                        var inUsing = false;
+                        if (pSrc.a[iLeft].isUsing) {
+                            inUsing = idListIndex(pSrc.a[iLeft].pUsing.unwrap(), zName) >= 0;
+                        }
+                        if (!inUsing) {
+                            errorMsg(pParse, "ambiguous reference to %s in USING()", [PrintfArg.Text(zName)]);
+                            break;
+                        }
+                        pFuncArgs = exprListAppend(pParse, pFuncArgs, pE1);
+                        pE1 = Some(createColumnExpr(db, pSrc, iLeft, iLeftCol));
+                        srcItemColumnUsed(pSrc.a[iLeft], iLeftCol);
+                    }
+                    if (pFuncArgs != None) {
+                        pFuncArgs = exprListAppend(pParse, pFuncArgs, pE1);
+                        pE1 = exprFunction(pParse, pFuncArgs, tokenInit(textBytes("coalesce")), 0);
+                    }
+                }
+                let pE2 = createColumnExpr(db, pSrc, i + 1, iRightCol);
+                srcItemColumnUsed(pRight, iRightCol);
+                let pEq = pExpr(pParse, TK_EQ, pE1, Some(pE2));
+                match (pEq) {
+                    Some(eq0) => {
+                        let eq = eq0;
+                        eq.flags = eq.flags | joinType;
+                        eq.vvaFlags = eq.vvaFlags | EP_NoReduce;
+                        eq.w = pE2.iTable;
+                    }
+                    None => {}
+                }
+                p.pWhere = exprAnd(pParse, p.pWhere, pEq);
+            }
+        } else if (pRight.pOn != None) {
+            # Add the ON clause to the end of the WHERE clause, connected by an AND operator.
+            setJoinExpr(pRight.pOn, pRight.iCursor, joinType);
+            p.pWhere = exprAnd(pParse, p.pWhere, pRight.pOn);
+            pRight.pOn = None;
+            pRight.isOn = true;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
 # The name of a compound operator.
 # C: sqlite3SelectOpName
 pub func selectOpName(id: int): string {
@@ -120,6 +364,490 @@ pub func selectOpName(id: int): string {
     if (id == TK_INTERSECT) { return "INTERSECT"; }
     if (id == TK_EXCEPT) { return "EXCEPT"; }
     return "UNION";
+}
+
+# The declared type of a column, None when it has none.
+# C: sqlite3ColumnType(pCol, 0)
+func columnTypeOpt(pCol: Column): Option[list[uint8]] {
+    if ((pCol.colFlags & COLFLAG_HASTYPE) != 0) { return Some(pCol.zCnType); }
+    if (pCol.eCType != 0) { return Some(stdType(pCol.eCType - 1)); }
+    return None;
+}
+
+# The declaration type of the expression pExpr, with the database, table and column it comes from
+# (SQLITE_ENABLE_COLUMN_METADATA): None, each, for anything but a column, or a subquery that is one. For
+#
+#   SELECT col FROM tbl;
+#   SELECT (SELECT col FROM tbl);
+#   SELECT abc FROM (SELECT col AS abc FROM tbl);
+#
+# the type is that of tbl.col. hasParse stands for C's non-NULL pNC->pParse, without which the database is not
+# looked up.
+# C: columnTypeImpl (columnType)
+safe func columnTypeImpl(pNC0: NameContext, pExpr: Expr, hasParse: bool):
+    (Option[list[uint8]], Option[list[uint8]], Option[list[uint8]], Option[list[uint8]]) {
+    var zType: Option[list[uint8]] = None;
+    var zOrigDb: Option[list[uint8]] = None;
+    var zOrigTab: Option[list[uint8]] = None;
+    var zOrigCol: Option[list[uint8]] = None;
+    if (pExpr.op == TK_COLUMN) {
+        # The expression is a column. Locate the table the column is being extracted from in
+        # NameContext.pSrcList. This table may be real database table or a subquery.
+        var pTab: Option[Table] = None;
+        var pS: Option[Select] = None;
+        var iCol = pExpr.iColumn;
+        var pNC: Option[NameContext] = Some(pNC0);
+        while (pNC != None && pTab == None) {
+            let nc = pNC.unwrap();
+            let pTabList = nc.pSrcList.unwrap();
+            var j = 0;
+            while (j < pTabList.a.len() && pTabList.a[j].iCursor != pExpr.iTable) { j += 1; }
+            if (j < pTabList.a.len()) {
+                pTab = pTabList.a[j].pTab;
+                pS = pTabList.a[j].pSelect;
+            } else {
+                pNC = nc.pNext;
+            }
+        }
+        if (pTab == None) {
+            # At one time, code such as "SELECT new.x" within a trigger would cause this condition to run.
+            # Since then, we have restructured how trigger code is generated and so this condition is no
+            # longer possible. However, it can still be true for statements like the following:
+            #
+            #   CREATE TABLE t1(col INTEGER);
+            #   SELECT (SELECT t1.col) FROM FROM t1;
+            #
+            # when columnType() is called on the expression "t1.col" in the sub-select. In this case, set the
+            # column type to NULL, even though it should really be "INTEGER".
+            #
+            # This is not a problem, as the column type of "t1.col" is never used. When columnType() is called
+            # on the expression "(SELECT t1.col)", the correct type is returned (see the TK_SELECT branch
+            # below).
+            return (zType, zOrigDb, zOrigTab, zOrigCol);
+        }
+        let t = pTab.unwrap();
+        let nc = pNC.unwrap();
+        match (pS) {
+            Some(s) => {
+                # The "table" is actually a sub-select or a view in the FROM clause of the SELECT statement.
+                # Return the declaration type and origin data for the result-set column of the sub-select.
+                # (A subquery has no rowid here, SQLITE_ALLOW_ROWID_IN_VIEW being off, so iCol is not negative.)
+                let el = s.pEList.unwrap();
+                if (iCol < el.a.len()) {
+                    let sNC = NameContext(nc.pParse);
+                    sNC.pSrcList = s.pSrc;
+                    sNC.pNext = pNC;
+                    return columnTypeImpl(sNC, el.a[iCol].pExpr.unwrap(), hasParse);
+                }
+            }
+            None => {
+                # A real table or a CTE table
+                if (iCol < 0) { iCol = t.iPKey; }
+                if (iCol < 0) {
+                    zType = Some(textBytes("INTEGER"));
+                    zOrigCol = Some(textBytes("rowid"));
+                } else {
+                    zOrigCol = Some(t.aCol[iCol].zCnName);
+                    zType = columnTypeOpt(t.aCol[iCol]);
+                }
+                zOrigTab = Some(t.zName);
+                if (hasParse && t.pSchema != None) {
+                    let db = nc.pParse.db;
+                    let iDb = schemaToIndex(db, t.pSchema);
+                    zOrigDb = Some(db.aDb[iDb].zDbSName);
+                }
+            }
+        }
+    } else if (pExpr.op == TK_SELECT) {
+        # The expression is a sub-select. Return the declaration type and origin info for the single column in
+        # the result set of the SELECT statement.
+        let pS = pExpr.pSelect.unwrap();
+        let p = pS.pEList.unwrap().a[0].pExpr.unwrap();
+        let sNC = NameContext(pNC0.pParse);
+        sNC.pSrcList = pS.pSrc;
+        sNC.pNext = Some(pNC0);
+        return columnTypeImpl(sNC, p, hasParse);
+    }
+    return (zType, zOrigDb, zOrigTab, zOrigCol);
+}
+
+# The columns of the result set pEList: only their names are computed. Returns SQLITE_OK and the columns, or
+# the statement's error code and no column.
+#
+# The only guarantee that SQLite makes about column names is that if the column has an AS clause assigning it
+# a name, that will be the name used. That is the only documented guarantee. However, countless applications
+# developed over the years have made baseless assumptions about column names and will break if those
+# assumptions changes. Hence, use extreme caution when modifying this routine to avoid breaking legacy.
+# C: sqlite3ColumnsFromExprList (*pnCol and *paCol are the list returned; sqlite3ProgressCheck comes with the
+# progress handler, E14)
+pub safe func columnsFromExprList(pParse: Parse, pEList: Option[ExprList]): (int, list[Column]) {
+    let db = pParse.db;
+    let ht = Hash[ExprListItem]();
+    var aCol: list[Column] = [];
+    var nCol = 0;
+    match (pEList) {
+        Some(l) => {
+            nCol = l.a.len();
+            if (nCol > 32767) { nCol = 32767; }
+        }
+        None => {}
+    }
+    var i = 0;
+    while (i < nCol && pParse.nErr == 0) {
+        let pX = pEList.unwrap().a[i];
+        let pCol = Column();
+        # Get an appropriate name for the column
+        var zName: Option[list[uint8]] = pX.zEName;
+        if (zName != None && pX.eEName == ENAME_NAME) {
+            # If the column contains an "AS <name>" phrase, use <name> as the name
+        } else {
+            var pColExpr = exprSkipCollateAndLikely(pX.pExpr);
+            while (pColExpr != None && pColExpr.unwrap().op == TK_DOT) {
+                pColExpr = pColExpr.unwrap().pRight;
+            }
+            let ce = pColExpr.unwrap();
+            if (ce.op == TK_COLUMN && ce.pTab != None) {
+                # For columns use the column name name
+                var iCol = ce.iColumn;
+                let pTab = ce.pTab.unwrap();
+                if (iCol < 0) { iCol = pTab.iPKey; }
+                if (iCol >= 0) {
+                    zName = Some(pTab.aCol[iCol].zCnName);
+                } else {
+                    zName = Some(textBytes("rowid"));
+                }
+            } else if (ce.op == TK_ID) {
+                zName = ce.zToken;
+            } else {
+                # Use the original text of the column expression as its name
+            }
+        }
+        var z: list[uint8] = [];
+        var named = false;
+        match (zName) {
+            Some(zn) => {
+                if (isTrueOrFalse(zn) == 0) {
+                    z = zn;
+                    named = true;
+                }
+            }
+            None => {}
+        }
+        if (!named) {
+            z = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "column%d", [PrintfArg.Int(i + 1)]).unwrap();
+        }
+
+        # Make sure the column name is unique. If the name is not unique, append an integer to the name so that
+        # it becomes unique.
+        var cnt = 0;
+        while (true) {
+            let pCollide = ht.find(z);
+            if (pCollide == None) { break; }
+            if (pCollide.unwrap().bUsingTerm) {
+                pCol.colFlags = pCol.colFlags | COLFLAG_NOEXPAND;
+            }
+            var nName = strlen30(z);
+            if (nName > 0) {
+                var j = nName - 1;
+                while (j > 0 && isDigit(z[j] as int)) { j -= 1; }
+                if (z[j] == 0x3A) { nName = j; }
+            }
+            # C: "%.*z:%u" with ++cnt, an u32
+            cnt = (cnt + 1) & 0xFFFFFFFF;
+            var zNew: list[uint8] = [];
+            for (k in 0..nName) { zNew.push(z[k]); }
+            zNew.push(0x3A as uint8);
+            for (c in mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "%u", [PrintfArg.Int(cnt)]).unwrap()) {
+                zNew.push(c);
+            }
+            z = zNew;
+            if (cnt > 3) {
+                # C: sqlite3_randomness(sizeof(cnt), &cnt), on a little-endian machine
+                let r = randomness(4);
+                cnt = (r[0] as int) | ((r[1] as int) << 8) | ((r[2] as int) << 16) | ((r[3] as int) << 24);
+            }
+        }
+        pCol.zCnName = z;
+        pCol.hName = strIHash(z);
+        if (pX.bNoExpand) {
+            pCol.colFlags = pCol.colFlags | COLFLAG_NOEXPAND;
+        }
+        # C: sqlite3ColumnPropertiesFromName does nothing without SQLITE_ENABLE_HIDDEN_COLUMNS
+        ht.insert(z, Some(pX));
+        aCol.push(pCol);
+        i += 1;
+    }
+    if (pParse.nErr != 0) {
+        return (pParse.rc, []);
+    }
+    return (SQLITE_OK, aCol);
+}
+
+# pTab is a transient table that stands for a subquery of some kind (a parenthesized subquery in the FROM
+# clause of a larger query, or a view, or a CTE). Computes the type information of its columns from the SELECT
+# that implements the subquery: the datatype name, as it might appear in a CREATE TABLE statement, the
+# collating sequence, and the affinity (aff when the expressions give none: SQLITE_AFF_NONE or SQLITE_AFF_BLOB).
+# C: sqlite3SubqueryColumnTypes
+pub safe func subqueryColumnTypes(pParse: Parse, pTab0: Table, pSelect0: Select, aff: int): void {
+    let db = pParse.db;
+    let pTab = pTab0;
+    if (db.mallocFailed || inRenameObject(pParse)) { return; }
+    var pSelect = pSelect0;
+    while (pSelect.pPrior != None) { pSelect = pSelect.pPrior.unwrap(); }
+    let a = pSelect.pEList.unwrap().a;
+    let sNC = NameContext(pParse);
+    sNC.pSrcList = pSelect.pSrc;
+    for (i in 0..pTab.aCol.len()) {
+        let pCol = pTab.aCol[i];
+        var m = 0;
+        var pS2 = pSelect;
+        pTab.tabFlags = pTab.tabFlags | (pCol.colFlags & COLFLAG_NOINSERT);
+        let p = a[i].pExpr.unwrap();
+        # C: pCol->szEst is never used for the tables of SELECTs
+        pCol.affinity = exprAffinity(p);
+        while (pCol.affinity <= SQLITE_AFF_NONE && pS2.pNext != None) {
+            m = m | exprDataType(pS2.pEList.unwrap().a[i].pExpr);
+            pS2 = pS2.pNext.unwrap();
+            pCol.affinity = exprAffinity(pS2.pEList.unwrap().a[i].pExpr.unwrap());
+        }
+        if (pCol.affinity <= SQLITE_AFF_NONE) {
+            pCol.affinity = aff;
+        }
+        if (pCol.affinity >= SQLITE_AFF_TEXT && (pS2.pNext != None || pS2 != pSelect)) {
+            var q = pS2.pNext;
+            while (q != None) {
+                let s2 = q.unwrap();
+                m = m | exprDataType(s2.pEList.unwrap().a[i].pExpr);
+                q = s2.pNext;
+            }
+            if (pCol.affinity == SQLITE_AFF_TEXT && (m & 0x01) != 0) {
+                pCol.affinity = SQLITE_AFF_BLOB;
+            } else if (pCol.affinity >= SQLITE_AFF_NUMERIC && (m & 0x02) != 0) {
+                pCol.affinity = SQLITE_AFF_BLOB;
+            }
+            if (pCol.affinity >= SQLITE_AFF_NUMERIC && p.op == TK_CAST) {
+                pCol.affinity = SQLITE_AFF_FLEXNUM;
+            }
+        }
+        let (zt, _, _, _) = columnTypeImpl(sNC, p, false);
+        var zType = zt;
+        var differs = true;
+        match (zType) {
+            Some(z) => { differs = pCol.affinity != affinityType(z, None); }
+            None => {}
+        }
+        if (differs) {
+            if (pCol.affinity == SQLITE_AFF_NUMERIC || pCol.affinity == SQLITE_AFF_FLEXNUM) {
+                zType = Some(textBytes("NUM"));
+            } else {
+                zType = None;
+                for (j in 1..SQLITE_N_STDTYPE) {
+                    if (stdTypeAffinity(j) == pCol.affinity) {
+                        zType = Some(stdType(j));
+                        break;
+                    }
+                }
+            }
+        }
+        match (zType) {
+            Some(z) => {
+                # C: the type is appended to zCnName
+                pCol.zCnType = z;
+                pCol.colFlags = (pCol.colFlags & bnot (COLFLAG_HASTYPE | COLFLAG_HASCOLL)) | COLFLAG_HASTYPE;
+            }
+            None => {}
+        }
+        match (exprCollSeq(pParse, p)) {
+            Some(pColl) => { columnSetColl(pCol, pColl.zName); }
+            None => {}
+        }
+    }
+    # Any non-zero value works
+    pTab.szTabRow = 1;
+}
+
+# A table that describes the result set of a SELECT.
+# C: sqlite3ResultSetOfSelect
+pub safe func resultSetOfSelect(pParse: Parse, pSelect0: Select, aff: int): Option[Table] {
+    let db0 = pParse.db;
+    let db = db0;
+    let savedFlags = db.flags;
+    db.flags = (db.flags & bnot SQLITE_FullColNames) | SQLITE_ShortColNames;
+    selectPrep(pParse, pSelect0, None);
+    db.flags = savedFlags;
+    if (pParse.nErr != 0) { return None; }
+    var pSelect = pSelect0;
+    while (pSelect.pPrior != None) { pSelect = pSelect.pPrior.unwrap(); }
+    let pTab = Table();
+    pTab.nTabRef = 1;
+    pTab.nRowLogEst = 200;
+    let (_, aCol) = columnsFromExprList(pParse, pSelect.pEList);
+    pTab.aCol = aCol;
+    subqueryColumnTypes(pParse, pTab, pSelect, aff);
+    pTab.iPKey = -1;
+    if (db.mallocFailed) { return None; }
+    return Some(pTab);
+}
+
+# The error for compound SELECTs, or VALUES rows, of different widths.
+# C: sqlite3SelectWrongNumTermsError
+pub safe func selectWrongNumTermsError(pParse: Parse, p: Select): void {
+    if ((p.selFlags & SF_Values) != 0) {
+        errorMsg(pParse, "all VALUES must have the same number of terms", []);
+    } else {
+        errorMsg(pParse, "SELECTs to the left and right of %s do not have the same number of result columns",
+                 [PrintfArg.Text(textBytes(selectOpName(p.op)))]);
+    }
+}
+
+# Looks up the index of the INDEXED BY clause of the FROM clause term pFrom: an error if the table has no such
+# index.
+# C: sqlite3IndexedByLookup
+pub safe func indexedByLookup(pParse0: Parse, pFrom0: SrcItem): int {
+    let pParse = pParse0;
+    let pFrom = pFrom0;
+    let pTab = pFrom.pTab.unwrap();
+    let zIndexedBy = pFrom.zIndexedBy.unwrap();
+    var pIdx = pTab.pIndex;
+    while (pIdx != None && strICmp(pIdx.unwrap().zName, zIndexedBy) != 0) {
+        pIdx = pIdx.unwrap().pNext;
+    }
+    if (pIdx == None) {
+        errorMsg(pParse, "no such index: %s", [PrintfArg.Text(zIndexedBy)]);
+        pParse.checkSchema = 1;
+        return SQLITE_ERROR;
+    }
+    pFrom.pIBIndex = pIdx;
+    return SQLITE_OK;
+}
+
+# Detects compound SELECT statements that use an ORDER BY clause with an alternative collating sequence.
+#
+#    SELECT ... FROM t1 EXCEPT SELECT ... FROM t2 ORDER BY .. COLLATE ...
+#
+# These are rewritten as a subquery:
+#
+#    SELECT * FROM (SELECT ... FROM t1 EXCEPT SELECT ... FROM t2) ORDER BY ... COLLATE ...
+#
+# This transformation is necessary because the multiSelectOrderBy() routine that generates the code for a
+# compound SELECT with an ORDER BY clause uses a merge algorithm that requires the same collating sequence on
+# the result columns as on the ORDER BY clause. See ticket http://www.sqlite.org/src/info/6709574d2a
+#
+# This transformation is only needed for EXCEPT, INTERSECT, and UNION. The UNION ALL operator works fine with
+# multiSelectOrderBy() even when there are COLLATE terms in the ORDER BY.
+# C: convertCompoundSelectToSubquery
+safe func convertCompoundSelectToSubquery(pWalker: Walker, p0: Select): int {
+    let p = p0;
+    if (p.pPrior == None) { return WRC_Continue; }
+    if (p.pOrderBy == None) { return WRC_Continue; }
+    var pX: Option[Select] = Some(p);
+    while (pX != None && (pX.unwrap().op == TK_ALL || pX.unwrap().op == TK_SELECT)) {
+        pX = pX.unwrap().pPrior;
+    }
+    if (pX == None) { return WRC_Continue; }
+    let a = p.pOrderBy.unwrap().a;
+    # If iOrderByCol is already non-zero, then it has already been matched to a result column of the SELECT
+    # statement. This occurs when the SELECT is rewritten for window-functions processing and then passed to
+    # sqlite3SelectPrep() and similar a second time. The rewriting done by this function is not required in
+    # this case.
+    if (a[0].iOrderByCol != 0) { return WRC_Continue; }
+    var i = a.len() - 1;
+    while (i >= 0) {
+        if ((a[i].pExpr.unwrap().flags & EP_Collate) != 0) { break; }
+        i -= 1;
+    }
+    if (i < 0) { return WRC_Continue; }
+
+    # If we reach this point, that means the transformation is required.
+    let pParse = pWalker.pParse.unwrap();
+    let db = pParse.db;
+    let pNew = Select();
+    # C: the new SELECT is all zero when it is made the subquery of the FROM clause
+    pNew.addrOpenEphm0 = 0;
+    pNew.addrOpenEphm1 = 0;
+    let pNewSrc = srcListAppendFromTerm(pParse, None, None, None, noToken(), Some(pNew), None);
+    if (pNewSrc == None) { return WRC_Abort; }
+    # C: *pNew = *p
+    pNew.op = p.op;
+    pNew.nSelectRow = p.nSelectRow;
+    pNew.selFlags = p.selFlags;
+    pNew.iLimit = p.iLimit;
+    pNew.iOffset = p.iOffset;
+    pNew.selId = p.selId;
+    pNew.addrOpenEphm0 = p.addrOpenEphm0;
+    pNew.addrOpenEphm1 = p.addrOpenEphm1;
+    pNew.pEList = p.pEList;
+    pNew.pSrc = p.pSrc;
+    pNew.pWhere = p.pWhere;
+    pNew.pGroupBy = p.pGroupBy;
+    pNew.pHaving = p.pHaving;
+    pNew.pOrderBy = p.pOrderBy;
+    pNew.pPrior = p.pPrior;
+    pNew.pNext = p.pNext;
+    pNew.pLimit = p.pLimit;
+    pNew.pWith = p.pWith;
+    pNew.pWin = p.pWin;
+    pNew.pWinDefn = p.pWinDefn;
+    p.pSrc = pNewSrc;
+    p.pEList = exprListAppend(pParse, None, Some(exprStr(db, TK_ASTERISK, None)));
+    p.op = TK_SELECT;
+    p.pWhere = None;
+    pNew.pGroupBy = None;
+    pNew.pHaving = None;
+    pNew.pOrderBy = None;
+    p.pPrior = None;
+    p.pNext = None;
+    p.pWith = None;
+    p.pWinDefn = None;
+    p.selFlags = p.selFlags & bnot SF_Compound;
+    p.selFlags = p.selFlags | SF_Converted;
+    let pPrior = pNew.pPrior.unwrap();
+    pPrior.pNext = Some(pNew);
+    pNew.pLimit = None;
+    return WRC_Continue;
+}
+
+# An error if the FROM clause term pFrom has the arguments of a table-valued function, which it may not be.
+# C: cannotBeFunction
+safe func cannotBeFunction(pParse: Parse, pFrom: SrcItem): bool {
+    if (pFrom.isTabFunc) {
+        errorMsg(pParse, "'%s' is not a function", [optText(pFrom.zName)]);
+        return true;
+    }
+    return false;
+}
+
+# A char* that may be NULL, as an argument of a message.
+func optText(z: Option[list[uint8]]): PrintfArg {
+    match (z) {
+        Some(x) => { return PrintfArg.Text(x); }
+        None => {}
+    }
+    return PrintfArg.Null;
+}
+
+# pWith is the innermost of the nested WITH clauses in force, if any. If the table of the FROM clause term
+# pItem is really a common table expression, returns its definition and the WITH clause it belongs to.
+# C: searchWith
+func searchWith(pWith: Option[With], pItem: SrcItem): (Option[Cte], Option[With]) {
+    let zName = pItem.zName.unwrap();
+    var p = pWith;
+    while (p != None) {
+        let w = p.unwrap();
+        for (i in 0..w.a.len()) {
+            match (w.a[i].zName) {
+                Some(zCte) => {
+                    if (strICmp(zName, zCte) == 0) {
+                        return (Some(w.a[i]), p);
+                    }
+                }
+                None => {}
+            }
+        }
+        if (w.bView != 0) { break; }
+        p = w.pOuter;
+    }
+    return (None, None);
 }
 
 # Makes pWith the WITH clause in force, its outer clause the one that was (unless the statement has an error).
@@ -139,42 +867,712 @@ pub safe func withPush(pParse0: Parse, pWith0: Option[With], bFree: int): Option
     return pWith0;
 }
 
+# Checks whether the FROM clause term pFrom, which names a table, refers to a common table expression of the
+# WITH clauses in force. If it does, the term gets a transient table for the CTE and a copy of its SELECT, which
+# is expanded, and 1 is returned. Returns 0 if the term is no CTE, and 2 after an error (left in pParse).
+#
+# A CTE that refers to itself is recursive if its SELECT is a compound of UNION or UNION ALL: the terms from
+# the right that refer to the CTE, once each and not in a subquery, are the recursive ones. While the SELECT
+# of the CTE is expanded, Cte.zCteErr holds the message for a reference that is not allowed.
+# C: resolveFromTermToCte
+safe func resolveFromTermToCte(pParse0: Parse, pWalker: Walker, pFrom0: SrcItem): int {
+    let pParse = pParse0;
+    let pFrom = pFrom0;
+    if (pParse.pWith == None) {
+        # There are no WITH clauses in the stack. No match is possible
+        return 0;
+    }
+    if (pParse.nErr != 0) {
+        # Prior errors might have left pParse->pWith in a goofy state, so go no further.
+        return 0;
+    }
+    if (pFrom.zDatabase != None) {
+        # The FROM term contains a schema qualifier (ex: main.t1) and so it cannot possibly be a CTE reference.
+        return 0;
+    }
+    if (pFrom.notCte) {
+        # The FROM term is specifically excluded from matching a CTE. (1) It is part of a trigger that used to
+        # have zDatabase but had zDatabase removed by sqlite3FixTriggerStep(). (2) This is the first term in
+        # the FROM clause of an UPDATE.
+        return 0;
+    }
+    let (pCte0, pWith) = searchWith(pParse.pWith, pFrom);
+    if (pCte0 == None) {
+        # No match
+        return 0;
+    }
+    let pCte = pCte0.unwrap();
+    let db = pParse.db;
+    var iRecTab = -1;
+
+    # If pCte->zCteErr is non-NULL at this point, then this is an illegal recursive reference to the CTE: for
+    # example a reference in a subquery, or a second reference in one recursive term.
+    if (pCte.zCteErr != "") {
+        errorMsg(pParse, pCte.zCteErr, [optText(pCte.zName)]);
+        return 2;
+    }
+    if (cannotBeFunction(pParse, pFrom)) { return 2; }
+
+    let pTab = Table();
+    var pCteUse = CteUse();
+    match (pCte.pUse) {
+        Some(u) => { pCteUse = u; }
+        None => {
+            pCte.pUse = Some(pCteUse);
+            pCteUse.eM10d = pCte.eM10d;
+        }
+    }
+    pFrom.pTab = Some(pTab);
+    pTab.nTabRef = 1;
+    pTab.zName = pCte.zName.unwrap();
+    pTab.iPKey = -1;
+    pTab.nRowLogEst = 200;
+    pTab.tabFlags = pTab.tabFlags | TF_Ephemeral | TF_NoVisibleRowid;
+    pFrom.pSelect = selectDup(pCte.pSelect, 0);
+    if (db.mallocFailed) { return 2; }
+    let pSel = pFrom.pSelect.unwrap();
+    pSel.selFlags = pSel.selFlags | SF_CopyCte;
+    if (pFrom.isIndexedBy) {
+        errorMsg(pParse, "no such index: \"%s\"", [optText(pFrom.zIndexedBy)]);
+        return 2;
+    }
+    pFrom.isCte = true;
+    pFrom.pCteUse = Some(pCteUse);
+    pCteUse.nUse += 1;
+
+    # Check if this is a recursive CTE.
+    var pRecTerm = pSel;
+    let bMayRecursive = pSel.op == TK_ALL || pSel.op == TK_UNION;
+    while (bMayRecursive && pRecTerm.op == pSel.op) {
+        let pSrc = pRecTerm.pSrc.unwrap();
+        for (i in 0..pSrc.a.len()) {
+            let pItem = pSrc.a[i];
+            var same = false;
+            if (pItem.zDatabase == None) {
+                match (pItem.zName) {
+                    Some(zItem) => { same = strICmp(zItem, pTab.zName) == 0; }
+                    None => {}
+                }
+            }
+            if (same) {
+                pItem.pTab = Some(pTab);
+                pTab.nTabRef += 1;
+                pItem.isRecursive = true;
+                if ((pRecTerm.selFlags & SF_Recursive) != 0) {
+                    errorMsg(pParse, "multiple references to recursive table: %s", [optText(pCte.zName)]);
+                    return 2;
+                }
+                pRecTerm.selFlags = pRecTerm.selFlags | SF_Recursive;
+                if (iRecTab < 0) {
+                    iRecTab = pParse.nTab;
+                    pParse.nTab += 1;
+                }
+                pItem.iCursor = iRecTab;
+            }
+        }
+        if ((pRecTerm.selFlags & SF_Recursive) == 0) { break; }
+        pRecTerm = pRecTerm.pPrior.unwrap();
+    }
+
+    pCte.zCteErr = "circular reference: %s";
+    let pSavedWith = pParse.pWith;
+    pParse.pWith = pWith;
+    if ((pSel.selFlags & SF_Recursive) != 0) {
+        pRecTerm.pWith = pSel.pWith;
+        let rc = walkSelect(pWalker, Some(pRecTerm));
+        pRecTerm.pWith = None;
+        if (rc != 0) {
+            pParse.pWith = pSavedWith;
+            return 2;
+        }
+    } else {
+        if (walkSelect(pWalker, Some(pSel)) != 0) {
+            pParse.pWith = pSavedWith;
+            return 2;
+        }
+    }
+    pParse.pWith = pWith;
+
+    var pLeft = pSel;
+    while (pLeft.pPrior != None) { pLeft = pLeft.pPrior.unwrap(); }
+    var pEList = pLeft.pEList;
+    match (pCte.pCols) {
+        Some(pCols) => {
+            match (pEList) {
+                Some(el) => {
+                    if (el.a.len() != pCols.a.len()) {
+                        errorMsg(pParse, "table %s has %d values for %d columns",
+                                 [optText(pCte.zName), PrintfArg.Int(el.a.len()), PrintfArg.Int(pCols.a.len())]);
+                        pParse.pWith = pSavedWith;
+                        return 2;
+                    }
+                }
+                None => {}
+            }
+            pEList = pCte.pCols;
+        }
+        None => {}
+    }
+
+    let (_, aCol) = columnsFromExprList(pParse, pEList);
+    pTab.aCol = aCol;
+    if (bMayRecursive) {
+        if ((pSel.selFlags & SF_Recursive) != 0) {
+            pCte.zCteErr = "multiple recursive references: %s";
+        } else {
+            pCte.zCteErr = "recursive reference in a subquery: %s";
+        }
+        walkSelect(pWalker, Some(pSel));
+    }
+    pCte.zCteErr = "";
+    pParse.pWith = pSavedWith;
+    # Success
+    return 1;
+}
+
+# If the SELECT passed as the second argument has an associated WITH clause, pop it from the stack stored as
+# part of the Parse object.
+#
+# This function is used as the xSelectCallback2() callback by sqlite3SelectExpand() when walking a SELECT tree
+# to resolve table names and other FROM clause elements.
+# C: sqlite3SelectPopWith
+pub safe func selectPopWith(pWalker: Walker, p: Select): void {
+    let pParse0 = pWalker.pParse.unwrap();
+    let pParse = pParse0;
+    if (pParse.pWith != None && p.pPrior == None) {
+        match (findRightmost(p).pWith) {
+            Some(pWith) => { pParse.pWith = pWith.pOuter; }
+            None => {}
+        }
+    }
+}
+
+# The SrcItem pFrom is a subquery that has been expanded: it gets the transient table that describes its
+# result set, whose columns are named after the result set of the subquery.
+# C: sqlite3ExpandSubquery
+pub safe func expandSubquery(pParse: Parse, pFrom0: SrcItem): int {
+    let pFrom = pFrom0;
+    var pSel = pFrom.pSelect.unwrap();
+    let pTab = Table();
+    pFrom.pTab = Some(pTab);
+    pTab.nTabRef = 1;
+    match (pFrom.zAlias) {
+        Some(zAlias) => { pTab.zName = zAlias; }
+        None => { pTab.zName = srcItemName(pFrom); }
+    }
+    while (pSel.pPrior != None) { pSel = pSel.pPrior.unwrap(); }
+    let (_, aCol) = columnsFromExprList(pParse, pSel.pEList);
+    pTab.aCol = aCol;
+    pTab.iPKey = -1;
+    pTab.eTabType = TABTYP_VIEW;
+    pTab.nRowLogEst = 200;
+    # The usual case - do not allow ROWID on a subquery (no SQLITE_ALLOW_ROWID_IN_VIEW)
+    pTab.tabFlags = pTab.tabFlags | TF_Ephemeral | TF_NoVisibleRowid;
+    if (pParse.nErr != 0) { return SQLITE_ERROR; }
+    return SQLITE_OK;
+}
+
+# Whether the name zName is in the USING clause of one of the N terms of the FROM clause pSrc that follow
+# term iBase.
+# C: inAnyUsingClause (pBase is &pSrc->a[iBase])
+func inAnyUsingClause(zName: list[uint8], pSrc: SrcList, iBase: int, n0: int): bool {
+    var n = n0;
+    var i = iBase;
+    while (n > 0) {
+        n -= 1;
+        i += 1;
+        if (!pSrc.a[i].isUsing) { continue; }
+        match (pSrc.a[i].pUsing) {
+            Some(u) => {
+                if (idListIndex(u, zName) >= 0) { return true; }
+            }
+            None => {}
+        }
+    }
+    return false;
+}
+
+# This routine is a Walker callback for "expanding" a SELECT statement. "Expanding" means to do the following:
+#
+#    (1)  Make sure VDBE cursor numbers have been assigned to every element of the FROM clause.
+#
+#    (2)  Fill in the pTabList->a[].pTab fields in the SrcList that defines FROM clause. When views appear in
+#         the FROM clause, fill in pTabList->a[].pSelect with a copy of the SELECT statement that implements
+#         the view. A copy is made of the view's SELECT statement so that we can freely modify or delete that
+#         statement without worrying about messing up the persistent representation of the view.
+#
+#    (3)  Add terms to the WHERE clause to accommodate the NATURAL keyword on joins and the ON and USING
+#         clause of joins.
+#
+#    (4)  Scan the list of columns in the result set (pEList) looking for instances of the "*" operator or the
+#         TABLE.* operator. If found, expand each "*" to be every column in every table and TABLE.* to be
+#         every column in TABLE.
+# C: selectExpander
+safe func selectExpander(pWalker0: Walker, p0: Select): int {
+    let pWalker = pWalker0;
+    let p = p0;
+    let pParse0 = pWalker.pParse.unwrap();
+    let pParse = pParse0;
+    let db = pParse.db;
+    let selFlags = p.selFlags;
+    var elistFlags = 0;
+
+    p.selFlags = p.selFlags | SF_Expanded;
+    if (db.mallocFailed) {
+        return WRC_Abort;
+    }
+    if ((selFlags & SF_Expanded) != 0) {
+        return WRC_Prune;
+    }
+    if (pWalker.eCode != 0) {
+        # Renumber selId because it has been copied from a view
+        pParse.nSelect += 1;
+        p.selId = pParse.nSelect;
+    }
+    let pTabList = p.pSrc.unwrap();
+    let pEList = p.pEList.unwrap();
+    if (pParse.pWith != None && (p.selFlags & SF_View) != 0) {
+        if (p.pWith == None) {
+            p.pWith = Some(With());
+        }
+        let w = p.pWith.unwrap();
+        w.bView = 1;
+    }
+    withPush(pParse, p.pWith, 0);
+
+    # Make sure cursor numbers have been assigned to all entries in the FROM clause of the SELECT statement.
+    srcListAssignCursors(pParse, pTabList);
+
+    # Look up every table named in the FROM clause of the select. If an entry of the FROM clause is a subquery
+    # instead of a table or view, then create a transient table structure to describe the subquery.
+    for (i in 0..pTabList.a.len()) {
+        let pFrom = pTabList.a[i];
+        if (pFrom.pTab != None) { continue; }
+        if (pFrom.zName == None) {
+            # A sub-query in the FROM clause of a SELECT
+            if (walkSelect(pWalker, pFrom.pSelect) != 0) { return WRC_Abort; }
+            if (expandSubquery(pParse, pFrom) != 0) { return WRC_Abort; }
+        } else {
+            let rc = resolveFromTermToCte(pParse, pWalker, pFrom);
+            if (rc != 0) {
+                if (rc > 1) { return WRC_Abort; }
+            } else {
+                # An ordinary table or view name in the FROM clause
+                pFrom.pTab = locateTableItem(pParse, 0, pFrom);
+                if (pFrom.pTab == None) { return WRC_Abort; }
+                let pTab = pFrom.pTab.unwrap();
+                if (pTab.nTabRef >= 0xffff) {
+                    errorMsg(pParse, "too many references to \"%s\": max 65535", [PrintfArg.Text(pTab.zName)]);
+                    pFrom.pTab = None;
+                    return WRC_Abort;
+                }
+                takeTabRef(pParse, pTab);
+                if (!isVirtual(pTab) && cannotBeFunction(pParse, pFrom)) {
+                    return WRC_Abort;
+                }
+                if (!isOrdinaryTable(pTab)) {
+                    let eCodeOrig = pWalker.eCode;
+                    if (viewGetColumnNames(pParse, pTab) != 0) { return WRC_Abort; }
+                    if (isView(pTab)) {
+                        if ((db.flags & SQLITE_EnableView) == 0 && schemaToIndex(db, pTab.pSchema) != 1) {
+                            errorMsg(pParse, "access to view \"%s\" prohibited", [PrintfArg.Text(pTab.zName)]);
+                        }
+                        pFrom.pSelect = selectDup(pTab.pSelect, 0);
+                    }
+                    # C: "unsafe use of virtual table" comes with virtual tables (E23), for which
+                    # sqlite3ViewGetColumnNames panics until then.
+                    # C: nCol = pTab->nCol; pTab->nCol = -1
+                    let wasBusy = pTab.bColsBusy;
+                    pTab.bColsBusy = true;
+                    # Turn on Select.selId renumbering
+                    pWalker.eCode = 1;
+                    walkSelect(pWalker, pFrom.pSelect);
+                    pWalker.eCode = eCodeOrig;
+                    pTab.bColsBusy = wasBusy;
+                }
+            }
+        }
+
+        # Locate the index named by the INDEXED BY clause, if any.
+        if (pFrom.isIndexedBy && indexedByLookup(pParse, pFrom) != 0) {
+            return WRC_Abort;
+        }
+    }
+
+    # Process NATURAL keywords, and ON and USING clauses of joins.
+    if (pParse.nErr != 0 || processJoin(pParse, p) != 0) {
+        return WRC_Abort;
+    }
+
+    # For every "*" that occurs in the column list, insert the names of all columns in all tables. And for
+    # every TABLE.* insert the names of all columns in TABLE. The parser inserted a special expression with
+    # the TK_ASTERISK operator for each "*" that it found in the column list. The following code just has to
+    # locate the TK_ASTERISK expressions and expand each one to the list of all columns in all tables.
+    #
+    # The first loop just checks to see if there are any "*" operators that need expanding.
+    var k = 0;
+    while (k < pEList.a.len()) {
+        let pE = pEList.a[k].pExpr.unwrap();
+        if (pE.op == TK_ASTERISK) { break; }
+        if (pE.op == TK_DOT && pE.pRight.unwrap().op == TK_ASTERISK) { break; }
+        elistFlags = elistFlags | pE.flags;
+        k += 1;
+    }
+    if (k < pEList.a.len()) {
+        # If we get here it means the result set contains one or more "*" operators that need to be expanded.
+        # Loop through each expression in the result set and expand them one by one.
+        let a = pEList.a;
+        var pNew: Option[ExprList] = None;
+        let flags = db.flags;
+        let longNames = (flags & SQLITE_FullColNames) != 0 && (flags & SQLITE_ShortColNames) == 0;
+        let nested = (selFlags & SF_NestedFrom) != 0;
+
+        k = 0;
+        while (k < a.len()) {
+            let pE = a[k].pExpr.unwrap();
+            elistFlags = elistFlags | pE.flags;
+            var isStar = pE.op == TK_ASTERISK;
+            if (pE.op == TK_DOT && pE.pRight.unwrap().op == TK_ASTERISK) { isStar = true; }
+            if (!isStar) {
+                # This particular expression does not need to be expanded.
+                pNew = exprListAppend(pParse, pNew, a[k].pExpr);
+                match (pNew) {
+                    Some(l) => {
+                        let pLast = l.a[l.a.len() - 1];
+                        pLast.zEName = a[k].zEName;
+                        pLast.eEName = a[k].eEName;
+                    }
+                    None => {}
+                }
+            } else {
+                # This expression is a "*" or a "TABLE.*" and needs to be expanded.
+                # Set when TABLE matches
+                var tableSeen = false;
+                # The text of the name of TABLE
+                var zTName: Option[list[uint8]] = None;
+                var iErrOfst = 0;
+                if (pE.op == TK_DOT) {
+                    zTName = pE.pLeft.unwrap().zToken;
+                    iErrOfst = pE.pRight.unwrap().w;
+                } else {
+                    iErrOfst = pE.w;
+                }
+                for (i in 0..pTabList.a.len()) {
+                    let pFrom = pTabList.a[i];
+                    # The table for this data source
+                    let pTab = pFrom.pTab.unwrap();
+                    # The result set of a nested FROM clause
+                    var pNestedFrom: Option[ExprList] = None;
+                    # The schema name for this data source
+                    var zSchemaName: Option[list[uint8]] = None;
+                    # The USING clause of the next term
+                    var pUsing: Option[IdList] = None;
+                    # The AS name for this data source
+                    var zTabName = pTab.zName;
+                    match (pFrom.zAlias) {
+                        Some(zAlias) => { zTabName = zAlias; }
+                        None => {}
+                    }
+                    if (db.mallocFailed) { break; }
+                    if (pFrom.isNestedFrom) {
+                        pNestedFrom = pFrom.pSelect.unwrap().pEList;
+                    } else {
+                        var other = false;
+                        match (zTName) {
+                            Some(zt) => { other = strICmp(zt, zTabName) != 0; }
+                            None => {}
+                        }
+                        if (other) { continue; }
+                        let iDb = schemaToIndex(db, pTab.pSchema);
+                        if (iDb >= 0) {
+                            zSchemaName = Some(db.aDb[iDb].zDbSName);
+                        } else {
+                            zSchemaName = Some(textBytes("*"));
+                        }
+                    }
+                    if (i + 1 < pTabList.a.len() && pTabList.a[i + 1].isUsing && nested) {
+                        pUsing = pTabList.a[i + 1].pUsing;
+                        let u = pUsing.unwrap();
+                        for (ii in 0..u.a.len()) {
+                            let zUName = u.a[ii].zName.unwrap();
+                            let pRight = exprStr(db, TK_ID, Some(zUName));
+                            exprSetErrorOffset(Some(pRight), iErrOfst);
+                            pNew = exprListAppend(pParse, pNew, Some(pRight));
+                            match (pNew) {
+                                Some(l) => {
+                                    let pX = l.a[l.a.len() - 1];
+                                    pX.zEName = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "..%s",
+                                                                [PrintfArg.Text(zUName)]);
+                                    pX.eEName = ENAME_TAB;
+                                    pX.bUsingTerm = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+
+                    # The number of columns, including the rowid
+                    var nAdd = pTab.aCol.len();
+                    if (visibleRowid(pTab) && nested) { nAdd += 1; }
+                    for (j in 0..nAdd) {
+                        var zName: list[uint8] = [];
+                        if (j == pTab.aCol.len()) {
+                            match (rowidAlias(pTab)) {
+                                Some(zr) => { zName = zr; }
+                                None => { continue; }
+                            }
+                        } else {
+                            zName = pTab.aCol[j].zCnName;
+
+                            # If pTab is actually an SF_NestedFrom sub-select, do not expand any ENAME_ROWID
+                            # columns.
+                            var skip = false;
+                            match (pNestedFrom) {
+                                Some(nf) => {
+                                    if (nf.a[j].eEName == ENAME_ROWID) {
+                                        skip = true;
+                                    } else if (zTName != None) {
+                                        let (hit, _) = matchEName(nf.a[j], None, zTName, None, false);
+                                        skip = !hit;
+                                    }
+                                }
+                                None => {}
+                            }
+                            if (skip) { continue; }
+
+                            # If a column is marked as 'hidden', omit it from the expanded result-set list
+                            # unless the SELECT has the SF_IncludeHidden bit set.
+                            if ((p.selFlags & SF_IncludeHidden) == 0 && isHiddenColumn(pTab.aCol[j])) {
+                                continue;
+                            }
+                            if ((pTab.aCol[j].colFlags & COLFLAG_NOEXPAND) != 0 && zTName == None && !nested) {
+                                continue;
+                            }
+                        }
+                        tableSeen = true;
+
+                        if (i > 0 && zTName == None && !nested) {
+                            if (pFrom.isUsing && idListIndex(pFrom.pUsing.unwrap(), zName) >= 0) {
+                                # In a join with a USING clause, omit columns in the using clause from the
+                                # table on the right.
+                                continue;
+                            }
+                        }
+                        let pRight = exprStr(db, TK_ID, Some(zName));
+                        var pNewExpr: Option[Expr] = Some(pRight);
+                        var qualify = inRenameObject(pParse);
+                        if (pTabList.a.len() > 1) {
+                            if ((pFrom.jointype & JT_LTORJ) == 0 || nested
+                                || !inAnyUsingClause(zName, pTabList, i, pTabList.a.len() - i - 1)) {
+                                qualify = true;
+                            }
+                        }
+                        if (qualify) {
+                            var pLeft = exprStr(db, TK_ID, Some(zTabName));
+                            pNewExpr = pExpr(pParse, TK_DOT, Some(pLeft), Some(pRight));
+                            if (inRenameObject(pParse) && pE.pLeft != None) {
+                                panic("sqlite.compile.select: sqlite3RenameTokenRemap comes with alter.c");
+                            }
+                            match (zSchemaName) {
+                                Some(zs) => {
+                                    pLeft = exprStr(db, TK_ID, Some(zs));
+                                    pNewExpr = pExpr(pParse, TK_DOT, Some(pLeft), pNewExpr);
+                                }
+                                None => {}
+                            }
+                        }
+                        exprSetErrorOffset(pNewExpr, iErrOfst);
+                        pNew = exprListAppend(pParse, pNew, pNewExpr);
+                        if (pNew == None) {
+                            # OOM
+                            break;
+                        }
+                        let l = pNew.unwrap();
+                        let pX = l.a[l.a.len() - 1];
+                        if (nested && !inRenameObject(pParse)) {
+                            match (pNestedFrom) {
+                                Some(nf) => { pX.zEName = nf.a[j].zEName; }
+                                None => {
+                                    pX.zEName = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "%s.%s.%s",
+                                                                [optText(zSchemaName), PrintfArg.Text(zTabName),
+                                                                 PrintfArg.Text(zName)]);
+                                }
+                            }
+                            if (j == pTab.aCol.len()) {
+                                pX.eEName = ENAME_ROWID;
+                            } else {
+                                pX.eEName = ENAME_TAB;
+                            }
+                            var noExpand = false;
+                            if (pFrom.isUsing && idListIndex(pFrom.pUsing.unwrap(), zName) >= 0) {
+                                noExpand = true;
+                            }
+                            match (pUsing) {
+                                Some(u) => {
+                                    if (idListIndex(u, zName) >= 0) { noExpand = true; }
+                                }
+                                None => {}
+                            }
+                            if (j < pTab.aCol.len() && (pTab.aCol[j].colFlags & COLFLAG_NOEXPAND) != 0) {
+                                noExpand = true;
+                            }
+                            if (noExpand) {
+                                pX.bNoExpand = true;
+                            }
+                        } else if (longNames) {
+                            pX.zEName = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "%s.%s",
+                                                        [PrintfArg.Text(zTabName), PrintfArg.Text(zName)]);
+                            pX.eEName = ENAME_NAME;
+                        } else {
+                            pX.zEName = Some(zName);
+                            pX.eEName = ENAME_NAME;
+                        }
+                    }
+                }
+                if (!tableSeen) {
+                    match (zTName) {
+                        Some(zt) => { errorMsg(pParse, "no such table: %s", [PrintfArg.Text(zt)]); }
+                        None => { errorMsg(pParse, "no tables specified", []); }
+                    }
+                }
+            }
+            k += 1;
+        }
+        p.pEList = pNew;
+    }
+    match (p.pEList) {
+        Some(el) => {
+            if (el.a.len() > db.aLimit[SQLITE_LIMIT_COLUMN]) {
+                errorMsg(pParse, "too many columns in result set", []);
+                return WRC_Abort;
+            }
+            if ((elistFlags & (EP_HasFunc | EP_Subquery)) != 0) {
+                p.selFlags = p.selFlags | SF_ComplexResult;
+            }
+        }
+        None => {}
+    }
+    return WRC_Continue;
+}
+
+# This routine "expands" a SELECT statement and all of its subqueries. For additional information on what it
+# means to "expand" a SELECT statement, see the comment on the selectExpand worker callback above.
+#
+# Expanding a SELECT statement is the first step in processing a SELECT statement. The SELECT statement must be
+# expanded before name resolution is performed.
+#
+# If anything goes wrong, an error message is written into pParse. The calling function can detect the problem
+# by looking at pParse->nErr and/or pParse->db->mallocFailed.
+# C: sqlite3SelectExpand
+safe func selectExpand(pParse: Parse, pSelect: Select): void {
+    let w = Walker();
+    w.xExprCallback = exprWalkNoop;
+    w.pParse = Some(pParse);
+    if (pParse.hasCompound != 0) {
+        w.xSelectCallback = convertCompoundSelectToSubquery;
+        w.hasSelectCallback = true;
+        w.hasSelectCallback2 = false;
+        walkSelect(w, Some(pSelect));
+    }
+    w.xSelectCallback = selectExpander;
+    w.hasSelectCallback = true;
+    w.xSelectCallback2 = selectPopWith;
+    w.hasSelectCallback2 = true;
+    w.bWalkWinDefn = true;
+    w.eCode = 0;
+    walkSelect(w, Some(pSelect));
+}
+
+# This is a Walker.xSelectCallback2 callback for the sqlite3SelectTypeInfo() interface.
+#
+# For each FROM-clause subquery, add Column.zType, Column.zColl, and Column.affinity information to the Table
+# structure that represents the result set of that subquery.
+#
+# The Table structure that represents the result set was constructed by selectExpander() but the type and
+# collation and affinity information was omitted at that point because identifiers had not yet been resolved.
+# This routine is called after identifier resolution.
+# C: selectAddSubqueryTypeInfo
+safe func selectAddSubqueryTypeInfo(pWalker: Walker, p0: Select): void {
+    let p = p0;
+    if ((p.selFlags & SF_HasTypeInfo) != 0) { return; }
+    p.selFlags = p.selFlags | SF_HasTypeInfo;
+    let pParse = pWalker.pParse.unwrap();
+    let pTabList = p.pSrc.unwrap();
+    for (i in 0..pTabList.a.len()) {
+        let pFrom = pTabList.a[i];
+        let pTab = pFrom.pTab.unwrap();
+        if ((pTab.tabFlags & TF_Ephemeral) != 0) {
+            # A sub-query in the FROM clause of a SELECT
+            match (pFrom.pSelect) {
+                Some(pSel) => { subqueryColumnTypes(pParse, pTab, pSel, SQLITE_AFF_NONE); }
+                None => {}
+            }
+        }
+    }
+}
+
+# This routine adds datatype and collating sequence information to the Table structures of all FROM-clause
+# subqueries in a SELECT statement.
+#
+# Use this routine after name resolution.
+# C: sqlite3SelectAddTypeInfo
+safe func selectAddTypeInfo(pParse: Parse, pSelect: Select): void {
+    let w = Walker();
+    w.xSelectCallback = selectWalkNoop;
+    w.hasSelectCallback = true;
+    w.xSelectCallback2 = selectAddSubqueryTypeInfo;
+    w.hasSelectCallback2 = true;
+    w.xExprCallback = exprWalkNoop;
+    w.pParse = Some(pParse);
+    walkSelect(w, Some(pSelect));
+}
+
+# This routine sets up a SELECT statement for processing. The following is accomplished:
+#
+#     *  VDBE Cursor numbers are assigned to all FROM-clause terms.
+#     *  Ephemeral Table objects are created for all FROM-clause subqueries.
+#     *  ON and USING clauses are shifted into WHERE statements
+#     *  Wildcards "*" and "TABLE.*" in result sets are expanded.
+#     *  Identifiers in expression are matched to tables.
+#
+# This routine acts recursively on all subqueries within the SELECT.
+# C: sqlite3SelectPrep
+pub safe func selectPrep(pParse: Parse, p: Select, pOuterNC: Option[NameContext]): void {
+    if (pParse.db.mallocFailed) { return; }
+    if ((p.selFlags & SF_HasTypeInfo) != 0) { return; }
+    selectExpand(pParse, p);
+    if (pParse.nErr != 0) { return; }
+    resolveSelectNames(pParse, p, pOuterNC);
+    if (pParse.nErr != 0) { return; }
+    selectAddTypeInfo(pParse, p);
+}
+
+# Whether the stub of sqlite3Select prepares the SELECT before it records it (the resolve-mode oracle).
+var gSelectPrepMode: bool = false;
+
+# Makes the stub of sqlite3Select do, or not do, what sqlite3Select does before it generates code: the
+# authorizer's SQLITE_SELECT check and sqlite3SelectPrep. The recorded SELECT is then the prepared one.
+pub safe func setSelectPrepMode(bPrep: bool): void {
+    gSelectPrepMode = bPrep;
+}
+
 # Code generation for a SELECT comes with E14: until then the call is recorded (decision 0006). The parser
-# passes a SelectDest of SRT_Output, which is all it records.
+# passes a SelectDest of SRT_Output, which is all it records. In prep mode (setSelectPrepMode) the SELECT is
+# first checked with the authorizer and prepared, as sqlite3Select starts by doing.
 # C: sqlite3Select
 pub safe func select(pParse: Parse, p: Option[Select], eDest: int): int {
     recCall("sqlite3Select");
+    if (gSelectPrepMode) {
+        match (p) {
+            Some(s) => {
+                if (pParse.nErr == 0 && authCheck(pParse, SQLITE_SELECT, None, None, None) == SQLITE_OK) {
+                    selectPrep(pParse, s, None);
+                }
+            }
+            None => {}
+        }
+    }
     recSelect("p", p);
     recInt("eDest", eDest);
     return 0;
-}
-
-# Expanding a SELECT and resolving its names, before it is coded, comes with E12 commit C. A schema's CREATE
-# TABLE, CREATE INDEX and CHECK expressions hold no subquery (resolution refuses one), so reading a schema
-# never gets here.
-# C: sqlite3SelectPrep
-pub safe func selectPrep(pParse: Parse, p: Select, pOuterNC: Option[NameContext]): void {
-    panic("sqlite.compile.select: sqlite3SelectPrep comes with E12 commit C");
-}
-
-# The error for compound SELECTs, or VALUES rows, of different widths.
-# C: sqlite3SelectWrongNumTermsError
-pub safe func selectWrongNumTermsError(pParse: Parse, p: Select): void {
-    if ((p.selFlags & SF_Values) != 0) {
-        errorMsg(pParse, "all VALUES must have the same number of terms", []);
-    } else {
-        errorMsg(pParse, "SELECTs to the left and right of %s do not have the same number of result columns",
-                 [PrintfArg.Text(textBytes(selectOpName(p.op)))]);
-    }
-}
-
-# Marks column iCol of the subquery in the FROM clause pItem as used.
-# C: sqlite3SrcItemColumnUsed
-pub safe func srcItemColumnUsed(pItem: SrcItem, iCol: int): void {
-    if (pItem.isNestedFrom) {
-        let pResults0 = pItem.pSelect.unwrap().pEList.unwrap();
-        let pResults = pResults0;
-        let it = pResults.a[iCol];
-        it.bUsed = true;
-    }
 }

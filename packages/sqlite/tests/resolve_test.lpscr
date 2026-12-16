@@ -1,0 +1,258 @@
+@mode(host.scripted)
+
+# Tests of preparing a SELECT (sqlite.compile.select's sqlite3SelectPrep): expansion of the FROM clauses (tables,
+# views, subqueries, common table expressions, joins) and of "*", name resolution (resolve.c) with the
+# authorizer (auth.c), and the column types of subqueries. Known answers come from C SQLite 3.46.0
+# (tests/data/resolve.kat; oracle/kat/ast.c resolve): for each case, C wrote a database with the case's schema,
+# and a new connection parsed each statement with sqlite3Select's hook preparing the SELECT before recording
+# it. The case gives the rows of sqlite_schema and the b-tree's meta values, which the port takes as its
+# database; the first statement that looks up a table reads the schema (sqlite3ReadSchema). A statement's mode
+# says what it runs with: 1 to 3 an authorizer, whose calls are part of the record, 4 views disabled, 5 full
+# column names, 6 a limit of 10 columns.
+#
+# Not covered: a name used more than four times in a result set, whose later copies C numbers with
+# sqlite3_randomness.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_DENY, SQLITE_IGNORE, SQLITE_READ, SQLITE_FUNCTION, SQLITE_SELECT,
+                           SQLITE_LIMIT_COLUMN);
+from sqlite.db import (Sqlite3, newConnection, SQLITE_EnableView, SQLITE_FullColNames, SQLITE_ShortColNames);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.parse.context import (Parse);
+from sqlite.parse.tokenize import (runParser);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.compile.select import (setSelectPrepMode);
+from sqlite.compile.auth import (setAuthorizer);
+from sqlite.util.bytes import (fromList);
+from sqlite.util.treeview import (treeviewTake, treeviewOutS);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func hexDigit(c: string): int {
+    return "0123456789abcdef".indexOf(c);
+}
+
+func fromHex(h: string): list[uint8] {
+    var out: list[uint8] = [];
+    if (h == "-") { return out; }
+    var i = 0;
+    while (i + 1 < h.len()) {
+        out.push((hexDigit(h[i : i + 1]) * 16 + hexDigit(h[i + 1 : i + 2])) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+# A column of a row: None for "!".
+func colOf(h: string): Option[list[uint8]] {
+    if (h == "!") { return None; }
+    return Some(fromHex(h));
+}
+
+func toHex(b: list[uint8]): string {
+    if (b.len() == 0) { return "-"; }
+    let digits = "0123456789abcdef";
+    var s = "";
+    for (x in b) {
+        let v = x as int;
+        s = s + digits[v // 16 : v // 16 + 1] + digits[v % 16 : v % 16 + 1];
+    }
+    return s;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    for (i in 0..s.len()) {
+        v = v * 10 + "0123456789".indexOf(s[i : i + 1]);
+    }
+    return v;
+}
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+# The text of ASCII bytes (the names the authorizer is told are ASCII).
+func textOf(z: list[uint8]): string {
+    let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v >= 32 && v < 127) {
+            s = s + ascii[v - 32 : v - 31];
+        } else {
+            s = s + "?";
+        }
+    }
+    return s;
+}
+
+# An argument of the authorizer: "!" for NULL (C: katAuthStr).
+func authStr(z: Option[list[uint8]]): string {
+    match (z) {
+        Some(t) => { return textOf(t); }
+        None => {}
+    }
+    return "!";
+}
+
+func isName(z: Option[list[uint8]], name: string): bool {
+    match (z) {
+        Some(t) => { return textOf(t) == name; }
+        None => {}
+    }
+    return false;
+}
+
+# The authorizer's mode of the statement being parsed (C: katAuthMode).
+var gAuthMode: int = 0;
+
+# The oracle's authorizer (C: katAuth in oracle/kat/ast-hooks.h): it records each call, and answers by name.
+func katAuth(code: int, z1: Option[list[uint8]], z2: Option[list[uint8]], z3: Option[list[uint8]],
+             z4: Option[list[uint8]]): int {
+    var rc = SQLITE_OK;
+    if (code == SQLITE_READ && z2 != None) {
+        if (isName(z2, "secret")) {
+            rc = SQLITE_DENY;
+        } else if (isName(z2, "hidden")) {
+            rc = SQLITE_IGNORE;
+        } else if (isName(z2, "badrc")) {
+            rc = 99;
+        }
+    } else if (code == SQLITE_FUNCTION && z2 != None) {
+        if (isName(z2, "upper")) {
+            rc = SQLITE_DENY;
+        } else if (isName(z2, "lower")) {
+            rc = SQLITE_IGNORE;
+        } else if (isName(z2, "hex")) {
+            rc = 99;
+        }
+    } else if (code == SQLITE_SELECT) {
+        if (gAuthMode == 2) { rc = SQLITE_DENY; }
+        if (gAuthMode == 3) { rc = 99; }
+    }
+    safe {
+        treeviewOutS("  auth " + str(code) + " " + authStr(z1) + " " + authStr(z2) + " " + authStr(z3) + " " +
+                     authStr(z4) + " -> " + str(rc) + "\n");
+    }
+    return rc;
+}
+
+func noAuth(code: int, z1: Option[list[uint8]], z2: Option[list[uint8]], z3: Option[list[uint8]],
+            z4: Option[list[uint8]]): int {
+    return SQLITE_OK;
+}
+
+# A connection whose main database holds the rows of sqlite_schema and the meta values of a case, not read yet.
+func openCase(rows: list[string], dbLine: string): Sqlite3 {
+    let db = newConnection();
+    let d = dbLine.split(" ");
+    let pDb = db.aDb[0];
+    safe {
+        pDb.hasBt = d[3] == "1";
+        var meta: list[int] = [];
+        for (i in 0..5) { meta.push(decimal(d[4 + i])); }
+        pDb.aMeta = meta;
+        pDb.mxPage = decimal(d[9]);
+        var aRow: list[list[Option[list[uint8]]]] = [];
+        for (r in rows) {
+            let f = r.split(" ");
+            aRow.push([colOf(f[2]), colOf(f[3]), colOf(f[4]), colOf(f[5]), colOf(f[6])]);
+        }
+        pDb.aSchemaRow = aRow;
+    }
+    return db;
+}
+
+# Parses sql on db in the mode given: the record of the calls, then the outcome, as the kat writes them.
+func parseRecord(db0: Sqlite3, sql: list[uint8], mode: int): (string, string) {
+    let db = db0;
+    gAuthMode = 0;
+    if (mode <= 3) { gAuthMode = mode; }
+    var rec = "";
+    var outcome = "";
+    let savedFlags = db.flags;
+    let savedLimit = db.aLimit[SQLITE_LIMIT_COLUMN];
+    safe {
+        if (gAuthMode != 0) {
+            setAuthorizer(db, katAuth, true);
+        } else {
+            setAuthorizer(db, noAuth, false);
+        }
+        if (mode == 4) { db.flags = db.flags & bnot SQLITE_EnableView; }
+        if (mode == 5) { db.flags = (db.flags | SQLITE_FullColNames) & bnot SQLITE_ShortColNames; }
+        if (mode == 6) { db.aLimit[SQLITE_LIMIT_COLUMN] = 10; }
+        db.errByteOffset = -1;
+        treeviewTake();
+        var pParse = Parse(db);
+        let nErr = runParser(pParse, fromList(sql), 0);
+        rec = toHex(treeviewTake());
+        var msg = "!";
+        match (pParse.zErrMsg) {
+            Some(m) => { msg = toHex(m); }
+            None => {}
+        }
+        outcome = str(pParse.rc) + " " + str(nErr) + " " + str(pParse.nErr) + " " + str(pParse.zTail) + " " +
+                  str(db.errByteOffset) + " " + msg;
+        db.flags = savedFlags;
+        db.aLimit[SQLITE_LIMIT_COLUMN] = savedLimit;
+    }
+    return (rec, outcome);
+}
+
+func test_resolve_kat(): void {
+    # As sqlite3_initialize does
+    registerBuiltinFunctions();
+    safe {
+        installCompiler();
+        setSelectPrepMode(true);
+    }
+    let lines = katLines("resolve.kat");
+    var nCase = 0;
+    var nStmt = 0;
+    var i = 0;
+    while (i < lines.len()) {
+        expectEq(lines[i].startsWith("case "), true, "case at line " + str(i));
+        let zCase = lines[i];
+        i += 1;
+        var rows: list[string] = [];
+        while (lines[i].startsWith("row ")) {
+            rows.push(lines[i]);
+            i += 1;
+        }
+        let dbLine = lines[i];
+        expectEq(dbLine.startsWith("db 0 main "), true, zCase + ": db 0");
+        expectEq(lines[i + 1], "db 1 temp 0", zCase + ": db 1");
+        i += 2;
+        let db = openCase(rows, dbLine);
+        while (i + 3 < lines.len() && lines[i].startsWith("stmt ")) {
+            let mode = decimal(lines[i][5 : lines[i].len()]);
+            let q = lines[i + 1].split(" ");
+            let r = lines[i + 2].split(" ");
+            let e = lines[i + 3];
+            expectEq(q[0] + r[0] + e[0 : 1], "qre", "block at line " + str(i));
+            let (rec, outcome) = parseRecord(db, fromHex(q[1]), mode);
+            let sql = textOf(fromHex(q[1]));
+            expectEq(outcome, e[2 : e.len()], zCase + ": outcome of " + sql);
+            expectEq(rec, r[1], zCase + ": record of " + sql);
+            nStmt += 1;
+            i += 4;
+        }
+        # Each statement gave back the references its FROM clauses took to the schema's tables (C: nTabRef is
+        # 1 for a table no statement refers to)
+        let pSchema = db.aDb[0].pSchema;
+        var el = pSchema.tblHash.firstElem();
+        while (el >= 0) {
+            let pTab = pSchema.tblHash.elemData(el);
+            expectEq(pTab.nTabRef, 1, zCase + ": nTabRef of " + textOf(pTab.zName));
+            el = pSchema.tblHash.nextElem(el);
+        }
+        nCase += 1;
+    }
+    safe { setSelectPrepMode(false); }
+    expectEq(nCase, 2, "cases");
+    expectEq(nStmt, 196, "statements");
+}

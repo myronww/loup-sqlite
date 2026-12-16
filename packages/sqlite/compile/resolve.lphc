@@ -7,14 +7,17 @@
 #
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
 # with alter.c and is never set until then, so those branches are left out. Aggregates (pAggInfo) come with
-# E15, so an expression never has one here. The authorizer (auth.c) comes with E12 commit C: the schema is
-# read without one, as C reads it (sqlite3AuthCheck answers SQLITE_OK while db->init.busy). C's sqlite3_log of
-# a double-quoted string literal is left out: logging comes with E24.
+# E15, so an expression never has one here. C's sqlite3_log of a double-quoted string literal is left out:
+# logging comes with E24.
+#
+# select.c builds on this module, which therefore cannot import it: a SELECT not yet expanded goes through
+# sqlite3SelectPrep by way of sqlite.compile.hooks, and the two small select.c functions name resolution calls
+# (sqlite3SelectWrongNumTermsError, sqlite3SrcItemColumnUsed) are local copies here.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_COLUMN);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_COLUMN, SQLITE_FUNCTION, SQLITE_DENY);
 from sqlite.db import (Sqlite3, SQLITE_WriteSchema, SQLITE_Defensive, SQLITE_DqsDDL, SQLITE_DqsDML,
                        DBFLAG_InternalFunc, writableSchema);
-from sqlite.parse.tokens import (TK_AGG_FUNCTION, TK_COLUMN, TK_REGISTER, TK_TRIGGER, TK_NULL, TK_STRING,
+from sqlite.parse.tokens import (TK_ALL, TK_INTERSECT, TK_EXCEPT, TK_AGG_FUNCTION, TK_COLUMN, TK_REGISTER, TK_TRIGGER, TK_NULL, TK_STRING,
                                  TK_FUNCTION, TK_DELETE, TK_INSERT, TK_FLOAT, TK_ROW, TK_NOTNULL, TK_ISNULL,
                                  TK_INTEGER, TK_ID, TK_DOT, TK_SELECT, TK_EXISTS, TK_IN, TK_VARIABLE, TK_IS,
                                  TK_ISNOT, TK_TRUEFALSE, TK_TRUTH, TK_BETWEEN, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT,
@@ -24,7 +27,7 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, SrcList, SrcIt
                                     Schema, FuncDef, EP_Agg, EP_Win, EP_WinFunc, EP_CanBeNull, EP_DblQuoted,
                                     EP_Leaf, EP_TokenOnly, EP_IntValue, EP_Unlikely, EP_ConstFunc, EP_FromDDL,
                                     EP_VarSelect, ENAME_NAME, ENAME_TAB, ENAME_ROWID, JT_LEFT, JT_RIGHT, JT_LTORJ,
-                                    SF_Resolved, SF_Expanded, SF_Converted, SF_Aggregate, SF_Correlated,
+                                    SF_Resolved, SF_Expanded, SF_Values, SF_Converted, SF_Aggregate, SF_Correlated,
                                     SQLITE_AFF_INTEGER, TF_HasGenerated, COLFLAG_GENERATED,
                                     SQLITE_FUNC_UNLIKELY, SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG,
                                     SQLITE_FUNC_INTERNAL, SQLITE_FUNC_DIRECT, SQLITE_FUNC_UNSAFE,
@@ -36,7 +39,8 @@ from sqlite.compile.expr import (exprAlloc, exprStr, exprDup, exprListAppend, ex
                                  exprSkipCollateAndLikely, exprVectorSize, exprIdToTrueFalse, exprCanBeNull,
                                  exprCheckHeight, exprOrderByAggregateError, exprFunctionUsable, exprIsInteger,
                                  exprCompare, referencesSrcList, isRowid);
-from sqlite.compile.select import (selectPrep, selectWrongNumTermsError, srcItemColumnUsed);
+from sqlite.compile.auth import (authRead, authCheck);
+from sqlite.compile.hooks import (hookSelectPrep);
 from sqlite.compile.window import (windowUpdate, windowLink, windowUnlinkFromSelect);
 from sqlite.util.bytes import (fromList, textBytes);
 from sqlite.util.printf import (PrintfArg);
@@ -75,11 +79,29 @@ func zTail(z: list[uint8], off: int): list[uint8] {
     return r;
 }
 
-# The authorizer comes with E12 commit C. Until then names are resolved only while the schema is read, when C
-# asks no authorizer.
-func authPending(pParse: Parse, zWhat: string): void {
-    if (pParse.db.initBusy == 0) {
-        panic("sqlite.compile.resolve: " + zWhat + " (auth.c) comes with E12 commit C");
+# Marks column iCol of the subquery in the FROM clause pItem as used.
+# C: sqlite3SrcItemColumnUsed (select.c, which imports this module: a local copy)
+safe func srcItemColumnUsed(pItem: SrcItem, iCol: int): void {
+    if (pItem.isNestedFrom) {
+        let pResults = pItem.pSelect.unwrap().pEList.unwrap();
+        let it = pResults.a[iCol];
+        it.bUsed = true;
+    }
+}
+
+# The error for compound SELECTs, or VALUES rows, of different widths.
+# C: sqlite3SelectWrongNumTermsError, with sqlite3SelectOpName (select.c, which imports this module: local
+# copies)
+safe func selectWrongNumTermsError(pParse: Parse, p: Select): void {
+    if ((p.selFlags & SF_Values) != 0) {
+        errorMsg(pParse, "all VALUES must have the same number of terms", []);
+    } else {
+        var zOp = "UNION";
+        if (p.op == TK_ALL) { zOp = "UNION ALL"; }
+        if (p.op == TK_INTERSECT) { zOp = "INTERSECT"; }
+        if (p.op == TK_EXCEPT) { zOp = "EXCEPT"; }
+        errorMsg(pParse, "SELECTs to the left and right of %s do not have the same number of result columns",
+                 [PrintfArg.Text(textBytes(zOp))]);
     }
 }
 
@@ -671,9 +693,8 @@ safe func lookupName(pParse0: Parse, zDb0: Option[list[uint8]], zTab: Option[lis
 
     # lookupname_end:
     if (cnt == 1) {
-        if (pExpr.op == TK_COLUMN || pExpr.op == TK_TRIGGER) {
-            # C: sqlite3AuthRead, when the connection has an authorizer
-            authPending(pParse, "sqlite3AuthRead");
+        if (pParse.db.hasAuth && (pExpr.op == TK_COLUMN || pExpr.op == TK_TRIGGER)) {
+            authRead(pParse, pExpr, pSchema, pNC.pSrcList);
         }
         # Increment the nRef value on all name contexts from TopNC up to the point where the name matched.
         var p = pTopNC;
@@ -861,8 +882,15 @@ safe func resolveExprStep(pWalker: Walker, pExpr0: Expr): int {
                     pExpr.iTable = if (d.zName[0] == 0x75) { 8388608 } else { 125829120 };
                 }
             }
-            # C: sqlite3AuthCheck(pParse, SQLITE_FUNCTION, 0, pDef->zName, 0)
-            authPending(pParse, "sqlite3AuthCheck");
+            let auth = authCheck(pParse, SQLITE_FUNCTION, None, Some(d.zName), None);
+            if (auth != SQLITE_OK) {
+                if (auth == SQLITE_DENY) {
+                    errorMsgExpr(pParse, "not authorized to use function: %s", [PrintfArg.Text(zId)], pExpr);
+                    pNC.nNcErr += 1;
+                }
+                pExpr.op = TK_NULL;
+                return WRC_Prune;
+            }
             if ((d.funcFlags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG)) != 0) {
                 # For the purposes of the EP_ConstFunc flag, date and time functions and other functions that
                 # change slowly are considered constant because they are constant for the duration of one
@@ -1281,7 +1309,7 @@ safe func resolveSelectStep(pWalker: Walker, p0: Select): int {
     # Normally sqlite3SelectExpand() will be called first and will have already expanded this SELECT.
     # However, if this is a subquery within an expression, it might not have been expanded.
     if ((p0.selFlags & SF_Expanded) == 0) {
-        selectPrep(pParse, p0, pOuterNC);
+        hookSelectPrep(pParse, p0, pOuterNC);
         return if (pParse.nErr != 0) { WRC_Abort } else { WRC_Prune };
     }
 
@@ -1325,8 +1353,10 @@ safe func resolveSelectStep(pWalker: Walker, p0: Select): int {
                 Some(sub) => {
                     if ((sub.selFlags & SF_Resolved) == 0) {
                         let nRef = match (pOuterNC) { Some(o) => { o.nRef } None => { 0 } };
-                        # C sets pParse->zAuthContext to pItem->zName meanwhile (auth.c, E12 commit C).
+                        let zSavedContext = pParse.zAuthContext;
+                        if (pItem.zName != None) { pParse.zAuthContext = pItem.zName; }
                         resolveSelectNames(pParse, sub, pOuterNC);
+                        pParse.zAuthContext = zSavedContext;
                         if (pParse.nErr != 0) { return WRC_Abort; }
                         match (pOuterNC) {
                             Some(o) => { pItem.isCorrelated = o.nRef > nRef; }

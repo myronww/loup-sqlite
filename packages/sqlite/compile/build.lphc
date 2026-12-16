@@ -12,14 +12,16 @@
 # with alter.c and is never set until then, so those branches are left out.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
-                           SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB);
+                           SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB, SQLITE_INSERT, SQLITE_CREATE_TABLE,
+                           SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW,
+                           SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX);
 from sqlite.db import (Sqlite3, EXTRA_SCHEMA_CHECKS, SQLITE_WriteSchema, SQLITE_Defensive, DBFLAG_SchemaChange,
                        DBFLAG_SchemaKnownOk, schemaToIndex, schemaTableName, dbHasProperty, dbSetProperty, dbIsNamed, findDbName, writableSchema);
 from sqlite.mem.malloc import (oomFault);
 from sqlite.parse.token import (Token, tokenText, tokenInit, tokenWithN);
 from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgTok, inRenameObject, inSpecialParse,
-                                  PARSE_MODE_DECLARE_VTAB);
+                                  PARSE_MODE_DECLARE_VTAB, PARSE_MODE_NORMAL, releaseTabRefs);
 from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem, SrcList, OnOrUsing, Select,
                                     Cte, With, JT_LTORJ, JT_RIGHT, SF_NestedFrom, SQLITE_MAX_SRCLIST, Table, Column,
                                     Index, FKey, FKeyCol, Schema, EP_Skip, EP_Immutable, EXPRDUP_REDUCE, SF_View, SQLITE_SO_DESC,
@@ -33,13 +35,17 @@ from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem,
                                     SQLITE_IDXTYPE_PRIMARYKEY, XN_ROWID, XN_EXPR, DB_SchemaLoaded, DB_ResetWanted,
                                     isView, isVirtual, isOrdinaryTable, hasRowid, isPrimaryKeyIndex, isUniqueIndex,
                                     primaryKeyIndex, tableColumnToIndex, columnExpr, columnColl, columnType,
-                                    stdType, stdTypeAffinity, NC_IsCheck, NC_GenCol, NC_PartIdx, NC_IdxExpr);
+                                    stdType, stdTypeAffinity, NC_IsCheck, NC_GenCol, NC_PartIdx, NC_IdxExpr,
+                                    SQLITE_AFF_NONE, DB_UnresetViews, COLFLAG_NOINSERT);
 from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, exprListAppend, exprListSetName,
                                  exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
                                  exprIsConstantOrFunction, pExpr);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
 from sqlite.compile.resolve import (resolveSelfReference);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.hooks import (hookInit, hookResultSetOfSelect, hookColumnsFromExprList,
+                                  hookSubqueryColumnTypes);
 from sqlite.compile.walker import (Walker, walkExprList, selectWalkNoop, WRC_Continue);
 from sqlite.util.bytes import (ByteBuf, textBytes, fromList, getByte);
 from sqlite.util.ctype import (isSpace, isDigit, toLower);
@@ -118,6 +124,23 @@ func optName(t: Option[Token]): Option[list[uint8]] {
         None => {}
     }
     return None;
+}
+
+# Gives each term of a FROM clause, and of the FROM clauses of its subqueries, a VDBE cursor, unless it has
+# one already.
+# C: sqlite3SrcListAssignCursors
+pub safe func srcListAssignCursors(pParse0: Parse, pList: SrcList): void {
+    let pParse = pParse0;
+    for (i in 0..pList.a.len()) {
+        let pItem = pList.a[i];
+        if (pItem.iCursor >= 0) { continue; }
+        pItem.iCursor = pParse.nTab;
+        pParse.nTab += 1;
+        match (pItem.pSelect) {
+            Some(sel) => { srcListAssignCursors(pParse, sel.pSrc.unwrap()); }
+            None => {}
+        }
+    }
 }
 
 # Appends a term of a FROM clause: a table or subquery, its alias, and its ON or USING clause.
@@ -493,14 +516,28 @@ pub func findTable(db: Sqlite3, zName: list[uint8], zDatabase: Option[list[uint8
     return p;
 }
 
-# Makes sure the schema is loaded: it is while it is being read. Loading it on demand (sqlite3Init from here)
-# comes with E12 commit C, with the statements that need it.
-# C: sqlite3ReadSchema (prepare.c)
-pub safe func readSchema(pParse: Parse): int {
-    if (pParse.db.initBusy == 0) {
-        panic("sqlite3ReadSchema outside schema loading comes with E12 commit C");
+# Makes sure the schema is loaded, reading it (sqlite3Init, through sqlite.compile.hooks) unless it is being
+# read already. An error reading it is the statement's.
+# C: sqlite3ReadSchema (prepare.c; build.c calls it, and prepare.c imports build.c). Success sets
+# DBFLAG_SchemaKnownOk only when db->noSharedCache is set, which only sqlite3BtreeEnterAll sets: with
+# SQLITE_OMIT_SHARED_CACHE it does nothing, so in this build the flag is never set here.
+pub safe func readSchema(pParse0: Parse): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    var rc = SQLITE_OK;
+    if (db.initBusy == 0) {
+        let r = hookInit(db);
+        rc = r.0;
+        match (r.1) {
+            Some(m) => { pParse.zErrMsg = Some(m); }
+            None => {}
+        }
+        if (rc != SQLITE_OK) {
+            pParse.rc = rc;
+            pParse.nErr += 1;
+        }
     }
-    return SQLITE_OK;
+    return rc;
 }
 
 # The table zName of database zDbase (any when None), or None with the error "no such table" (or "no such
@@ -720,7 +757,16 @@ pub safe func startTable(pParse0: Parse, pName1: Token, pName2: Token, isTemp0: 
         return;
     }
     if (db.initIDb == 1) { isTemp = 1; }
-    # Authorization (sqlite3AuthCheck) comes with E12 commit C; while the schema is read it allows all.
+    let aCode = [SQLITE_CREATE_TABLE, SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW];
+    let zAuthDb = db.aDb[iDb].zDbSName;
+    if (authCheck(pParse, SQLITE_INSERT, Some(schemaTable(isTemp)), None, Some(zAuthDb)) != 0) {
+        pParse.checkSchema = 1;
+        return;
+    }
+    if (isVirtual == 0 && authCheck(pParse, aCode[isTemp + 2 * isView], Some(zName), None, Some(zAuthDb)) != 0) {
+        pParse.checkSchema = 1;
+        return;
+    }
     if (!inSpecialParse(pParse)) {
         let zDb = db.aDb[iDb].zDbSName;
         if (readSchema(pParse) != SQLITE_OK) {
@@ -1628,6 +1674,103 @@ pub safe func createView(pParse: Parse, pBegin: Token, pName1: Token, pName2: To
     endTable(pParse, None, Some(sEnd), 0, None);
 }
 
+# Computes the names and types of a view's columns from its SELECT, made on a copy of it so that the view's
+# own is not expanded: the names CREATE VIEW gave (kept in pCheck), or those of the result set. Returns the
+# number of errors. A view whose columns are being computed already is circularly defined.
+# C: viewGetColumnNames. A virtual table connects to its module here: virtual tables come with E23. C turns
+# lookaside off meanwhile (DisableLookaside): lookaside is not ported (decision 0005).
+safe func computeViewColumns(pParse0: Parse, pTable0: Table): int {
+    let pParse = pParse0;
+    let pTable = pTable0;
+    let db = pParse.db;
+    var nErr = 0;
+    if (isVirtual(pTable)) {
+        panic("sqlite.compile.build: the columns of a virtual table (sqlite3VtabCallConnect) come with E23");
+    }
+    # A negative nCol is a special marker meaning that we are currently trying to compute the column names.
+    # If we enter this routine with a negative nCol, it means two or more views form a loop, like this:
+    #
+    #     CREATE VIEW one AS SELECT * FROM two;
+    #     CREATE VIEW two AS SELECT * FROM one;
+    #
+    # Actually, the error above is now caught prior to reaching this point. But the following test is still
+    # important as it does come up in the following:
+    #
+    #     CREATE TABLE main.ex1(a);
+    #     CREATE TEMP VIEW ex1 AS SELECT a FROM ex1;
+    #     SELECT * FROM temp.ex1;
+    if (pTable.bColsBusy) {
+        errorMsg(pParse, "view %s is circularly defined", [PrintfArg.Text(pTable.zName)]);
+        return 1;
+    }
+    # If we get this far, it means we need to compute the table names. Note that the call to
+    # sqlite3ResultSetOfSelect() will expand any "*" elements in the results set of the view and will assign
+    # cursors to the elements of the FROM clause. But we do not want these changes to be permanent. So the
+    # computation is done on a copy of the SELECT statement that defines the view.
+    match (selectDup(pTable.pSelect, 0)) {
+        Some(pSel) => {
+            let eParseMode = pParse.eParseMode;
+            let nTab = pParse.nTab;
+            let nSelect = pParse.nSelect;
+            let nTabRef = pParse.aTabRef.len();
+            pParse.eParseMode = PARSE_MODE_NORMAL;
+            srcListAssignCursors(pParse, pSel.pSrc.unwrap());
+            pTable.bColsBusy = true;
+            let xAuth = db.xAuth;
+            let hasAuth = db.hasAuth;
+            db.hasAuth = false;
+            let pSelTab = hookResultSetOfSelect(pParse, pSel, SQLITE_AFF_NONE);
+            db.xAuth = xAuth;
+            db.hasAuth = hasAuth;
+            pParse.nTab = nTab;
+            pParse.nSelect = nSelect;
+            match (pSelTab) {
+                None => {
+                    pTable.aCol = [];
+                    pTable.bColsBusy = false;
+                    nErr += 1;
+                }
+                Some(t) => {
+                    if (pTable.pCheck != None) {
+                        # CREATE VIEW name(arglist) AS ...
+                        # The names of the columns in the table are taken from arglist which is stored in
+                        # pTable->pCheck. The pCheck field normally holds CHECK constraints on an ordinary
+                        # table, but for a VIEW it holds the list of column names.
+                        let r = hookColumnsFromExprList(pParse, pTable.pCheck);
+                        pTable.aCol = r.1;
+                        pTable.bColsBusy = false;
+                        if (pParse.nErr == 0 && pTable.nCol() == pSel.pEList.unwrap().a.len()) {
+                            hookSubqueryColumnTypes(pParse, pTable, pSel, SQLITE_AFF_NONE);
+                        }
+                    } else {
+                        # CREATE VIEW name AS...  without an argument list.  Construct the column names from the
+                        # SELECT statement that defines the view.
+                        pTable.aCol = t.aCol;
+                        pTable.bColsBusy = false;
+                        pTable.tabFlags = pTable.tabFlags | (t.tabFlags & COLFLAG_NOINSERT);
+                        t.aCol = [];
+                    }
+                }
+            }
+            pTable.nNVCol = pTable.nCol();
+            # C: sqlite3SelectDelete(db, pSel) gives back the references of the copy's FROM clauses
+            releaseTabRefs(pParse, nTabRef);
+            pParse.eParseMode = eParseMode;
+        }
+        None => { nErr += 1; }
+    }
+    let pSchema = pTable.pSchema.unwrap();
+    pSchema.schemaFlags = pSchema.schemaFlags | DB_UnresetViews;
+    return nErr;
+}
+
+# Makes sure the columns of a view (or virtual table) are known: see viewGetColumnNames.
+# C: sqlite3ViewGetColumnNames
+pub safe func viewGetColumnNames(pParse: Parse, pTable: Table): int {
+    if (!isVirtual(pTable) && pTable.nColOrBusy() > 0) { return 0; }
+    return computeViewColumns(pParse, pTable);
+}
+
 # A new index of nCol columns, all zero (C: the Index and the arrays after it in one allocation).
 # C: sqlite3AllocateIndexObject
 pub safe func allocateIndexObject(nCol: int): Index {
@@ -1832,8 +1975,18 @@ safe func createIndexBody(pParse0: Parse, pName1: Option[Token], pName2: Option[
             if (inSpecialParse(pParse)) { zName[7] = zName[7] + 1; }
         }
     }
-    # Check for authorization to create an index: authorization comes with E12 commit C; while the schema is
-    # read it allows all.
+    # Check for authorization to create an index.
+    if (!inRenameObject(pParse)) {
+        let zDb = pDb.zDbSName;
+        if (authCheck(pParse, SQLITE_INSERT, Some(schemaTable(iDb)), None, Some(zDb)) != 0) {
+            return Some(pTab);
+        }
+        var i = SQLITE_CREATE_INDEX;
+        if (iDb == 1) { i = SQLITE_CREATE_TEMP_INDEX; }
+        if (authCheck(pParse, i, Some(zName), Some(pTab.zName), Some(zDb)) != 0) {
+            return Some(pTab);
+        }
+    }
     # If pList==0, it means this routine was called to make a primary key out of the last column added to the
     # table under construction. So create a fake list to simulate this.
     match (pList) {

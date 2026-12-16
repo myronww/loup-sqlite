@@ -3,8 +3,9 @@
 # sqlite.compile.expr: expr.c (SQLite 3.46.0), the parts the parser needs (E11): building expressions and
 # expression lists, their heights and flags, parameters' numbers, the constant test, and copying parse trees
 # (sqlite3ExprDup and its family, with sqlite3WindowDup and sqlite3WindowListDup of window.c, which the copy
-# needs and which cannot live in sqlite.compile.window without an import cycle). Code generation for
-# expressions comes with E12.
+# needs and which cannot live in sqlite.compile.window without an import cycle), and what name resolution and
+# sqlite3SelectPrep need (E12 s1): the affinity, data type and collating sequence of an expression. Code
+# generation for expressions comes with E12 s2.
 #
 # C frees parse trees explicitly (sqlite3ExprDelete, sqlite3ExprListDelete, ...); here ARC does, so those calls
 # are left out of the translation, as are sqlite3ParserAddCleanup and sqlite3ExprDeferredDelete. Allocation
@@ -25,7 +26,7 @@ from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, T
                                  TK_REGISTER, TK_COLLATE, TK_TRUEFALSE, TK_ID, TK_COLUMN, TK_AGG_FUNCTION,
                                  TK_AGG_COLUMN, TK_IF_NULL_ROW, TK_DOT, TK_RAISE, TK_VARIABLE, TK_NULL,
                                  TK_AND, TK_ASTERISK, TK_ALL, TK_FLOAT, TK_UPLUS, TK_UMINUS, TK_STRING, TK_BLOB,
-                                 TK_TRUTH, TK_IN);
+                                 TK_TRUTH, TK_IN, TK_CAST, TK_TRIGGER, TK_CASE, TK_CONCAT);
 from sqlite.parse.token import (Token, tokenText);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgExpr, recordErrorOffsetOfExpr);
 from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdListItem, SrcList, SrcItem, Select,
@@ -37,8 +38,11 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     SQLITE_SO_UNDEFINED, SQLITE_SO_ASC, ENAME_SPAN, EU4_EXPR, SF_UsesEphemeral, SF_Distinct,
                                     SF_Values, SF_MultiValue,
                                     SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG, SQLITE_FUNC_DIRECT, EP_CanBeNull,
-                                    FuncDef, isWindowFunc);
-from sqlite.compile.callback import (findFunction);
+                                    FuncDef, isWindowFunc, Table, EP_IfNullRow, SQLITE_AFF_INTEGER,
+                                    SQLITE_AFF_NUMERIC, SQLITE_AFF_TEXT, SQLITE_AFF_BLOB, SQLITE_AFF_REAL,
+                                    columnColl);
+from sqlite.collseq import (CollSeq);
+from sqlite.compile.callback import (findFunction, findCollSeq, getCollSeq, checkCollSeq);
 from sqlite.compile.walker import (Walker, RefSrcList, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
                                    WRC_Prune, WRC_Abort);
 from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
@@ -610,6 +614,186 @@ pub func exprTruthValue(pExpr0: Expr): int {
     return if (zAt(z, 4) == 0) { 1 } else { 0 };
 }
 
+# ---- Affinity and collation ----
+
+# The affinity of column iCol of pTab: INTEGER for the rowid.
+# C: sqlite3TableColumnAffinity
+pub func tableColumnAffinity(pTab: Table, iCol: int): int {
+    if (iCol < 0 || iCol >= pTab.aCol.len()) { return SQLITE_AFF_INTEGER; }
+    return pTab.aCol[iCol].affinity;
+}
+
+# The affinity of a declared type, as sqlite3AffinityType computes it with no column to size.
+# C: sqlite3AffinityType with pCol NULL (build.c, which imports this module: a local copy of its loop)
+func affinityOfType(zIn: list[uint8]): int {
+    var h: int = 0;
+    var aff = SQLITE_AFF_NUMERIC;
+    var k = 0;
+    while (k < zIn.len() && zIn[k] != 0) {
+        var x = zIn[k] as int;
+        if (x >= 0x41 && x <= 0x5A) { x = x + 0x20; }
+        h = ((h << 8) + x) & 0xFFFFFFFF;
+        k += 1;
+        if (h == 0x63686172 || h == 0x636c6f62 || h == 0x74657874) {
+            # CHAR, CLOB, TEXT
+            aff = SQLITE_AFF_TEXT;
+        } else if (h == 0x626c6f62 && (aff == SQLITE_AFF_NUMERIC || aff == SQLITE_AFF_REAL)) {
+            # BLOB
+            aff = SQLITE_AFF_BLOB;
+        } else if ((h == 0x7265616c || h == 0x666c6f61 || h == 0x646f7562) && aff == SQLITE_AFF_NUMERIC) {
+            # REAL, FLOA, DOUB
+            aff = SQLITE_AFF_REAL;
+        } else if ((h & 0x00FFFFFF) == 0x696e74) {
+            # INT
+            aff = SQLITE_AFF_INTEGER;
+            break;
+        }
+    }
+    return aff;
+}
+
+# The affinity of an expression: its column's, its subquery's first result's, its CAST type's, or its own
+# (affExpr), looking through COLLATE and IF-NULL-ROW nodes.
+# C: sqlite3ExprAffinity
+pub func exprAffinity(pExpr0: Expr): int {
+    var pExpr = pExpr0;
+    var op = pExpr.op;
+    while (true) {
+        if (op == TK_COLUMN || (op == TK_AGG_COLUMN && pExpr.pTab != None)) {
+            return tableColumnAffinity(pExpr.pTab.unwrap(), pExpr.iColumn);
+        }
+        if (op == TK_SELECT) {
+            return exprAffinity(pExpr.pSelect.unwrap().pEList.unwrap().a[0].pExpr.unwrap());
+        }
+        if (op == TK_CAST) {
+            return affinityOfType(pExpr.zToken.unwrap());
+        }
+        if (op == TK_SELECT_COLUMN) {
+            let pLeft = pExpr.pLeft.unwrap();
+            return exprAffinity(pLeft.pSelect.unwrap().pEList.unwrap().a[pExpr.iColumn].pExpr.unwrap());
+        }
+        if (op == TK_VECTOR) {
+            return exprAffinity(pExpr.pList.unwrap().a[0].pExpr.unwrap());
+        }
+        if ((pExpr.flags & (EP_Skip | EP_IfNullRow)) != 0) {
+            pExpr = pExpr.pLeft.unwrap();
+            op = pExpr.op;
+            continue;
+        }
+        if (op != TK_REGISTER) { break; }
+        op = pExpr.op2;
+        if (op == TK_REGISTER) { break; }
+    }
+    return pExpr.affExpr;
+}
+
+# The kinds of value an expression may have, as bits: 0x01 numeric, 0x02 text, 0x04 blob; 0x00 for NULL.
+# C: sqlite3ExprDataType
+pub func exprDataType(pExpr0: Option[Expr]): int {
+    var pExpr = pExpr0;
+    while (pExpr != None) {
+        let e = pExpr.unwrap();
+        let op = e.op;
+        if (op == TK_COLLATE || op == TK_IF_NULL_ROW || op == TK_UPLUS) {
+            pExpr = e.pLeft;
+        } else if (op == TK_NULL) {
+            pExpr = None;
+        } else if (op == TK_STRING) {
+            return 0x02;
+        } else if (op == TK_BLOB) {
+            return 0x04;
+        } else if (op == TK_CONCAT) {
+            return 0x06;
+        } else if (op == TK_VARIABLE || op == TK_AGG_FUNCTION || op == TK_FUNCTION) {
+            return 0x07;
+        } else if (op == TK_COLUMN || op == TK_AGG_COLUMN || op == TK_SELECT || op == TK_CAST
+                   || op == TK_SELECT_COLUMN || op == TK_VECTOR) {
+            let aff = exprAffinity(e);
+            if (aff >= SQLITE_AFF_NUMERIC) { return 0x05; }
+            if (aff == SQLITE_AFF_TEXT) { return 0x06; }
+            return 0x07;
+        } else if (op == TK_CASE) {
+            var res = 0;
+            let pList = e.pList.unwrap();
+            var ii = 1;
+            while (ii < pList.a.len()) {
+                res = res | exprDataType(pList.a[ii].pExpr);
+                ii += 2;
+            }
+            if (pList.a.len() % 2 != 0) {
+                res = res | exprDataType(pList.a[pList.a.len() - 1].pExpr);
+            }
+            return res;
+        } else {
+            return 0x01;
+        }
+    }
+    return 0x00;
+}
+
+# The collating sequence of an expression: its column's, its COLLATE's, or that of an operand marked
+# EP_Collate; None for the default. An undefined sequence is None, with an error in pParse.
+# C: sqlite3ExprCollSeq
+pub safe func exprCollSeq(pParse: Parse, pExpr: Expr): Option[CollSeq] {
+    let db = pParse.db;
+    var pColl: Option[CollSeq] = None;
+    var pOpt: Option[Expr] = Some(pExpr);
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        var op = p.op;
+        if (op == TK_REGISTER) { op = p.op2; }
+        if ((op == TK_AGG_COLUMN && p.pTab != None) || op == TK_COLUMN || op == TK_TRIGGER) {
+            let j = p.iColumn;
+            if (j >= 0) {
+                let zColl = columnColl(p.pTab.unwrap().aCol[j]);
+                pColl = findCollSeq(db, db.enc, zColl, false);
+            }
+            break;
+        }
+        if (op == TK_CAST || op == TK_UPLUS) {
+            pOpt = p.pLeft;
+            continue;
+        }
+        if (op == TK_VECTOR) {
+            pOpt = p.pList.unwrap().a[0].pExpr;
+            continue;
+        }
+        if (op == TK_COLLATE) {
+            pColl = getCollSeq(pParse, db.enc, None, p.zToken.unwrap());
+            break;
+        }
+        if ((p.flags & EP_Collate) != 0) {
+            var pLeftColl = false;
+            match (p.pLeft) {
+                Some(l) => { pLeftColl = (l.flags & EP_Collate) != 0; }
+                None => {}
+            }
+            if (pLeftColl) {
+                pOpt = p.pLeft;
+            } else {
+                var pNext = p.pRight;
+                if ((p.flags & EP_xIsSelect) == 0 && p.pList != None && !db.mallocFailed) {
+                    let l = p.pList.unwrap();
+                    for (i in 0..l.a.len()) {
+                        let x = l.a[i].pExpr.unwrap();
+                        if ((x.flags & EP_Collate) != 0) {
+                            pNext = Some(x);
+                            break;
+                        }
+                    }
+                }
+                pOpt = pNext;
+            }
+        } else {
+            break;
+        }
+    }
+    if (checkCollSeq(pParse, pColl) != 0) {
+        pColl = None;
+    }
+    return pColl;
+}
+
 # ---- COLLATE ----
 
 # pExpr COLLATE pCollName, unless the name is empty.
@@ -810,6 +994,24 @@ pub func exprCanBeNull(p0: Expr): bool {
 pub func isRowid(z: list[uint8]): bool {
     return strICmp(z, textBytes("_ROWID_")) == 0 || strICmp(z, textBytes("ROWID")) == 0
            || strICmp(z, textBytes("OID")) == 0;
+}
+
+# A name for the rowid of pTab that no column of it has: _ROWID_, ROWID or OID; None if it has all three.
+# C: sqlite3RowidAlias
+pub func rowidAlias(pTab: Table): Option[list[uint8]] {
+    let azOpt = ["_ROWID_", "ROWID", "OID"];
+    for (ii in 0..3) {
+        let z = textBytes(azOpt[ii]);
+        var iCol = 0;
+        while (iCol < pTab.aCol.len()) {
+            if (strICmp(z, pTab.aCol[iCol].zCnName) == 0) { break; }
+            iCol += 1;
+        }
+        if (iCol == pTab.aCol.len()) {
+            return Some(z);
+        }
+    }
+    return None;
 }
 
 # The error for a function pDef that the schema may not call: an SQLITE_FUNC_DIRECT one, or any unsafe one
@@ -1030,6 +1232,7 @@ pub safe func srcListDup(p0: Option[SrcList], flags: int): Option[SrcList] {
     while (i < p.a.len()) {
         let pOldItem = p.a[i];
         let pNewItem = SrcItem();
+        pNewItem.pSchema = pOldItem.pSchema;
         pNewItem.zDatabase = pOldItem.zDatabase;
         pNewItem.zName = pOldItem.zName;
         pNewItem.zAlias = pOldItem.zAlias;
@@ -1060,7 +1263,17 @@ pub safe func srcListDup(p0: Option[SrcList], flags: int): Option[SrcList] {
         } else {
             pNewItem.nRow = pOldItem.nRow;
         }
-        # C: u2 (pIBIndex, pCteUse; nUse++ for a CTE) and pTab (nTabRef++) come with E12 and E15
+        # C: u2
+        pNewItem.pIBIndex = pOldItem.pIBIndex;
+        pNewItem.pCteUse = pOldItem.pCteUse;
+        if (pNewItem.isCte) {
+            let pUse = pNewItem.pCteUse.unwrap();
+            pUse.nUse += 1;
+        }
+        # C counts the copy's reference in pTab->nTabRef, and gives it back when the copy is freed. Here ARC
+        # keeps the table, and the count holds only the references the statement's FROM clauses took when they
+        # were expanded (Parse.aTabRef), which the end of the statement gives back.
+        pNewItem.pTab = pOldItem.pTab;
         pNewItem.pSelect = selectDup(pOldItem.pSelect, flags);
         if (pOldItem.isUsing) {
             pNewItem.pUsing = idListDup(pOldItem.pUsing);

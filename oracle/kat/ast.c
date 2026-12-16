@@ -10,7 +10,8 @@
 **   e <rc> <nErr> <pParse.nErr> <tail> <errByteOffset> <hex message|!>
 ** Built with -DSQLITE_DEBUG, for sqlite3TreeView. Usage: ast > packages/sqlite/tests/data/ast.kat
 **
-** "ast schema" is the schema oracle (schema.kat): see schemaCase below. */
+** "ast schema" is the schema oracle (schema.kat): see schemaCase below. "ast resolve" is the resolve oracle
+** (resolve.kat): see resolveCase. */
 #include "sqlite3-ast.c"
 #include <stdio.h>
 #include <string.h>
@@ -552,9 +553,334 @@ static void schemaCase(int n, const char *zSql, const char *zFile){
   remove(zFile);
 }
 
+/* ---- The resolve oracle (E12): "ast resolve" ----
+** Each case is a schema and SELECT statements. The schema is built on a new database file, and its rows and
+** meta values printed, as the schema oracle does. A new connection then opens the file, without reading the
+** schema: the first statement that looks up a table reads it (sqlite3ReadSchema). Each statement is parsed
+** with katResolve set, so that the hook of sqlite3Select prepares the SELECT (sqlite3SelectPrep: expansion,
+** name resolution, the types of subqueries' columns) and records the tree that results:
+**   case <n>
+**   row and db lines, as in the schema oracle
+**   stmt <auth mode>
+**   q, r and e lines, as in the AST oracle
+** The mode of a statement is given by its first character: '@', '!' or '~' run it with the authorizer katAuth
+** (ast-hooks.h) in mode 1, 2 or 3, and its calls are part of the record; '^' (mode 4) runs it with views
+** disabled (SQLITE_DBCONFIG_ENABLE_VIEW off), '%' (mode 5) with full column names (PRAGMA full_column_names on
+** and short_column_names off), '#' (mode 6) with a limit of 10 columns (SQLITE_LIMIT_COLUMN). */
+typedef struct ResolveCase ResolveCase;
+struct ResolveCase {
+  const char *zSchema;
+  const char *azSql[200];
+};
+static const ResolveCase aResolveCase[] = {
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB);"
+    "CREATE TABLE t2(a INT, b TEXT COLLATE nocase, e, f NUMERIC);"
+    "CREATE TABLE t3(x, y, z, secret, hidden, badrc);"
+    "CREATE INDEX t1b ON t1(b);"
+    "CREATE VIEW v1 AS SELECT a, b AS bb, c+1 FROM t1 WHERE d IS NOT NULL;"
+    "CREATE VIEW v2(p, q) AS SELECT a, e FROM t2;"
+    "CREATE VIEW v3 AS SELECT * FROM v1, t3;"
+    "CREATE VIEW v4 AS WITH w(n) AS (SELECT a FROM t2) SELECT n, x FROM w, t3;"
+    "CREATE VIEW one AS SELECT * FROM two;"
+    "CREATE VIEW two AS SELECT * FROM one;"
+    "CREATE VIEW vbad AS SELECT * FROM nosuch;"
+    "CREATE VIEW vsec AS SELECT secret, hidden, x FROM t3;"
+    "CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+    "CREATE TABLE g(a INT, b AS (a*2), c TEXT AS (a||'x') STORED);"
+    "CREATE TABLE st(i INT, t TEXT, r REAL, b BLOB, n ANY) STRICT;"
+    "CREATE TABLE \"true\"(\"false\", \"rowid\", oid)",
+    {
+      /* tables, columns and stars */
+      "select * from t1",
+      "select a, b from t1 where c > 1 order by b",
+      "select t1.*, t2.b, main.t2.e from t1, t2",
+      "select x.a, x.rowid, y.* from t1 as x, main.t1 as y where x.a = y.oid",
+      "select main.t1.a from main.t1",
+      "select * from temp.t1",
+      "select * from nosuch",
+      "select * from main.nosuch",
+      "select nosuch from t1",
+      "select t9.a from t1",
+      "select a from t1, t2",
+      "select t1.* from t2",
+      "select *",
+      "select 1, 'x', null, 2.5",
+      "select rowid, oid, _rowid_ from t1",
+      "select rowid from wr",
+      "select rowid, * from \"true\"",
+      "select _rowid_ from \"true\"",
+      "select * from g",
+      "select * from st",
+      "select * from wr",
+      "select a as x, x+1 from t1",
+      "select a as x from t1 where x > 1 group by x having x order by x",
+      "select b, count(*), max(a), sum(c) filter (where a > 0) from t1 group by b having count(*) > 1 order by 2",
+      "select count(*) from t1 where count(*) > 1",
+      "select max(count(*)) from t1",
+      "select a from t1 order by 1, 2",
+      "select a from t1 group by 3",
+      "select a, b from t1 order by b collate nocase desc, 1",
+      "select a from t1 limit 5 offset 2",
+      "select a from t1 limit a",
+      "select abs(a), coalesce(b, 'x'), length(b), typeof(c), a+1, -a, not a, b||'z', a between 1 and 2 from t1",
+      "select nosuch(1)",
+      "select abs(1, 2)",
+      "select a in (1, 2), a in (select a from t2), b like 'x%', c is null, case when a then b else c end from t1",
+      "select cast(a as text), cast(b as integer), cast(c as numeric), cast(d as blob) from t1",
+      "select \"a\", \"nosuch\", 'a' from t1",
+      "select a from t1 where b = \"zz\"",
+      "select true, false, a is true from t1",
+      "select \"false\", \"true\".oid from \"true\" where \"false\" is not false",
+      /* joins */
+      "select * from t1 join t2 using(a)",
+      "select * from t1 natural join t2",
+      "select * from t1 left join t2 on t1.a = t2.a and t2.e > 1 where t1.b is null",
+      "select * from t1 cross join t2 on t1.a = t2.a join t3 on x = e",
+      "select * from t1 natural join t2 on 1",
+      "select * from t1 natural join t2 using(a)",
+      "select * from t1 join t2 using(nosuch)",
+      "select * from t1 join t2 using(c)",
+      "select * from t1 natural join t3",
+      "select * from t1 right join t2 using(a)",
+      "select * from t1 full outer join t2 using(a, b)",
+      "select * from t1 join t2 using(a) right join g using(a)",
+      "select * from t1 join t2 on 1 right join g using(a)",
+      "select * from t1 join t2 using(a) join g using(a) full join st on 1",
+      "select a from t1 join t2 using(a)",
+      "select t1.a, t2.a, b from t1 natural join t2",
+      "select * from t1 natural left join t2 natural join g",
+      "select * from t1 as x join t1 as y using(a, b)",
+      "select * from t1 indexed by t1b",
+      "select * from t1 indexed by nosuch",
+      "select * from t1 not indexed, t2",
+      "select * from t1(1)",
+      "select * from (t1 join t2 using(a)) join t3 on 1",
+      "select * from t1 join (t2 join t3 on 1) using(a)",
+      "select * from (t1 join t2 using(a)) as j",
+      "select * from (t1 natural join t2) natural join g",
+      "select t2.* from (t1 join t2 on 1)",
+      "select * from t3 join (t1 right join t2 using(a)) on 1",
+      "select t1.rowid from (t1 join t2 using(a))",
+      /* subqueries */
+      "select * from (select a, b from t1) as s",
+      "select x.* from (select * from t2) x where x.e > 1",
+      "select * from (select 1, 2, 3)",
+      "select * from (select a, a, a, a, b, b from t1)",
+      "select * from (select true, false, 1+1, a+1, 'x', nosuchcol from t1)",
+      "select * from (select true, false, 1+1, a+1, 'x', t1.b, t1.a as \"q:1\", c as \"q\", d as \"Q\" from t1)",
+      "select * from (select a, b, c, d, a+1, b||'x', cast(c as text), cast(a as numeric), count(*), abs(a), -a, +b from t1)",
+      "select * from (select a from t1 union all select b from t2 union all select 1.5)",
+      "select * from (select b from t1 union select a from t2), (select a from t1 union all select x'00' from t2)",
+      "select * from (select a from t2 union all select cast(b as int) from t1), (select 1 union all select 'x')",
+      "select * from (select b collate rtrim from t1), (select b from t2)",
+      "select * from (select * from (select * from t1))",
+      "select (select b from t2 where t2.a = t1.a) from t1",
+      "select a from t1 where exists (select 1 from t2 where t2.a = t1.a and exists (select 1 from t3 where x = t1.b))",
+      "select a from t1 where a in (select a from t2 where e = t1.c)",
+      "select (select max(t1.a) from t2) from t1",
+      "select (select count(*) from t2 where t2.a = t1.a), (select t1.a) from t1 group by b",
+      "select a, (select a from t2 order by t1.b limit 1) from t1",
+      "select * from t1 where a = (select a, b from t2)",
+      "select * from t1, (select t1.a)",
+      "select s.a, (select s.b) from (select a, b from t1) as s, (select a as z from t2) as u where u.z = s.a",
+      "values(1, 2)",
+      "select * from (values(1, 'a'))",
+      /* views */
+      "select * from v1",
+      "select bb, a from v1 where bb > 'x'",
+      "select * from v2 where p > 1",
+      "select * from v3",
+      "select * from v4",
+      "select v1.a, x.bb from v1, v1 as x",
+      "select * from v1 join v2 on a = p",
+      "select * from one",
+      "select * from vbad",
+      "select rowid from v1",
+      "select * from v1 indexed by t1b",
+      "select * from v1(2)",
+      /* common table expressions */
+      "with w(x) as (select a from t1) select * from w",
+      "with w as (select a, b from t1) select w.b, y.a from w, w as y",
+      "with w(x, y) as (select a from t1) select * from w",
+      "with w as materialized (select 1), u as not materialized (select 2) select * from w, u, w as w2",
+      "with recursive r(n) as (select 1 union all select n+1 from r where n < 10) select n from r",
+      "with recursive r(n) as (select 1 union select n+1 from r, t1 where n < a) select * from r, r as r2",
+      "with r(n) as (select 1 union all select n+1 from r union all select n+2 from r) select n from r",
+      "with r(n) as (select 1 union all select n+1 from r, r as q) select n from r",
+      "with r(n) as (select 1 union all select (select n from r)) select n from r",
+      "with r(n) as (select 1 union all select 2 from (select * from r)) select n from r",
+      "with r(n) as (select n from r) select n from r",
+      "with a as (select * from b), b as (select * from a) select * from a",
+      "with r(n) as (select 1 intersect select n from r) select n from r",
+      "with w as (select 1) select * from w indexed by i",
+      "with w as (select 1) select * from w(3)",
+      "with w as (select 1) select * from main.w",
+      "with t1 as (select 5 as five) select * from t1, main.t1 as m",
+      "with w as (select a from t1), u as (select * from w where a > 1) select * from u, w",
+      "with w as (select a from t1) select * from (with w as (select b from t2) select * from w), w",
+      "with w as (select a from t1) select (with u as (select * from w) select count(*) from u) from w",
+      "with w(x) as (select a from t1) select * from v4, w",
+      "with w(n) as (select 'outer') select * from v4",
+      "with w as (select nosuch from t1) select 1",
+      "with w as (select nosuch from t1) select * from w",
+      "with recursive r(a, b) as (select a, b from t1 union all select r.a+1, t2.b from r join t2 using(a)) select * from r",
+      /* compound SELECTs */
+      "select a from t1 union select a from t2 order by 1",
+      "select a, b from t1 union all select a, b from t2 order by b, a",
+      "select a from t1 union select a, b from t2",
+      "select a from t1 except select a from t2 intersect select x from t3 order by a",
+      "select b from t1 union select b from t2 order by b collate nocase",
+      "select b from t1 union all select b from t2 order by b collate nocase",
+      "select a, b from t1 except select a, b from t2 order by 2 collate rtrim, 1 limit 3",
+      "select b from t1 intersect select b from t2 order by nosuch",
+      "select b from t1 union select b from t2 order by 2",
+      "select b as k from t1 union select e from t2 order by k",
+      "select a from t1 union select e from t2 order by e",
+      "select * from (select b from t1 union select b from t2 order by 1 collate nocase) join t3",
+      "select a from t1 where b in (select b from t2 union select y from t3 order by 1 collate binary)",
+      /* the authorizer */
+      "@select a, b from t1",
+      "@select rowid, a from t1 as x where c > 1",
+      "@select oid, v from wr, t2",
+      "@select x, secret from t3",
+      "@select x, hidden, t3.hidden + 1 from t3 where hidden is null order by hidden",
+      "@select badrc from t3",
+      "@select * from t3",
+      "@select upper(b) from t1",
+      "@select lower(b), abs(a), length(lower(b)) from t1",
+      "@select hex(b) from t1",
+      "@select count(*), max(a) from t1",
+      "@select * from v1",
+      "@select x from vsec",
+      "@select * from vsec",
+      "@select * from (select x, y from t3) as sq, (select a from t1)",
+      "@select (select y from t3 where x = t1.a) from t1",
+      "@select * from (select hidden from t3) as sq",
+      "@with w as (select x, hidden from t3) select * from w",
+      "@select main.t1.a from main.t1 join t2 using(a)",
+      "@select 1",
+      "!select 1",
+      "!select a from t1",
+      "~select 1",
+      "@select * from nosuch",
+      /* the other modes */
+      "^select * from v1",
+      "^select * from t1, (select * from v2)",
+      "^select * from t1",
+      "%select * from t1, t2",
+      "%select * from (select * from t1, t2 as u), v1",
+      "%select t2.*, x.* from t1 as x join t2 using(a)",
+      "%select * from (t1 join t2 using(a))",
+      "#select *, * from t3",
+      "#select * from t1, t2, t3",
+      "#select * from (select *, * from t3)",
+      "#select x, y, z, secret, hidden, badrc, x, y, z, secret from t3",
+      "#select x, y, z, secret, hidden, badrc, x, y, z, secret, hidden from t3",
+      /* recursion that is not allowed */
+      "with r(n) as (select 1 union all select n+1 from r where n in (select n from r)) select n from r",
+      "with r(n) as (select 1 union select n from r where exists (select 1 from r)) select 1 from r",
+      "with r(n) as (select 1 union all select n+1 from r, (select * from r) as q) select n from r",
+      "with r(n) as (select 1 union all select n+1 from r order by (select max(n) from r)) select n from r",
+      "with r(n) as (select 1 union all select n from r2), r2 as (select * from r) select * from r",
+      "with r(n) as (select 1 union all select (select 1 from r2)), r2 as (select * from r) select * from r2",
+      "with r(n) as (select n from t9 union all select n+1 from r) select n from r",
+      "with r(n) as (select 1 union all select n+1 from r) select * from r as a join r as b using(n)",
+      /* the tables of a view are not the CTEs of the statement that uses it */
+      "with t1 as (select 5 as five) select * from v1",
+      "with t1(a, b, c, d) as (select 1, 2, 3, 4), t3 as (select 6) select * from v3, t1, t3",
+      "with t2 as (select 7 as seven) select * from (select * from v2), t2",
+      0
+    }
+  },
+  { "PRAGMA user_version=7",
+    {
+      "select 1",
+      "select * from t1",
+      "select * from sqlite_schema",
+      "select name, sql from sqlite_master where type = 'table'",
+      "select * from sqlite_temp_schema",
+      "select * from main.sqlite_temp_master",
+      "@select name from sqlite_master",
+      0
+    }
+  },
+};
+
+static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
+  sqlite3 *db;
+  char *zErr = 0;
+  int iDb, rc, k;
+  remove(zFile);
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  katPass = 1;
+  rc = sqlite3_exec(db, pCase->zSchema, 0, 0, &zErr);
+  if( rc!=SQLITE_OK ){
+    fprintf(stderr, "ast resolve: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  printf("case %d\n", n);
+  iDb = 0;
+  if( sqlite3_exec(db, "SELECT*FROM\"main\".sqlite_master ORDER BY rowid", schemaRow, &iDb, &zErr)!=SQLITE_OK ){
+    fprintf(stderr, "ast resolve: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  katPass = 0;
+  sqlite3_close(db);
+  /* A new connection, which has not read the schema */
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  sqlite3_mutex_enter(db->mutex);
+  for(iDb=0; iDb<2; iDb++){
+    Btree *pBt = db->aDb[iDb].pBt;
+    printf("db %d %s %d", iDb, db->aDb[iDb].zDbSName, pBt!=0);
+    if( pBt ){
+      u32 m;
+      int i;
+      sqlite3BtreeEnter(pBt);
+      sqlite3BtreeBeginTrans(pBt, 0, 0);
+      for(i=1; i<=5; i++){
+        sqlite3BtreeGetMeta(pBt, i, &m);
+        printf(" %u", m);
+      }
+      printf(" %u", sqlite3BtreeLastPage(pBt));
+      sqlite3BtreeCommit(pBt);
+      sqlite3BtreeLeave(pBt);
+    }
+    printf("\n");
+  }
+  katResolve = 1;
+  for(k=0; pCase->azSql[k]; k++){
+    const char *zSql = pCase->azSql[k];
+    u64 savedFlags = db->flags;
+    int mode = zSql[0]=='@' ? 1 : zSql[0]=='!' ? 2 : zSql[0]=='~' ? 3 : zSql[0]=='^' ? 4 : zSql[0]=='%' ? 5 :
+               zSql[0]=='#' ? 6 : 0;
+    if( mode ) zSql++;
+    katAuthMode = mode<=3 ? mode : 0;
+    sqlite3_set_authorizer(db, katAuthMode ? katAuth : 0, 0);
+    if( mode==4 ) db->flags &= ~(u64)SQLITE_EnableView;
+    if( mode==5 ) db->flags = (db->flags | SQLITE_FullColNames) & ~(u64)SQLITE_ShortColNames;
+    if( mode==6 ) db->aLimit[SQLITE_LIMIT_COLUMN] = 10;
+    printf("stmt %d\n", mode);
+    runOne(db, zSql);
+    db->flags = savedFlags;
+    db->aLimit[SQLITE_LIMIT_COLUMN] = SQLITE_MAX_COLUMN;
+  }
+  katResolve = 0;
+  sqlite3_set_authorizer(db, 0, 0);
+  sqlite3_mutex_leave(db->mutex);
+  sqlite3_close(db);
+  remove(zFile);
+}
+
 int main(int argc, char **argv){
   sqlite3 *db;
   size_t i;
+  if( argc>1 && strcmp(argv[1], "resolve")==0 ){
+    printf("# SELECTs prepared against a schema (oracle/kat/ast.c resolve): per case, the rows and meta of the"
+           " schema, then per statement the authorizer's mode, q hex sql, r hex record, e outcome\n");
+    const char *zFile = argc>2 ? argv[2] : "resolve-case.db";
+    for(i=0; i<sizeof(aResolveCase)/sizeof(aResolveCase[0]); i++) resolveCase((int)i, &aResolveCase[i], zFile);
+    return 0;
+  }
   if( argc>1 && strcmp(argv[1], "schema")==0 ){
     printf("# Schemas read back from sqlite_schema (oracle/kat/ast.c schema): per case, the rows and meta, the"
            " outcome of sqlite3Init and the schemas\n");
