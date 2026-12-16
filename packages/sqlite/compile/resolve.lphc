@@ -1,0 +1,1565 @@
+@mode(host.native)
+
+# sqlite.compile.resolve: resolve.c (SQLite 3.46.0), name resolution: binding the names in an expression to
+# the columns of the tables of a FROM clause (TK_ID and TK_DOT become TK_COLUMN), to result-set aliases, or to
+# the OLD and NEW rows of a trigger; checking the functions an expression calls; and resolving the names of a
+# SELECT and its ORDER BY and GROUP BY terms.
+#
+# Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
+# with alter.c and is never set until then, so those branches are left out. Aggregates (pAggInfo) come with
+# E15, so an expression never has one here. The authorizer (auth.c) comes with E12 commit C: the schema is
+# read without one, as C reads it (sqlite3AuthCheck answers SQLITE_OK while db->init.busy). C's sqlite3_log of
+# a double-quoted string literal is left out: logging comes with E24.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_COLUMN);
+from sqlite.db import (Sqlite3, SQLITE_WriteSchema, SQLITE_Defensive, SQLITE_DqsDDL, SQLITE_DqsDML,
+                       DBFLAG_InternalFunc, writableSchema);
+from sqlite.parse.tokens import (TK_AGG_FUNCTION, TK_COLUMN, TK_REGISTER, TK_TRIGGER, TK_NULL, TK_STRING,
+                                 TK_FUNCTION, TK_DELETE, TK_INSERT, TK_FLOAT, TK_ROW, TK_NOTNULL, TK_ISNULL,
+                                 TK_INTEGER, TK_ID, TK_DOT, TK_SELECT, TK_EXISTS, TK_IN, TK_VARIABLE, TK_IS,
+                                 TK_ISNOT, TK_TRUEFALSE, TK_TRUTH, TK_BETWEEN, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT,
+                                 TK_GE, TK_COLLATE);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgExpr, recordErrorOffsetOfExpr);
+from sqlite.compile.objects import (Expr, ExprList, ExprListItem, SrcList, SrcItem, Select, Window, Table,
+                                    Schema, FuncDef, EP_Agg, EP_Win, EP_WinFunc, EP_CanBeNull, EP_DblQuoted,
+                                    EP_Leaf, EP_TokenOnly, EP_IntValue, EP_Unlikely, EP_ConstFunc, EP_FromDDL,
+                                    EP_VarSelect, ENAME_NAME, ENAME_TAB, ENAME_ROWID, JT_LEFT, JT_RIGHT, JT_LTORJ,
+                                    SF_Resolved, SF_Expanded, SF_Converted, SF_Aggregate, SF_Correlated,
+                                    SQLITE_AFF_INTEGER, TF_HasGenerated, COLFLAG_GENERATED,
+                                    SQLITE_FUNC_UNLIKELY, SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG,
+                                    SQLITE_FUNC_INTERNAL, SQLITE_FUNC_DIRECT, SQLITE_FUNC_UNSAFE,
+                                    SQLITE_FUNC_WINDOW, SQLITE_FUNC_MINMAX, SQLITE_FUNC_ANYORDER, isWindowFunc,
+                                    exprUseXSelect, idListIndex, visibleRowid, tableColumnToStorage, NC_AllowAgg, NC_PartIdx, NC_IsCheck, NC_GenCol, NC_HasAgg, NC_IdxExpr, NC_SelfRef, NC_Subquery, NC_UEList, NC_UUpsert, NC_UBaseReg, NC_MinMaxAgg, NC_AllowWin, NC_HasWin, NC_IsDDL, NC_FromDDL, NC_NoSelect, NC_Where, NC_OrderAgg);
+from sqlite.compile.walker import (Walker, NameContext, walkExpr, walkExprNN, walkExprList, walkSelect, WRC_Continue, WRC_Prune, WRC_Abort);
+from sqlite.compile.callback import (findFunction);
+from sqlite.compile.expr import (exprAlloc, exprStr, exprDup, exprListAppend, exprAddCollateString,
+                                 exprSkipCollateAndLikely, exprVectorSize, exprIdToTrueFalse, exprCanBeNull,
+                                 exprCheckHeight, exprOrderByAggregateError, exprFunctionUsable, exprIsInteger,
+                                 exprCompare, referencesSrcList, isRowid);
+from sqlite.compile.select import (selectPrep, selectWrongNumTermsError, srcItemColumnUsed);
+from sqlite.compile.window import (windowUpdate, windowLink, windowUnlinkFromSelect);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp, strNICmp, strIHash, atoF);
+from sqlite.consts import (SQLITE_UTF8);
+
+# The cursor number of the "excluded" pseudo-table of an UPSERT.
+# C: EXCLUDED_TABLE_NUMBER
+const EXCLUDED_TABLE_NUMBER: int = 2;
+
+# The number of bits of a Bitmask, and one with them all set.
+# C: BMS, ALLBITS
+const BMS: int = 64;
+const ALLBITS: uint64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+# Bit n of a Bitmask.
+# C: MASKBIT
+func maskBit(n: int): uint64 {
+    return (1 as uint64) << (n as uint64);
+}
+
+# Byte i of z, 0 past its end (C reads the terminating NUL).
+func zByte(z: list[uint8], i: int): int {
+    if (i < z.len()) { return z[i] as int; }
+    return 0;
+}
+
+# The bytes of z from offset off (C: z+off).
+func zTail(z: list[uint8], off: int): list[uint8] {
+    var r: list[uint8] = [];
+    var i = off;
+    while (i < z.len()) {
+        r.push(z[i]);
+        i += 1;
+    }
+    return r;
+}
+
+# The authorizer comes with E12 commit C. Until then names are resolved only while the schema is read, when C
+# asks no authorizer.
+func authPending(pParse: Parse, zWhat: string): void {
+    if (pParse.db.initBusy == 0) {
+        panic("sqlite.compile.resolve: " + zWhat + " (auth.c) comes with E12 commit C");
+    }
+}
+
+# Walk-expression callback: adds pWalker.n to the depth of an aggregate function.
+# C: incrAggDepth
+safe func incrAggDepth(pWalker: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    if (pExpr.op == TK_AGG_FUNCTION) { pExpr.op2 += pWalker.n; }
+    return WRC_Continue;
+}
+
+# Adds N to the depth of every aggregate function in pExpr, an expression moved N subqueries in.
+# C: incrAggFunctionDepth
+safe func incrAggFunctionDepth(pExpr: Option[Expr], N: int): void {
+    if (N > 0) {
+        let w = Walker();
+        w.xExprCallback = incrAggDepth;
+        w.n = N;
+        walkExpr(w, pExpr);
+    }
+}
+
+# Copies every field of src into dst. C swaps whole Expr structs with memcpy.
+safe func exprCopyAll(dst0: Expr, src: Expr): void {
+    let dst = dst0;
+    dst.op = src.op;
+    dst.affExpr = src.affExpr;
+    dst.op2 = src.op2;
+    dst.vvaFlags = src.vvaFlags;
+    dst.flags = src.flags;
+    dst.zToken = src.zToken;
+    dst.iValue = src.iValue;
+    dst.pLeft = src.pLeft;
+    dst.pRight = src.pRight;
+    dst.pList = src.pList;
+    dst.pSelect = src.pSelect;
+    dst.nHeight = src.nHeight;
+    dst.iTable = src.iTable;
+    dst.iColumn = src.iColumn;
+    dst.iAgg = src.iAgg;
+    dst.w = src.w;
+    dst.pWin = src.pWin;
+    dst.subAddr = src.subAddr;
+    dst.subRegReturn = src.subRegReturn;
+    dst.pTab = src.pTab;
+}
+
+# Turns pExpr, a reference to the result-set alias iCol of pEList, into a copy of the aliased expression. It
+# is nSubquery subqueries in from the result set, which the depths of its aggregate functions grow by. A
+# COLLATE on pExpr stays on the copy.
+# C: resolveAlias
+safe func resolveAlias(pParse: Parse, pEList: ExprList, iCol: int, pExpr: Expr, nSubquery: int): void {
+    let pOrig = pEList.a[iCol].pExpr;
+    let db = pParse.db;
+    var pDup = exprDup(db, pOrig, 0);
+    incrAggFunctionDepth(pDup, nSubquery);
+    if (pExpr.op == TK_COLLATE) {
+        pDup = exprAddCollateString(pParse, pDup, pExpr.zToken.unwrap());
+    }
+    # Swap pDup and pExpr: pExpr becomes the copy, and pDup, holding pExpr's old fields, is dropped.
+    let d = pDup.unwrap();
+    let temp = Expr(0);
+    exprCopyAll(temp, d);
+    exprCopyAll(d, pExpr);
+    exprCopyAll(pExpr, temp);
+    if ((pExpr.flags & EP_WinFunc) != 0) {
+        match (pExpr.pWin) {
+            Some(w0) => {
+                let w = w0;
+                w.pOwner = Some(pExpr);
+            }
+            None => {}
+        }
+    }
+}
+
+# Whether the result-set term pItem, of a nested FROM subquery, is the column zCol of table zTab of database
+# zDb (None matches any): its name is "DB.TAB.COL" (ENAME_TAB) or, for a rowid, "DB.TAB.ROWID" (ENAME_ROWID).
+# rowidOk stands for C's non-NULL pbRowid. Returns whether it matches, and whether it matched as a rowid.
+# C: sqlite3MatchEName
+pub func matchEName(pItem: ExprListItem, zCol: Option[list[uint8]], zTab: Option[list[uint8]],
+                    zDb: Option[list[uint8]], rowidOk: bool): (bool, bool) {
+    let eEName = pItem.eEName;
+    if (eEName != ENAME_TAB && (eEName != ENAME_ROWID || !rowidOk)) { return (false, false); }
+    var zSpan = pItem.zEName.unwrap();
+    var n = 0;
+    while (zByte(zSpan, n) != 0 && zByte(zSpan, n) != 0x2E) { n += 1; }
+    match (zDb) {
+        Some(zd) => {
+            if (strNICmp(zSpan, zd, n) != 0 || zByte(zd, n) != 0) { return (false, false); }
+        }
+        None => {}
+    }
+    zSpan = zTail(zSpan, n + 1);
+    n = 0;
+    while (zByte(zSpan, n) != 0 && zByte(zSpan, n) != 0x2E) { n += 1; }
+    match (zTab) {
+        Some(zt) => {
+            if (strNICmp(zSpan, zt, n) != 0 || zByte(zt, n) != 0) { return (false, false); }
+        }
+        None => {}
+    }
+    zSpan = zTail(zSpan, n + 1);
+    match (zCol) {
+        Some(zc) => {
+            if (eEName == ENAME_TAB && strICmp(zSpan, zc) != 0) { return (false, false); }
+            if (eEName == ENAME_ROWID && !isRowid(zc)) { return (false, false); }
+        }
+        None => {}
+    }
+    return (true, eEName == ENAME_ROWID);
+}
+
+# Whether a double-quoted name that is no column may be a string literal here.
+# C: areDoubleQuotedStringsEnabled
+func areDoubleQuotedStringsEnabled(db: Sqlite3, pTopNC: NameContext): bool {
+    if (db.initBusy != 0) { return true; }
+    if ((pTopNC.ncFlags & NC_IsDDL) != 0) {
+        if (writableSchema(db) && (db.flags & SQLITE_DqsDML) != 0) { return true; }
+        return (db.flags & SQLITE_DqsDDL) != 0;
+    }
+    return (db.flags & SQLITE_DqsDML) != 0;
+}
+
+# The bit of SrcItem.colUsed for the column pExpr refers to: all the table's columns for a generated column,
+# which may use any of them; the last bit for any column past the 63rd.
+# C: sqlite3ExprColUsed
+pub func exprColUsed(pExpr: Expr): uint64 {
+    var n = pExpr.iColumn;
+    let pExTab = pExpr.pTab.unwrap();
+    if ((pExTab.tabFlags & TF_HasGenerated) != 0 && (pExTab.aCol[n].colFlags & COLFLAG_GENERATED) != 0) {
+        return if (pExTab.nCol() >= BMS) { ALLBITS } else { maskBit(pExTab.nCol()) - 1 };
+    }
+    if (n >= BMS) { n = BMS - 1; }
+    return maskBit(n);
+}
+
+# Appends to ppList a TK_COLUMN for column iColumn of pMatch: the matches of a column of a FULL JOIN's USING
+# clause, which become a coalesce() of them.
+# C: extendFJMatch
+safe func extendFJMatch(pParse: Parse, ppList: Option[ExprList], pMatch: SrcItem, iColumn: int): Option[ExprList] {
+    let pNew = exprAlloc(pParse.db, TK_COLUMN, None, false);
+    pNew.iTable = pMatch.iCursor;
+    pNew.iColumn = iColumn;
+    pNew.pTab = pMatch.pTab;
+    pNew.flags = pNew.flags | EP_CanBeNull;
+    return exprListAppend(pParse, ppList, Some(pNew));
+}
+
+# Whether zTab names the schema table pTab by one of its other names: sqlite_schema or sqlite_master for the
+# main schema table, sqlite_temp_schema or sqlite_temp_master for the temp one (and, with pSchema given,
+# sqlite_schema or sqlite_master for the temp one too).
+# C: isValidSchemaTableName
+func isValidSchemaTableName(zTab: list[uint8], pTab: Table, pSchema: Option[Schema]): bool {
+    if (strNICmp(zTab, textBytes("sqlite_"), 7) != 0) { return false; }
+    let zLegacy = pTab.zName;
+    let zTab7 = zTail(zTab, 7);
+    if (zTail(zLegacy, 7) == textBytes("temp_master")) {
+        if (strICmp(zTab7, textBytes("temp_schema")) == 0) { return true; }
+        if (pSchema == None) { return false; }
+        if (strICmp(zTab7, textBytes("master")) == 0) { return true; }
+        if (strICmp(zTab7, textBytes("schema")) == 0) { return true; }
+    } else {
+        if (strICmp(zTab7, textBytes("schema")) == 0) { return true; }
+    }
+    return false;
+}
+
+# Resolves the name pRight (a TK_ID) of the column zDb.zTab.zCol (zDb and zTab may be None) that pExpr refers
+# to, looking in pNC and the contexts outside it: pExpr becomes a TK_COLUMN of the table it names (TK_TRIGGER
+# for OLD or NEW of a trigger, TK_REGISTER in a RETURNING clause or for "excluded" of an UPSERT), a copy of a
+# result-set alias, or a string, TRUE or FALSE. WRC_Prune when it resolved, else WRC_Abort with an error.
+# C: lookupName
+safe func lookupName(pParse0: Parse, zDb0: Option[list[uint8]], zTab: Option[list[uint8]], pRight: Expr,
+                     pNC0: NameContext, pExpr0: Expr): int {
+    let pParse = pParse0;
+    let pExpr = pExpr0;
+    var zDb = zDb0;
+    var cnt = 0;                  # Number of matching column names
+    var cntTab = 0;               # Number of potential "rowid" matches
+    var nSubquery = 0;            # How many levels of subquery
+    let db = pParse.db;
+    var pMatch: Option[SrcItem] = None;     # The matching pSrcList item
+    let pTopNC = pNC0;            # First namecontext in the list
+    var pSchema: Option[Schema] = None;     # Schema of the expression
+    var eNewExprOp = TK_COLUMN;   # New value for pExpr->op on success
+    var pTab: Option[Table] = None;         # Table holding the row
+    var pFJMatch: Option[ExprList] = None;  # Matches for FULL JOIN .. USING
+    let zCol = pRight.zToken.unwrap();
+    var toEnd = false;            # C: goto lookupname_end
+
+    pExpr.iTable = -1;
+
+    # Translate the schema name in zDb into a pointer to the corresponding schema. If not found, pSchema will
+    # remain NULL and nothing will match resulting in an appropriate error message toward the end of this
+    # routine
+    match (zDb0) {
+        Some(zd) => {
+            if ((pNC0.ncFlags & (NC_PartIdx | NC_IsCheck)) != 0) {
+                # There should never be a database name in a partial index WHERE clause or a CHECK
+                # constraint: silently ignore it.
+                zDb = None;
+            } else {
+                var i = 0;
+                while (i < db.aDb.len()) {
+                    if (strICmp(db.aDb[i].zDbSName, zd) == 0) {
+                        pSchema = Some(db.aDb[i].pSchema);
+                        break;
+                    }
+                    i += 1;
+                }
+                if (i == db.aDb.len() && strICmp(textBytes("main"), zd) == 0) {
+                    # This branch is taken when the main database has been renamed using
+                    # SQLITE_DBCONFIG_MAINDBNAME.
+                    pSchema = Some(db.aDb[0].pSchema);
+                    zDb = Some(db.aDb[0].zDbSName);
+                }
+            }
+        }
+        None => {}
+    }
+
+    # Start at the inner-most context and move outward until a match is found
+    var pNC = pNC0;
+    var more = true;
+    while (more) {
+        match (pNC.pSrcList) {
+            Some(pSrcList) => {
+                var i = 0;
+                while (i < pSrcList.a.len()) {
+                    let pItem = pSrcList.a[i];
+                    i += 1;
+                    pTab = pItem.pTab;
+                    if (pItem.isNestedFrom) {
+                        # In this case, pItem is a subquery that has been formed from a parenthesized
+                        # subset of the FROM clause terms. Scan the select list of that subquery looking
+                        # for a match.
+                        var hit = false;
+                        let pEList = pItem.pSelect.unwrap().pEList.unwrap();
+                        var j = 0;
+                        while (j < pEList.a.len()) {
+                            let jj = j;
+                            j += 1;
+                            let m = matchEName(pEList.a[jj], Some(zCol), zTab, zDb, true);
+                            if (!m.0) { continue; }
+                            if (!m.1) {
+                                if (cnt > 0) {
+                                    if (!pItem.isUsing || idListIndex(pItem.pUsing.unwrap(), zCol) < 0) {
+                                        # Two or more tables have the same column name which is not
+                                        # joined by USING. This is an error.
+                                        pFJMatch = None;
+                                    } else if ((pItem.jointype & JT_RIGHT) == 0) {
+                                        # An INNER or LEFT JOIN. Use the left-most table
+                                        continue;
+                                    } else if ((pItem.jointype & JT_LEFT) == 0) {
+                                        # A RIGHT JOIN. Use the right-most table
+                                        cnt = 0;
+                                        pFJMatch = None;
+                                    } else {
+                                        # For a FULL JOIN, we must construct a coalesce() func
+                                        pFJMatch = extendFJMatch(pParse, pFJMatch, pMatch.unwrap(), pExpr.iColumn);
+                                    }
+                                }
+                                cnt += 1;
+                                hit = true;
+                            } else if (cnt > 0) {
+                                # This is a potential rowid match, but there has already been a real match
+                                # found. So this can be ignored.
+                                continue;
+                            }
+                            cntTab += 1;
+                            pMatch = Some(pItem);
+                            pExpr.iColumn = jj;
+                            let it = pEList.a[jj];
+                            it.bUsed = true;
+                            if (it.bUsingTerm) { break; }
+                        }
+                        if (hit || zTab == None) { continue; }
+                    }
+                    let t = pTab.unwrap();
+                    match (zTab) {
+                        Some(zt) => {
+                            var skip = false;
+                            if (zDb != None) {
+                                if (t.pSchema != pSchema) { skip = true; }
+                                if (!skip && pSchema == None && zDb.unwrap() != textBytes("*")) { skip = true; }
+                            }
+                            if (!skip) {
+                                match (pItem.zAlias) {
+                                    Some(za) => {
+                                        if (strICmp(zt, za) != 0) { skip = true; }
+                                    }
+                                    None => {
+                                        if (strICmp(zt, t.zName) != 0) {
+                                            if (t.tnum != 1) {
+                                                skip = true;
+                                            } else if (!isValidSchemaTableName(zt, t, pSchema)) {
+                                                skip = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (skip) { continue; }
+                        }
+                        None => {}
+                    }
+                    let hCol = strIHash(zCol);
+                    var j = 0;
+                    while (j < t.aCol.len()) {
+                        let pCol = t.aCol[j];
+                        if (pCol.hName == hCol && strICmp(pCol.zCnName, zCol) == 0) {
+                            if (cnt > 0) {
+                                if (!pItem.isUsing || idListIndex(pItem.pUsing.unwrap(), zCol) < 0) {
+                                    # Two or more tables have the same column name which is not joined by
+                                    # USING. This is an error.
+                                    pFJMatch = None;
+                                } else if ((pItem.jointype & JT_RIGHT) == 0) {
+                                    # An INNER or LEFT JOIN. Use the left-most table
+                                    j += 1;
+                                    continue;
+                                } else if ((pItem.jointype & JT_LEFT) == 0) {
+                                    # A RIGHT JOIN. Use the right-most table
+                                    cnt = 0;
+                                    pFJMatch = None;
+                                } else {
+                                    # For a FULL JOIN, we must construct a coalesce() func
+                                    pFJMatch = extendFJMatch(pParse, pFJMatch, pMatch.unwrap(), pExpr.iColumn);
+                                }
+                            }
+                            cnt += 1;
+                            pMatch = Some(pItem);
+                            # Substitute the rowid (column -1) for the INTEGER PRIMARY KEY
+                            pExpr.iColumn = if (j == t.iPKey) { -1 } else { j };
+                            if (pItem.isNestedFrom) {
+                                srcItemColumnUsed(pItem, j);
+                            }
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if (cnt == 0 && visibleRowid(t)) {
+                        cntTab += 1;
+                        pMatch = Some(pItem);
+                    }
+                }
+                match (pMatch) {
+                    Some(m0) => {
+                        let m = m0;
+                        pExpr.iTable = m.iCursor;
+                        pExpr.pTab = m.pTab;
+                        if ((m.jointype & (JT_LEFT | JT_LTORJ)) != 0) {
+                            pExpr.flags = pExpr.flags | EP_CanBeNull;
+                        }
+                        pSchema = pExpr.pTab.unwrap().pSchema;
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+
+        # If we have not already resolved the name, then maybe it is a new.* or old.* trigger argument or
+        # reference to the "excluded" table of an UPSERT.
+        if (cnt == 0 && zDb == None) {
+            pTab = None;
+            match (pParse.pTriggerTab) {
+                Some(trigTab) => {
+                    let op = pParse.eTriggerOp;
+                    if (pParse.bReturning) {
+                        var ok = zTab == None;
+                        if (!ok) {
+                            ok = strICmp(zTab.unwrap(), trigTab.zName) == 0
+                                 || isValidSchemaTableName(zTab.unwrap(), trigTab, None);
+                        }
+                        if ((pNC.ncFlags & NC_UBaseReg) != 0 && ok) {
+                            pExpr.iTable = if (op != TK_DELETE) { 1 } else { 0 };
+                            pTab = Some(trigTab);
+                        }
+                    } else if (op != TK_DELETE && zTab != None && strICmp(textBytes("new"), zTab.unwrap()) == 0) {
+                        pExpr.iTable = 1;
+                        pTab = Some(trigTab);
+                    } else if (op != TK_INSERT && zTab != None && strICmp(textBytes("old"), zTab.unwrap()) == 0) {
+                        pExpr.iTable = 0;
+                        pTab = Some(trigTab);
+                    }
+                }
+                None => {}
+            }
+            if ((pNC.ncFlags & NC_UUpsert) != 0 && zTab != None) {
+                if (pNC.pUpsert != None && strICmp(textBytes("excluded"), zTab.unwrap()) == 0) {
+                    # C: pTab = pUpsert->pUpsertSrc->a[0].pTab; pExpr->iTable = EXCLUDED_TABLE_NUMBER;
+                    panic("sqlite.compile.resolve: the excluded table of an UPSERT comes with E14");
+                }
+            }
+            match (pTab) {
+                Some(t) => {
+                    let hCol = strIHash(zCol);
+                    pSchema = t.pSchema;
+                    cntTab += 1;
+                    var iCol = 0;
+                    while (iCol < t.aCol.len()) {
+                        let pCol = t.aCol[iCol];
+                        if (pCol.hName == hCol && strICmp(pCol.zCnName, zCol) == 0) {
+                            if (iCol == t.iPKey) { iCol = -1; }
+                            break;
+                        }
+                        iCol += 1;
+                    }
+                    if (iCol >= t.nCol() && isRowid(zCol) && visibleRowid(t)) {
+                        # IMP: R-51414-32910
+                        iCol = -1;
+                    }
+                    if (iCol < t.nCol()) {
+                        cnt += 1;
+                        pMatch = None;
+                        if (pExpr.iTable == EXCLUDED_TABLE_NUMBER) {
+                            panic("sqlite.compile.resolve: the excluded table of an UPSERT comes with E14");
+                        }
+                        pExpr.pTab = Some(t);
+                        if (pParse.bReturning) {
+                            eNewExprOp = TK_REGISTER;
+                            pExpr.op2 = TK_COLUMN;
+                            pExpr.iColumn = iCol;
+                            pExpr.iTable = pNC.iBaseReg + (t.nCol() + 1) * pExpr.iTable
+                                           + tableColumnToStorage(t, iCol) + 1;
+                        } else {
+                            pExpr.iColumn = iCol;
+                            eNewExprOp = TK_TRIGGER;
+                            if (iCol < 0) {
+                                pExpr.affExpr = SQLITE_AFF_INTEGER;
+                            } else if (pExpr.iTable == 0) {
+                                pParse.oldmask = pParse.oldmask | (if (iCol >= 32) { 0xffffffff } else { 1 << iCol });
+                            } else {
+                                pParse.newmask = pParse.newmask | (if (iCol >= 32) { 0xffffffff } else { 1 << iCol });
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        # Perhaps the name is a reference to the ROWID
+        if (cnt == 0 && cntTab >= 1 && pMatch != None && (pNC.ncFlags & (NC_IdxExpr | NC_GenCol)) == 0
+            && isRowid(zCol)) {
+            let m0 = pMatch.unwrap();
+            let m = m0;
+            if (visibleRowid(m.pTab.unwrap()) || m.isNestedFrom) {
+                cnt = cntTab;
+                if (!m.isNestedFrom) { pExpr.iColumn = -1; }
+                pExpr.affExpr = SQLITE_AFF_INTEGER;
+            }
+        }
+
+        # If the input is of the form Z (not Y.Z or X.Y.Z) then the name Z might refer to an AS-name
+        # alias in the result set of a SELECT: "SELECT a+b AS x FROM table WHERE x<10". Its use in the WHERE
+        # clause is replaced by a copy of the result-set expression.
+        if (cnt == 0 && (pNC.ncFlags & NC_UEList) != 0 && zTab == None) {
+            let pEList = pNC.pEList.unwrap();
+            var j = 0;
+            while (j < pEList.a.len()) {
+                let zAs0 = pEList.a[j].zEName;
+                if (pEList.a[j].eEName == ENAME_NAME && zAs0 != None && strICmp(zAs0.unwrap(), zCol) == 0) {
+                    let zAs = zAs0.unwrap();
+                    let pOrig = pEList.a[j].pExpr.unwrap();
+                    if ((pNC.ncFlags & NC_AllowAgg) == 0 && (pOrig.flags & EP_Agg) != 0) {
+                        errorMsg(pParse, "misuse of aliased aggregate %s", [PrintfArg.Text(zAs)]);
+                        return WRC_Abort;
+                    }
+                    if ((pOrig.flags & EP_Win) != 0 && ((pNC.ncFlags & NC_AllowWin) == 0 || pNC != pTopNC)) {
+                        errorMsg(pParse, "misuse of aliased window function %s", [PrintfArg.Text(zAs)]);
+                        return WRC_Abort;
+                    }
+                    if (exprVectorSize(pOrig) != 1) {
+                        errorMsg(pParse, "row value misused", []);
+                        return WRC_Abort;
+                    }
+                    resolveAlias(pParse, pEList, j, pExpr, nSubquery);
+                    cnt = 1;
+                    pMatch = None;
+                    toEnd = true;
+                    break;
+                }
+                j += 1;
+            }
+            if (toEnd) { break; }
+        }
+
+        # Advance to the next name context. The loop will exit when either we have a match (cnt>0) or when
+        # we run out of name contexts.
+        if (cnt != 0) { break; }
+        match (pNC.pNext) {
+            Some(nx) => { pNC = nx; }
+            None => { more = false; }
+        }
+        nSubquery += 1;
+    }
+
+    if (!toEnd) {
+        # If X and Y are NULL (in other words if only the column name Z is supplied) and the value of Z is
+        # enclosed in double-quotes, then Z is a string literal if it doesn't match any column name.
+        if (cnt == 0 && zTab == None) {
+            if ((pExpr.flags & EP_DblQuoted) != 0 && areDoubleQuotedStringsEnabled(db, pTopNC)) {
+                # C logs "double-quoted string literal" (SQLITE_WARNING) here.
+                pExpr.op = TK_STRING;
+                pExpr.pTab = None;
+                pExpr.pWin = None;
+                pExpr.subAddr = 0;
+                pExpr.subRegReturn = 0;
+                return WRC_Prune;
+            }
+            if (exprIdToTrueFalse(pExpr)) {
+                return WRC_Prune;
+            }
+        }
+
+        # cnt==0 means there was not match. cnt>1 means there were two or more matches. Either way, we have
+        # an error.
+        if (cnt != 1) {
+            match (pFJMatch) {
+                Some(fj) => {
+                    if (fj.a.len() == cnt - 1) {
+                        if ((pExpr.flags & EP_Leaf) != 0) {
+                            pExpr.flags = pExpr.flags & (bnot EP_Leaf);
+                        } else {
+                            pExpr.pLeft = None;
+                            pExpr.pRight = None;
+                        }
+                        pFJMatch = extendFJMatch(pParse, pFJMatch, pMatch.unwrap(), pExpr.iColumn);
+                        pExpr.op = TK_FUNCTION;
+                        pExpr.zToken = Some(textBytes("coalesce"));
+                        pExpr.pList = pFJMatch;
+                        cnt = 1;
+                        toEnd = true;
+                    } else {
+                        pFJMatch = None;
+                    }
+                }
+                None => {}
+            }
+            if (!toEnd) {
+                let zErr = if (cnt == 0) { "no such column" } else { "ambiguous column name" };
+                if (zDb != None) {
+                    errorMsg(pParse, "%s: %s.%s.%s", [PrintfArg.Text(textBytes(zErr)), PrintfArg.Text(zDb.unwrap()),
+                                                      PrintfArg.Text(zTab.unwrap()), PrintfArg.Text(zCol)]);
+                } else if (zTab != None) {
+                    errorMsg(pParse, "%s: %s.%s", [PrintfArg.Text(textBytes(zErr)), PrintfArg.Text(zTab.unwrap()),
+                                                   PrintfArg.Text(zCol)]);
+                } else if (cnt == 0 && (pRight.flags & EP_DblQuoted) != 0) {
+                    errorMsg(pParse, "%s: \"%s\" - should this be a string literal in single-quotes?",
+                             [PrintfArg.Text(textBytes(zErr)), PrintfArg.Text(zCol)]);
+                } else {
+                    errorMsg(pParse, "%s: %s", [PrintfArg.Text(textBytes(zErr)), PrintfArg.Text(zCol)]);
+                }
+                recordErrorOffsetOfExpr(db, Some(pExpr));
+                pParse.checkSchema = 1;
+                let top = pTopNC;
+                top.nNcErr += 1;
+                eNewExprOp = TK_NULL;
+            }
+        }
+
+        if (!toEnd) {
+            # Remove all substructure from pExpr
+            if ((pExpr.flags & (EP_TokenOnly | EP_Leaf)) == 0) {
+                pExpr.pLeft = None;
+                pExpr.pRight = None;
+                pExpr.flags = pExpr.flags | EP_Leaf;
+            }
+
+            # If a column from a table in pSrcList is referenced, then record this fact in the
+            # pSrcList.a[].colUsed bitmask. Column 0 causes bit 0 to be set and so forth.
+            match (pMatch) {
+                Some(m0) => {
+                    let m = m0;
+                    if (pExpr.iColumn >= 0) {
+                        m.colUsed = m.colUsed | exprColUsed(pExpr);
+                    } else {
+                        m.rowidUsed = true;
+                    }
+                }
+                None => {}
+            }
+
+            pExpr.op = eNewExprOp;
+        }
+    }
+
+    # lookupname_end:
+    if (cnt == 1) {
+        if (pExpr.op == TK_COLUMN || pExpr.op == TK_TRIGGER) {
+            # C: sqlite3AuthRead, when the connection has an authorizer
+            authPending(pParse, "sqlite3AuthRead");
+        }
+        # Increment the nRef value on all name contexts from TopNC up to the point where the name matched.
+        var p = pTopNC;
+        while (true) {
+            let q = p;
+            q.nRef += 1;
+            if (p == pNC) { break; }
+            p = p.pNext.unwrap();
+        }
+        return WRC_Prune;
+    }
+    return WRC_Abort;
+}
+
+# An expression that loads column iCol of table iSrc of pSrc, which is noted as used.
+# C: sqlite3CreateColumnExpr
+pub safe func createColumnExpr(db: Sqlite3, pSrc: SrcList, iSrc: int, iCol: int): Expr {
+    let p = exprAlloc(db, TK_COLUMN, None, false);
+    let pItem = pSrc.a[iSrc];
+    let pTab = pItem.pTab.unwrap();
+    p.pTab = pItem.pTab;
+    p.iTable = pItem.iCursor;
+    if (pTab.iPKey == iCol) {
+        p.iColumn = -1;
+    } else {
+        p.iColumn = iCol;
+        if ((pTab.tabFlags & TF_HasGenerated) != 0 && (pTab.aCol[iCol].colFlags & COLFLAG_GENERATED) != 0) {
+            pItem.colUsed = if (pTab.nCol() >= 64) { ALLBITS } else { maskBit(pTab.nCol()) - 1 };
+        } else {
+            pItem.colUsed = pItem.colUsed | maskBit(if (iCol >= BMS) { BMS - 1 } else { iCol });
+        }
+    }
+    return p;
+}
+
+# The error for zMsg ("subqueries", "parameters", ...) in a partial index WHERE clause, an index expression, a
+# CHECK constraint or a generated column, by pNC's flags. pExpr, if given, becomes a NULL; pError gives the
+# error offset.
+# C: notValidImpl
+safe func notValidImpl(pParse: Parse, pNC: NameContext, zMsg: string, pExpr: Option[Expr], pError: Option[Expr]): void {
+    var zIn = "partial index WHERE clauses";
+    if ((pNC.ncFlags & NC_IdxExpr) != 0) {
+        zIn = "index expressions";
+    } else if ((pNC.ncFlags & NC_IsCheck) != 0) {
+        zIn = "CHECK constraints";
+    } else if ((pNC.ncFlags & NC_GenCol) != 0) {
+        zIn = "generated columns";
+    }
+    errorMsg(pParse, "%s prohibited in %s", [PrintfArg.Text(textBytes(zMsg)), PrintfArg.Text(textBytes(zIn))]);
+    match (pExpr) {
+        Some(e0) => {
+            let e = e0;
+            e.op = TK_NULL;
+        }
+        None => {}
+    }
+    recordErrorOffsetOfExpr(pParse.db, pError);
+}
+
+# The error of notValidImpl, if pNC has any of the flags X (NC_IsCheck, NC_PartIdx, NC_IdxExpr, NC_GenCol).
+# C: sqlite3ResolveNotValid
+safe func resolveNotValid(pParse: Parse, pNC: NameContext, zMsg: string, X: int, pExpr: Option[Expr],
+                          pError: Option[Expr]): void {
+    if ((pNC.ncFlags & X) != 0) { notValidImpl(pParse, pNC, zMsg, pExpr, pError); }
+}
+
+# The probability p gives likelihood() as a fraction of 2^27: -1 unless it is a TK_FLOAT between 0.0 and 1.0.
+# C: exprProbability
+func exprProbability(p: Expr): int {
+    if (p.op != TK_FLOAT) { return -1; }
+    let z = p.zToken.unwrap();
+    let r = atoF(fromList(z), 0, z.len(), SQLITE_UTF8).1;
+    if (r > 1.0) { return -1; }
+    return (r * 134217728.0) as int;
+}
+
+# Walk-expression callback of name resolution: resolves the names of pExpr in the context pWalker.pNC.
+# C: resolveExprStep
+safe func resolveExprStep(pWalker: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    let pNC0 = pWalker.pNC.unwrap();
+    let pNC = pNC0;
+    let pParse0 = pNC.pParse;
+    let pParse = pParse0;
+    let op = pExpr.op;
+
+    if (op == TK_ROW) {
+        # The special operator TK_ROW means use the rowid for the first column in the FROM clause. This is
+        # used by the LIMIT and ORDER BY clause on UPDATE and DELETE statements.
+        let pItem = pNC.pSrcList.unwrap().a[0];
+        pExpr.op = TK_COLUMN;
+        pExpr.pTab = pItem.pTab;
+        pExpr.iTable = pItem.iCursor;
+        pExpr.iColumn -= 1;
+        pExpr.affExpr = SQLITE_AFF_INTEGER;
+    } else if (op == TK_NOTNULL || op == TK_ISNULL) {
+        # An optimization: Attempt to convert "expr IS NULL" or "expr IS NOT NULL" into TRUE or FALSE when
+        # expr is known never to be NULL, in a WHERE clause.
+        var anRef: list[int] = [];
+        var p: Option[NameContext] = Some(pNC);
+        while (p != None && anRef.len() < 8) {
+            anRef.push(p.unwrap().nRef);
+            p = p.unwrap().pNext;
+        }
+        walkExpr(pWalker, pExpr.pLeft);
+        if (exprCanBeNull(pExpr.pLeft.unwrap())) {
+            return WRC_Prune;
+        }
+        p = Some(pNC);
+        while (p != None) {
+            let q = p.unwrap();
+            if ((q.ncFlags & NC_Where) == 0) {
+                return WRC_Prune;   # Not in a WHERE clause.  Unsafe to optimize.
+            }
+            p = q.pNext;
+        }
+        pExpr.iValue = if (pExpr.op == TK_NOTNULL) { 1 } else { 0 };
+        pExpr.flags = pExpr.flags | EP_IntValue;
+        pExpr.op = TK_INTEGER;
+        var i = 0;
+        p = Some(pNC);
+        while (p != None && i < anRef.len()) {
+            let q = p.unwrap();
+            q.nRef = anRef[i];
+            p = q.pNext;
+            i += 1;
+        }
+        pExpr.pLeft = None;
+        return WRC_Prune;
+    } else if (op == TK_ID || op == TK_DOT) {
+        # A column name: ID; or a column name in a table: ID.ID; or in a table of a database: ID.ID.ID
+        var zTable: Option[list[uint8]] = None;
+        var zDb: Option[list[uint8]] = None;
+        var pRight = pExpr;
+        if (op == TK_DOT) {
+            var pLeft = pExpr.pLeft.unwrap();
+            resolveNotValid(pParse, pNC, "the \".\" operator", NC_IdxExpr | NC_GenCol, None, Some(pExpr));
+            pRight = pExpr.pRight.unwrap();
+            if (pRight.op != TK_ID) {
+                zDb = pLeft.zToken;
+                pLeft = pRight.pLeft.unwrap();
+                pRight = pRight.pRight.unwrap();
+            }
+            zTable = pLeft.zToken;
+        }
+        return lookupName(pParse, zDb, zTable, pRight, pNC, pExpr);
+    } else if (op == TK_FUNCTION) {
+        # Resolve function names
+        let pList = pExpr.pList;
+        let n = match (pList) { Some(l) => { l.a.len() } None => { 0 } };
+        var no_such_func = false;      # True if no such function exists
+        var wrong_num_args = false;    # True if wrong number of arguments
+        var is_agg = false;            # True if is an aggregate function
+        let db = pParse.db;
+        let enc = db.enc;
+        let savedAllowFlags = pNC.ncFlags & (NC_AllowAgg | NC_AllowWin);
+        let pWin: Option[Window] = if (isWindowFunc(pExpr)) { pExpr.pWin } else { None };
+        let zId = pExpr.zToken.unwrap();
+        var pDef = findFunction(db, zId, n, enc, false);
+        if (pDef == None) {
+            pDef = findFunction(db, zId, -2, enc, false);
+            if (pDef == None) {
+                no_such_func = true;
+            } else {
+                wrong_num_args = true;
+            }
+        } else {
+            let d = pDef.unwrap();
+            is_agg = d.xFinalize != "";
+            if ((d.funcFlags & SQLITE_FUNC_UNLIKELY) != 0) {
+                pExpr.flags = pExpr.flags | EP_Unlikely;
+                if (n == 2) {
+                    pExpr.iTable = exprProbability(pList.unwrap().a[1].pExpr.unwrap());
+                    if (pExpr.iTable < 0) {
+                        errorMsgExpr(pParse, "second argument to %s() must be a constant between 0.0 and 1.0",
+                                     [PrintfArg.Text(zId)], pExpr);
+                        pNC.nNcErr += 1;
+                    }
+                } else {
+                    # EVIDENCE-OF: R-61304-29449 The unlikely(X) function is equivalent to likelihood(X,
+                    # 0.0625). EVIDENCE-OF: R-01283-11636 The unlikely(X) function is short-hand for
+                    # likelihood(X,0.0625). EVIDENCE-OF: R-36850-34127 The likely(X) function is short-hand
+                    # for likelihood(X,0.9375). EVIDENCE-OF: R-53436-40973 The likely(X) function is
+                    # equivalent to likelihood(X,0.9375).
+                    pExpr.iTable = if (d.zName[0] == 0x75) { 8388608 } else { 125829120 };
+                }
+            }
+            # C: sqlite3AuthCheck(pParse, SQLITE_FUNCTION, 0, pDef->zName, 0)
+            authPending(pParse, "sqlite3AuthCheck");
+            if ((d.funcFlags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG)) != 0) {
+                # For the purposes of the EP_ConstFunc flag, date and time functions and other functions that
+                # change slowly are considered constant because they are constant for the duration of one
+                # query. This allows them to be factored out of inner loops.
+                pExpr.flags = pExpr.flags | EP_ConstFunc;
+            }
+            if ((d.funcFlags & SQLITE_FUNC_CONSTANT) == 0) {
+                # Clearly non-deterministic functions like random(), but also date/time functions that use
+                # 'now', are disallowed in indexes, generated columns and partial index WHERE clauses.
+                resolveNotValid(pParse, pNC, "non-deterministic functions", NC_IdxExpr | NC_PartIdx | NC_GenCol,
+                                None, Some(pExpr));
+            } else {
+                pExpr.op2 = pNC.ncFlags & NC_SelfRef;
+                if ((pNC.ncFlags & NC_FromDDL) != 0) { pExpr.flags = pExpr.flags | EP_FromDDL; }
+            }
+            if ((d.funcFlags & SQLITE_FUNC_INTERNAL) != 0 && pParse.nested == 0
+                && (db.mDbFlags & DBFLAG_InternalFunc) == 0) {
+                # Internal-use-only functions are disallowed unless the SQL is being compiled using
+                # sqlite3NestedParse() or using SQLITE_TESTCTRL_INTERNAL_FUNCTIONS
+                no_such_func = true;
+                pDef = None;
+            } else if ((d.funcFlags & (SQLITE_FUNC_DIRECT | SQLITE_FUNC_UNSAFE)) != 0) {
+                exprFunctionUsable(pParse, pExpr, d);
+            }
+        }
+
+        if (pDef != None && pDef.unwrap().xValue == "" && pWin != None) {
+            errorMsgExpr(pParse, "%s() may not be used as a window function", [PrintfArg.Text(zId)], pExpr);
+            pNC.nNcErr += 1;
+        } else if ((is_agg && (pNC.ncFlags & NC_AllowAgg) == 0)
+                   || (is_agg && (pDef.unwrap().funcFlags & SQLITE_FUNC_WINDOW) != 0 && pWin == None)
+                   || (is_agg && pWin != None && (pNC.ncFlags & NC_AllowWin) == 0)) {
+            let zType = if ((pDef.unwrap().funcFlags & SQLITE_FUNC_WINDOW) != 0 || pWin != None) { "window" }
+                        else { "aggregate" };
+            errorMsgExpr(pParse, "misuse of %s function %s()", [PrintfArg.Text(textBytes(zType)), PrintfArg.Text(zId)],
+                         pExpr);
+            pNC.nNcErr += 1;
+            is_agg = false;
+        } else if (no_such_func && db.initBusy == 0) {
+            errorMsgExpr(pParse, "no such function: %s", [PrintfArg.Text(zId)], pExpr);
+            pNC.nNcErr += 1;
+        } else if (wrong_num_args) {
+            errorMsgExpr(pParse, "wrong number of arguments to function %s()", [PrintfArg.Text(zId)], pExpr);
+            pNC.nNcErr += 1;
+        } else if (!is_agg && (pExpr.flags & EP_WinFunc) != 0) {
+            errorMsgExpr(pParse, "FILTER may not be used with non-aggregate %s()", [PrintfArg.Text(zId)], pExpr);
+            pNC.nNcErr += 1;
+        } else if (!is_agg && pExpr.pLeft != None) {
+            exprOrderByAggregateError(pParse, pExpr);
+            pNC.nNcErr += 1;
+        }
+        if (is_agg) {
+            # Window functions may not be arguments of aggregate functions. Or arguments of other window
+            # functions. But aggregate functions may be arguments for window functions.
+            pNC.ncFlags = pNC.ncFlags & (bnot (NC_AllowWin | (if (pWin == None) { NC_AllowAgg } else { 0 })));
+        }
+
+        walkExprList(pWalker, pList);
+        if (is_agg) {
+            match (pExpr.pLeft) {
+                Some(l) => { walkExprList(pWalker, l.pList); }
+                None => {}
+            }
+            match (pWin) {
+                Some(w) => {
+                    let pSel = pNC.pWinSelect;
+                    var pDefn: Option[Window] = None;
+                    match (pSel) { Some(s) => { pDefn = s.pWinDefn; } None => {} }
+                    windowUpdate(pParse, pDefn, w, pDef);
+                    if (db.mallocFailed) {
+                        return if (pParse.nErr != 0) { WRC_Abort } else { WRC_Continue };
+                    }
+                    walkExprList(pWalker, w.pPartition);
+                    walkExprList(pWalker, w.pOrderBy);
+                    walkExpr(pWalker, w.pFilter);
+                    windowLink(pSel, w);
+                    pNC.ncFlags = pNC.ncFlags | NC_HasWin;
+                }
+                None => {
+                    pExpr.op = TK_AGG_FUNCTION;
+                    pExpr.op2 = 0;
+                    if ((pExpr.flags & EP_WinFunc) != 0) {
+                        walkExpr(pWalker, pExpr.pWin.unwrap().pFilter);
+                    }
+                    var pNC2: Option[NameContext] = Some(pNC);
+                    while (pNC2 != None && referencesSrcList(pParse, pExpr, pNC2.unwrap().pSrcList) == 0) {
+                        let q = pNC2.unwrap();
+                        pExpr.op2 += 1 + q.nNestedSelect;
+                        pNC2 = q.pNext;
+                    }
+                    if (pNC2 != None && pDef != None) {
+                        let q0 = pNC2.unwrap();
+                        let q = q0;
+                        pExpr.op2 += q.nNestedSelect;
+                        q.ncFlags = q.ncFlags | NC_HasAgg
+                                    | ((pDef.unwrap().funcFlags ^ SQLITE_FUNC_ANYORDER)
+                                       & (SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+                    }
+                }
+            }
+            pNC.ncFlags = pNC.ncFlags | savedAllowFlags;
+        }
+        # FIX ME:  Compute pExpr->affinity based on the expected return type of the function
+        return WRC_Prune;
+    } else if (op == TK_SELECT || op == TK_EXISTS || op == TK_IN) {
+        if (exprUseXSelect(pExpr)) {
+            let nRef = pNC.nRef;
+            if ((pNC.ncFlags & NC_SelfRef) != 0) {
+                notValidImpl(pParse, pNC, "subqueries", Some(pExpr), Some(pExpr));
+            } else {
+                walkSelect(pWalker, pExpr.pSelect);
+            }
+            if (nRef != pNC.nRef) {
+                pExpr.flags = pExpr.flags | EP_VarSelect;
+                let s0 = pExpr.pSelect.unwrap();
+                let s = s0;
+                s.selFlags = s.selFlags | SF_Correlated;
+            }
+            pNC.ncFlags = pNC.ncFlags | NC_Subquery;
+        }
+    } else if (op == TK_VARIABLE) {
+        resolveNotValid(pParse, pNC, "parameters", NC_IsCheck | NC_PartIdx | NC_IdxExpr | NC_GenCol, Some(pExpr),
+                        Some(pExpr));
+    } else if (op == TK_IS || op == TK_ISNOT || op == TK_BETWEEN || op == TK_EQ || op == TK_NE || op == TK_LT
+               || op == TK_LE || op == TK_GT || op == TK_GE) {
+        if (op == TK_IS || op == TK_ISNOT) {
+            # Handle special cases of "x IS TRUE", "x IS FALSE", "x IS NOT TRUE", and "x IS NOT FALSE".
+            let pRight0 = exprSkipCollateAndLikely(pExpr.pRight);
+            match (pRight0) {
+                Some(pRight) => {
+                    if (pRight.op == TK_ID || pRight.op == TK_TRUEFALSE) {
+                        let rc = resolveExprStep(pWalker, pRight);
+                        if (rc == WRC_Abort) { return WRC_Abort; }
+                        if (pRight.op == TK_TRUEFALSE) {
+                            pExpr.op2 = pExpr.op;
+                            pExpr.op = TK_TRUTH;
+                            return WRC_Continue;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if (!pParse.db.mallocFailed) {
+            let nLeft = exprVectorSize(pExpr.pLeft.unwrap());
+            var nRight = 0;
+            if (pExpr.op == TK_BETWEEN) {
+                let l = pExpr.pList.unwrap();
+                nRight = exprVectorSize(l.a[0].pExpr.unwrap());
+                if (nRight == nLeft) {
+                    nRight = exprVectorSize(l.a[1].pExpr.unwrap());
+                }
+            } else {
+                nRight = exprVectorSize(pExpr.pRight.unwrap());
+            }
+            if (nLeft != nRight) {
+                errorMsg(pParse, "row value misused", []);
+                recordErrorOffsetOfExpr(pParse.db, Some(pExpr));
+            }
+        }
+    }
+    return if (pParse.nErr != 0) { WRC_Abort } else { WRC_Continue };
+}
+
+# The 1-based index of the result-set term whose AS name is pE, a bare identifier; 0 if none.
+# C: resolveAsName
+func resolveAsName(pParse: Parse, pEList: ExprList, pE: Expr): int {
+    if (pE.op == TK_ID) {
+        let zCol = pE.zToken.unwrap();
+        for (i in 0..pEList.a.len()) {
+            if (pEList.a[i].eEName == ENAME_NAME) {
+                match (pEList.a[i].zEName) {
+                    Some(z) => { if (strICmp(z, zCol) == 0) { return i + 1; } }
+                    None => {}
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# The 1-based index of the result-set term of pSelect that the ORDER BY term pE is the same expression as,
+# once its names are resolved; 0 if none (resolution errors are suppressed).
+# C: resolveOrderByTermToExprList
+safe func resolveOrderByTermToExprList(pParse: Parse, pSelect: Select, pE: Expr): int {
+    let pEList = pSelect.pEList.unwrap();
+    # Resolve all names in the ORDER BY term expression
+    let nc = NameContext(pParse);
+    nc.pSrcList = pSelect.pSrc;
+    nc.pEList = Some(pEList);
+    nc.ncFlags = NC_AllowAgg | NC_UEList | NC_NoSelect;
+    nc.nNcErr = 0;
+    let db = pParse.db;
+    let savedSuppErr = db.suppressErr;
+    db.suppressErr = 1;
+    let rc = resolveExprNames(nc, Some(pE));
+    db.suppressErr = savedSuppErr;
+    if (rc != 0) { return 0; }
+    # Try to match the ORDER BY expression against an expression in the result set. Return an 1-based
+    # index of the matching result-set entry.
+    for (i in 0..pEList.a.len()) {
+        if (exprCompare(None, pEList.a[i].pExpr, Some(pE), -1) < 2) {
+            return i + 1;
+        }
+    }
+    # If no match, return 0.
+    return 0;
+}
+
+# The error for term i of an ORDER BY or GROUP BY (zType) clause out of the range 1..mx.
+# C: resolveOutOfRangeError
+safe func resolveOutOfRangeError(pParse: Parse, zType: string, i: int, mx: int, pError: Option[Expr]): void {
+    errorMsg(pParse, "%r %s BY term out of range - should be between 1 and %d",
+             [PrintfArg.Int(i), PrintfArg.Text(textBytes(zType)), PrintfArg.Int(mx)]);
+    recordErrorOffsetOfExpr(pParse.db, pError);
+}
+
+# Matches each term of the ORDER BY clause of the compound SELECT pSelect (its last part) with a column of the
+# result: a number, an AS name, or an expression of the result set of one of the parts, from the leftmost.
+# Each becomes the number of its column. Nonzero, with an error, if one matches none.
+# C: resolveCompoundOrderBy
+safe func resolveCompoundOrderBy(pParse: Parse, pSelect0: Select): int {
+    if (pSelect0.pOrderBy == None) { return 0; }
+    let pOrderBy = pSelect0.pOrderBy.unwrap();
+    let db = pParse.db;
+    if (pOrderBy.a.len() > db.aLimit[SQLITE_LIMIT_COLUMN]) {
+        errorMsg(pParse, "too many terms in ORDER BY clause", []);
+        return 1;
+    }
+    for (i in 0..pOrderBy.a.len()) {
+        let it = pOrderBy.a[i];
+        it.done = false;
+    }
+    var pSelect = pSelect0;
+    pSelect.pNext = None;
+    while (pSelect.pPrior != None) {
+        let pr0 = pSelect.pPrior.unwrap();
+        let pr = pr0;
+        pr.pNext = Some(pSelect);
+        pSelect = pr;
+    }
+    var moreToDo = true;
+    var pSel: Option[Select] = Some(pSelect);
+    while (pSel != None && moreToDo) {
+        let s = pSel.unwrap();
+        moreToDo = false;
+        let pEList = s.pEList.unwrap();
+        for (i in 0..pOrderBy.a.len()) {
+            let pItem = pOrderBy.a[i];
+            if (pItem.done) { continue; }
+            let pE0 = exprSkipCollateAndLikely(pItem.pExpr);
+            if (pE0 == None) { continue; }
+            let pE = pE0.unwrap();
+            var iCol = -1;
+            let r = exprIsInteger(pE);
+            if (r.0) {
+                iCol = r.1;
+                if (iCol <= 0 || iCol > pEList.a.len()) {
+                    resolveOutOfRangeError(pParse, "ORDER", i + 1, pEList.a.len(), Some(pE));
+                    return 1;
+                }
+            } else {
+                iCol = resolveAsName(pParse, pEList, pE);
+                if (iCol == 0) {
+                    # Now test if expression pE matches one of the values returned by pSelect. In the
+                    # call to resolveOrderByTermToExprList(), pE is resolved against pSelect's FROM clause
+                    # and result set; a copy is used, since its names must stay unresolved for the other
+                    # parts.
+                    let pDup = exprDup(db, Some(pE), 0);
+                    if (!db.mallocFailed) {
+                        iCol = resolveOrderByTermToExprList(pParse, s, pDup.unwrap());
+                    }
+                }
+            }
+            if (iCol > 0) {
+                # Convert the ORDER BY term into an integer column number iCol, taking care to preserve the
+                # COLLATE clause if it exists.
+                let pNew = exprStr(db, TK_INTEGER, None);
+                pNew.flags = pNew.flags | EP_IntValue;
+                pNew.iValue = iCol;
+                pNew.zToken = None;
+                if (pItem.pExpr == Some(pE)) {
+                    pItem.pExpr = Some(pNew);
+                } else {
+                    var pParent = pItem.pExpr.unwrap();
+                    while (pParent.pLeft.unwrap().op == TK_COLLATE) { pParent = pParent.pLeft.unwrap(); }
+                    pParent.pLeft = Some(pNew);
+                }
+                pItem.iOrderByCol = iCol;
+                pItem.done = true;
+            } else {
+                moreToDo = true;
+            }
+        }
+        pSel = s.pNext;
+    }
+    for (i in 0..pOrderBy.a.len()) {
+        if (!pOrderBy.a[i].done) {
+            errorMsg(pParse, "%r ORDER BY term does not match any column in the result set",
+                     [PrintfArg.Int(i + 1)]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+# Replaces each ORDER BY or GROUP BY (zType) term of pOrderBy that names a result-set column (iOrderByCol
+# nonzero) with a copy of that column's expression. Nonzero, with an error, on a term out of range.
+# C: sqlite3ResolveOrderGroupBy
+pub safe func resolveOrderGroupBy(pParse: Parse, pSelect: Select, pOrderBy0: Option[ExprList], zType: string): int {
+    let db = pParse.db;
+    if (pOrderBy0 == None || db.mallocFailed) { return 0; }
+    let pOrderBy = pOrderBy0.unwrap();
+    if (pOrderBy.a.len() > db.aLimit[SQLITE_LIMIT_COLUMN]) {
+        errorMsg(pParse, "too many terms in %s BY clause", [PrintfArg.Text(textBytes(zType))]);
+        return 1;
+    }
+    let pEList = pSelect.pEList.unwrap();
+    for (i in 0..pOrderBy.a.len()) {
+        let pItem = pOrderBy.a[i];
+        if (pItem.iOrderByCol != 0) {
+            if (pItem.iOrderByCol > pEList.a.len()) {
+                resolveOutOfRangeError(pParse, zType, i + 1, pEList.a.len(), None);
+                return 1;
+            }
+            resolveAlias(pParse, pEList, pItem.iOrderByCol - 1, pItem.pExpr.unwrap(), 0);
+        }
+    }
+    return 0;
+}
+
+# Walk-expression callback: unlinks the windows of the window functions it meets from their SELECT.
+# C: resolveRemoveWindowsCb
+safe func resolveRemoveWindowsCb(pWalker: Walker, pExpr: Expr): int {
+    if ((pExpr.flags & EP_WinFunc) != 0) {
+        windowUnlinkFromSelect(pExpr.pWin.unwrap());
+    }
+    return WRC_Continue;
+}
+
+# Removes the windows of pExpr's window functions from pSelect's list of windows.
+# C: windowRemoveExprFromSelect
+safe func windowRemoveExprFromSelect(pSelect: Select, pExpr: Option[Expr]): void {
+    if (pSelect.pWin != None) {
+        let w = Walker();
+        w.xExprCallback = resolveRemoveWindowsCb;
+        w.pSelect = Some(pSelect);
+        walkExpr(w, pExpr);
+    }
+}
+
+# Resolves the ORDER BY or GROUP BY (zType) clause pOrderBy of pSelect in the context pNC: each term that is
+# an AS name of the result set (ORDER BY only), a column number, or the same expression as a result column,
+# gets the number of that column in iOrderByCol. Nonzero on an error.
+# C: resolveOrderGroupBy
+safe func resolveOrderGroupByTerms(pNC: NameContext, pSelect: Select, pOrderBy: ExprList, zType: string): int {
+    let pEList = pSelect.pEList.unwrap();
+    let nResult = pEList.a.len();
+    let pParse = pNC.pParse;
+    for (i in 0..pOrderBy.a.len()) {
+        let pItem = pOrderBy.a[i];
+        let pE = pItem.pExpr;
+        let pE20 = exprSkipCollateAndLikely(pE);
+        if (pE20 == None) { continue; }
+        let pE2 = pE20.unwrap();
+        if (zType != "GROUP") {
+            # If an AS-name match is found, mark this ORDER BY column as being a copy of the result set
+            # column, and go on to the next term.
+            let iCol = resolveAsName(pParse, pEList, pE2);
+            if (iCol > 0) {
+                pItem.iOrderByCol = iCol;
+                continue;
+            }
+        }
+        let r = exprIsInteger(pE2);
+        if (r.0) {
+            # The ORDER BY term is an integer constant. Again, set the column number so that
+            # sqlite3ResolveOrderGroupBy() will convert the order-by term to a copy of the result-set
+            # expression
+            if (r.1 < 1 || r.1 > 0xffff) {
+                resolveOutOfRangeError(pParse, zType, i + 1, nResult, Some(pE2));
+                return 1;
+            }
+            pItem.iOrderByCol = r.1;
+            continue;
+        }
+        # Otherwise, treat the ORDER BY term as an ordinary expression
+        pItem.iOrderByCol = 0;
+        if (resolveExprNames(pNC, pE) != 0) {
+            return 1;
+        }
+        for (j in 0..pEList.a.len()) {
+            if (exprCompare(None, pE, pEList.a[j].pExpr, -1) == 0) {
+                # Since this expression is being changed into a reference to an identical expression in
+                # the result set, remove all Window objects belonging to the expression from the
+                # Select.pWin list.
+                windowRemoveExprFromSelect(pSelect, pE);
+                pItem.iOrderByCol = j + 1;
+            }
+        }
+    }
+    return resolveOrderGroupBy(pParse, pSelect, Some(pOrderBy), zType);
+}
+
+# Walk-select callback of name resolution: resolves the names of the SELECT p (and its compound parts) in the
+# context outside it, pWalker.pNC. A SELECT not yet expanded goes through sqlite3SelectPrep, which resolves it.
+# C: resolveSelectStep
+safe func resolveSelectStep(pWalker: Walker, p0: Select): int {
+    if ((p0.selFlags & SF_Resolved) != 0) {
+        return WRC_Prune;
+    }
+    let pOuterNC = pWalker.pNC;
+    let pParse = pWalker.pParse.unwrap();
+    let db = pParse.db;
+
+    # Normally sqlite3SelectExpand() will be called first and will have already expanded this SELECT.
+    # However, if this is a subquery within an expression, it might not have been expanded.
+    if ((p0.selFlags & SF_Expanded) == 0) {
+        selectPrep(pParse, p0, pOuterNC);
+        return if (pParse.nErr != 0) { WRC_Abort } else { WRC_Prune };
+    }
+
+    let isCompound = if (p0.pPrior != None) { 1 } else { 0 };
+    var nCompound = 0;
+    let pLeftmost = p0;
+    var pOpt: Option[Select] = Some(p0);
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        p.selFlags = p.selFlags | SF_Resolved;
+
+        # Resolve the expressions in the LIMIT and OFFSET clauses. These are not allowed to refer to any
+        # names, so pass an empty NameContext.
+        let sNC = NameContext(pParse);
+        sNC.pWinSelect = Some(p);
+        if (resolveExprNames(sNC, p.pLimit) != 0) {
+            return WRC_Abort;
+        }
+
+        # If the SF_Converted flags is set, then this Select object was created by the convertCompoundSelect
+        # code: its ORDER BY moves to the subquery while the FROM clause is resolved.
+        if ((p.selFlags & SF_Converted) != 0) {
+            let pSub0 = p.pSrc.unwrap().a[0].pSelect.unwrap();
+            let pSub = pSub0;
+            pSub.pOrderBy = p.pOrderBy;
+            p.pOrderBy = None;
+        }
+
+        # Recursively resolve names in all subqueries in the FROM clause
+        match (pOuterNC) {
+            Some(o0) => {
+                let o = o0;
+                o.nNestedSelect += 1;
+            }
+            None => {}
+        }
+        let pSrc = p.pSrc.unwrap();
+        for (i in 0..pSrc.a.len()) {
+            let pItem = pSrc.a[i];
+            match (pItem.pSelect) {
+                Some(sub) => {
+                    if ((sub.selFlags & SF_Resolved) == 0) {
+                        let nRef = match (pOuterNC) { Some(o) => { o.nRef } None => { 0 } };
+                        # C sets pParse->zAuthContext to pItem->zName meanwhile (auth.c, E12 commit C).
+                        resolveSelectNames(pParse, sub, pOuterNC);
+                        if (pParse.nErr != 0) { return WRC_Abort; }
+                        match (pOuterNC) {
+                            Some(o) => { pItem.isCorrelated = o.nRef > nRef; }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        match (pOuterNC) {
+            Some(o0) => {
+                let o = o0;
+                if (o.nNestedSelect > 0) { o.nNestedSelect -= 1; }
+            }
+            None => {}
+        }
+
+        # Set up the local name-context to pass to sqlite3ResolveExprNames() to resolve the result set
+        # expressions.
+        sNC.ncFlags = NC_AllowAgg | NC_AllowWin;
+        sNC.pSrcList = p.pSrc;
+        sNC.pNext = pOuterNC;
+
+        # Resolve names in the result set.
+        if (resolveExprListNames(sNC, p.pEList) != 0) { return WRC_Abort; }
+        sNC.ncFlags = sNC.ncFlags & (bnot NC_AllowWin);
+
+        # If there are no aggregate functions in the result-set, and no GROUP BY expression, do not allow
+        # aggregates in any of the other expressions.
+        let pGroupBy = p.pGroupBy;
+        if (pGroupBy != None || (sNC.ncFlags & NC_HasAgg) != 0) {
+            p.selFlags = p.selFlags | SF_Aggregate | (sNC.ncFlags & (NC_MinMaxAgg | NC_OrderAgg));
+        } else {
+            sNC.ncFlags = sNC.ncFlags & (bnot NC_AllowAgg);
+        }
+
+        # Add the output column list to the name-context before parsing the other expressions in the SELECT
+        # statement. This is so that expressions in the WHERE clause (etc.) can refer to expressions by
+        # aliases in the result set.
+        sNC.pEList = p.pEList;
+        sNC.ncFlags = sNC.ncFlags | NC_UEList;
+        if (p.pHaving != None) {
+            if ((p.selFlags & SF_Aggregate) == 0) {
+                errorMsg(pParse, "HAVING clause on a non-aggregate query", []);
+                return WRC_Abort;
+            }
+            if (resolveExprNames(sNC, p.pHaving) != 0) { return WRC_Abort; }
+        }
+        sNC.ncFlags = sNC.ncFlags | NC_Where;
+        if (resolveExprNames(sNC, p.pWhere) != 0) { return WRC_Abort; }
+        sNC.ncFlags = sNC.ncFlags & (bnot NC_Where);
+
+        # Resolve names in table-valued-function arguments
+        for (i in 0..pSrc.a.len()) {
+            let pItem = pSrc.a[i];
+            if (pItem.isTabFunc && resolveExprListNames(sNC, pItem.pFuncArg) != 0) {
+                return WRC_Abort;
+            }
+        }
+
+        # The ORDER BY and GROUP BY clauses may not refer to terms in outer queries
+        sNC.pNext = None;
+        sNC.ncFlags = sNC.ncFlags | NC_AllowAgg | NC_AllowWin;
+
+        # If this is a converted compound query, move the ORDER BY clause from the sub-query back to the
+        # parent query.
+        if ((p.selFlags & SF_Converted) != 0) {
+            let pSub0 = p.pSrc.unwrap().a[0].pSelect.unwrap();
+            let pSub = pSub0;
+            p.pOrderBy = pSub.pOrderBy;
+            pSub.pOrderBy = None;
+        }
+
+        # Process the ORDER BY clause for singleton SELECT statements. The ORDER BY clause for compounds
+        # SELECT statements is handled below in the resolveCompoundOrderBy() routine.
+        if (p.pOrderBy != None && isCompound <= nCompound
+            && resolveOrderGroupByTerms(sNC, p, p.pOrderBy.unwrap(), "ORDER") != 0) {
+            return WRC_Abort;
+        }
+        if (db.mallocFailed) {
+            return WRC_Abort;
+        }
+        sNC.ncFlags = sNC.ncFlags & (bnot NC_AllowWin);
+
+        # Resolve the GROUP BY clause. At the same time, make sure the GROUP BY clause does not contain
+        # aggregate functions.
+        match (pGroupBy) {
+            Some(g) => {
+                if (resolveOrderGroupByTerms(sNC, p, g, "GROUP") != 0 || db.mallocFailed) {
+                    return WRC_Abort;
+                }
+                for (i in 0..g.a.len()) {
+                    if ((g.a[i].pExpr.unwrap().flags & EP_Agg) != 0) {
+                        errorMsg(pParse, "aggregate functions are not allowed in the GROUP BY clause", []);
+                        return WRC_Abort;
+                    }
+                }
+            }
+            None => {}
+        }
+
+        # If this is part of a compound SELECT, check that it has the right number of expressions in the
+        # select list.
+        match (p.pNext) {
+            Some(nx) => {
+                if (p.pEList.unwrap().a.len() != nx.pEList.unwrap().a.len()) {
+                    selectWrongNumTermsError(pParse, nx);
+                    return WRC_Abort;
+                }
+            }
+            None => {}
+        }
+
+        # Advance to the next term of the compound
+        pOpt = p.pPrior;
+        nCompound += 1;
+    }
+
+    # Resolve the ORDER BY on a compound SELECT after all terms of the compound have been resolved.
+    if (isCompound != 0 && resolveCompoundOrderBy(pParse, pLeftmost) != 0) {
+        return WRC_Abort;
+    }
+    return WRC_Prune;
+}
+
+# Resolves the names of pExpr in the context pNC (see lookupName), checks its function calls, and notes in
+# pNC and pExpr's EP_Agg and EP_Win whether it has aggregate or window functions. Nonzero if there was an
+# error.
+# C: sqlite3ResolveExprNames
+pub safe func resolveExprNames(pNC0: NameContext, pExpr0: Option[Expr]): int {
+    if (pExpr0 == None) { return SQLITE_OK; }
+    let pNC = pNC0;
+    let pExpr = pExpr0.unwrap();
+    let savedHasAgg = pNC.ncFlags & (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg);
+    pNC.ncFlags = pNC.ncFlags & (bnot (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg));
+    let w = Walker();
+    let pParse0 = pNC.pParse;
+    let pParse = pParse0;
+    w.pParse = Some(pParse);
+    w.xExprCallback = resolveExprStep;
+    if ((pNC.ncFlags & NC_NoSelect) == 0) {
+        w.xSelectCallback = resolveSelectStep;
+        w.hasSelectCallback = true;
+    }
+    w.pNC = Some(pNC);
+    pParse.nHeight += pExpr.nHeight;
+    if (exprCheckHeight(pParse, pParse.nHeight) != 0) {
+        return SQLITE_ERROR;
+    }
+    walkExprNN(w, pExpr);
+    pParse.nHeight -= pExpr.nHeight;
+    # NC_HasAgg and NC_HasWin are EP_Agg and EP_Win
+    pExpr.flags = pExpr.flags | (pNC.ncFlags & (NC_HasAgg | NC_HasWin));
+    pNC.ncFlags = pNC.ncFlags | savedHasAgg;
+    return if (pNC.nNcErr > 0 || pParse.nErr > 0) { 1 } else { 0 };
+}
+
+# sqlite3ResolveExprNames for each expression of pList. WRC_Abort (nonzero) if there was an error.
+# C: sqlite3ResolveExprListNames
+pub safe func resolveExprListNames(pNC0: NameContext, pList: Option[ExprList]): int {
+    if (pList == None) { return WRC_Continue; }
+    let pNC = pNC0;
+    let l = pList.unwrap();
+    let w = Walker();
+    let pParse0 = pNC.pParse;
+    let pParse = pParse0;
+    w.pParse = Some(pParse);
+    w.xExprCallback = resolveExprStep;
+    w.xSelectCallback = resolveSelectStep;
+    w.hasSelectCallback = true;
+    w.pNC = Some(pNC);
+    var savedHasAgg = pNC.ncFlags & (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg);
+    pNC.ncFlags = pNC.ncFlags & (bnot (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg));
+    for (i in 0..l.a.len()) {
+        let pExpr0 = l.a[i].pExpr;
+        if (pExpr0 == None) { continue; }
+        let pExpr = pExpr0.unwrap();
+        pParse.nHeight += pExpr.nHeight;
+        if (exprCheckHeight(pParse, pParse.nHeight) != 0) {
+            return WRC_Abort;
+        }
+        walkExprNN(w, pExpr);
+        pParse.nHeight -= pExpr.nHeight;
+        if ((pNC.ncFlags & (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg)) != 0) {
+            pExpr.flags = pExpr.flags | (pNC.ncFlags & (NC_HasAgg | NC_HasWin));
+            savedHasAgg = savedHasAgg | (pNC.ncFlags & (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg));
+            pNC.ncFlags = pNC.ncFlags & (bnot (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg));
+        }
+        if (pParse.nErr > 0) { return WRC_Abort; }
+    }
+    pNC.ncFlags = pNC.ncFlags | savedHasAgg;
+    return WRC_Continue;
+}
+
+# Resolves the names of the SELECT p, a subquery of the context pOuterNC (None for a top-level SELECT).
+# C: sqlite3ResolveSelectNames
+pub safe func resolveSelectNames(pParse: Parse, p: Select, pOuterNC: Option[NameContext]): void {
+    let w = Walker();
+    w.xExprCallback = resolveExprStep;
+    w.xSelectCallback = resolveSelectStep;
+    w.hasSelectCallback = true;
+    w.pParse = Some(pParse);
+    w.pNC = pOuterNC;
+    walkSelect(w, Some(p));
+}
+
+# Resolves the names of pExpr and pList, which belong to the table pTab (None for none): its CHECK constraints
+# (eType NC_IsCheck; C's parameter is named type), a partial index's WHERE clause (NC_PartIdx), an index's expressions (NC_IdxExpr) or a
+# generated column (NC_GenCol). Their names may only refer to pTab's columns. Nonzero if there was an error.
+# C: sqlite3ResolveSelfReference
+pub safe func resolveSelfReference(pParse: Parse, pTab: Option[Table], eType: int, pExpr: Option[Expr],
+                                   pList: Option[ExprList]): int {
+    var ncType = eType;
+    let sSrc = SrcList();
+    match (pTab) {
+        Some(t) => {
+            let item = SrcItem();
+            item.zName = Some(t.zName);
+            item.pTab = Some(t);
+            item.iCursor = -1;
+            sSrc.a.push(item);
+            if (t.pSchema != Some(pParse.db.aDb[1].pSchema)) {
+                ncType = ncType | NC_FromDDL;
+            }
+        }
+        None => {}
+    }
+    let sNC = NameContext(pParse);
+    sNC.pSrcList = Some(sSrc);
+    sNC.ncFlags = ncType | NC_IsDDL;
+    var rc = resolveExprNames(sNC, pExpr);
+    if (rc != SQLITE_OK) { return rc; }
+    if (pList != None) { rc = resolveExprListNames(sNC, pList); }
+    return rc;
+}

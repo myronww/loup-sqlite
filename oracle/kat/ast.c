@@ -8,7 +8,9 @@
 **   q <hex sql>
 **   r <hex record>
 **   e <rc> <nErr> <pParse.nErr> <tail> <errByteOffset> <hex message|!>
-** Built with -DSQLITE_DEBUG, for sqlite3TreeView. Usage: ast > packages/sqlite/tests/data/ast.kat */
+** Built with -DSQLITE_DEBUG, for sqlite3TreeView. Usage: ast > packages/sqlite/tests/data/ast.kat
+**
+** "ast schema" is the schema oracle (schema.kat): see schemaCase below. */
 #include "sqlite3-ast.c"
 #include <stdio.h>
 #include <string.h>
@@ -294,9 +296,272 @@ static void runOne(sqlite3 *db, const char *zSql){
   sqlite3ParseObjectReset(&sParse);
 }
 
-int main(void){
+/* ---- The schema oracle (E12): "ast schema" ----
+** Each case runs its statements on a new database file with the hooks passing through (katPass), so that they
+** build a real schema, and prints the rows of sqlite_schema. A new connection then reads the file: the case prints
+** what sqlite3InitOne reads before the rows, runs sqlite3Init (the hooks pass through while db->init.busy), and
+** prints the outcome and the schemas as the port's test prints them:
+**   case <n>
+**   row <iDb> <type> <name> <tbl_name> <rootpage> <sql>  (each in hex, "-" if empty, "!" if NULL)
+**   db <iDb> <name> <bt> <meta 1..5> <mxPage>        (bt 0: no b-tree, then no meta)
+**   init <rc> <hex message|!> enc=<db enc> flags=<db flags> mDbFlags=<db mDbFlags>
+**   schema <iDb> file_format enc schemaFlags iGeneration cookie seqtab
+**   table, col, index and fkey lines, and the trees (sqlite3TreeView) of DEFAULTs, CHECKs, views, partial
+**   indexes and index expressions, each followed by "." */
+static const char *azSchemaCase[] = {
+  "CREATE TABLE t1(a, b, c)",
+  "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c REAL DEFAULT 3.5, d BLOB, e VARCHAR(30) COLLATE nocase,"
+  " f DECIMAL(10,2), g \"unsigned big int\", h)",
+  "CREATE TABLE ty(a INT, b INTEGER, c TINYINT, d CHARACTER(20), e NCHAR(55), f CLOB, g TEXT, h BLOB, i REAL,"
+  " j DOUBLE, k \"DOUBLE PRECISION\", l FLOAT, m NUMERIC, n BOOLEAN, o DATE, p DATETIME, q CHARINT, r BLOBINT,"
+  " s \"floating point\", t VARCHAR(255), u CHAR(1000000), v BLOB(12), w \"text\", x ANY, y int8 generated, z,"
+  " za \"REAL NUMBER\", zb BIGREAL, zc \"blob real\", zd \"real blob\")",
+  "CREATE TABLE pk(a, b, c UNIQUE, PRIMARY KEY(a DESC, b), UNIQUE(b, c), UNIQUE(c))",
+  "CREATE TABLE pk2(a INTEGER PRIMARY KEY DESC, b UNIQUE NOT NULL ON CONFLICT FAIL, c UNIQUE)",
+  "CREATE TABLE pk3(a INTEGER, b, PRIMARY KEY(a COLLATE nocase)); CREATE TABLE pk4(a integer PRIMARY KEY ON CONFLICT "
+  "REPLACE, b); CREATE TABLE pk5(a INT PRIMARY KEY, b)",
+  "CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, x); CREATE TABLE ai2(y INTEGER PRIMARY KEY AUTOINCREMENT)",
+  "CREATE TABLE wr(a TEXT, b INT, c, d, PRIMARY KEY(b, a, b)) WITHOUT ROWID; CREATE INDEX wri ON wr(c);"
+  " CREATE UNIQUE INDEX wru ON wr(d, a); CREATE INDEX wrb ON wr(b, c DESC)",
+  "CREATE TABLE wi(id INTEGER PRIMARY KEY, v, w UNIQUE) WITHOUT ROWID",
+  "CREATE TABLE wd(a, b, c, PRIMARY KEY(c DESC, a)) WITHOUT ROWID; CREATE INDEX wdi ON wd(b);"
+  " CREATE TABLE wk(a, b UNIQUE, c, PRIMARY KEY(a DESC, c)) WITHOUT ROWID",
+  "CREATE TABLE st(a INT, b TEXT, c ANY, d INTEGER PRIMARY KEY, e REAL, f BLOB) STRICT;"
+  " CREATE TABLE st2(a TEXT PRIMARY KEY, b ANY) STRICT, WITHOUT ROWID",
+  "CREATE TABLE ck(a INT CHECK(a>0), b CHECK(b<>a AND length(b)<10) CONSTRAINT named CHECK(a+b IS NOT NULL), c,"
+  " CHECK( c IN (1,2,3) ), CONSTRAINT \"two\" CHECK(c NOT NULL), CHECK(\"a\" > 'x' COLLATE nocase))",
+  "CREATE TABLE g(a INT, b AS (a*2), c GENERATED ALWAYS AS (a+b) STORED, d TEXT AS (upper(e)) VIRTUAL, e,"
+  " f INT GENERATED ALWAYS AS (e) UNIQUE)",
+  "CREATE TABLE d(a DEFAULT 1, b DEFAULT -2.5, c DEFAULT 'x', d DEFAULT (1+2), e DEFAULT CURRENT_TIMESTAMP,"
+  " f DEFAULT NULL, g DEFAULT x'00ff', h DEFAULT true, i DEFAULT (abs(-1)), j DEFAULT +7, k DEFAULT ('a'||'b'))",
+  "CREATE TABLE p(id INTEGER PRIMARY KEY, k UNIQUE); CREATE TABLE c1(x REFERENCES p, y REFERENCES p(k)"
+  " ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED, z, FOREIGN KEY(z, x) REFERENCES p(id, k)"
+  " ON DELETE RESTRICT); CREATE TABLE c2(w REFERENCES p(id) ON DELETE SET DEFAULT ON UPDATE NO ACTION"
+  " NOT DEFERRABLE, v REFERENCES nowhere MATCH full, FOREIGN KEY(v) REFERENCES c1 DEFERRABLE INITIALLY IMMEDIATE)",
+  "CREATE TABLE ix(a, b, c, d INT, e TEXT COLLATE nocase); CREATE INDEX i1 ON ix(a); CREATE UNIQUE INDEX i2 ON"
+  " ix(b DESC, c COLLATE rtrim); CREATE INDEX i3 ON ix(a+b, lower(e)); CREATE INDEX i4 ON ix(d) WHERE d>0 AND e IS"
+  " NOT NULL; CREATE INDEX i6 ON ix(a,b,c,d,e,a,b); CREATE INDEX i7 ON ix(e COLLATE binary, 'b', \"c\")",
+  "CREATE TABLE rp(a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c PRIMARY KEY ON CONFLICT IGNORE, d UNIQUE ON CONFLICT"
+  " ROLLBACK); CREATE UNIQUE INDEX rpx ON rp(d) ; CREATE INDEX rpy ON rp(b,c)",
+  "CREATE TABLE vt(a, b); CREATE VIEW v1 AS SELECT a, b+1 FROM vt WHERE a>0; CREATE VIEW v2(x, y) AS SELECT *"
+  " FROM main.vt; CREATE VIEW v3 AS WITH w AS (SELECT 1) SELECT * FROM w, vt   ;",
+  "CREATE TABLE \"Tab One\"([col 1] INT, \"col\"\"2\" TEXT, `c3`, 'c4'); CREATE INDEX \"idx x\" ON \"Tab One\""
+  "(\"col\"\"2\", 'c4')",
+  "CREATE TABLE cv(id INTEGER PRIMARY KEY, a, b); CREATE INDEX cv1 ON cv(a, b, id); CREATE INDEX cv2 ON cv(b)",
+  "PRAGMA encoding='UTF-16le'; CREATE TABLE u16(a TEXT COLLATE nocase, b); CREATE INDEX u16i ON u16(b)",
+  "CREATE TABLE ins(a,b); INSERT INTO ins VALUES(1,2); CREATE INDEX insi ON ins(a)",
+  /* Rows the reading rejects: written with writable_schema, which is then turned off again */
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','bad','bad',0,"
+  "'CREATE TABLE bad(a, a)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('index','oi','ok',5,NULL);"
+  " PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','x','x',2,"
+  "'CREATE TABLE y(a)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','big','big',999,"
+  "'CREATE TABLE big(a)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','z','z',3,''); PRAGMA"
+  " writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','n','n',NULL,"
+  "'CREATE TABLE n(a)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','m','m',2,"
+  "'CREATE TABLE m(a CHECK(nosuch>0))'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('view','w','w',0,"
+  "'create view w as select 1'), ('table','k','k',2,'create table k(a); garbage'),"
+  " ('index','ok2','ok',2,'CREATE INDEX ok2 ON ok(nosuch)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','q','q',2,"
+  "'CREATE TABLE q(a, b CHECK(b>?))'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','q','q',2,"
+  "'CREATE TABLE q(a DEFAULT (random()), b)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('index','oki','ok',2,"
+  "'CREATE INDEX oki ON ok(a) WHERE b>random()'); PRAGMA writable_schema=OFF",
+  /* An unknown function is no error while reading a schema */
+  "CREATE TABLE ok(a, b); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','r','r',2,"
+  "'CREATE TABLE r(a, c AS (a) STORED, d AS (nosuchfn(a)), e CHECK(nosuchfn(e)) DEFAULT (nosuchfn(1)))');"
+  " PRAGMA writable_schema=OFF",
+  "CREATE TABLE wide(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, "
+  "c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33, c34, c35, c36, c37, c38, c39, c40, c41, c42, "
+  "c43, c44, c45, c46, c47, c48, c49, c50, c51, c52, c53, c54, c55, c56, c57, c58, c59, c60, c61, c62, c63, c64, "
+  "c65); CREATE INDEX wide1 ON wide(c61, c62, c63, c64)",
+  "CREATE TABLE rq(a UNIQUE, b UNIQUE ON CONFLICT REPLACE, c UNIQUE)",
+  "CREATE TABLE ok(a); PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('table','cf','cf',2,"
+  "'CREATE TABLE cf(a UNIQUE ON CONFLICT FAIL, UNIQUE(a) ON CONFLICT IGNORE)'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE du(a UNIQUE, b UNIQUE); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET rootpage=3"
+  " WHERE name='sqlite_autoindex_du_2'; PRAGMA writable_schema=OFF",
+};
+
+static void schemaStr(const char *z){
+  printf(" %s", z ? z : "!");
+}
+static void schemaTree(const char *zLabel){
+  printf("%s\n", zLabel);
+  fflush(stdout);
+}
+static void schemaDump(sqlite3 *db, int iDb){
+  Schema *pSchema = db->aDb[iDb].pSchema;
+  HashElem *k;
+  printf("schema %d %d %d %d %d %d", iDb, pSchema->file_format, pSchema->enc, pSchema->schemaFlags,
+         pSchema->iGeneration, pSchema->schema_cookie);
+  schemaStr(pSchema->pSeqTab ? pSchema->pSeqTab->zName : 0);
+  printf("\n");
+  for(k=sqliteHashFirst(&pSchema->tblHash); k; k=sqliteHashNext(k)){
+    Table *pTab = sqliteHashData(k);
+    Index *pIdx;
+    FKey *pFKey;
+    int i, j;
+    nKatPtrs = 0;
+    printf("table %s tnum=%u tabFlags=%x iPKey=%d nCol=%d nNVCol=%d nRowLogEst=%d szTabRow=%d keyConf=%d"
+           " eTabType=%d nTabRef=%u", pTab->zName, pTab->tnum, pTab->tabFlags, pTab->iPKey, pTab->nCol, pTab->nNVCol,
+           pTab->nRowLogEst, pTab->szTabRow, pTab->keyConf, pTab->eTabType, pTab->nTabRef);
+    if( IsOrdinaryTable(pTab) ) printf(" addColOffset=%d", pTab->u.tab.addColOffset);
+    printf("\n");
+    for(i=0; i<pTab->nCol; i++){
+      Column *pCol = &pTab->aCol[i];
+      printf("col %d %s", i, pCol->zCnName);
+      schemaStr((pCol->colFlags & COLFLAG_HASTYPE) ? pCol->zCnName + strlen(pCol->zCnName) + 1 : 0);
+      schemaStr(sqlite3ColumnColl(pCol));
+      printf(" notNull=%d eCType=%d affinity=%d szEst=%d hName=%d iDflt=%d colFlags=%x\n", pCol->notNull,
+             pCol->eCType, pCol->affinity, pCol->szEst, pCol->hName, pCol->iDflt, pCol->colFlags);
+    }
+    if( IsOrdinaryTable(pTab) && pTab->u.tab.pDfltList ){
+      schemaTree("defaults");
+      sqlite3TreeViewExprList(0, pTab->u.tab.pDfltList, 0, 0);
+      schemaTree(".");
+    }
+    if( pTab->pCheck ){
+      schemaTree("check");
+      sqlite3TreeViewExprList(0, pTab->pCheck, 0, 0);
+      schemaTree(".");
+    }
+    if( IsView(pTab) ){
+      schemaTree("view");
+      sqlite3TreeViewSelect(0, pTab->u.view.pSelect, 0);
+      schemaTree(".");
+    }
+    for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+      printf("index %s table=%s tnum=%u nKeyCol=%d nColumn=%d onError=%d idxType=%d uniqNotNull=%d isResized=%d"
+             " isCovering=%d bAscKeyBug=%d bHasVCol=%d bHasExpr=%d hasStat1=%d szIdxRow=%d colNotIdxed=%llx\n",
+             pIdx->zName, pIdx->pTable->zName, pIdx->tnum, pIdx->nKeyCol, pIdx->nColumn, pIdx->onError,
+             pIdx->idxType, pIdx->uniqNotNull, pIdx->isResized, pIdx->isCovering, pIdx->bAscKeyBug, pIdx->bHasVCol,
+             pIdx->bHasExpr, pIdx->hasStat1, pIdx->szIdxRow, (unsigned long long)pIdx->colNotIdxed);
+      printf("key");
+      for(j=0; j<pIdx->nColumn; j++){
+        printf(" %d:%s:%d", pIdx->aiColumn[j], pIdx->azColl[j], pIdx->aSortOrder[j]);
+      }
+      printf("\nrowest");
+      for(j=0; j<=pIdx->nKeyCol; j++) printf(" %d", pIdx->aiRowLogEst[j]);
+      printf("\n");
+      if( pIdx->pPartIdxWhere ){
+        schemaTree("where");
+        sqlite3TreeViewExpr(0, pIdx->pPartIdxWhere, 0);
+        schemaTree(".");
+      }
+      if( pIdx->aColExpr ){
+        schemaTree("exprs");
+        sqlite3TreeViewExprList(0, pIdx->aColExpr, 0, 0);
+        schemaTree(".");
+      }
+    }
+    if( IsOrdinaryTable(pTab) ){
+      for(pFKey=pTab->u.tab.pFKey; pFKey; pFKey=pFKey->pNextFrom){
+        printf("fkey to=%s nCol=%d isDeferred=%d actions=%d,%d prevTo=%s nextTo=%s cols", pFKey->zTo, pFKey->nCol,
+               pFKey->isDeferred, pFKey->aAction[0], pFKey->aAction[1],
+               pFKey->pPrevTo ? pFKey->pPrevTo->pFrom->zName : "!",
+               pFKey->pNextTo ? pFKey->pNextTo->pFrom->zName : "!");
+        for(j=0; j<pFKey->nCol; j++){
+          printf(" %d:%s", pFKey->aCol[j].iFrom, pFKey->aCol[j].zCol ? pFKey->aCol[j].zCol : "!");
+        }
+        printf("\n");
+      }
+    }
+  }
+  for(k=sqliteHashFirst(&pSchema->idxHash); k; k=sqliteHashNext(k)){
+    Index *pIdx = sqliteHashData(k);
+    printf("idxhash %s %s\n", k->pKey, pIdx->pTable->zName);
+  }
+  for(k=sqliteHashFirst(&pSchema->fkeyHash); k; k=sqliteHashNext(k)){
+    FKey *pFKey = sqliteHashData(k);
+    printf("fkeyhash %s", k->pKey);
+    for(; pFKey; pFKey=pFKey->pNextTo) printf(" %s", pFKey->pFrom->zName);
+    printf("\n");
+  }
+}
+
+static int schemaRow(void *pArg, int nCol, char **azVal, char **azCol){
+  int iDb = *(int*)pArg;
+  int i;
+  (void)nCol; (void)azCol;
+  printf("row %d", iDb);
+  for(i=0; i<5; i++){
+    printf(" ");
+    if( azVal[i] ) hexBytes(azVal[i], strlen(azVal[i])); else printf("!");
+  }
+  printf("\n");
+  return 0;
+}
+
+static void schemaCase(int n, const char *zSql, const char *zFile){
+  sqlite3 *db;
+  char *zErr = 0;
+  int iDb, rc;
+  /* Build the schema, and print its rows while the hooks still pass through */
+  remove(zFile);
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  katPass = 1;
+  rc = sqlite3_exec(db, zSql, 0, 0, &zErr);
+  if( rc!=SQLITE_OK ){
+    fprintf(stderr, "ast schema: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  printf("case %d\n", n);
+  iDb = 0;
+  if( sqlite3_exec(db, "SELECT*FROM\"main\".sqlite_master ORDER BY rowid", schemaRow, &iDb, &zErr)!=SQLITE_OK ){
+    fprintf(stderr, "ast schema: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  katPass = 0;
+  sqlite3_close(db);
+  /* A new connection reads it */
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  sqlite3_mutex_enter(db->mutex);
+  for(iDb=0; iDb<2; iDb++){
+    Btree *pBt = db->aDb[iDb].pBt;
+    printf("db %d %s %d", iDb, db->aDb[iDb].zDbSName, pBt!=0);
+    if( pBt ){
+      u32 m;
+      int i;
+      sqlite3BtreeEnter(pBt);
+      sqlite3BtreeBeginTrans(pBt, 0, 0);
+      for(i=1; i<=5; i++){
+        sqlite3BtreeGetMeta(pBt, i, &m);
+        printf(" %u", m);
+      }
+      printf(" %u", sqlite3BtreeLastPage(pBt));
+      sqlite3BtreeCommit(pBt);
+      sqlite3BtreeLeave(pBt);
+    }
+    printf("\n");
+  }
+  zErr = 0;
+  rc = sqlite3Init(db, &zErr);
+  printf("init %d ", rc);
+  if( zErr ){ hexBytes(zErr, strlen(zErr)); sqlite3DbFree(db, zErr); }else{ printf("!"); }
+  printf(" enc=%d flags=%llx mDbFlags=%x\n", ENC(db), (unsigned long long)db->flags, db->mDbFlags);
+  for(iDb=0; iDb<2; iDb++) schemaDump(db, iDb);
+  sqlite3_mutex_leave(db->mutex);
+  sqlite3_close(db);
+  remove(zFile);
+}
+
+int main(int argc, char **argv){
   sqlite3 *db;
   size_t i;
+  if( argc>1 && strcmp(argv[1], "schema")==0 ){
+    printf("# Schemas read back from sqlite_schema (oracle/kat/ast.c schema): per case, the rows and meta, the"
+           " outcome of sqlite3Init and the schemas\n");
+    const char *zFile = argc>2 ? argv[2] : "schema-case.db";
+    for(i=0; i<sizeof(azSchemaCase)/sizeof(azSchemaCase[0]); i++) schemaCase((int)i, azSchemaCase[i], zFile);
+    return 0;
+  }
   if( sqlite3_open(":memory:", &db)!=SQLITE_OK ) return 1;
   sqlite3_mutex_enter(db->mutex);
   printf("# The trees the grammar's actions build (oracle/kat/ast.c, decision 0006): per statement, q hex sql, "

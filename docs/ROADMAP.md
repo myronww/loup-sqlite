@@ -58,6 +58,7 @@
 1. **Foundations, Dec–Jan:** E00 scaffold and oracle, E0P platform asks, E01 utilities, E02 memory.
 2. **Storage engine, Jan–Mar:** E03 VFS → E05 page cache → E06 pager → E08 b-tree, with E09 records and E07 WAL. E04 concurrency follows the Loup thread primitives.
 3. **Compiler and VM, Jan–May:** E11 parser → E12 resolve/expr → E10 VDBE → E13 DDL, E14 DML, E15 SELECT → E16 planner, with E19 functions, E17 windows, E18 triggers/FK.
+   E12 s1 also takes on the schema loading of E13 s1 (prepare.c's sqlite3Init and the table, index and foreign-key builders of build.c, while the schema is read) and attach.c's fixer: creating an index resolves its columns, and name resolution needs schema tables to test against. The code generation of DDL stays in E13. E12 s1 will also take the parts of select.c that prepare a SELECT for resolution (sqlite3SelectPrep, from E15 s1), and auth.c.
 4. **Surface, Mar–May:** E24 public API and Loup bindings (early, so tests can drive the engine), E20 JSON, E21 pragmas, E22 maintenance, E23 virtual tables, E30 shell.
 5. **Extensions, May–Jul:** E25 FTS5, E27 R*Tree/Geopoly, E28 sessions, then E26 FTS3/4 and E29 RBU (lowest priority).
 6. **Throughout:** E31 conformance and performance; E32 Helios integration from May.

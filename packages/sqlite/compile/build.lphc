@@ -5,20 +5,46 @@
 #
 # The DDL and transaction code generators of build.c (CREATE TABLE and INDEX, DROP, BEGIN, COMMIT, ...) come
 # with E13 and E16: until then they are stubs that record their calls (decision 0006); the oracle records the
-# same calls in place of C's (oracle/kat/ast-hooks.h).
+# same calls in place of C's (oracle/kat/ast-hooks.h). While the schema is read (E12 s1), the CREATE functions
+# build the schema's tables, indexes and foreign keys, as C's do then, and the oracle's hooks call C's.
 #
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
 # with alter.c and is never set until then, so those branches are left out.
 
-from sqlite.consts import (SQLITE_DONE);
-from sqlite.parse.token import (Token, tokenText);
-from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
+                           SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB);
+from sqlite.db import (Sqlite3, EXTRA_SCHEMA_CHECKS, SQLITE_WriteSchema, SQLITE_Defensive, DBFLAG_SchemaChange,
+                       DBFLAG_SchemaKnownOk, schemaToIndex, schemaTableName, dbHasProperty, dbSetProperty, dbIsNamed, findDbName, writableSchema);
+from sqlite.mem.malloc import (oomFault);
+from sqlite.parse.token import (Token, tokenText, tokenInit, tokenWithN);
+from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgTok, inRenameObject, inSpecialParse,
+                                  PARSE_MODE_DECLARE_VTAB);
 from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem, SrcList, OnOrUsing, Select,
-                                    Cte, With, JT_LTORJ, JT_RIGHT, SF_NestedFrom, SQLITE_MAX_SRCLIST);
-from sqlite.compile.expr import (nameFromToken);
-from sqlite.util.bytes import (textBytes);
-from sqlite.util.printf import (PrintfArg);
-from sqlite.util.util import (strICmp);
+                                    Cte, With, JT_LTORJ, JT_RIGHT, SF_NestedFrom, SQLITE_MAX_SRCLIST, Table, Column,
+                                    Index, FKey, FKeyCol, Schema, EP_Skip, EP_Immutable, EXPRDUP_REDUCE, SF_View, SQLITE_SO_DESC,
+                                    SQLITE_SO_UNDEFINED, COLTYPE_CUSTOM, COLTYPE_ANY, COLTYPE_INTEGER,
+                                    SQLITE_N_STDTYPE, SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC,
+                                    SQLITE_AFF_REAL, SQLITE_AFF_INTEGER, COLFLAG_PRIMKEY, COLFLAG_HASTYPE,
+                                    COLFLAG_UNIQUE, COLFLAG_VIRTUAL, COLFLAG_STORED, COLFLAG_GENERATED,
+                                    COLFLAG_HASCOLL, TF_Readonly, TF_HasPrimaryKey, TF_Autoincrement,
+                                    TF_HasGenerated, TF_HasNotNull, TF_Shadow, TF_WithoutRowid, TF_NoVisibleRowid,
+                                    TF_Strict, TABTYP_VIEW, OE_None, OE_Abort, OE_Default, OE_Replace,
+                                    SQLITE_IDXTYPE_PRIMARYKEY, XN_ROWID, XN_EXPR, DB_SchemaLoaded, DB_ResetWanted,
+                                    isView, isVirtual, isOrdinaryTable, hasRowid, isPrimaryKeyIndex, isUniqueIndex,
+                                    primaryKeyIndex, tableColumnToIndex, columnExpr, columnColl, columnType,
+                                    stdType, stdTypeAffinity, NC_IsCheck, NC_GenCol, NC_PartIdx, NC_IdxExpr);
+from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, exprListAppend, exprListSetName,
+                                 exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
+                                 exprIsConstantOrFunction, pExpr);
+from sqlite.compile.callback import (locateCollSeq);
+from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
+from sqlite.compile.resolve import (resolveSelfReference);
+from sqlite.compile.walker import (Walker, walkExprList, selectWalkNoop, WRC_Continue);
+from sqlite.util.bytes import (ByteBuf, textBytes, fromList, getByte);
+from sqlite.util.ctype import (isSpace, isDigit, toLower);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.util.util import (strICmp, strNICmp, strIHash, dequote, dequoteToken, getInt32, logEst);
 from sqlite.util.treeview import (recCall, recInt, recTok, recStr, recExpr, recExprList, recSelect, recSrcList);
 
 # ---- FROM clauses ----
@@ -327,9 +353,10 @@ func spanText(pParse: Parse, zStart: int, zEnd: int): list[uint8] {
 
 # C: sqlite3FinishCoding (E16). Of what it does, the stub keeps the result code that ends the statement: SQLITE_DONE
 # once a statement without errors is coded, which stops the parser after it (the oracle's hook does the same).
+# While the schema is read, C generates no code, and the call is not recorded.
 pub safe func finishCoding(pParse0: Parse): void {
     let pParse = pParse0;
-    recCall("sqlite3FinishCoding");
+    if (pParse.db.initBusy == 0) { recCall("sqlite3FinishCoding"); }
     if (pParse.nested != 0) { return; }
     if (pParse.nErr != 0) { return; }
     pParse.rc = SQLITE_DONE;
@@ -354,129 +381,11 @@ pub safe func savepoint(pParse: Parse, op: int, pName: Token): void {
     recTok("pName", Some(pName));
 }
 
-# C: sqlite3StartTable (E13)
-pub safe func startTable(pParse: Parse, pName1: Token, pName2: Token, isTemp: int, isView: int, isVirtual: int,
-                         noErr: int): void {
-    recCall("sqlite3StartTable");
-    recTok("pName1", Some(pName1));
-    recTok("pName2", Some(pName2));
-    recInt("isTemp", isTemp);
-    recInt("isView", isView);
-    recInt("isVirtual", isVirtual);
-    recInt("noErr", noErr);
-}
-
-# C: sqlite3EndTable (E13)
-pub safe func endTable(pParse: Parse, pCons: Option[Token], pEnd: Option[Token], tabOpts: int,
-                       pSelect: Option[Select]): void {
-    recCall("sqlite3EndTable");
-    recTok("pCons", pCons);
-    recTok("pEnd", pEnd);
-    recInt("tabOpts", tabOpts);
-    recSelect("pSelect", pSelect);
-}
-
-# C: sqlite3AddColumn (E13)
-pub safe func addColumn(pParse: Parse, sName: Token, sType: Token): void {
-    recCall("sqlite3AddColumn");
-    recTok("sName", Some(sName));
-    recTok("sType", Some(sType));
-}
-
-# C: sqlite3AddDefaultValue (E13): zStart and zEnd are offsets into the statement's text
-pub safe func addDefaultValue(pParse: Parse, pExpr: Option[Expr], zStart: int, zEnd: int): void {
-    recCall("sqlite3AddDefaultValue");
-    recExpr("pExpr", pExpr);
-    recStr("span", Some(spanText(pParse, zStart, zEnd)));
-}
-
-# C: sqlite3AddNotNull (E13)
-pub safe func addNotNull(pParse: Parse, onError: int): void {
-    recCall("sqlite3AddNotNull");
-    recInt("onError", onError);
-}
-
-# C: sqlite3AddPrimaryKey (E13)
-pub safe func addPrimaryKey(pParse: Parse, pList: Option[ExprList], onError: int, autoInc: int,
-                            sortOrder: int): void {
-    recCall("sqlite3AddPrimaryKey");
-    recExprList("pList", pList);
-    recInt("onError", onError);
-    recInt("autoInc", autoInc);
-    recInt("sortOrder", sortOrder);
-}
-
-# C: sqlite3CreateIndex (E13)
-pub safe func createIndex(pParse: Parse, pName1: Option[Token], pName2: Option[Token], pTblName: Option[SrcList],
-                          pList: Option[ExprList], onError: int, pStart: Option[Token], pPIWhere: Option[Expr],
-                          sortOrder: int, ifNotExist: int, idxType: int): void {
-    recCall("sqlite3CreateIndex");
-    recTok("pName1", pName1);
-    recTok("pName2", pName2);
-    recSrcList("pTblName", pTblName);
-    recExprList("pList", pList);
-    recInt("onError", onError);
-    recTok("pStart", pStart);
-    recExpr("pPIWhere", pPIWhere);
-    recInt("sortOrder", sortOrder);
-    recInt("ifNotExist", ifNotExist);
-    recInt("idxType", idxType);
-}
-
-# C: sqlite3AddCheckConstraint (E13): zStart and zEnd are offsets into the statement's text
-pub safe func addCheckConstraint(pParse: Parse, pCheckExpr: Option[Expr], zStart: int, zEnd: int): void {
-    recCall("sqlite3AddCheckConstraint");
-    recExpr("pCheckExpr", pCheckExpr);
-    recStr("span", Some(spanText(pParse, zStart, zEnd)));
-}
-
-# C: sqlite3CreateForeignKey (E13)
-pub safe func createForeignKey(pParse: Parse, pFromCol: Option[ExprList], pTo: Token, pToCol: Option[ExprList],
-                               flags: int): void {
-    recCall("sqlite3CreateForeignKey");
-    recExprList("pFromCol", pFromCol);
-    recTok("pTo", Some(pTo));
-    recExprList("pToCol", pToCol);
-    recInt("flags", flags);
-}
-
-# C: sqlite3DeferForeignKey (E13)
-pub safe func deferForeignKey(pParse: Parse, isDeferred: int): void {
-    recCall("sqlite3DeferForeignKey");
-    recInt("isDeferred", isDeferred);
-}
-
-# C: sqlite3AddCollateType (E13)
-pub safe func addCollateType(pParse: Parse, pToken: Token): void {
-    recCall("sqlite3AddCollateType");
-    recTok("pToken", Some(pToken));
-}
-
-# C: sqlite3AddGenerated (E13)
-pub safe func addGenerated(pParse: Parse, pExpr: Option[Expr], pType: Option[Token]): void {
-    recCall("sqlite3AddGenerated");
-    recExpr("pExpr", pExpr);
-    recTok("pType", pType);
-}
-
 # C: sqlite3DropTable (E13)
 pub safe func dropTable(pParse: Parse, pName: Option[SrcList], isView: int, noErr: int): void {
     recCall("sqlite3DropTable");
     recSrcList("pName", pName);
     recInt("isView", isView);
-    recInt("noErr", noErr);
-}
-
-# C: sqlite3CreateView (E13)
-pub safe func createView(pParse: Parse, pBegin: Token, pName1: Token, pName2: Token, pCNames: Option[ExprList],
-                         pSelect: Option[Select], isTemp: int, noErr: int): void {
-    recCall("sqlite3CreateView");
-    recTok("pBegin", Some(pBegin));
-    recTok("pName1", Some(pName1));
-    recTok("pName2", Some(pName2));
-    recExprList("pCNames", pCNames);
-    recSelect("pSelect", pSelect);
-    recInt("isTemp", isTemp);
     recInt("noErr", noErr);
 }
 
@@ -498,4 +407,1906 @@ pub safe func reindex(pParse: Parse, pName1: Option[Token], pName2: Option[Token
 pub safe func addReturning(pParse: Parse, pList: Option[ExprList]): void {
     recCall("sqlite3AddReturning");
     recExprList("pList", pList);
+}
+
+# ---- Tables, columns and indexes ----
+#
+# While the schema is read (db.initBusy), the CREATE statements of sqlite_schema build the schema's objects, and
+# the functions below do what C does then. Otherwise they are the stubs of decision 0006 until E13 codes the
+# statements: they record their calls, as the oracle's hooks do.
+
+# C: sqlite3LocateTable flags (LOCATE_*)
+pub const LOCATE_VIEW: int = 0x01;
+pub const LOCATE_NOERR: int = 0x02;
+
+# Byte i of the text b; 0 past its end, as C's terminator.
+func zByte(b: ByteBuf, i: int): int {
+    if (i < 0 || i >= b.len()) { return 0; }
+    return getByte(b, i);
+}
+
+# The rest of a name after its "sqlite_" prefix.
+func afterSqlitePrefix(zName: list[uint8]): list[uint8] {
+    if (zName.len() <= 7) { return []; }
+    return zName[7 : zName.len()];
+}
+
+# The table zName of database zDatabase (any database when None: temp, main, then the attached ones), if
+# there is one. sqlite_schema and sqlite_temp_schema name the schema tables, as their legacy names do.
+# C: sqlite3FindTable
+pub func findTable(db: Sqlite3, zName: list[uint8], zDatabase: Option[list[uint8]]): Option[Table] {
+    var p: Option[Table] = None;
+    match (zDatabase) {
+        Some(zDb) => {
+            var i = 0;
+            while (i < db.aDb.len()) {
+                if (strICmp(zDb, db.aDb[i].zDbSName) == 0) { break; }
+                i += 1;
+            }
+            if (i >= db.aDb.len()) {
+                # No match against the official names.  But always match "main" to schema 0.  See ticket #3793.
+                if (strICmp(zDb, textBytes("main")) == 0) {
+                    i = 0;
+                } else {
+                    return None;
+                }
+            }
+            p = db.aDb[i].pSchema.tblHash.find(zName);
+            if (p == None && strNICmp(zName, textBytes("sqlite_"), 7) == 0) {
+                let z7 = afterSqlitePrefix(zName);
+                if (i == 1) {
+                    if (strICmp(z7, textBytes("temp_schema")) == 0 || strICmp(z7, textBytes("schema")) == 0
+                        || strICmp(z7, textBytes("master")) == 0) {
+                        p = db.aDb[1].pSchema.tblHash.find(textBytes("sqlite_temp_master"));
+                    }
+                } else {
+                    if (strICmp(z7, textBytes("schema")) == 0) {
+                        p = db.aDb[i].pSchema.tblHash.find(textBytes("sqlite_master"));
+                    }
+                }
+            }
+        }
+        None => {
+            # Match against TEMP first
+            p = db.aDb[1].pSchema.tblHash.find(zName);
+            if (p != None) { return p; }
+            # The main database is second
+            p = db.aDb[0].pSchema.tblHash.find(zName);
+            if (p != None) { return p; }
+            # Attached databases are in order of attachment
+            var i = 2;
+            while (i < db.aDb.len()) {
+                p = db.aDb[i].pSchema.tblHash.find(zName);
+                if (p != None) { break; }
+                i += 1;
+            }
+            if (p == None && strNICmp(zName, textBytes("sqlite_"), 7) == 0) {
+                let z7 = afterSqlitePrefix(zName);
+                if (strICmp(z7, textBytes("schema")) == 0) {
+                    p = db.aDb[0].pSchema.tblHash.find(textBytes("sqlite_master"));
+                } else if (strICmp(z7, textBytes("temp_schema")) == 0) {
+                    p = db.aDb[1].pSchema.tblHash.find(textBytes("sqlite_temp_master"));
+                }
+            }
+        }
+    }
+    return p;
+}
+
+# Makes sure the schema is loaded: it is while it is being read. Loading it on demand (sqlite3Init from here)
+# comes with E12 commit C, with the statements that need it.
+# C: sqlite3ReadSchema (prepare.c)
+pub safe func readSchema(pParse: Parse): int {
+    if (pParse.db.initBusy == 0) {
+        panic("sqlite3ReadSchema outside schema loading comes with E12 commit C");
+    }
+    return SQLITE_OK;
+}
+
+# The table zName of database zDbase (any when None), or None with the error "no such table" (or "no such
+# view", with LOCATE_VIEW), unless LOCATE_NOERR.
+# C: sqlite3LocateTable (eponymous virtual tables come with E23: until then no module is registered)
+pub safe func locateTable(pParse0: Parse, flags: int, zName: list[uint8], zDbase: Option[list[uint8]]): Option[Table] {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if ((db.mDbFlags & DBFLAG_SchemaKnownOk) == 0 && readSchema(pParse) != SQLITE_OK) {
+        return None;
+    }
+    var p = findTable(db, zName, zDbase);
+    match (p) {
+        None => {
+            if ((pParse.prepFlags & SQLITE_PREPARE_NO_VTAB) == 0 && db.initBusy == 0
+                && strNICmp(zName, textBytes("pragma_"), 7) == 0) {
+                panic("eponymous pragma tables come with E21 and E23");
+            }
+            if ((flags & LOCATE_NOERR) != 0) { return None; }
+            pParse.checkSchema = 1;
+        }
+        Some(t) => {
+            if (isVirtual(t) && (pParse.prepFlags & SQLITE_PREPARE_NO_VTAB) != 0) { p = None; }
+        }
+    }
+    if (p == None) {
+        let zMsg = if ((flags & LOCATE_VIEW) != 0) { "no such view" } else { "no such table" };
+        match (zDbase) {
+            Some(zDb) => {
+                errorMsg(pParse, "%s: %s.%s", [PrintfArg.Text(textBytes(zMsg)), PrintfArg.Text(zDb),
+                                               PrintfArg.Text(zName)]);
+            }
+            None => {
+                errorMsg(pParse, "%s: %s", [PrintfArg.Text(textBytes(zMsg)), PrintfArg.Text(zName)]);
+            }
+        }
+    }
+    return p;
+}
+
+# locateTable for a FROM item: its database is the one of its schema, once attach.c's fixer has set it.
+# C: sqlite3LocateTableItem
+pub safe func locateTableItem(pParse: Parse, flags: int, p: SrcItem): Option[Table] {
+    var zDb = p.zDatabase;
+    match (p.pSchema) {
+        Some(s) => {
+            let iDb = schemaToIndex(pParse.db, Some(s));
+            zDb = Some(pParse.db.aDb[iDb].zDbSName);
+        }
+        None => {}
+    }
+    return locateTable(pParse, flags, p.zName.unwrap(), zDb);
+}
+
+# The index zName of database zDb (any when None: temp before main), if there is one.
+# C: sqlite3FindIndex
+pub func findIndex(db: Sqlite3, zName: list[uint8], zDb: Option[list[uint8]]): Option[Index] {
+    var i = 0;
+    while (i < db.aDb.len()) {
+        let j = if (i < 2) { i ^ 1 } else { i };
+        var named = true;
+        match (zDb) {
+            Some(z) => { named = dbIsNamed(db, j, z); }
+            None => {}
+        }
+        if (named) {
+            let p = db.aDb[j].pSchema.idxHash.find(zName);
+            if (p != None) { return p; }
+        }
+        i += 1;
+    }
+    return None;
+}
+
+# findDbName for the name in a token.
+# C: sqlite3FindDb
+pub func findDb(db: Sqlite3, pName: Token): int {
+    return findDbName(db, nameFromToken(pName));
+}
+
+# The database of a name of one or two parts (pName1, or pName1.pName2), and the token of its unqualified
+# part; -1, with an error, for an unknown database. While the schema is read, a name is never qualified.
+# C: sqlite3TwoPartName
+pub safe func twoPartName(pParse: Parse, pName1: Token, pName2: Token): (int, Token) {
+    let db = pParse.db;
+    if (pName2.n > 0) {
+        if (db.initBusy != 0) {
+            errorMsg(pParse, "corrupt database", []);
+            return (-1, pName2);
+        }
+        let iDb = findDb(db, pName1);
+        if (iDb < 0) {
+            errorMsgT(pParse, "unknown database %T", pName1);
+            return (-1, pName2);
+        }
+        return (iDb, pName2);
+    }
+    return (db.initIDb, pName1);
+}
+
+# sqlite3_stricmp, where a NULL is less than any text.
+func strICmpOpt(a: Option[list[uint8]], b: Option[list[uint8]]): int {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => { return strICmp(x, y); }
+                None => { return 1; }
+            }
+        }
+        None => {}
+    }
+    return if (b == None) { 0 } else { -1 };
+}
+
+# SQLITE_OK if an object of type zType named zName (of table zTblName) may be made: while the schema is read,
+# if sqlite_schema gives the same type and names (else an error with an empty message); otherwise if the
+# name is not reserved.
+# C: sqlite3CheckObjectName
+pub safe func checkObjectName(pParse: Parse, zName: list[uint8], zType: string, zTblName: list[uint8]): int {
+    let db = pParse.db;
+    if (writableSchema(db) || db.initImposterTable != 0 || !EXTRA_SCHEMA_CHECKS) {
+        # Skip these error checks for writable_schema=ON
+        return SQLITE_OK;
+    }
+    if (db.initBusy != 0) {
+        if (strICmpOpt(Some(textBytes(zType)), db.initAzInit[0]) != 0
+            || strICmpOpt(Some(zName), db.initAzInit[1]) != 0
+            || strICmpOpt(Some(zTblName), db.initAzInit[2]) != 0) {
+            errorMsg(pParse, "", []);
+            return SQLITE_ERROR;
+        }
+    } else {
+        if ((pParse.nested == 0 && strNICmp(zName, textBytes("sqlite_"), 7) == 0)
+            || (readOnlyShadowTables(db) && shadowTableName(db, zName))) {
+            errorMsg(pParse, "object name reserved for internal use: %s", [PrintfArg.Text(zName)]);
+            return SQLITE_ERROR;
+        }
+    }
+    return SQLITE_OK;
+}
+
+# True if shadow tables of virtual tables are read-only (SQLITE_DBCONFIG_DEFENSIVE outside a nested parse
+# and outside VACUUM).
+# C: sqlite3ReadOnlyShadowTables
+pub func readOnlyShadowTables(db: Sqlite3): bool {
+    # Until E10 and E23 no statement runs and no virtual table method is called while a statement is
+    # compiled (C: db->pVtabCtx==0 && db->nVdbeExec==0 && !sqlite3VtabInCall(db)).
+    return (db.flags & SQLITE_Defensive) != 0;
+}
+
+# True if zName names a shadow table of a virtual table (a table named "<vtab>_<suffix>"). Virtual tables
+# come with E23: until then a schema has none, so no name is one.
+# C: sqlite3ShadowTableName
+pub func shadowTableName(db: Sqlite3, zName: list[uint8]): bool {
+    var k = zName.len() - 1;
+    while (k >= 0 && zName[k] != 0x5F) { k -= 1; }
+    if (k < 0) { return false; }
+    match (findTable(db, zName[0 : k], None)) {
+        Some(t) => {
+            if (!isVirtual(t)) { return false; }
+            panic("shadow tables of virtual tables come with E23");
+        }
+        None => {}
+    }
+    return false;
+}
+
+# The name of the schema table of database iDb; for iDb 1, that of temp.
+# C: SCHEMA_TABLE
+func schemaTable(iDb: int): list[uint8] {
+    return schemaTableName(iDb);
+}
+
+# Begins a CREATE TABLE or CREATE VIEW: pParse.pNewTable is the new table, which addColumn and the others fill
+# in, and endTable adds to the schema. While the schema is read, the table of sqlite_schema's row with root
+# page 1 is the schema table itself, whatever the statement names it.
+# C: sqlite3StartTable (the code it generates comes with E13)
+pub safe func startTable(pParse0: Parse, pName1: Token, pName2: Token, isTemp0: int, isView: int, isVirtual: int,
+                         noErr: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3StartTable");
+        recTok("pName1", Some(pName1));
+        recTok("pName2", Some(pName2));
+        recInt("isTemp", isTemp0);
+        recInt("isView", isView);
+        recInt("isVirtual", isVirtual);
+        recInt("noErr", noErr);
+        return;
+    }
+    var isTemp = isTemp0;
+    var iDb = 0;
+    var pName = pName1;
+    var zName: list[uint8] = [];
+    if (db.initBusy != 0 && db.initNewTnum == 1) {
+        # Special case:  Parsing the sqlite_schema or sqlite_temp_schema schema
+        iDb = db.initIDb;
+        zName = schemaTable(iDb);
+        pName = pName1;
+    } else {
+        let (i, pUnqual) = twoPartName(pParse, pName1, pName2);
+        iDb = i;
+        pName = pUnqual;
+        if (iDb < 0) { return; }
+        if (isTemp != 0 && pName2.n > 0 && iDb != 1) {
+            # If creating a temp table, the name may not be qualified. Unless the database name is "temp" anyway.
+            errorMsg(pParse, "temporary table name must be unqualified", []);
+            return;
+        }
+        if (isTemp != 0) { iDb = 1; }
+        zName = nameFromToken(pName).unwrap();
+    }
+    pParse.sNameToken = pName;
+    if (checkObjectName(pParse, zName, if (isView != 0) { "view" } else { "table" }, zName) != SQLITE_OK) {
+        pParse.checkSchema = 1;
+        return;
+    }
+    if (db.initIDb == 1) { isTemp = 1; }
+    # Authorization (sqlite3AuthCheck) comes with E12 commit C; while the schema is read it allows all.
+    if (!inSpecialParse(pParse)) {
+        let zDb = db.aDb[iDb].zDbSName;
+        if (readSchema(pParse) != SQLITE_OK) {
+            pParse.checkSchema = 1;
+            return;
+        }
+        match (findTable(db, zName, Some(zDb))) {
+            Some(t) => {
+                if (noErr == 0) {
+                    errorMsgTok(pParse, "%s %T already exists",
+                                [PrintfArg.Text(textBytes(if (isView(t)) { "view" } else { "table" })),
+                                 PrintfArg.Text(tokenText(pName))], pName);
+                } else {
+                    panic("CREATE ... IF NOT EXISTS of an existing table codes with E13");
+                }
+                pParse.checkSchema = 1;
+                return;
+            }
+            None => {}
+        }
+        if (findIndex(db, zName, Some(zDb)) != None) {
+            errorMsg(pParse, "there is already an index named %s", [PrintfArg.Text(zName)]);
+            pParse.checkSchema = 1;
+            return;
+        }
+    }
+    let pTable = Table();
+    pTable.zName = zName;
+    pTable.iPKey = -1;
+    pTable.pSchema = Some(db.aDb[iDb].pSchema);
+    pTable.nTabRef = 1;
+    pTable.nRowLogEst = 200;
+    pParse.pNewTable = Some(pTable);
+    # The code that writes the new table's row of sqlite_schema (db.initBusy == 0) comes with E13.
+}
+
+# Adds a column, named sName and of the declared type sType, to the table being made.
+# C: sqlite3AddColumn
+pub safe func addColumn(pParse0: Parse, sName0: Token, sType0: Token): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3AddColumn");
+        recTok("sName", Some(sName0));
+        recTok("sType", Some(sType0));
+        return;
+    }
+    if (pParse.pNewTable == None) { return; }
+    let p = pParse.pNewTable.unwrap();
+    var eType = COLTYPE_CUSTOM;
+    var szEst = 1;
+    var affinity = SQLITE_AFF_BLOB;
+    if (p.nCol() + 1 > db.aLimit[SQLITE_LIMIT_COLUMN]) {
+        errorMsg(pParse, "too many columns on %s", [PrintfArg.Text(p.zName)]);
+        return;
+    }
+    var sName = sName0;
+    if (!inRenameObject(pParse)) {
+        let (o, n) = dequoteToken(sName0.z, sName0.off, sName0.n);
+        sName = Token(sName0.z, o, n);
+    }
+    # The type, its text in sType.z from tOff for tN bytes
+    let tz = sType0.z;
+    var tOff = sType0.off;
+    var tN = sType0.n;
+    if (tN >= 16 && strNICmp(tz.d[tOff + tN - 6 : tOff + tN], textBytes("always"), 6) == 0) {
+        tN -= 6;
+        while (tN > 0 && isSpace(zByte(tz, tOff + tN - 1))) { tN -= 1; }
+        if (tN >= 9 && strNICmp(tz.d[tOff + tN - 9 : tOff + tN], textBytes("generated"), 9) == 0) {
+            tN -= 9;
+            while (tN > 0 && isSpace(zByte(tz, tOff + tN - 1))) { tN -= 1; }
+        }
+    }
+    # Check for standard typenames.  For standard typenames we will set the Column.eType field rather than
+    # storing the typename after the column name, in order to save space.
+    if (tN >= 3) {
+        let (o, n) = dequoteToken(tz, tOff, tN);
+        tOff = o;
+        tN = n;
+        var i = 0;
+        while (i < SQLITE_N_STDTYPE) {
+            let zStd = stdType(i);
+            if (tN == zStd.len() && strNICmp(tz.d[tOff : tOff + tN], zStd, tN) == 0) {
+                tN = 0;
+                eType = i + 1;
+                affinity = stdTypeAffinity(i);
+                if (affinity <= SQLITE_AFF_TEXT) { szEst = 5; }
+                break;
+            }
+            i += 1;
+        }
+    }
+    let z = dequote(tokenText(sName));
+    let hName = strIHash(z);
+    for (i in 0..p.nCol()) {
+        if (p.aCol[i].hName == hName && strICmp(z, p.aCol[i].zCnName) == 0) {
+            errorMsg(pParse, "duplicate column name: %s", [PrintfArg.Text(z)]);
+            return;
+        }
+    }
+    let pCol = Column();
+    pCol.zCnName = z;
+    pCol.hName = hName;
+    if (tN == 0) {
+        # If there is no type specified, columns have the default affinity 'BLOB' with a default size of 4
+        # bytes.
+        pCol.affinity = affinity;
+        pCol.eCType = eType;
+        pCol.szEst = szEst;
+    } else {
+        let zType = dequote(tz.d[tOff : tOff + tN]);
+        pCol.zCnType = zType;
+        pCol.affinity = affinityType(zType, Some(pCol));
+        pCol.colFlags = pCol.colFlags | COLFLAG_HASTYPE;
+    }
+    p.aCol.push(pCol);
+    p.nNVCol += 1;
+    pParse.constraintName = tokenWithN(pParse.constraintName, 0);
+}
+
+# Marks the last column of the table being made NOT NULL, with the conflict resolution onError.
+# C: sqlite3AddNotNull
+pub safe func addNotNull(pParse: Parse, onError: int): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3AddNotNull");
+        recInt("onError", onError);
+        return;
+    }
+    if (pParse.pNewTable == None) { return; }
+    let p = pParse.pNewTable.unwrap();
+    if (p.nCol() < 1) { return; }
+    let pCol = p.aCol[p.nCol() - 1];
+    pCol.notNull = onError;
+    p.tabFlags = p.tabFlags | TF_HasNotNull;
+    # Set the uniqNotNull flag on any UNIQUE or PRIMARY KEY constraints already created for this column.
+    if ((pCol.colFlags & COLFLAG_UNIQUE) != 0) {
+        var pIdx = p.pIndex;
+        while (pIdx != None) {
+            let x = pIdx.unwrap();
+            if (x.aiColumn[0] == p.nCol() - 1) { x.uniqNotNull = 1; }
+            pIdx = x.pNext;
+        }
+    }
+}
+
+# The affinity of a declared type: INTEGER if it has "INT", TEXT for "CHAR", "CLOB" or "TEXT", BLOB for "BLOB" or
+# none, REAL for "REAL", "FLOA" or "DOUB", else NUMERIC. With pCol, also sets its estimated size (szEst) from
+# the type: a number in parentheses after CHAR or BLOB counts.
+# C: sqlite3AffinityType
+pub safe func affinityType(zIn: list[uint8], pCol0: Option[Column]): int {
+    var h: int = 0;
+    var aff = SQLITE_AFF_NUMERIC;
+    var zChar = -1;
+    var k = 0;
+    while (k < zIn.len() && zIn[k] != 0) {
+        let x = zIn[k] as int;
+        h = ((h << 8) + toLower(x)) & 0xFFFFFFFF;
+        k += 1;
+        if (h == 0x63686172) {
+            # CHAR
+            aff = SQLITE_AFF_TEXT;
+            zChar = k;
+        } else if (h == 0x636c6f62) {
+            # CLOB
+            aff = SQLITE_AFF_TEXT;
+        } else if (h == 0x74657874) {
+            # TEXT
+            aff = SQLITE_AFF_TEXT;
+        } else if (h == 0x626c6f62 && (aff == SQLITE_AFF_NUMERIC || aff == SQLITE_AFF_REAL)) {
+            # BLOB
+            aff = SQLITE_AFF_BLOB;
+            if (k < zIn.len() && zIn[k] == 0x28) { zChar = k; }
+        } else if (h == 0x7265616c && aff == SQLITE_AFF_NUMERIC) {
+            # REAL
+            aff = SQLITE_AFF_REAL;
+        } else if (h == 0x666c6f61 && aff == SQLITE_AFF_NUMERIC) {
+            # FLOA
+            aff = SQLITE_AFF_REAL;
+        } else if (h == 0x646f7562 && aff == SQLITE_AFF_NUMERIC) {
+            # DOUB
+            aff = SQLITE_AFF_REAL;
+        } else if ((h & 0x00FFFFFF) == 0x696e74) {
+            # INT
+            aff = SQLITE_AFF_INTEGER;
+            break;
+        }
+    }
+    # If pCol is not NULL, store an estimate of the field size.  The estimate is scaled so that the size of an
+    # integer is 1.
+    match (pCol0) {
+        Some(pCol) => {
+            var v = 0;
+            if (aff < SQLITE_AFF_NUMERIC) {
+                if (zChar >= 0) {
+                    var c = zChar;
+                    while (c < zIn.len() && zIn[c] != 0) {
+                        if (isDigit(zIn[c] as int)) {
+                            # BLOB(k), VARCHAR(k), CHAR(k) -> r=(k/4+1)
+                            let (_, val) = getInt32(fromList(zIn), c, zIn.len() - c);
+                            v = val;
+                            break;
+                        }
+                        c += 1;
+                    }
+                } else {
+                    # BLOB, TEXT, CLOB -> r=5  (approx 20 bytes)
+                    v = 16;
+                }
+            }
+            v = v / 4 + 1;
+            if (v > 255) { v = 255; }
+            let q = pCol;
+            q.szEst = v;
+        }
+        None => {}
+    }
+    return aff;
+}
+
+# Sets the DEFAULT of the last column of the table being made: pExpr, whose text is the statement's from
+# zStart to zEnd. It must be constant; while the schema is read, a function or a parameter (made NULL) may
+# be in it.
+# C: sqlite3AddDefaultValue
+pub safe func addDefaultValue(pParse: Parse, pExpr: Option[Expr], zStart: int, zEnd: int): void {
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3AddDefaultValue");
+        recExpr("pExpr", pExpr);
+        recStr("span", Some(spanText(pParse, zStart, zEnd)));
+        return;
+    }
+    match (pParse.pNewTable) {
+        Some(p) => {
+            let isInit = if (db.initBusy != 0 && db.initIDb != 1) { 1 } else { 0 };
+            let pCol = p.aCol[p.nCol() - 1];
+            if (!exprIsConstantOrFunction(pExpr, isInit)) {
+                errorMsg(pParse, "default value of column [%s] is not constant", [PrintfArg.Text(pCol.zCnName)]);
+            } else if ((pCol.colFlags & COLFLAG_GENERATED) != 0) {
+                errorMsg(pParse, "cannot use DEFAULT on a generated column", []);
+            } else {
+                # A copy of pExpr is used instead of the original, as pExpr contains tokens that point to
+                # volatile memory.
+                let x = Expr(TK_SPAN);
+                x.zToken = Some(dbSpanDup(pParse, zStart, zEnd));
+                x.pLeft = pExpr;
+                x.flags = EP_Skip;
+                let pDfltExpr = exprDup(db, Some(x), EXPRDUP_REDUCE);
+                columnSetExpr(pParse, p, pCol, pDfltExpr);
+            }
+        }
+        None => {}
+    }
+}
+
+# Makes pExpr the DEFAULT or generated expression of column pCol of pTab.
+# C: sqlite3ColumnSetExpr
+pub safe func columnSetExpr(pParse: Parse, pTab0: Table, pCol0: Column, pExpr: Option[Expr]): void {
+    let pTab = pTab0;
+    let pCol = pCol0;
+    let pList = pTab.pDfltList;
+    var nExpr = 0;
+    match (pList) {
+        Some(l) => { nExpr = l.a.len(); }
+        None => {}
+    }
+    if (pCol.iDflt == 0 || pList == None || nExpr < pCol.iDflt) {
+        pCol.iDflt = if (pList == None) { 1 } else { nExpr + 1 };
+        pTab.pDfltList = exprListAppend(pParse, pList, pExpr);
+    } else {
+        let item = pList.unwrap().a[pCol.iDflt - 1];
+        item.pExpr = pExpr;
+    }
+}
+
+# A string in a PRIMARY KEY or index column list names a column: a TK_STRING becomes a TK_ID.
+# C: sqlite3StringToId
+safe func stringToId(p0: Option[Expr]): void {
+    match (p0) {
+        Some(p) => {
+            if (p.op == TK_STRING) {
+                p.op = TK_ID;
+            } else if (p.op == TK_COLLATE) {
+                match (p.pLeft) {
+                    Some(l) => { if (l.op == TK_STRING) { l.op = TK_ID; } }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# Marks pCol part of the PRIMARY KEY, which a generated column may not be.
+# C: makeColumnPartOfPrimaryKey
+safe func makeColumnPartOfPrimaryKey(pParse: Parse, pCol0: Column): void {
+    let pCol = pCol0;
+    pCol.colFlags = pCol.colFlags | COLFLAG_PRIMKEY;
+    if ((pCol.colFlags & COLFLAG_GENERATED) != 0) {
+        errorMsg(pParse, "generated columns cannot be part of the PRIMARY KEY", []);
+    }
+}
+
+# The PRIMARY KEY of the table being made: the columns of pList, or its last column when pList is None. An
+# INTEGER PRIMARY KEY of one ascending column is the rowid (iPKey); any other makes a PRIMARY KEY index.
+# C: sqlite3AddPrimaryKey
+pub safe func addPrimaryKey(pParse0: Parse, pList: Option[ExprList], onError: int, autoInc: int,
+                            sortOrder: int): void {
+    let pParse = pParse0;
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3AddPrimaryKey");
+        recExprList("pList", pList);
+        recInt("onError", onError);
+        recInt("autoInc", autoInc);
+        recInt("sortOrder", sortOrder);
+        return;
+    }
+    if (pParse.pNewTable == None) { return; }
+    let pTab = pParse.pNewTable.unwrap();
+    var pCol: Option[Column] = None;
+    var iCol = -1;
+    var nTerm = 0;
+    if ((pTab.tabFlags & TF_HasPrimaryKey) != 0) {
+        errorMsg(pParse, "table \"%s\" has more than one primary key", [PrintfArg.Text(pTab.zName)]);
+        return;
+    }
+    pTab.tabFlags = pTab.tabFlags | TF_HasPrimaryKey;
+    match (pList) {
+        None => {
+            iCol = pTab.nCol() - 1;
+            pCol = Some(pTab.aCol[iCol]);
+            makeColumnPartOfPrimaryKey(pParse, pTab.aCol[iCol]);
+            nTerm = 1;
+        }
+        Some(l) => {
+            nTerm = l.a.len();
+            for (i in 0..nTerm) {
+                let pCExpr = exprSkipCollate(l.a[i].pExpr);
+                stringToId(pCExpr);
+                match (pCExpr) {
+                    Some(e) => {
+                        if (e.op == TK_ID) {
+                            let zCName = e.zToken.unwrap();
+                            iCol = 0;
+                            while (iCol < pTab.nCol()) {
+                                if (strICmp(zCName, pTab.aCol[iCol].zCnName) == 0) {
+                                    pCol = Some(pTab.aCol[iCol]);
+                                    makeColumnPartOfPrimaryKey(pParse, pTab.aCol[iCol]);
+                                    break;
+                                }
+                                iCol += 1;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    var isIpk = false;
+    if (nTerm == 1 && sortOrder != SQLITE_SO_DESC) {
+        match (pCol) {
+            Some(c) => { isIpk = c.eCType == COLTYPE_INTEGER; }
+            None => {}
+        }
+    }
+    if (isIpk) {
+        pTab.iPKey = iCol;
+        pTab.keyConf = onError;
+        pTab.tabFlags = pTab.tabFlags | (autoInc * TF_Autoincrement);
+        match (pList) {
+            Some(l) => { pParse.iPkSortOrder = l.a[0].sortFlags; }
+            None => {}
+        }
+        hasExplicitNulls(pParse, pList);
+    } else if (autoInc != 0) {
+        errorMsg(pParse, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY", []);
+    } else {
+        createIndexImpl(pParse, None, None, None, pList, onError, None, None, sortOrder, 0,
+                        SQLITE_IDXTYPE_PRIMARYKEY);
+    }
+}
+
+# Adds the CHECK constraint pCheckExpr, whose text is the statement's from zStart to zEnd, to the table being
+# made: named by its CONSTRAINT name, else by its text.
+# C: sqlite3AddCheckConstraint (a database without a b-tree is not read-only: sqlite3BtreeIsReadonly comes
+# with E08)
+pub safe func addCheckConstraint(pParse: Parse, pCheckExpr: Option[Expr], zStart0: int, zEnd0: int): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3AddCheckConstraint");
+        recExpr("pCheckExpr", pCheckExpr);
+        recStr("span", Some(spanText(pParse, zStart0, zEnd0)));
+        return;
+    }
+    match (pParse.pNewTable) {
+        Some(pTab) => {
+            if (pParse.eParseMode == PARSE_MODE_DECLARE_VTAB) { return; }
+            pTab.pCheck = exprListAppend(pParse, pTab.pCheck, pCheckExpr);
+            if (pParse.constraintName.n > 0) {
+                exprListSetName(pParse, pTab.pCheck, pParse.constraintName, true);
+            } else {
+                let z = pParse.zSql;
+                var zStart = zStart0 + 1;
+                while (isSpace(zByte(z, zStart))) { zStart += 1; }
+                var zEnd = zEnd0;
+                while (isSpace(zByte(z, zEnd - 1))) { zEnd -= 1; }
+                exprListSetName(pParse, pTab.pCheck, Token(z, zStart, zEnd - zStart), true);
+            }
+        }
+        None => {}
+    }
+}
+
+# The collation of the last column of the table being made, and of the index on that column alone, if one
+# was made already.
+# C: sqlite3AddCollateType
+pub safe func addCollateType(pParse: Parse, pToken: Token): void {
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3AddCollateType");
+        recTok("pToken", Some(pToken));
+        return;
+    }
+    if (pParse.pNewTable == None || inRenameObject(pParse)) { return; }
+    let p = pParse.pNewTable.unwrap();
+    let i = p.nCol() - 1;
+    let zColl = nameFromToken(pToken).unwrap();
+    if (locateCollSeq(pParse, zColl) != None) {
+        columnSetColl(p.aCol[i], zColl);
+        # If the column is declared as "<name> PRIMARY KEY COLLATE <type>", then an index may have been created
+        # on this collation sequence.  In this case, set the collation sequence of the index's column.
+        var pIdx = p.pIndex;
+        while (pIdx != None) {
+            let x = pIdx.unwrap();
+            if (x.aiColumn[0] == i) { x.azColl[0] = columnColl(p.aCol[i]).unwrap(); }
+            pIdx = x.pNext;
+        }
+    }
+}
+
+# Sets the collation the column was declared with.
+# C: sqlite3ColumnSetColl
+pub safe func columnSetColl(pCol0: Column, zColl: list[uint8]): void {
+    let pCol = pCol0;
+    pCol.zCnColl = zColl;
+    pCol.colFlags = pCol.colFlags | COLFLAG_HASCOLL;
+}
+
+# Makes the last column of the table being made a generated column: of pExpr, VIRTUAL or STORED (pType).
+# C: sqlite3AddGenerated
+pub safe func addGenerated(pParse: Parse, pExpr0: Option[Expr], pType: Option[Token]): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3AddGenerated");
+        recExpr("pExpr", pExpr0);
+        recTok("pType", pType);
+        return;
+    }
+    var eType = COLFLAG_VIRTUAL;
+    if (pParse.pNewTable == None) { return; }
+    let pTab = pParse.pNewTable.unwrap();
+    let pCol = pTab.aCol[pTab.nCol() - 1];
+    if (pParse.eParseMode == PARSE_MODE_DECLARE_VTAB) {
+        errorMsg(pParse, "virtual tables cannot use computed columns", []);
+        return;
+    }
+    var isError = pCol.iDflt > 0;
+    if (!isError) {
+        match (pType) {
+            Some(t) => {
+                if (t.n == 7 && strNICmp(textBytes("virtual"), tokenText(t), 7) == 0) {
+                    # no-op
+                } else if (t.n == 6 && strNICmp(textBytes("stored"), tokenText(t), 6) == 0) {
+                    eType = COLFLAG_STORED;
+                } else {
+                    isError = true;
+                }
+            }
+            None => {}
+        }
+    }
+    if (isError) {
+        errorMsg(pParse, "error in generated column \"%s\"", [PrintfArg.Text(pCol.zCnName)]);
+        return;
+    }
+    if (eType == COLFLAG_VIRTUAL) { pTab.nNVCol -= 1; }
+    pCol.colFlags = pCol.colFlags | eType;
+    pTab.tabFlags = pTab.tabFlags | eType;
+    if ((pCol.colFlags & COLFLAG_PRIMKEY) != 0) {
+        makeColumnPartOfPrimaryKey(pParse, pCol);
+    }
+    var pE = pExpr0;
+    match (pE) {
+        Some(e) => {
+            if (e.op == TK_ID) {
+                # The value of a generated column needs to be a real expression, not a column reference.  To
+                # support this, wrap the column reference in a TK_UPLUS operator.
+                pE = pExpr(pParse, TK_UPLUS, pE, None);
+            }
+        }
+        None => {}
+    }
+    match (pE) {
+        Some(e) => { if (e.op != TK_RAISE) { e.affExpr = pCol.affinity; } }
+        None => {}
+    }
+    columnSetExpr(pParse, pTab, pCol, pE);
+}
+
+# Grows the columns of pIdx to N, the new ones zero (C: the arrays it reallocates).
+# C: resizeIndexObject
+safe func resizeIndexObject(pIdx0: Index, n: int): void {
+    let pIdx = pIdx0;
+    if (pIdx.nColumn >= n) { return; }
+    var azColl: list[list[uint8]] = [];
+    var aiRowLogEst: list[int] = [];
+    var aiColumn: list[int] = [];
+    var aSortOrder: list[int] = [];
+    for (i in 0..n) {
+        azColl.push(if (i < pIdx.nColumn) { pIdx.azColl[i] } else { [] });
+        aiRowLogEst.push(if (i <= pIdx.nKeyCol) { pIdx.aiRowLogEst[i] } else { 0 });
+        aiColumn.push(if (i < pIdx.nColumn) { pIdx.aiColumn[i] } else { 0 });
+        aSortOrder.push(if (i < pIdx.nColumn) { pIdx.aSortOrder[i] } else { 0 });
+    }
+    pIdx.azColl = azColl;
+    pIdx.aiRowLogEst = aiRowLogEst;
+    pIdx.aiColumn = aiColumn;
+    pIdx.aSortOrder = aSortOrder;
+    pIdx.nColumn = n;
+    pIdx.isResized = 1;
+}
+
+# The estimated size of a row of pTab (C: szTabRow, a LogEst of 4 times the sum of the columns' szEst).
+# C: estimateTableWidth
+safe func estimateTableWidth(pTab0: Table): void {
+    let pTab = pTab0;
+    var wTable = 0;
+    for (i in 0..pTab.nCol()) { wTable += pTab.aCol[i].szEst; }
+    if (pTab.iPKey < 0) { wTable += 1; }
+    pTab.szTabRow = logEst((wTable * 4) as uint64);
+}
+
+# C: estimateIndexWidth
+safe func estimateIndexWidth(pIdx0: Index): void {
+    let pIdx = pIdx0;
+    var wIndex = 0;
+    let aCol = pIdx.pTable.unwrap().aCol;
+    for (i in 0..pIdx.nColumn) {
+        let x = pIdx.aiColumn[i];
+        wIndex += if (x < 0) { 1 } else { aCol[x].szEst };
+    }
+    pIdx.szIdxRow = logEst((wIndex * 4) as uint64);
+}
+
+# True if x is one of the first nCol of aiCol.
+# C: hasColumn
+func hasColumn(aiCol: list[int], nCol: int, x: int): bool {
+    for (i in 0..nCol) {
+        if (aiCol[i] == x) { return true; }
+    }
+    return false;
+}
+
+# True if column iCol of pPk is among the first nKey columns of pIdx, with the same collation.
+# C: isDupColumn
+func isDupColumn(pIdx: Index, nKey: int, pPk: Index, iCol: int): bool {
+    let j = pPk.aiColumn[iCol];
+    for (i in 0..nKey) {
+        if (pIdx.aiColumn[i] == j && strICmp(pIdx.azColl[i], pPk.azColl[iCol]) == 0) { return true; }
+    }
+    return false;
+}
+
+# Sets colNotIdxed: the columns (of the first 63) that pIdx leaves out, as bits.
+# C: recomputeColumnsNotIndexed
+safe func recomputeColumnsNotIndexed(pIdx0: Index): void {
+    let pIdx = pIdx0;
+    var m: uint64 = 0;
+    let pTab = pIdx.pTable.unwrap();
+    var j = pIdx.nColumn - 1;
+    while (j >= 0) {
+        let x = pIdx.aiColumn[j];
+        if (x >= 0 && (pTab.aCol[x].colFlags & COLFLAG_VIRTUAL) == 0) {
+            if (x < 63) { m = m | ((1 as uint64) << (x as uint64)); }
+        }
+        j -= 1;
+    }
+    pIdx.colNotIdxed = bnot m;
+}
+
+# Turns pTab into a WITHOUT ROWID table: its PRIMARY KEY index holds the rows, and every other index ends
+# with the PRIMARY KEY's columns in place of the rowid.
+# C: convertToWithoutRowidTable (the code that changes OP_CreateBtree comes with E13)
+safe func convertToWithoutRowidTable(pParse: Parse, pTab0: Table): void {
+    let pTab = pTab0;
+    let db = pParse.db;
+    # Mark every PRIMARY KEY column as NOT NULL (except for imposter tables)
+    if (db.initImposterTable == 0) {
+        for (i in 0..pTab.nCol()) {
+            let c = pTab.aCol[i];
+            if ((c.colFlags & COLFLAG_PRIMKEY) != 0 && c.notNull == OE_None) {
+                c.notNull = OE_Abort;
+            }
+        }
+        pTab.tabFlags = pTab.tabFlags | TF_HasNotNull;
+    }
+    # Locate the PRIMARY KEY index.  Or, if this table was originally an INTEGER PRIMARY KEY table, create a
+    # new PRIMARY KEY index.
+    var pPk: Index = Index();
+    if (pTab.iPKey >= 0) {
+        let ipkToken = tokenInit(pTab.aCol[pTab.iPKey].zCnName);
+        let pList = exprListAppend(pParse, None, Some(exprAlloc(db, TK_ID, Some(ipkToken), false)));
+        if (pList == None) {
+            pTab.tabFlags = pTab.tabFlags & (bnot TF_WithoutRowid);
+            return;
+        }
+        let item = pList.unwrap().a[0];
+        item.sortFlags = pParse.iPkSortOrder;
+        pTab.iPKey = -1;
+        createIndexImpl(pParse, None, None, None, pList, pTab.keyConf, None, None, 0, 0, SQLITE_IDXTYPE_PRIMARYKEY);
+        if (pParse.nErr != 0) {
+            pTab.tabFlags = pTab.tabFlags & (bnot TF_WithoutRowid);
+            return;
+        }
+        pPk = primaryKeyIndex(pTab).unwrap();
+    } else {
+        pPk = primaryKeyIndex(pTab).unwrap();
+        # Remove all redundant columns from the PRIMARY KEY.  For example, change "PRIMARY KEY(a,b,a,b,c,b,c,d)"
+        # into just "PRIMARY KEY(a,b,c,d)".  Later code might need to know that only the first instance of
+        # each column is used.
+        var j = 1;
+        var i = 1;
+        while (i < pPk.nKeyCol) {
+            if (isDupColumn(pPk, j, pPk, i)) {
+                pPk.nColumn -= 1;
+            } else {
+                pPk.azColl[j] = pPk.azColl[i];
+                pPk.aSortOrder[j] = pPk.aSortOrder[i];
+                pPk.aiColumn[j] = pPk.aiColumn[i];
+                j += 1;
+            }
+            i += 1;
+        }
+        pPk.nKeyCol = j;
+    }
+    pPk.isCovering = 1;
+    if (db.initImposterTable == 0) { pPk.uniqNotNull = 1; }
+    let nPk = pPk.nKeyCol;
+    pPk.nColumn = nPk;
+    # The root page of the PRIMARY KEY is the tnum for the table
+    pPk.tnum = pTab.tnum;
+    # Update the in-memory representation of all UNIQUE indices by converting the final rowid column into one
+    # or more columns of the PRIMARY KEY.
+    var pIdx = pTab.pIndex;
+    while (pIdx != None) {
+        let x = pIdx.unwrap();
+        pIdx = x.pNext;
+        if (isPrimaryKeyIndex(x)) { continue; }
+        var n = 0;
+        for (i in 0..nPk) {
+            if (!isDupColumn(x, x.nKeyCol, pPk, i)) { n += 1; }
+        }
+        if (n == 0) {
+            # This index is a superset of the primary key
+            x.nColumn = x.nKeyCol;
+            continue;
+        }
+        resizeIndexObject(x, x.nKeyCol + n);
+        var j = x.nKeyCol;
+        for (i in 0..nPk) {
+            if (!isDupColumn(x, x.nKeyCol, pPk, i)) {
+                x.aiColumn[j] = pPk.aiColumn[i];
+                x.azColl[j] = pPk.azColl[i];
+                if (pPk.aSortOrder[i] != 0) {
+                    # See ticket https://www.sqlite.org/src/info/bba7b69f9849b5bf
+                    x.bAscKeyBug = 1;
+                }
+                j += 1;
+            }
+        }
+    }
+    # Add all table columns to the PRIMARY KEY index
+    var nExtra = 0;
+    for (i in 0..pTab.nCol()) {
+        if (!hasColumn(pPk.aiColumn, nPk, i) && (pTab.aCol[i].colFlags & COLFLAG_VIRTUAL) == 0) { nExtra += 1; }
+    }
+    resizeIndexObject(pPk, nPk + nExtra);
+    var j = nPk;
+    for (i in 0..pTab.nCol()) {
+        if (!hasColumn(pPk.aiColumn, j, i) && (pTab.aCol[i].colFlags & COLFLAG_VIRTUAL) == 0) {
+            pPk.aiColumn[j] = i;
+            pPk.azColl[j] = textBytes("BINARY");
+            j += 1;
+        }
+    }
+    recomputeColumnsNotIndexed(pPk);
+}
+
+# Marks every node of a CHECK constraint EP_Immutable: no later step may change it (the oracle is built with
+# SQLITE_DEBUG, where C does this, and its trees show the mark).
+# C: markImmutableExprStep, markExprListImmutable (SQLITE_DEBUG)
+safe func markImmutableExprStep(pWalker: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    pExpr.vvaFlags = pExpr.vvaFlags | EP_Immutable;
+    return WRC_Continue;
+}
+safe func markExprListImmutable(pList: Option[ExprList]): void {
+    if (pList != None) {
+        let w = Walker();
+        w.xExprCallback = markImmutableExprStep;
+        w.xSelectCallback = selectWalkNoop;
+        w.hasSelectCallback = true;
+        walkExprList(w, pList);
+    }
+}
+
+# Ends a CREATE TABLE or CREATE VIEW: while the schema is read, adds the table to its schema. pCons is the
+# token after the last column (where ALTER TABLE ADD COLUMN inserts), pEnd the last token, tabOpts the
+# table's options (TF_WithoutRowid, TF_Strict), pSelect the SELECT of CREATE TABLE ... AS SELECT.
+# C: sqlite3EndTable (the code it generates comes with E13)
+pub safe func endTable(pParse0: Parse, pCons0: Option[Token], pEnd: Option[Token], tabOpts: int,
+                       pSelect: Option[Select]): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3EndTable");
+        recTok("pCons", pCons0);
+        recTok("pEnd", pEnd);
+        recInt("tabOpts", tabOpts);
+        recSelect("pSelect", pSelect);
+        return;
+    }
+    if (pEnd == None && pSelect == None) { return; }
+    if (pParse.pNewTable == None) { return; }
+    let p = pParse.pNewTable.unwrap();
+    if (pSelect == None && shadowTableName(db, p.zName)) {
+        p.tabFlags = p.tabFlags | TF_Shadow;
+    }
+    # If the db->init.busy is 1 it means we are reading the SQL off the "sqlite_schema" or "sqlite_temp_schema"
+    # table on the disk. So do not write to the disk again.  Extract the root page number for the table from
+    # the db->init.newTnum field.  (The page number should have been put there by the sqliteOpenCb routine.)
+    if (db.initBusy != 0) {
+        if (pSelect != None || (!isOrdinaryTable(p) && db.initNewTnum != 0)) {
+            errorMsg(pParse, "", []);
+            return;
+        }
+        p.tnum = db.initNewTnum;
+        if (p.tnum == 1) { p.tabFlags = p.tabFlags | TF_Readonly; }
+    }
+    # Special processing for tables that include the STRICT keyword
+    if ((tabOpts & TF_Strict) != 0) {
+        p.tabFlags = p.tabFlags | TF_Strict;
+        for (ii in 0..p.nCol()) {
+            let pCol = p.aCol[ii];
+            if (pCol.eCType == COLTYPE_CUSTOM) {
+                if ((pCol.colFlags & COLFLAG_HASTYPE) != 0) {
+                    errorMsg(pParse, "unknown datatype for %s.%s: \"%s\"",
+                             [PrintfArg.Text(p.zName), PrintfArg.Text(pCol.zCnName),
+                              PrintfArg.Text(columnType(pCol, []))]);
+                } else {
+                    errorMsg(pParse, "missing datatype for %s.%s",
+                             [PrintfArg.Text(p.zName), PrintfArg.Text(pCol.zCnName)]);
+                }
+                return;
+            } else if (pCol.eCType == COLTYPE_ANY) {
+                pCol.affinity = SQLITE_AFF_BLOB;
+            }
+            if ((pCol.colFlags & COLFLAG_PRIMKEY) != 0 && p.iPKey != ii && pCol.notNull == OE_None) {
+                pCol.notNull = OE_Abort;
+                p.tabFlags = p.tabFlags | TF_HasNotNull;
+            }
+        }
+    }
+    # Special processing for WITHOUT ROWID Tables
+    if ((tabOpts & TF_WithoutRowid) != 0) {
+        if ((p.tabFlags & TF_Autoincrement) != 0) {
+            errorMsg(pParse, "AUTOINCREMENT not allowed on WITHOUT ROWID tables", []);
+            return;
+        }
+        if ((p.tabFlags & TF_HasPrimaryKey) == 0) {
+            errorMsg(pParse, "PRIMARY KEY missing on table %s", [PrintfArg.Text(p.zName)]);
+            return;
+        }
+        p.tabFlags = p.tabFlags | TF_WithoutRowid | TF_NoVisibleRowid;
+        convertToWithoutRowidTable(pParse, p);
+    }
+    # Resolve names in all CHECK constraint expressions.
+    if (p.pCheck != None) {
+        resolveSelfReference(pParse, Some(p), NC_IsCheck, None, p.pCheck);
+        if (pParse.nErr != 0) {
+            # If errors are seen, delete the CHECK constraints now, else they might actually be used if
+            # PRAGMA writable_schema=ON is set.
+            p.pCheck = None;
+        } else {
+            markExprListImmutable(p.pCheck);
+        }
+    }
+    if ((p.tabFlags & TF_HasGenerated) != 0) {
+        var nNG = 0;
+        for (ii in 0..p.nCol()) {
+            let colFlags = p.aCol[ii].colFlags;
+            if ((colFlags & COLFLAG_GENERATED) != 0) {
+                let pX = columnExpr(p, p.aCol[ii]);
+                if (resolveSelfReference(pParse, Some(p), NC_GenCol, pX, None) != 0) {
+                    # If there are errors in resolving the expression, change the expression to a NULL.  This
+                    # prevents code generators that operate on the expression from inserting extra parts into
+                    # the expression tree that have been allocated from lookaside memory, which is illegal in
+                    # a schema and will lead to errors or heap corruption when the database connection
+                    # closes.
+                    columnSetExpr(pParse, p, p.aCol[ii], Some(exprAlloc(db, TK_NULL, None, false)));
+                }
+            } else {
+                nNG += 1;
+            }
+        }
+        if (nNG == 0) {
+            errorMsg(pParse, "must have at least one non-generated column", []);
+            return;
+        }
+    }
+    # Estimate the average row size for the table and for all implied indices
+    estimateTableWidth(p);
+    var pIdx = p.pIndex;
+    while (pIdx != None) {
+        estimateIndexWidth(pIdx.unwrap());
+        pIdx = pIdx.unwrap().pNext;
+    }
+    # If not initializing, then create a record for the new table in the schema table of the database: comes
+    # with E13.
+    # Add the table to the in-memory representation of the database.
+    if (db.initBusy != 0) {
+        let pSchema = p.pSchema.unwrap();
+        let pOld = pSchema.tblHash.insert(p.zName, Some(p));
+        if (pOld != None) {
+            # Malloc must have failed inside HashInsert()
+            oomFault(db);
+            return;
+        }
+        pParse.pNewTable = None;
+        db.mDbFlags = db.mDbFlags | DBFLAG_SchemaChange;
+        if (textEq(p.zName, textBytes("sqlite_sequence"))) {
+            pSchema.pSeqTab = Some(p);
+        }
+    }
+    if (pSelect == None && isOrdinaryTable(p)) {
+        var pCons = pCons0;
+        var useEnd = pCons == None;
+        match (pCons) {
+            Some(t) => { useEnd = t.zNull; }
+            None => {}
+        }
+        if (useEnd) { pCons = pEnd; }
+        p.addColOffset = 13 + (pCons.unwrap().off - pParse.sNameToken.off);
+    }
+}
+
+# True if two texts are the same bytes (C: strcmp()==0).
+func textEq(a: list[uint8], b: list[uint8]): bool {
+    if (a.len() != b.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+# CREATE VIEW: a table of type view, whose SELECT is a copy of pSelect and whose column names are pCNames.
+# C: sqlite3CreateView (the code it generates comes with E13)
+pub safe func createView(pParse: Parse, pBegin: Token, pName1: Token, pName2: Token, pCNames: Option[ExprList],
+                         pSelect: Option[Select], isTemp: int, noErr: int): void {
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        recCall("sqlite3CreateView");
+        recTok("pBegin", Some(pBegin));
+        recTok("pName1", Some(pName1));
+        recTok("pName2", Some(pName2));
+        recExprList("pCNames", pCNames);
+        recSelect("pSelect", pSelect);
+        recInt("isTemp", isTemp);
+        recInt("noErr", noErr);
+        return;
+    }
+    if (pParse.nVar > 0) {
+        errorMsg(pParse, "parameters are not allowed in views", []);
+        return;
+    }
+    startTable(pParse, pName1, pName2, isTemp, 1, 0, noErr);
+    if (pParse.pNewTable == None || pParse.nErr != 0) { return; }
+    let p = pParse.pNewTable.unwrap();
+    p.tabFlags = p.tabFlags | TF_NoVisibleRowid;
+    let (_, pName) = twoPartName(pParse, pName1, pName2);
+    let iDb = schemaToIndex(db, p.pSchema);
+    let sFix = fixInit(pParse, iDb, "view", Some(pName));
+    if (fixSelect(sFix, pSelect) != 0) { return; }
+    let s = pSelect.unwrap();
+    s.selFlags = s.selFlags | SF_View;
+    p.pSelect = selectDup(pSelect, EXPRDUP_REDUCE);
+    p.pCheck = exprListDup(pCNames, EXPRDUP_REDUCE);
+    p.eTabType = TABTYP_VIEW;
+    # Locate the end of the CREATE VIEW statement.  Make sEnd point to the end.
+    let sLast = pParse.sLastToken;
+    var endOff = sLast.off;
+    if (zByte(sLast.z, sLast.off) != 0x3B) { endOff += sLast.n; }
+    var n = endOff - pBegin.off;
+    while (isSpace(zByte(pBegin.z, pBegin.off + n - 1))) { n -= 1; }
+    let sEnd = Token(pBegin.z, pBegin.off + n - 1, 1);
+    # Use sqlite3EndTable() to add the view to the schema table
+    endTable(pParse, None, Some(sEnd), 0, None);
+}
+
+# A new index of nCol columns, all zero (C: the Index and the arrays after it in one allocation).
+# C: sqlite3AllocateIndexObject
+pub safe func allocateIndexObject(nCol: int): Index {
+    let p = Index();
+    var azColl: list[list[uint8]] = [];
+    var aiRowLogEst: list[int] = [];
+    var aiColumn: list[int] = [];
+    var aSortOrder: list[int] = [];
+    for (i in 0..nCol) {
+        azColl.push([]);
+        aiRowLogEst.push(0);
+        aiColumn.push(0);
+        aSortOrder.push(0);
+    }
+    aiRowLogEst.push(0);
+    p.azColl = azColl;
+    p.aiRowLogEst = aiRowLogEst;
+    p.aiColumn = aiColumn;
+    p.aSortOrder = aSortOrder;
+    p.nColumn = nCol;
+    p.nKeyCol = nCol - 1;
+    return p;
+}
+
+# True if another index of pIndex's table has its root page.
+# C: sqlite3IndexHasDuplicateRootPage (prepare.c)
+pub func indexHasDuplicateRootPage(pIndex: Index): bool {
+    var p = pIndex.pTable.unwrap().pIndex;
+    while (p != None) {
+        let x = p.unwrap();
+        if (x.tnum == pIndex.tnum && x != pIndex) { return true; }
+        p = x.pNext;
+    }
+    return false;
+}
+
+# CREATE INDEX pName1.pName2 ON pTblName (pList) WHERE pPIWhere, or, with pTblName None, the index of a
+# PRIMARY KEY or UNIQUE constraint of the table being made (pList None: its last column).
+# C: sqlite3CreateIndex (the code it generates comes with E13)
+pub safe func createIndex(pParse: Parse, pName1: Option[Token], pName2: Option[Token], pTblName: Option[SrcList],
+                          pList: Option[ExprList], onError: int, pStart: Option[Token], pPIWhere: Option[Expr],
+                          sortOrder: int, ifNotExist: int, idxType: int): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3CreateIndex");
+        recTok("pName1", pName1);
+        recTok("pName2", pName2);
+        recSrcList("pTblName", pTblName);
+        recExprList("pList", pList);
+        recInt("onError", onError);
+        recTok("pStart", pStart);
+        recExpr("pPIWhere", pPIWhere);
+        recInt("sortOrder", sortOrder);
+        recInt("ifNotExist", ifNotExist);
+        recInt("idxType", idxType);
+        return;
+    }
+    createIndexImpl(pParse, pName1, pName2, pTblName, pList, onError, pStart, pPIWhere, sortOrder, ifNotExist,
+                    idxType);
+}
+
+# sqlite3CreateIndex itself, which the table builders call while the schema is read.
+safe func createIndexImpl(pParse0: Parse, pName1: Option[Token], pName2: Option[Token], pTblName: Option[SrcList],
+                          pList0: Option[ExprList], onError: int, pStart: Option[Token], pPIWhere: Option[Expr],
+                          sortOrder: int, ifNotExist: int, idxType: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    var pTab: Option[Table] = None;
+    if (pParse.nErr == 0) {
+        pTab = createIndexBody(pParse, pName1, pName2, pTblName, pList0, onError, pStart, pPIWhere, sortOrder,
+                               ifNotExist, idxType);
+    }
+    # exit_create_index: ensure all REPLACE indexes on pTab are at the end of the pIndex list.
+    match (pTab) {
+        Some(t) => { moveReplaceIndexesLast(t); }
+        None => {}
+    }
+}
+
+# Moves the first index of pTab with OE_Replace after the others (C: the loop at exit_create_index, which
+# keeps every REPLACE index at the end of the list).
+safe func moveReplaceIndexesLast(pTab0: Table): void {
+    let pTab = pTab0;
+    var prev: Option[Index] = None;
+    var pThis = pTab.pIndex;
+    while (pThis != None) {
+        let t = pThis.unwrap();
+        if (t.onError != OE_Replace) {
+            prev = pThis;
+            pThis = t.pNext;
+            continue;
+        }
+        while (t.pNext != None && t.pNext.unwrap().onError != OE_Replace) {
+            let pNext = t.pNext.unwrap();
+            # *ppFrom = pNext; pThis->pNext = pNext->pNext; pNext->pNext = pThis; ppFrom = &pNext->pNext;
+            match (prev) {
+                Some(pv) => { pv.pNext = Some(pNext); }
+                None => { pTab.pIndex = Some(pNext); }
+            }
+            t.pNext = pNext.pNext;
+            pNext.pNext = Some(t);
+            prev = Some(pNext);
+        }
+        break;
+    }
+}
+
+# The body of sqlite3CreateIndex, up to exit_create_index: returns pTab, the table, once known.
+safe func createIndexBody(pParse0: Parse, pName1: Option[Token], pName2: Option[Token], pTblName: Option[SrcList],
+                          pList0: Option[ExprList], onError: int, pStart: Option[Token], pPIWhere0: Option[Expr],
+                          sortOrder: int, ifNotExist: int, idxType: int): Option[Table] {
+    let pParse = pParse0;
+    let db = pParse.db;
+    var pList = pList0;
+    var pPIWhere = pPIWhere0;
+    var pPk: Option[Index] = None;
+    var iDb = 0;
+    var pName: Option[Token] = None;
+    var pTab: Table = Table();
+    if (pParse.eParseMode == PARSE_MODE_DECLARE_VTAB && idxType != SQLITE_IDXTYPE_PRIMARYKEY) { return None; }
+    if (readSchema(pParse) != SQLITE_OK) { return None; }
+    if (hasExplicitNulls(pParse, pList)) { return None; }
+    # Find the table that is to be indexed.  Return early if not found.
+    match (pTblName) {
+        Some(tblName) => {
+            # Use the two-part index name to determine the database to search for the table. 'Fix' the table
+            # name to this db before looking up the table.
+            let (i, pUnqual) = twoPartName(pParse, pName1.unwrap(), pName2.unwrap());
+            iDb = i;
+            pName = Some(pUnqual);
+            if (iDb < 0) { return None; }
+            if (db.initBusy == 0) {
+                panic("CREATE INDEX outside schema loading (sqlite3SrcListLookup) comes with E13");
+            }
+            let sFix = fixInit(pParse, iDb, "index", pName);
+            if (fixSrcList(sFix, pTblName) != 0) {
+                # Because the parser constructs pTblName from a single identifier, sqlite3FixSrcList can never
+                # fail.
+            }
+            match (locateTableItem(pParse, 0, tblName.a[0])) {
+                Some(t) => { pTab = t; }
+                None => { return None; }
+            }
+            if (iDb == 1 && db.aDb[iDb].pSchema != pTab.pSchema.unwrap()) {
+                errorMsg(pParse, "cannot create a TEMP index on non-TEMP table \"%s\"", [PrintfArg.Text(pTab.zName)]);
+                return Some(pTab);
+            }
+            if (!hasRowid(pTab)) { pPk = primaryKeyIndex(pTab); }
+        }
+        None => {
+            match (pParse.pNewTable) {
+                Some(t) => { pTab = t; }
+                None => { return None; }
+            }
+            iDb = schemaToIndex(db, pTab.pSchema);
+        }
+    }
+    let pDb = db.aDb[iDb];
+    if (strNICmp(pTab.zName, textBytes("sqlite_"), 7) == 0 && db.initBusy == 0 && pTblName != None) {
+        errorMsg(pParse, "table %s may not be indexed", [PrintfArg.Text(pTab.zName)]);
+        return Some(pTab);
+    }
+    if (isView(pTab)) {
+        errorMsg(pParse, "views may not be indexed", []);
+        return Some(pTab);
+    }
+    if (isVirtual(pTab)) {
+        errorMsg(pParse, "virtual tables may not be indexed", []);
+        return Some(pTab);
+    }
+    # Find the name of the index.  Make sure there is not already another index or table with the same name.
+    var zName: list[uint8] = [];
+    match (pName) {
+        Some(nm) => {
+            zName = nameFromToken(nm).unwrap();
+            if (checkObjectName(pParse, zName, "index", pTab.zName) != SQLITE_OK) { return Some(pTab); }
+            if (!inRenameObject(pParse)) {
+                if (db.initBusy == 0) {
+                    if (findTable(db, zName, Some(pDb.zDbSName)) != None) {
+                        errorMsg(pParse, "there is already a table named %s", [PrintfArg.Text(zName)]);
+                        return Some(pTab);
+                    }
+                }
+                if (findIndex(db, zName, Some(pDb.zDbSName)) != None) {
+                    if (ifNotExist == 0) {
+                        errorMsg(pParse, "index %s already exists", [PrintfArg.Text(zName)]);
+                    } else {
+                        panic("CREATE INDEX IF NOT EXISTS of an existing index codes with E13");
+                    }
+                    return Some(pTab);
+                }
+            }
+        }
+        None => {
+            var n = 1;
+            var pLoop = pTab.pIndex;
+            while (pLoop != None) {
+                pLoop = pLoop.unwrap().pNext;
+                n += 1;
+            }
+            zName = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "sqlite_autoindex_%s_%d",
+                                    [PrintfArg.Text(pTab.zName), PrintfArg.Int(n)]).unwrap();
+            if (inSpecialParse(pParse)) { zName[7] = zName[7] + 1; }
+        }
+    }
+    # Check for authorization to create an index: authorization comes with E12 commit C; while the schema is
+    # read it allows all.
+    # If pList==0, it means this routine was called to make a primary key out of the last column added to the
+    # table under construction. So create a fake list to simulate this.
+    match (pList) {
+        None => {
+            let pCol = pTab.aCol[pTab.nCol() - 1];
+            pCol.colFlags = pCol.colFlags | COLFLAG_UNIQUE;
+            let prevCol = tokenInit(pCol.zCnName);
+            pList = exprListAppend(pParse, None, Some(exprAlloc(db, TK_ID, Some(prevCol), false)));
+            if (pList == None) { return Some(pTab); }
+            exprListSetSortOrder(pList, sortOrder, SQLITE_SO_UNDEFINED);
+        }
+        Some(_) => {
+            exprListCheckLength(pParse, pList, "index");
+            if (pParse.nErr != 0) { return Some(pTab); }
+        }
+    }
+    let list = pList.unwrap();
+    # Allocate the index structure.
+    var nExtraCol = 1;
+    match (pPk) {
+        Some(k) => { nExtraCol = k.nKeyCol; }
+        None => {}
+    }
+    let pIndex = allocateIndexObject(list.a.len() + nExtraCol);
+    pIndex.zName = zName;
+    pIndex.pTable = Some(pTab);
+    pIndex.onError = onError;
+    pIndex.uniqNotNull = if (onError != OE_None) { 1 } else { 0 };
+    pIndex.idxType = idxType;
+    pIndex.pSchema = Some(db.aDb[iDb].pSchema);
+    pIndex.nKeyCol = list.a.len();
+    match (pPIWhere) {
+        Some(_) => {
+            resolveSelfReference(pParse, Some(pTab), NC_PartIdx, pPIWhere, None);
+            pIndex.pPartIdxWhere = pPIWhere;
+            pPIWhere = None;
+        }
+        None => {}
+    }
+    # Check to see if we should honor DESC requests on index columns
+    let sortOrderMask = if (pDb.pSchema.file_format >= 4) { -1 } else { 0 };
+    # Analyze the list of expressions that form the terms of the index and report any errors.  In the common
+    # case where the expression is just a table column name, record the column index (table index) in
+    # pIndex->aiColumn[].  If the expression is a more complex expression, record XN_EXPR in aiColumn[].
+    var i = 0;
+    while (i < pIndex.nKeyCol) {
+        let pListItem = list.a[i];
+        stringToId(pListItem.pExpr);
+        resolveSelfReference(pParse, Some(pTab), NC_IdxExpr, pListItem.pExpr, None);
+        if (pParse.nErr != 0) { return Some(pTab); }
+        let pCExpr = exprSkipCollate(pListItem.pExpr).unwrap();
+        var j = 0;
+        if (pCExpr.op != TK_COLUMN) {
+            match (pParse.pNewTable) {
+                Some(nt) => {
+                    if (nt == pTab) {
+                        errorMsg(pParse, "expressions prohibited in PRIMARY KEY and UNIQUE constraints", []);
+                        return Some(pTab);
+                    }
+                }
+                None => {}
+            }
+            if (pIndex.aColExpr == None) {
+                pIndex.aColExpr = pList;
+            }
+            j = XN_EXPR;
+            pIndex.aiColumn[i] = XN_EXPR;
+            pIndex.uniqNotNull = 0;
+            pIndex.bHasExpr = 1;
+        } else {
+            j = pCExpr.iColumn;
+            if (j < 0) {
+                j = pTab.iPKey;
+            } else {
+                if (pTab.aCol[j].notNull == 0) { pIndex.uniqNotNull = 0; }
+                if ((pTab.aCol[j].colFlags & COLFLAG_VIRTUAL) != 0) {
+                    pIndex.bHasVCol = 1;
+                    pIndex.bHasExpr = 1;
+                }
+            }
+            pIndex.aiColumn[i] = j;
+        }
+        var zColl: Option[list[uint8]] = None;
+        let pE = pListItem.pExpr.unwrap();
+        if (pE.op == TK_COLLATE) {
+            zColl = pE.zToken;
+        } else if (j >= 0) {
+            zColl = columnColl(pTab.aCol[j]);
+        }
+        if (zColl == None) { zColl = Some(textBytes("BINARY")); }
+        if (db.initBusy == 0 && locateCollSeq(pParse, zColl.unwrap()) == None) { return Some(pTab); }
+        pIndex.azColl[i] = zColl.unwrap();
+        let requestedSortOrder = pListItem.sortFlags & sortOrderMask;
+        pIndex.aSortOrder[i] = requestedSortOrder;
+        i += 1;
+    }
+    # Append the table key to the end of the index.  For WITHOUT ROWID tables (when pPk!=0) this will be the
+    # declared PRIMARY KEY.  For normal tables (when pPk==0) this will be the rowid.
+    match (pPk) {
+        Some(pk) => {
+            for (j in 0..pk.nKeyCol) {
+                let x = pk.aiColumn[j];
+                if (isDupColumn(pIndex, pIndex.nKeyCol, pk, j)) {
+                    pIndex.nColumn -= 1;
+                } else {
+                    pIndex.aiColumn[i] = x;
+                    pIndex.azColl[i] = pk.azColl[j];
+                    pIndex.aSortOrder[i] = pk.aSortOrder[j];
+                    i += 1;
+                }
+            }
+        }
+        None => {
+            pIndex.aiColumn[i] = XN_ROWID;
+            pIndex.azColl[i] = textBytes("BINARY");
+        }
+    }
+    defaultRowEst(pIndex);
+    if (pParse.pNewTable == None) { estimateIndexWidth(pIndex); }
+    recomputeColumnsNotIndexed(pIndex);
+    if (pTblName != None && pIndex.nColumn >= pTab.nCol()) {
+        pIndex.isCovering = 1;
+        for (j in 0..pTab.nCol()) {
+            if (j == pTab.iPKey) { continue; }
+            if (tableColumnToIndex(pIndex, j) >= 0) { continue; }
+            pIndex.isCovering = 0;
+            break;
+        }
+    }
+    var isNewTable = false;
+    match (pParse.pNewTable) {
+        Some(nt) => { isNewTable = nt == pTab; }
+        None => {}
+    }
+    if (isNewTable) {
+        # This routine has been called to create an automatic index as a result of a PRIMARY KEY or UNIQUE
+        # clause on a column definition, or a PRIMARY KEY or UNIQUE clause following the column definitions.
+        # i.e. one of: "CREATE TABLE t(x PRIMARY KEY, y)", "CREATE TABLE t(x, y, UNIQUE(x, y))".
+        #
+        # Either way, check to see if the table already has such an index. If so, don't bother creating this
+        # one. This only applies to automatically created indices. Users can do as they wish with explicit
+        # indices.
+        #
+        # Two UNIQUE or PRIMARY KEY constraints are considered equivalent (and thus suppressing the second one)
+        # even if they have different sort orders.
+        #
+        # If there are different collating sequences or if the columns of the constraint occur in different
+        # orders, then the constraints are considered distinct and result in separate indices.
+        var pIdx = pTab.pIndex;
+        while (pIdx != None) {
+            let x = pIdx.unwrap();
+            pIdx = x.pNext;
+            if (x.nKeyCol != pIndex.nKeyCol) { continue; }
+            var k = 0;
+            while (k < x.nKeyCol) {
+                if (x.aiColumn[k] != pIndex.aiColumn[k]) { break; }
+                if (strICmp(x.azColl[k], pIndex.azColl[k]) != 0) { break; }
+                k += 1;
+            }
+            if (k == x.nKeyCol) {
+                if (x.onError != pIndex.onError) {
+                    # This constraint creates the same index as a previous constraint specified somewhere in the
+                    # CREATE TABLE statement. However the ON CONFLICT clauses specified are different. If both
+                    # ON CONFLICT clauses are OE_Default, then the ON CONFLICT clause in the most recent
+                    # constraint (the one that is being processed now) is used.
+                    if (!(x.onError == OE_Default || pIndex.onError == OE_Default)) {
+                        errorMsg(pParse, "conflicting ON CONFLICT clauses specified", []);
+                    }
+                    if (x.onError == OE_Default) {
+                        x.onError = pIndex.onError;
+                    }
+                }
+                if (idxType == SQLITE_IDXTYPE_PRIMARYKEY) { x.idxType = idxType; }
+                return Some(pTab);
+            }
+        }
+    }
+    # Link the new Index structure to its table and to the other in-memory database structures.
+    if (!inRenameObject(pParse)) {
+        if (db.initBusy != 0) {
+            if (pTblName != None) {
+                pIndex.tnum = db.initNewTnum;
+                if (indexHasDuplicateRootPage(pIndex)) {
+                    errorMsg(pParse, "invalid rootpage", []);
+                    pParse.rc = SQLITE_CORRUPT;
+                    return Some(pTab);
+                }
+            }
+            let p = pIndex.pSchema.unwrap().idxHash.insert(pIndex.zName, Some(pIndex));
+            if (p != None) {
+                # Malloc must have failed
+                oomFault(db);
+                return Some(pTab);
+            }
+            db.mDbFlags = db.mDbFlags | DBFLAG_SchemaChange;
+        }
+        # Otherwise the code that writes the index's row of sqlite_schema, and fills the index, comes with E13.
+    }
+    if (db.initBusy != 0 || pTblName == None) {
+        pIndex.pNext = pTab.pIndex;
+        pTab.pIndex = Some(pIndex);
+    }
+    return Some(pTab);
+}
+
+# The default estimates of the rows an index's keys select (aiRowLogEst): the table's rows (at least 99),
+# then 10, 9, 8, 7 and 6 rows for one to five columns of the key and 5 for more; 1 for the whole key of a
+# UNIQUE index. A partial index has half the table's rows.
+# C: sqlite3DefaultRowEst
+pub safe func defaultRowEst(pIdx0: Index): void {
+    let pIdx = pIdx0;
+    let aVal = [33, 32, 30, 28, 26];
+    let pTab = pIdx.pTable.unwrap();
+    let nCopy = if (pIdx.nKeyCol < 5) { pIdx.nKeyCol } else { 5 };
+    var x = pTab.nRowLogEst;
+    if (x < 99) {
+        pTab.nRowLogEst = 99;
+        x = 99;
+    }
+    if (pIdx.pPartIdxWhere != None) { x -= 10; }
+    pIdx.aiRowLogEst[0] = x;
+    for (i in 0..nCopy) { pIdx.aiRowLogEst[i + 1] = aVal[i]; }
+    var i = nCopy + 1;
+    while (i <= pIdx.nKeyCol) {
+        pIdx.aiRowLogEst[i] = 23;
+        i += 1;
+    }
+    if (isUniqueIndex(pIdx)) { pIdx.aiRowLogEst[pIdx.nKeyCol] = 0; }
+}
+
+# A FOREIGN KEY of the table being made: its columns pFromCol (its last column when None) refer to the
+# columns pToCol (the PRIMARY KEY when None) of table pTo. flags holds the ON DELETE and ON UPDATE actions.
+# C: sqlite3CreateForeignKey
+pub safe func createForeignKey(pParse: Parse, pFromCol: Option[ExprList], pTo: Token, pToCol: Option[ExprList],
+                               flags: int): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3CreateForeignKey");
+        recExprList("pFromCol", pFromCol);
+        recTok("pTo", Some(pTo));
+        recExprList("pToCol", pToCol);
+        recInt("flags", flags);
+        return;
+    }
+    if (pParse.pNewTable == None || pParse.eParseMode == PARSE_MODE_DECLARE_VTAB) { return; }
+    let p = pParse.pNewTable.unwrap();
+    var nCol = 0;
+    match (pFromCol) {
+        None => {
+            let iCol = p.nCol() - 1;
+            if (iCol < 0) { return; }
+            match (pToCol) {
+                Some(l) => {
+                    if (l.a.len() != 1) {
+                        errorMsgTok(pParse, "foreign key on %s should reference only one column of table %T",
+                                    [PrintfArg.Text(p.aCol[iCol].zCnName), PrintfArg.Text(tokenText(pTo))], pTo);
+                        return;
+                    }
+                }
+                None => {}
+            }
+            nCol = 1;
+        }
+        Some(fl) => {
+            var mismatch = false;
+            match (pToCol) {
+                Some(l) => { mismatch = l.a.len() != fl.a.len(); }
+                None => {}
+            }
+            if (mismatch) {
+                errorMsg(pParse, "number of columns in foreign key does not match the number of columns in the referenced table", []);
+                return;
+            }
+            nCol = fl.a.len();
+        }
+    }
+    let pFKey = FKey();
+    pFKey.pFrom = Some(p);
+    pFKey.pNextFrom = p.pFKey;
+    pFKey.zTo = dequote(tokenText(pTo));
+    for (i in 0..nCol) { pFKey.aCol.push(FKeyCol()); }
+    match (pFromCol) {
+        None => { pFKey.aCol[0].iFrom = p.nCol() - 1; }
+        Some(fl) => {
+            for (i in 0..nCol) {
+                let zEName = fl.a[i].zEName.unwrap();
+                var j = 0;
+                while (j < p.nCol()) {
+                    if (strICmp(p.aCol[j].zCnName, zEName) == 0) {
+                        pFKey.aCol[i].iFrom = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if (j >= p.nCol()) {
+                    errorMsg(pParse, "unknown column \"%s\" in foreign key definition", [PrintfArg.Text(zEName)]);
+                    return;
+                }
+            }
+        }
+    }
+    match (pToCol) {
+        Some(l) => {
+            for (i in 0..nCol) { pFKey.aCol[i].zCol = l.a[i].zEName; }
+        }
+        None => {}
+    }
+    pFKey.isDeferred = 0;
+    pFKey.aAction0 = flags & 0xff;
+    pFKey.aAction1 = (flags >> 8) & 0xff;
+    let pSchema = p.pSchema.unwrap();
+    let pNextTo = pSchema.fkeyHash.insert(pFKey.zTo, Some(pFKey));
+    match (pNextTo) {
+        Some(nt) => {
+            if (nt == pFKey) {
+                oomFault(pParse.db);
+                return;
+            }
+            pFKey.pNextTo = pNextTo;
+            nt.pPrevTo = Some(pFKey);
+        }
+        None => {}
+    }
+    # Link the foreign key to the table as the last step.
+    p.pFKey = Some(pFKey);
+}
+
+# Sets whether the last FOREIGN KEY of the table being made is DEFERRABLE INITIALLY DEFERRED.
+# C: sqlite3DeferForeignKey
+pub safe func deferForeignKey(pParse: Parse, isDeferred: int): void {
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3DeferForeignKey");
+        recInt("isDeferred", isDeferred);
+        return;
+    }
+    match (pParse.pNewTable) {
+        Some(pTab) => {
+            if (!isOrdinaryTable(pTab)) { return; }
+            match (pTab.pFKey) {
+                Some(pFKey) => { pFKey.isDeferred = isDeferred; }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# ---- Freeing the schema ----
+#
+# C frees a table, its indexes and foreign keys. Here they are freed once unreferenced, but they refer to each
+# other (Index.pTable, FKey.pFrom, the schema's hash tables and Table.pSchema): deleteTable breaks those
+# references, as C's frees do, so the objects go.
+
+# Unlinks the foreign keys of pTab from its schema's fkeyHash and from the keys of other tables that refer to
+# the same table.
+# C: sqlite3FkDelete (fkey.c; its triggers come with E18)
+pub safe func fkDelete(pTab0: Table): void {
+    let pTab = pTab0;
+    var pFKey = pTab.pFKey;
+    while (pFKey != None) {
+        let f = pFKey.unwrap();
+        # Remove the FK from the fkeyHash hash table.
+        match (f.pPrevTo) {
+            Some(prev) => { prev.pNextTo = f.pNextTo; }
+            None => {
+                var z = f.zTo;
+                match (f.pNextTo) {
+                    Some(n) => { z = n.zTo; }
+                    None => {}
+                }
+                pTab.pSchema.unwrap().fkeyHash.insert(z, f.pNextTo);
+            }
+        }
+        match (f.pNextTo) {
+            Some(n) => { n.pPrevTo = f.pPrevTo; }
+            None => {}
+        }
+        let pNext = f.pNextFrom;
+        f.pFrom = None;
+        f.pNextFrom = None;
+        f.pNextTo = None;
+        f.pPrevTo = None;
+        pFKey = pNext;
+    }
+    pTab.pFKey = None;
+}
+
+# Releases a reference to pTable; the last one deletes it: its indexes leave their schema's idxHash.
+# C: sqlite3DeleteTable, deleteTable
+pub safe func deleteTable(pTable0: Option[Table]): void {
+    if (pTable0 == None) { return; }
+    let pTable = pTable0.unwrap();
+    pTable.nTabRef -= 1;
+    if (pTable.nTabRef > 0) { return; }
+    # Delete all indices associated with this table.
+    var pIndex = pTable.pIndex;
+    while (pIndex != None) {
+        let x = pIndex.unwrap();
+        let pNext = x.pNext;
+        if (!isVirtual(pTable)) {
+            x.pSchema.unwrap().idxHash.insert(x.zName, None);
+        }
+        x.pTable = None;
+        x.pSchema = None;
+        x.pNext = None;
+        pIndex = pNext;
+    }
+    pTable.pIndex = None;
+    # Delete any foreign keys attached to this table.
+    if (isOrdinaryTable(pTable)) {
+        fkDelete(pTable);
+    } else if (isVirtual(pTable)) {
+        # sqlite3VtabClear comes with E23
+    } else {
+        pTable.pSelect = None;
+    }
+    # Delete the Table structure itself.
+    pTable.aCol = [];
+    pTable.pDfltList = None;
+    pTable.pCheck = None;
+    pTable.pSchema = None;
+}
+
+# Empties a schema: its tables, indexes and foreign keys. A schema that was loaded gets a new generation.
+# C: sqlite3SchemaClear (callback.c; its triggers come with E18)
+pub safe func schemaClear(pSchema0: Schema): void {
+    let pSchema = pSchema0;
+    var tables: list[Table] = [];
+    var e = pSchema.tblHash.firstElem();
+    while (e >= 0) {
+        tables.push(pSchema.tblHash.elemData(e));
+        e = pSchema.tblHash.nextElem(e);
+    }
+    pSchema.idxHash.clear();
+    pSchema.tblHash.clear();
+    for (i in 0..tables.len()) {
+        deleteTable(Some(tables[i]));
+    }
+    pSchema.fkeyHash.clear();
+    pSchema.pSeqTab = None;
+    if ((pSchema.schemaFlags & DB_SchemaLoaded) != 0) {
+        pSchema.iGeneration += 1;
+    }
+    pSchema.schemaFlags = pSchema.schemaFlags & (bnot (DB_SchemaLoaded | DB_ResetWanted));
+}
+
+# Clears the schema of database iDb, and of temp, after an error in it.
+# C: sqlite3ResetOneSchema (db->nSchemaLock comes with E10: until then it is 0)
+pub safe func resetOneSchema(db0: Sqlite3, iDb: int): void {
+    let db = db0;
+    if (iDb >= 0) {
+        dbSetProperty(db, iDb, DB_ResetWanted);
+        dbSetProperty(db, 1, DB_ResetWanted);
+        db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaKnownOk);
+    }
+    for (i in 0..db.aDb.len()) {
+        if (dbHasProperty(db, i, DB_ResetWanted)) {
+            schemaClear(db.aDb[i].pSchema);
+        }
+    }
+}
+
+# Clears every schema of the connection.
+# C: sqlite3ResetAllSchemasOfConnection (db->nSchemaLock comes with E10; virtual tables with E23)
+pub safe func resetAllSchemasOfConnection(db0: Sqlite3): void {
+    let db = db0;
+    for (i in 0..db.aDb.len()) {
+        schemaClear(db.aDb[i].pSchema);
+    }
+    db.mDbFlags = db.mDbFlags & (bnot (DBFLAG_SchemaChange | DBFLAG_SchemaKnownOk));
+}
+
+# C: sqlite3CommitInternalChanges
+pub safe func commitInternalChanges(db0: Sqlite3): void {
+    let db = db0;
+    db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaChange);
 }

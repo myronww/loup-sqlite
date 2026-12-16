@@ -8,8 +8,10 @@
 
 from sqlite.consts import (SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_UTF16BE);
 from sqlite.collseq import (CollSeq, newBinaryColl, newNocaseColl, newRtrimColl, newUndefinedColl, copyColl);
-from sqlite.compile.objects import (FuncDef);
+from sqlite.compile.objects import (FuncDef, Schema);
 from sqlite.util.hash import (Hash);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.util import (strICmp);
 
 # The number of run-time limits, SQLITE_LIMIT_LENGTH to SQLITE_LIMIT_WORKER_THREADS.
 # C: SQLITE_N_LIMIT
@@ -64,6 +66,36 @@ pub const DBFLAG_SchemaKnownOk: int = 0x0010;
 pub const DBFLAG_InternalFunc: int = 0x0020;
 pub const DBFLAG_EncodingFixed: int = 0x0040;
 
+# The bExtraSchemaChecks setting of sqlite3Config (SQLITE_CONFIG_..., on by default): CheckObjectName and the
+# schema reader check what sqlite_schema says.
+# C: sqlite3Config.bExtraSchemaChecks
+pub const EXTRA_SCHEMA_CHECKS: bool = true;
+
+# One database of the connection: main, temp or an attached one.
+# C: struct Db (pBt, the b-tree, comes with E08 and the connection with E24; until then a database has none)
+pub class Db {
+    # The name: "main", "temp" or the ATTACH name (C: zDbSName)
+    pub var zDbSName: list[uint8] = [];
+    # True once the database has a b-tree (C: pBt!=0)
+    pub var hasBt: bool = false;
+    # C: u8 safety_level, bSyncSet
+    pub var safety_level: int = 0;
+    pub var bSyncSet: int = 0;
+    # The schema (C: pSchema)
+    pub var pSchema: Schema;
+    # Until the b-tree (E08) and sqlite3_exec (E24), what the schema reader (sqlite3InitOne) reads from the
+    # b-tree: its meta values 1 to 5 (C: sqlite3BtreeGetMeta), its last page (C: sqlite3BtreeLastPage), and the
+    # rows of its schema table in rowid order, each its type, name, tbl_name, rootpage and sql (None for NULL).
+    pub var aMeta: list[int] = [0, 0, 0, 0, 0];
+    pub var mxPage: int = 0;
+    pub var aSchemaRow: list[list[Option[list[uint8]]]] = [];
+
+    pub new(zDbSName: list[uint8], pSchema: Schema) {
+        this.zDbSName = zDbSName;
+        this.pSchema = pSchema;
+    }
+}
+
 # C: struct sqlite3
 pub class Sqlite3 {
     # The text encoding of the main database (C: ENC(db), db->enc).
@@ -78,8 +110,22 @@ pub class Sqlite3 {
     pub var errByteOffset: int = -1;
     # Nonzero while error messages are not to be recorded (C: u8 suppressErr).
     pub var suppressErr: int = 0;
+    # The databases: main, temp, then the attached ones (C: aDb, nDb).
+    pub var aDb: list[Db] = [];
     # Nonzero while the schema is being read from sqlite_schema (C: init.busy).
     pub var initBusy: int = 0;
+    # While it is: the root page of the object being read, and the database it is in (C: init.newTnum,
+    # init.iDb); the type, name and table name sqlite_schema gives for it (C: init.azInit); and whether a
+    # TEMP trigger lost its table, or an imposter table is being built (C: init.orphanTrigger,
+    # init.imposterTable).
+    pub var initNewTnum: int = 0;
+    pub var initIDb: int = 0;
+    pub var initAzInit: list[Option[list[uint8]]] = [];
+    pub var initOrphanTrigger: int = 0;
+    pub var initImposterTable: int = 0;
+    # The last error: its code and message (C: errCode, pErr).
+    pub var errCode: int = 0;
+    pub var zErrMsg: Option[list[uint8]] = None;
     # Optimizations turned off, SQLITE_* bits such as SQLITE_WindowFunc (C: dbOptFlags).
     pub var dbOptFlags: int = 0;
     # SQLITE_* flags, from PRAGMAs and sqlite3_db_config (C: u64 flags).
@@ -111,6 +157,76 @@ safe func addBuiltinCollation(db0: Sqlite3, coll: CollSeq): void {
     copyColl(entry.unwrap()[coll.enc - 1], coll);
 }
 
+# An empty schema, as sqlite3SchemaGet makes one: its encoding is UTF-8 until the database says otherwise.
+# C: sqlite3SchemaGet (callback.c), the part that sets up a new Schema
+pub safe func newSchema(): Schema {
+    let p = Schema();
+    p.enc = SQLITE_UTF8;
+    return p;
+}
+
+# The index in db.aDb of the database whose schema is pSchema; -32768 for None (a table of a subquery).
+# C: sqlite3SchemaToIndex (prepare.c)
+pub func schemaToIndex(db: Sqlite3, pSchema: Option[Schema]): int {
+    match (pSchema) {
+        Some(s) => {
+            var i = 0;
+            while (i < db.aDb.len()) {
+                if (db.aDb[i].pSchema == s) { return i; }
+                i += 1;
+            }
+            return -32768;
+        }
+        None => {}
+    }
+    return -32768;
+}
+
+# True if database iDb is named zName ("main" always names database 0).
+# C: sqlite3DbIsNamed (build.c)
+pub func dbIsNamed(db: Sqlite3, iDb: int, zName: list[uint8]): bool {
+    return strICmp(db.aDb[iDb].zDbSName, zName) == 0 || (iDb == 0 && strICmp(textBytes("main"), zName) == 0);
+}
+
+# The index of the database named zName (the last of that name), or -1.
+# C: sqlite3FindDbName (build.c)
+pub func findDbName(db: Sqlite3, zName: Option[list[uint8]]): int {
+    var i = -1;
+    match (zName) {
+        Some(z) => {
+            i = db.aDb.len() - 1;
+            while (i >= 0) {
+                if (strICmp(db.aDb[i].zDbSName, z) == 0) { break; }
+                if (i == 0 && strICmp(textBytes("main"), z) == 0) { break; }
+                i -= 1;
+            }
+        }
+        None => {}
+    }
+    return i;
+}
+
+# True if the schema may be written (PRAGMA writable_schema, without SQLITE_DBCONFIG_DEFENSIVE).
+# C: sqlite3WritableSchema (build.c)
+pub func writableSchema(db: Sqlite3): bool {
+    return (db.flags & (SQLITE_WriteSchema | SQLITE_Defensive)) == SQLITE_WriteSchema;
+}
+
+# The name of the schema table of database iDb (C: SCHEMA_TABLE, the legacy names).
+pub func schemaTableName(iDb: int): list[uint8] {
+    if (iDb == 1) { return textBytes("sqlite_temp_master"); }
+    return textBytes("sqlite_master");
+}
+
+# C: DbHasProperty, DbSetProperty, DbClearProperty
+pub func dbHasProperty(db: Sqlite3, i: int, p: int): bool {
+    return (db.aDb[i].pSchema.schemaFlags & p) == p;
+}
+pub safe func dbSetProperty(db: Sqlite3, i: int, p: int): void {
+    let s = db.aDb[i].pSchema;
+    s.schemaFlags = s.schemaFlags | p;
+}
+
 # A connection with openDatabase's defaults: UTF-8, and every limit at its hard limit except
 # SQLITE_LIMIT_WORKER_THREADS, which starts at SQLITE_DEFAULT_WORKER_THREADS.
 # C: the defaults openDatabase gives (main.c, aHardLimit)
@@ -124,6 +240,8 @@ pub safe func newConnection(): Sqlite3 {
     # The default flags of this build (SQLITE_DQS=3, automatic indexes, trusted schema).
     db.flags = SQLITE_ShortColNames | SQLITE_EnableTrigger | SQLITE_EnableView | SQLITE_CacheSpill
                | SQLITE_TrustedSchema | SQLITE_DqsDML | SQLITE_DqsDDL | SQLITE_AutoIndex;
+    # C: openDatabase names main and temp, and sqlite3SchemaGet gives each an empty UTF-8 schema
+    db.aDb = [Db(textBytes("main"), newSchema()), Db(textBytes("temp"), newSchema())];
     addBuiltinCollation(db, newBinaryColl(SQLITE_UTF8));
     addBuiltinCollation(db, newBinaryColl(SQLITE_UTF16BE));
     addBuiltinCollation(db, newBinaryColl(SQLITE_UTF16LE));

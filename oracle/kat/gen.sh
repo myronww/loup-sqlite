@@ -37,3 +37,5 @@ if [[ ! -x "$AST_BIN" || "$AST_SRC" -nt "$AST_BIN" || "$DIR/ast.c" -nt "$AST_BIN
 fi
 "$AST_BIN" > "$OUT/ast.kat"
 echo "wrote tests/data/ast.kat ($(wc -l < "$OUT/ast.kat") lines)"
+"$AST_BIN" schema "$ORACLE/build/schema-case.db" > "$OUT/schema.kat"
+echo "wrote tests/data/schema.kat ($(wc -l < "$OUT/schema.kat") lines)"

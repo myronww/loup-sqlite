@@ -20,11 +20,12 @@
 
 from sqlite.consts import (SQLITE_UTF8, SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG,
                            SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_COLUMN);
-from sqlite.db import (Sqlite3);
+from sqlite.db import (Sqlite3, SQLITE_TrustedSchema);
 from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, TK_SELECT_COLUMN, TK_VECTOR,
                                  TK_REGISTER, TK_COLLATE, TK_TRUEFALSE, TK_ID, TK_COLUMN, TK_AGG_FUNCTION,
                                  TK_AGG_COLUMN, TK_IF_NULL_ROW, TK_DOT, TK_RAISE, TK_VARIABLE, TK_NULL,
-                                 TK_AND, TK_ASTERISK, TK_ALL, TK_FLOAT);
+                                 TK_AND, TK_ASTERISK, TK_ALL, TK_FLOAT, TK_UPLUS, TK_UMINUS, TK_STRING, TK_BLOB,
+                                 TK_TRUTH, TK_IN);
 from sqlite.parse.token import (Token, tokenText);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgExpr, recordErrorOffsetOfExpr);
 from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdListItem, SrcList, SrcItem, Select,
@@ -32,12 +33,13 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     EP_DblQuoted, EP_Propagate, EP_xIsSelect, EP_Subquery, EP_OuterON,
                                     EP_InnerON, EP_HasFunc, EP_Distinct, EP_FullSize, EP_Collate, EP_Skip,
                                     EP_Unlikely, EP_TokenOnly, EP_Reduced, EP_Static, EP_WinFunc, EP_ConstFunc,
-                                    EP_FixedCol, EP_FromDDL, EP_Immutable, EXPRDUP_REDUCE, KEYINFO_ORDER_BIGNULL,
+                                    EP_FixedCol, EP_FromDDL, EP_Immutable, EP_Commuted, EXPRDUP_REDUCE, KEYINFO_ORDER_BIGNULL,
                                     SQLITE_SO_UNDEFINED, SQLITE_SO_ASC, ENAME_SPAN, EU4_EXPR, SF_UsesEphemeral, SF_Distinct,
                                     SF_Values, SF_MultiValue,
-                                    SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG, isWindowFunc);
+                                    SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG, SQLITE_FUNC_DIRECT, EP_CanBeNull,
+                                    FuncDef, isWindowFunc);
 from sqlite.compile.callback import (findFunction);
-from sqlite.compile.walker import (Walker, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
+from sqlite.compile.walker import (Walker, RefSrcList, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
                                    WRC_Prune, WRC_Abort);
 from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
 from sqlite.util.ctype import (isQuote, isDigit, isXdigit, isSpace);
@@ -622,6 +624,24 @@ pub safe func exprAddCollateToken(pParse: Parse, pExpr: Option[Expr], pCollName:
     return pExpr;
 }
 
+# pExpr COLLATE zC.
+# C: sqlite3ExprAddCollateString
+pub safe func exprAddCollateString(pParse: Parse, pExpr: Option[Expr], zC: list[uint8]): Option[Expr] {
+    return exprAddCollateToken(pParse, pExpr, Token(fromList(zC), 0, zC.len()), false);
+}
+
+# Skips COLLATE operators (EP_Skip nodes) above an expression.
+# C: sqlite3ExprSkipCollate
+pub func exprSkipCollate(pExpr0: Option[Expr]): Option[Expr] {
+    var pExpr = pExpr0;
+    while (pExpr != None) {
+        let e = pExpr.unwrap();
+        if ((e.flags & EP_Skip) == 0) { break; }
+        pExpr = e.pLeft;
+    }
+    return pExpr;
+}
+
 # ---- Vectors ----
 
 # The number of fields of a vector expression, 1 for a scalar.
@@ -756,6 +776,53 @@ pub safe func exprIsConstant(pParse: Option[Parse], p: Option[Expr]): bool {
     return exprIsConst(pParse, p, 1) != 0;
 }
 
+# True if p is constant or a function call (a DEFAULT may call one): isInit while the schema is read, when a
+# function of any kind counts and a parameter becomes NULL.
+# C: sqlite3ExprIsConstantOrFunction
+pub safe func exprIsConstantOrFunction(p: Option[Expr], isInit: int): bool {
+    return exprIsConst(None, p, 4 + isInit) != 0;
+}
+
+# False if p can be seen never to be NULL: a literal, or a NOT NULL column.
+# C: sqlite3ExprCanBeNull
+pub func exprCanBeNull(p0: Expr): bool {
+    var p = p0;
+    while (p.op == TK_UPLUS || p.op == TK_UMINUS) {
+        p = p.pLeft.unwrap();
+    }
+    var op = p.op;
+    if (op == TK_REGISTER) { op = p.op2; }
+    if (op == TK_INTEGER || op == TK_STRING || op == TK_FLOAT || op == TK_BLOB) { return false; }
+    if (op == TK_COLUMN) {
+        if ((p.flags & EP_CanBeNull) != 0) { return true; }
+        match (p.pTab) {
+            Some(t) => {
+                return p.iColumn >= 0 && p.iColumn < t.aCol.len() && t.aCol[p.iColumn].notNull == 0;
+            }
+            None => { return true; }
+        }
+    }
+    return true;
+}
+
+# True for the names of the rowid: _ROWID_, ROWID and OID, in any case.
+# C: sqlite3IsRowid
+pub func isRowid(z: list[uint8]): bool {
+    return strICmp(z, textBytes("_ROWID_")) == 0 || strICmp(z, textBytes("ROWID")) == 0
+           || strICmp(z, textBytes("OID")) == 0;
+}
+
+# The error for a function pDef that the schema may not call: an SQLITE_FUNC_DIRECT one, or any unsafe one
+# when the schema is not trusted.
+# C: sqlite3ExprFunctionUsable
+pub safe func exprFunctionUsable(pParse: Parse, pExpr: Expr, pDef: FuncDef): void {
+    if ((pExpr.flags & EP_FromDDL) != 0) {
+        if ((pDef.funcFlags & SQLITE_FUNC_DIRECT) != 0 || (pParse.db.flags & SQLITE_TrustedSchema) == 0) {
+            errorMsgExpr(pParse, "unsafe use of %s()", [PrintfArg.Text(pExpr.zToken.unwrap())], pExpr);
+        }
+    }
+}
+
 # ---- Copies ----
 
 # The flags a copy of p gets for its size: 0 for a full-size node, else EP_Reduced or EP_TokenOnly.
@@ -799,6 +866,7 @@ func copyExprFields(pNew0: Expr, p: Expr, size: int): void {
         pNew.pWin = p.pWin;
         pNew.subAddr = p.subAddr;
         pNew.subRegReturn = p.subRegReturn;
+        pNew.pTab = p.pTab;
     }
 }
 
@@ -1253,4 +1321,235 @@ pub safe func dequoteNumber(pParse: Parse, p0: Option[Expr]): void {
             p.flags = p.flags | EP_IntValue;
         }
     }
+}
+
+# ---- Comparing expressions ----
+
+# The integer value of p, if it is an integer that fits in 32 bits, possibly under unary + or -.
+# C: sqlite3ExprIsInteger (as a pair: whether it is, and the value)
+pub func exprIsInteger(p: Expr): (bool, int) {
+    if ((p.flags & EP_IntValue) != 0) { return (true, p.iValue); }
+    if (p.op == TK_UPLUS) {
+        match (p.pLeft) {
+            Some(l) => { return exprIsInteger(l); }
+            None => {}
+        }
+    } else if (p.op == TK_UMINUS) {
+        match (p.pLeft) {
+            Some(l) => {
+                let r = exprIsInteger(l);
+                if (r.0) { return (true, -r.1); }
+            }
+            None => {}
+        }
+    }
+    return (false, 0);
+}
+
+# Whether a parameter pVar matches the expression pExpr by its bound value. Bound values come with the
+# statement API (E24): until then a statement is never reprepared with bindings, so C's sqlite3VdbeGetBoundValue
+# finds none and the answer is false.
+# C: exprCompareVariable
+safe func exprCompareVariable(pParse: Parse, pVar: Expr, pExpr: Expr): bool {
+    if (pParse.pReprepare) {
+        panic("sqlite.compile.expr: comparing a parameter by its bound value comes with E24");
+    }
+    return false;
+}
+
+# 0 if pA and pB are the same expression, 1 if they differ only in a COLLATE, 2 if they differ. A TK_COLUMN
+# of table iTab in pB matches a TK_AGG_COLUMN in pA; iTab < 0 for none. pParse, when given, lets a parameter
+# match by its bound value.
+# C: sqlite3ExprCompare
+pub safe func exprCompare(pParse: Option[Parse], pA0: Option[Expr], pB0: Option[Expr], iTab: int): int {
+    if (pA0 == None || pB0 == None) {
+        return if (pA0 == pB0) { 0 } else { 2 };
+    }
+    let pA = pA0.unwrap();
+    let pB = pB0.unwrap();
+    match (pParse) {
+        Some(pp) => {
+            if (pA.op == TK_VARIABLE && exprCompareVariable(pp, pA, pB)) { return 0; }
+        }
+        None => {}
+    }
+    let combinedFlags = pA.flags | pB.flags;
+    if ((combinedFlags & EP_IntValue) != 0) {
+        if ((pA.flags & pB.flags & EP_IntValue) != 0 && pA.iValue == pB.iValue) { return 0; }
+        return 2;
+    }
+    if (pA.op != pB.op || pA.op == TK_RAISE) {
+        if (pA.op == TK_COLLATE && exprCompare(pParse, pA.pLeft, pB0, iTab) < 2) { return 1; }
+        if (pB.op == TK_COLLATE && exprCompare(pParse, pA0, pB.pLeft, iTab) < 2) { return 1; }
+        if (!(pA.op == TK_AGG_COLUMN && pB.op == TK_COLUMN && pB.iTable < 0 && pA.iTable == iTab)) {
+            return 2;
+        }
+    }
+    match (pA.zToken) {
+        Some(za) => {
+            if (pA.op == TK_FUNCTION || pA.op == TK_AGG_FUNCTION) {
+                if (pB.zToken == None || strICmp(za, pB.zToken.unwrap()) != 0) { return 2; }
+                if ((pA.flags & EP_WinFunc) != (pB.flags & EP_WinFunc)) { return 2; }
+                if ((pA.flags & EP_WinFunc) != 0) {
+                    if (windowCompare(pParse, pA.pWin, pB.pWin, true) != 0) { return 2; }
+                }
+            } else if (pA.op == TK_NULL) {
+                return 0;
+            } else if (pA.op == TK_COLLATE) {
+                if (pB.zToken == None || strICmp(za, pB.zToken.unwrap()) != 0) { return 2; }
+            } else {
+                match (pB.zToken) {
+                    Some(zb) => {
+                        if (pA.op != TK_COLUMN && pA.op != TK_AGG_COLUMN && za != zb) { return 2; }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    if ((pA.flags & (EP_Distinct | EP_Commuted)) != (pB.flags & (EP_Distinct | EP_Commuted))) { return 2; }
+    if ((combinedFlags & EP_TokenOnly) == 0) {
+        if ((combinedFlags & EP_xIsSelect) != 0) { return 2; }
+        if ((combinedFlags & EP_FixedCol) == 0 && exprCompare(pParse, pA.pLeft, pB.pLeft, iTab) != 0) { return 2; }
+        if (exprCompare(pParse, pA.pRight, pB.pRight, iTab) != 0) { return 2; }
+        if (exprListCompare(pA.pList, pB.pList, iTab) != 0) { return 2; }
+        if (pA.op != TK_STRING && pA.op != TK_TRUEFALSE && (combinedFlags & EP_Reduced) == 0) {
+            if (pA.iColumn != pB.iColumn) { return 2; }
+            if (pA.op2 != pB.op2 && pA.op == TK_TRUTH) { return 2; }
+            if (pA.op != TK_IN && pA.iTable != pB.iTable && pA.iTable != iTab) { return 2; }
+        }
+    }
+    return 0;
+}
+
+# 0 if the lists are the same (each term by sqlite3ExprCompare, with the same sort order), else nonzero.
+# C: sqlite3ExprListCompare
+pub safe func exprListCompare(pA0: Option[ExprList], pB0: Option[ExprList], iTab: int): int {
+    if (pA0 == None && pB0 == None) { return 0; }
+    if (pA0 == None || pB0 == None) { return 1; }
+    let pA = pA0.unwrap();
+    let pB = pB0.unwrap();
+    if (pA.a.len() != pB.a.len()) { return 1; }
+    for (i in 0..pA.a.len()) {
+        if (pA.a[i].sortFlags != pB.a[i].sortFlags) { return 1; }
+        let res = exprCompare(None, pA.a[i].pExpr, pB.a[i].pExpr, iTab);
+        if (res != 0) { return res; }
+    }
+    return 0;
+}
+
+# 0 if the windows are the same, else nonzero. bFilter compares their FILTER clauses too. It lives here, with
+# sqlite3ExprCompare, which it calls and which calls it.
+# C: sqlite3WindowCompare (window.c)
+pub safe func windowCompare(pParse: Option[Parse], p10: Option[Window], p20: Option[Window], bFilter: bool): int {
+    if (p10 == None || p20 == None) { return 1; }
+    let p1 = p10.unwrap();
+    let p2 = p20.unwrap();
+    if (p1.eFrmType != p2.eFrmType) { return 1; }
+    if (p1.eStart != p2.eStart) { return 1; }
+    if (p1.eEnd != p2.eEnd) { return 1; }
+    if (p1.eExclude != p2.eExclude) { return 1; }
+    if (exprCompare(pParse, p1.pStart, p2.pStart, -1) != 0) { return 1; }
+    if (exprCompare(pParse, p1.pEnd, p2.pEnd, -1) != 0) { return 1; }
+    var res = exprListCompare(p1.pPartition, p2.pPartition, -1);
+    if (res != 0) { return res; }
+    res = exprListCompare(p1.pOrderBy, p2.pOrderBy, -1);
+    if (res != 0) { return res; }
+    if (bFilter) {
+        res = exprCompare(pParse, p1.pFilter, p2.pFilter, -1);
+        if (res != 0) { return res; }
+    }
+    return 0;
+}
+
+# ---- References to a FROM clause ----
+
+# Notes, in eCode, a column of a table of the FROM clause (1), or of a table outside it and outside the
+# subqueries walked into (2).
+# C: exprRefToSrcList
+safe func exprRefToSrcList(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if (pExpr.op == TK_COLUMN || pExpr.op == TK_AGG_COLUMN) {
+        let p = pWalker.pRefSrcList.unwrap();
+        match (p.pRef) {
+            Some(pSrc) => {
+                for (i in 0..pSrc.a.len()) {
+                    if (pExpr.iTable == pSrc.a[i].iCursor) {
+                        pWalker.eCode = pWalker.eCode | 1;
+                        return WRC_Continue;
+                    }
+                }
+            }
+            None => {}
+        }
+        var i = 0;
+        while (i < p.aiExclude.len() && p.aiExclude[i] != pExpr.iTable) { i += 1; }
+        if (i >= p.aiExclude.len()) {
+            pWalker.eCode = pWalker.eCode | 2;
+        }
+    }
+    return WRC_Continue;
+}
+
+# Going into a subquery: the cursors of its FROM clause are its own.
+# C: selectRefEnter
+safe func selectRefEnter(pWalker: Walker, pSelect: Select): int {
+    let p0 = pWalker.pRefSrcList.unwrap();
+    let p = p0;
+    match (pSelect.pSrc) {
+        Some(pSrc) => {
+            for (i in 0..pSrc.a.len()) {
+                p.aiExclude.push(pSrc.a[i].iCursor);
+            }
+        }
+        None => {}
+    }
+    return WRC_Continue;
+}
+
+# Leaving a subquery.
+# C: selectRefLeave
+safe func selectRefLeave(pWalker: Walker, pSelect: Select): void {
+    let p0 = pWalker.pRefSrcList.unwrap();
+    let p = p0;
+    match (pSelect.pSrc) {
+        Some(pSrc) => {
+            var n = pSrc.a.len();
+            while (n > 0 && p.aiExclude.len() > 0) {
+                p.aiExclude.pop();
+                n -= 1;
+            }
+        }
+        None => {}
+    }
+}
+
+# Whether the aggregate function call pExpr refers to pSrcList: 1 if it refers to a table of it, 0 if only to
+# other tables, -1 if to no table at all.
+# C: sqlite3ReferencesSrcList
+pub safe func referencesSrcList(pParse: Parse, pExpr: Expr, pSrcList: Option[SrcList]): int {
+    let w = Walker();
+    let x = RefSrcList();
+    x.pRef = pSrcList;
+    w.xExprCallback = exprRefToSrcList;
+    w.xSelectCallback = selectRefEnter;
+    w.hasSelectCallback = true;
+    w.xSelectCallback2 = selectRefLeave;
+    w.hasSelectCallback2 = true;
+    w.pRefSrcList = Some(x);
+    walkExprList(w, pExpr.pList);
+    match (pExpr.pLeft) {
+        Some(l) => { walkExprList(w, l.pList); }
+        None => {}
+    }
+    if ((pExpr.flags & EP_WinFunc) != 0) {
+        walkExpr(w, pExpr.pWin.unwrap().pFilter);
+    }
+    if ((w.eCode & 0x01) != 0) {
+        return 1;
+    } else if (w.eCode != 0) {
+        return 0;
+    }
+    return -1;
 }
