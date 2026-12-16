@@ -2821,6 +2821,150 @@ static int kpBounds(const char *z, int *aOff, int mx){
   return nB;
 }
 
+/* ---- func: the built-in function table and the lookup of functions and collations (callback.c) ---- */
+
+/* The user data of a built-in function: an integer, or the name of the object a pointer points at. */
+static void katUserData(void *p){
+  static const struct { void *p; const char *z; } aPtr[] = {
+    { (void*)&sqlite3Config, "config" }, { (void*)&globInfo, "glob" }, { (void*)&likeInfoNorm, "likenorm" },
+    { (void*)xCeil, "xCeil" }, { (void*)xFloor, "xFloor" }, { (void*)trunc, "trunc" }, { (void*)exp, "exp" },
+    { (void*)pow, "pow" }, { (void*)fmod, "fmod" }, { (void*)acos, "acos" }, { (void*)asin, "asin" },
+    { (void*)atan, "atan" }, { (void*)atan2, "atan2" }, { (void*)cos, "cos" }, { (void*)sin, "sin" },
+    { (void*)tan, "tan" }, { (void*)cosh, "cosh" }, { (void*)sinh, "sinh" }, { (void*)tanh, "tanh" },
+    { (void*)acosh, "acosh" }, { (void*)asinh, "asinh" }, { (void*)atanh, "atanh" }, { (void*)sqrt, "sqrt" },
+    { (void*)degToRad, "degToRad" }, { (void*)radToDeg, "radToDeg" },
+  };
+  int i;
+  for(i=0; i<(int)(sizeof(aPtr)/sizeof(aPtr[0])); i++){
+    if( p==aPtr[i].p ){ printf("%s", aPtr[i].z); return; }
+  }
+  if( (sqlite3_uint64)(size_t)p >= 0x10000 ){ printf("?ptr"); return; }
+  printf("%d", (int)(size_t)p);
+}
+
+static void katFuncDef(const char *zTag, FuncDef *p){
+  printf("%s %s %d %x ", zTag, p->zName, p->nArg, p->funcFlags);
+  katUserData(p->pUserData);
+  printf(" %d%d%d%d\n", p->xSFunc!=0, p->xFinalize!=0, p->xValue!=0, p->xInverse!=0);
+}
+
+static void katFunc(void){
+  static const char *azName[] = {
+    "implies_nonnull_row", "expr_compare", "expr_implies_expr", "affinity", "soundex",
+    "sqlite_compileoption_used", "sqlite_compileoption_get", "unlikely", "likelihood", "likely", "ltrim",
+    "rtrim", "trim", "min", "max", "typeof", "subtype", "length", "octet_length", "instr", "printf", "format",
+    "unicode", "char", "abs", "round", "upper", "lower", "hex", "unhex", "concat", "concat_ws", "ifnull",
+    "random", "randomblob", "nullif", "sqlite_version", "sqlite_source_id", "sqlite_log", "quote",
+    "last_insert_rowid", "changes", "total_changes", "replace", "zeroblob", "substr", "substring", "sum",
+    "total", "avg", "count", "group_concat", "string_agg", "glob", "like", "coalesce", "ceil", "ceiling",
+    "floor", "trunc", "ln", "log", "log10", "log2", "exp", "pow", "power", "mod", "acos", "asin", "atan",
+    "atan2", "cos", "sin", "tan", "cosh", "sinh", "tanh", "acosh", "asinh", "atanh", "sqrt", "radians",
+    "degrees", "pi", "sign", "iif", "sqlite_rename_column", "sqlite_rename_table", "sqlite_rename_test",
+    "sqlite_drop_column", "sqlite_rename_quotefix", "row_number", "dense_rank", "rank", "percent_rank",
+    "cume_dist", "ntile", "last_value", "nth_value", "first_value", "lead", "lag", "julianday", "unixepoch",
+    "date", "time", "datetime", "strftime", "timediff", "current_time", "current_timestamp", "current_date",
+    "json", "jsonb", "json_array", "jsonb_array", "json_array_length", "json_error_position", "json_extract",
+    "jsonb_extract", "->", "->>", "json_insert", "jsonb_insert", "json_object", "jsonb_object", "json_patch",
+    "jsonb_patch", "json_pretty", "json_quote", "json_remove", "jsonb_remove", "json_replace",
+    "jsonb_replace", "json_set", "jsonb_set", "json_type", "json_valid", "json_group_array",
+    "jsonb_group_array", "json_group_object", "jsonb_group_object",
+    /* other spellings, and names that are not built-in functions (not the extensions' functions, such as
+    ** FTS3's match(), which come with their epics) */
+    "COUNT", "Max", "SuBsTr", "JSON_EXTRACT", "nosuch", "x", "sum2", "coalesc", "glob2", "abss", "load_extension",
+    "fpdecode", "datedebug", "json_parse", "regexp",
+  };
+  static const char *azColl[] = { "BINARY", "binary", "NOCASE", "nocase", "RTRIM", "NoSuch", "" };
+  sqlite3 *db = 0;
+  FuncDef *p, *q;
+  int h, i, nArg, enc, j;
+  Parse sParse;
+
+  /* The table: each bucket, each name in it, each definition of the name. */
+  for(h=0; h<SQLITE_FUNC_HASH_SZ; h++){
+    for(p=sqlite3BuiltinFunctions.a[h]; p; p=p->u.pHash){
+      printf("b %d %s\n", h, p->zName);
+      for(q=p; q; q=q->pNext) katFuncDef("d", q);
+    }
+  }
+
+  /* Lookups, as the compiler makes them (createFlag 0) */
+  sqlite3_open(":memory:", &db);
+  sqlite3_mutex_enter(db->mutex);
+  for(i=0; i<(int)(sizeof(azName)/sizeof(azName[0])); i++){
+    for(nArg=-2; nArg<=4; nArg++){
+      for(enc=1; enc<=3; enc++){
+        p = sqlite3FindFunction(db, azName[i], nArg, (u8)enc, 0);
+        printf("q %s %d %d ", azName[i], nArg, enc);
+        if( p ) katFuncDef("=", p); else printf("= none\n");
+      }
+    }
+  }
+
+  /* Application functions: blank definitions made with createFlag, then found */
+  {
+    static const struct { const char *z; int nArg; int enc; int create; } aOp[] = {
+      { "MyFunc", 2, 1, 1 }, { "myfunc", 2, 1, 0 }, { "myfunc", 2, 1, 1 }, { "MYFUNC", 1, 2, 1 },
+      { "myfunc", -1, 3, 1 }, { "myfunc", 1, 2, 1 }, { "MyFunc", 1, 3, 1 }, { "abs", 1, 1, 1 },
+      { "abs", 1, 1, 0 }, { "abs", 2, 1, 0 }, { "count", 0, 1, 1 },
+      /* the encoding decides between definitions: both UTF-16 scores higher than UTF-8 for UTF-16BE */
+      { "encf", 1, 1, 1 }, { "encf", 1, 2, 1 }, { "encf", 1, 3, 0 }, { "encf", 1, 2, 0 }, { "encf", 1, 1, 0 },
+      { "encf", -1, 3, 1 }, { "encf", 2, 3, 0 }, { "encf", 2, 1, 0 },
+    };
+    for(i=0; i<(int)(sizeof(aOp)/sizeof(aOp[0])); i++){
+      p = sqlite3FindFunction(db, aOp[i].z, aOp[i].nArg, (u8)aOp[i].enc, (u8)aOp[i].create);
+      printf("c %s %d %d %d ", aOp[i].z, aOp[i].nArg, aOp[i].enc, aOp[i].create);
+      if( p ){
+        /* An application definition has no callbacks yet: give it one, as sqlite3CreateFunc does, so that
+        ** createFlag 0 can find it. Mark it by its argument count. */
+        katFuncDef("=", p);
+        if( aOp[i].create && (p->funcFlags & SQLITE_FUNC_BUILTIN)==0 ) p->xSFunc = noopFunc;
+      }else{
+        printf("= none\n");
+      }
+    }
+    for(p=sqlite3HashFind(&db->aFunc, "myfunc"); p; p=p->pNext) katFuncDef("a", p);
+    for(p=sqlite3HashFind(&db->aFunc, "abs"); p; p=p->pNext) katFuncDef("a", p);
+    for(p=sqlite3HashFind(&db->aFunc, "count"); p; p=p->pNext) katFuncDef("a", p);
+    for(p=sqlite3HashFind(&db->aFunc, "encf"); p; p=p->pNext) katFuncDef("a", p);
+  }
+
+  /* Collations: sqlite3FindCollSeq, then sqlite3LocateCollSeq outside and inside schema loading */
+  for(i=0; i<(int)(sizeof(azColl)/sizeof(azColl[0])); i++){
+    for(enc=1; enc<=3; enc++){
+      CollSeq *pColl = sqlite3FindCollSeq(db, (u8)enc, azColl[i], 0);
+      printf("cf %s %d ", azColl[i], enc);
+      if( pColl ) printf("%s %d %d\n", pColl->zName, pColl->enc, pColl->xCmp!=0); else printf("none\n");
+    }
+  }
+  for(j=0; j<2; j++){
+    db->init.busy = (u8)j;
+    for(i=0; i<(int)(sizeof(azColl)/sizeof(azColl[0])); i++){
+      CollSeq *pColl;
+      sqlite3ParseObjectInit(&sParse, db);
+      pColl = sqlite3LocateCollSeq(&sParse, azColl[i]);
+      printf("cl %d %s ", j, azColl[i]);
+      if( pColl ) printf("%s %d %d", pColl->zName, pColl->enc, pColl->xCmp!=0); else printf("none");
+      printf(" %d %d %s\n", sParse.rc, sParse.nErr, sParse.zErrMsg ? sParse.zErrMsg : "-");
+      sqlite3ParseObjectReset(&sParse);
+    }
+  }
+  db->init.busy = 0;
+  /* sqlite3GetCollSeq: UTF-16 sequences of NOCASE and RTRIM are made from the UTF-8 ones */
+  for(i=0; i<(int)(sizeof(azColl)/sizeof(azColl[0])); i++){
+    for(enc=1; enc<=3; enc++){
+      CollSeq *pColl;
+      sqlite3ParseObjectInit(&sParse, db);
+      pColl = sqlite3GetCollSeq(&sParse, (u8)enc, 0, azColl[i]);
+      printf("cg %s %d ", azColl[i], enc);
+      if( pColl ) printf("%s %d %d", pColl->zName, pColl->enc, pColl->xCmp!=0); else printf("none");
+      printf(" %d %d %s\n", sParse.rc, sParse.nErr, sParse.zErrMsg ? sParse.zErrMsg : "-");
+      sqlite3ParseObjectReset(&sParse);
+    }
+  }
+  sqlite3_mutex_leave(db->mutex);
+  sqlite3_close(db);
+}
+
 static void katParser(void){
   int nSql = (int)(sizeof(azParseSql)/sizeof(azParseSql[0]));
   int nErr = (int)(sizeof(azParseErr)/sizeof(azParseErr[0]));
@@ -2912,6 +3056,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "record")==0 ){ krRecord(0); krRecord(1); krRecord(2); return 0; }
   if( strcmp(argv[1], "token")==0 ){ katToken(); return 0; }
   if( strcmp(argv[1], "parser")==0 ){ katParser(); return 0; }
+  if( strcmp(argv[1], "func")==0 ){ katFunc(); return 0; }
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);

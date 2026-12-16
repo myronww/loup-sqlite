@@ -5,12 +5,10 @@ oracle/vendor/sqlite3.c with these changes, each checked to apply exactly where 
 1. In yy_reduce, the grammar's actions call the hooks of ast-hooks.h (included just before yy_reduce) in place of
    the code generators the port has not reached yet, and of sqlite3MultiValues and sqlite3MultiValuesEnd, whose
    co-routine comes with E14. The hooks record each call and its arguments.
-2. exprNodeIsConstantFunction finds no function: the function registry comes with E19, and until then the
-   port finds none either.
-3. sqlite3TreeViewExpr reads iTable, iColumn, iAgg, pAggInfo, w and y only in a node of full size: a node
+2. sqlite3TreeViewExpr reads iTable, iColumn, iAgg, pAggInfo, w and y only in a node of full size: a node
    copied with EXPRDUP_REDUCE has no room for them, and C would print whatever follows it in memory. Such a
    node prints 0 for them, as the port's does.
-4. printf's %p prints, in place of an address, the order in which the object was first printed since the last
+3. printf's %p prints, in place of an address, the order in which the object was first printed since the last
    recorded call (katPtrId in ast-hooks.h), so the record does not depend on where objects are.
 
 Usage: patch-ast.py <vendor/sqlite3.c> <out.c> <hooks.h path>
@@ -53,13 +51,7 @@ def main():
         total += n
     s = s[:start] + '#include "%s"\n' % hooks + body + s[end:]
 
-    # 2. No function is found while testing for a constant
-    old = ("  db = pWalker->pParse->db;\n"
-           "  pDef = sqlite3FindFunction(db, pExpr->u.zToken, n, ENC(db), 0);\n")
-    s = replace_once(s, old, "  db = pWalker->pParse->db;\n"
-                     "  pDef = 0; (void)db; /* oracle: no functions until E19 */\n", "exprNodeIsConstantFunction")
-
-    # 3. sqlite3TreeViewExpr reads the fields past a reduced node's size only in a full-size node
+    # 2. sqlite3TreeViewExpr reads the fields past a reduced node's size only in a full-size node
     start = s.index("SQLITE_PRIVATE void sqlite3TreeViewExpr(TreeView *pView, const Expr *pExpr, u8 moreToFollow){")
     end = s.index("\n}\n", start) + 3
     body = s[start:end]
@@ -71,7 +63,7 @@ def main():
              "#define KAT_X(p,f) ((((p)->flags & (EP_Reduced|EP_TokenOnly))==0) ? (p)->f : 0)\n")
     s = s[:start] + guard + body + s[end:]
 
-    # 4. %p: the order of first printing, not the address
+    # 3. %p: the order of first printing, not the address
     decl = "static u64 katPtrId(u64);\n"
     anchor = "SQLITE_API void sqlite3_str_vappendf(\n"
     s = replace_once(s, anchor, decl + anchor, "sqlite3_str_vappendf")
