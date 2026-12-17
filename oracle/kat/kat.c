@@ -500,6 +500,7 @@ static void katBitvec(void){
   printf("# bitvec.c known answers (oracle/kat): c sz; + i; - i; t i r; x iDivisor nSet; d count fnv; b sz rc op...\n");
   for(c=0; c<(int)(sizeof(aSz)/sizeof(aSz[0])); c++){
     u32 sz = aSz[c];
+    sqlite3_int64 base = sqlite3_memory_used();
     Bitvec *p = sqlite3BitvecCreate(sz);
     u32 aSeen[1500]; int nSeen = 0;
     printf("c %u\n", sz);
@@ -515,14 +516,15 @@ static void katBitvec(void){
       }else{
         sqlite3BitvecClear(p, i, tmp); printf("- %u\n", i);
       }
-      if( (k%50)==49 ) printf("x %u %u\n", p->iDivisor, p->nSet);
+      if( (k%50)==49 ) printf("x %u %u %lld\n", p->iDivisor, p->nSet, sqlite3_memory_used()-base);
     }
     for(k=0; k<nSeen; k+=3){ printf("t %u %d\n", aSeen[k], sqlite3BitvecTest(p, aSeen[k])); }
     for(k=0; k<60; k++){ u32 i = 1 + (u32)(katNext()%sz); printf("t %u %d\n", i, sqlite3BitvecTest(p, i)); }
     printf("t 0 %d\nt %u %d\n", sqlite3BitvecTest(p, 0), sz, sqlite3BitvecTest(p, sz));
-    printf("x %u %u\n", p->iDivisor, p->nSet);
+    printf("x %u %u %lld\n", p->iDivisor, p->nSet, sqlite3_memory_used()-base);
     if( sz<=300000 ) katBitvecDigest(p, sz);
     sqlite3BitvecDestroy(p);
+    printf("m %lld\n", sqlite3_memory_used()-base);
   }
   for(c=0; c<(int)(sizeof(aProg)/sizeof(aProg[0])); c++){
     int aOp[12], n = 0, rc;
@@ -534,6 +536,47 @@ static void katBitvec(void){
     printf("b %d %d", aProg[c][0], rc);
     for(k=1; k<12 && aProg[c][k]; k++) printf(" %d", aProg[c][k]);
     printf("\n");
+  }
+  /* Allocations that fail. "> new sz", "> setn n first step" (sets until one fails), "> t v", "> x",
+  ** "> heaplimit n" (bytes above the memory in use; 0 for none), "> free"; each answered by a "<" line. */
+  {
+    static const char *azCmd[] = {
+      "heaplimit 100", "new 5000", "heaplimit 0", "x",
+      "new 4000000", "setn 62 1 1", "x", "heaplimit 100", "setn 200 63 1", "x", "t 1", "t 62", "t 63", "heaplimit 0",
+      "setn 200 63 1", "x", "t 63", "free",
+      "new 4000000", "setn 62 1 1", "heaplimit 600", "setn 200 63 1", "x", "t 1", "t 62", "t 63", "heaplimit 0",
+      "setn 3 1 1", "x", "t 1", "t 2", "t 4", "free",
+      "new 4000000", "setn 62 1 64517", "heaplimit 1100", "setn 200 63 1", "x", "t 1", "t 64518", "t 63",
+      "heaplimit 0", "free",
+      "new 4000000", "setn 400 1 9973", "x", "heaplimit 100", "setn 400 30 9967", "x", "heaplimit 0", "free",
+    };
+    Bitvec *p = 0;
+    sqlite3_int64 base = sqlite3_memory_used();
+    for(c=0; c<(int)(sizeof(azCmd)/sizeof(azCmd[0])); c++){
+      int a = 0, b = 0, d = 0;
+      char zCmd[32];
+      sscanf(azCmd[c], "%31s %d %d %d", zCmd, &a, &b, &d);
+      printf("> %s\n", azCmd[c]);
+      if( strcmp(zCmd, "new")==0 ){
+        p = sqlite3BitvecCreate((u32)a);
+        printf("< new %d %lld\n", p!=0, sqlite3_memory_used()-base);
+      }else if( strcmp(zCmd, "setn")==0 ){
+        int rc = 0;
+        for(k=0; k<a && rc==0; k++) rc = sqlite3BitvecSet(p, (u32)(b + k*d));
+        printf("< setn %d %d\n", k, rc);
+      }else if( strcmp(zCmd, "t")==0 ){
+        printf("< t %d\n", sqlite3BitvecTest(p, (u32)a));
+      }else if( strcmp(zCmd, "x")==0 ){
+        if( p ) printf("< x %u %u %lld\n", p->iDivisor, p->nSet, sqlite3_memory_used()-base);
+        else printf("< x none %lld\n", sqlite3_memory_used()-base);
+      }else if( strcmp(zCmd, "heaplimit")==0 ){
+        sqlite3_hard_heap_limit64(a>0 ? sqlite3_memory_used()+a : 0);
+      }else if( strcmp(zCmd, "free")==0 ){
+        sqlite3BitvecDestroy(p);
+        p = 0;
+        printf("< free %lld\n", sqlite3_memory_used()-base);
+      }
+    }
   }
 }
 

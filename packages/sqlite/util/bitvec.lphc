@@ -8,10 +8,18 @@
 # insert collides, splits into 62 sub-nodes of iDivisor values each. C keeps the three in a union of 496 bytes;
 # here a node holds only the list its shape uses. The sizes come from BITVEC_SZ = 512 on a 64-bit build.
 #
+# Each node is charged the 512 bytes C allocates for it (decision 0005), so creating a Bitvec and setting a
+# value can fail for lack of memory, as in C; bitvecDestroy gives the charges back.
+#
 # Differs from C: iDivisor is computed without C's u32 wraparound. For iSize > 0xFFFFFFC2, C's
 # (iSize + 61) / 62 wraps to 0 and the split recurses without end; the port splits correctly.
 
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM);
+from sqlite.mem.malloc import (memCharge, memRelease);
 from sqlite.util.random import (randomness);
+
+# C: BITVEC_SZ, the size of a Bitvec
+const BITVEC_SZ: int = 512;
 
 # C: BITVEC_NELEM, BITVEC_NBIT, BITVEC_NINT, BITVEC_MXHASH, BITVEC_NPTR (BITVEC_SZ 512, 8-byte pointers)
 const BITVEC_NELEM: int = 496;
@@ -31,9 +39,11 @@ pub class Bitvec {
     var aBitmap: list[uint8] = [];
     var aHash: list[int] = [];
     var apSub: list[Option[Bitvec]] = [];
+    # What the node is charged (pub only for bitvecCreate)
+    pub var charge: int = 0;
 
-    # C: sqlite3BitvecCreate
-    pub new(iSize: int) {
+    # A node that is not charged yet: use bitvecCreate.
+    new(iSize: int) {
         this.iSize = iSize;
         if (iSize <= BITVEC_NBIT) {
             this.aBitmap = zeros8(BITVEC_NELEM);
@@ -66,7 +76,7 @@ pub class Bitvec {
         return false;
     }
 
-    # Sets value i (1 <= i <= iSize). Returns SQLITE_OK (0); C's SQLITE_NOMEM cannot happen here.
+    # Sets value i (1 <= i <= iSize). Returns SQLITE_OK, or SQLITE_NOMEM if a node it needs cannot be allocated.
     # C: sqlite3BitvecSet
     pub modifier func set(i0: int): int {
         var i = i0 - 1;
@@ -77,9 +87,15 @@ pub class Bitvec {
             match (this.apSub[bin]) {
                 Some(sub) => { safe { rc = sub.set(i + 1); } }
                 None => {
-                    let sub = Bitvec(this.iDivisor);
-                    this.apSub[bin] = Some(sub);
-                    safe { rc = sub.set(i + 1); }
+                    var made: Option[Bitvec] = None;
+                    safe { made = bitvecCreate(this.iDivisor); }
+                    match (made) {
+                        Some(sub) => {
+                            this.apSub[bin] = Some(sub);
+                            safe { rc = sub.set(i + 1); }
+                        }
+                        None => { return SQLITE_NOMEM; }
+                    }
                 }
             }
             return rc;
@@ -105,6 +121,10 @@ pub class Bitvec {
         }
         if (rehash && this.nSet >= BITVEC_MXHASH) {
             # Too full: split into sub-nodes and set every value again.
+            # C: aiValues = sqlite3StackAllocRaw(0, sizeof(p->u.aHash)), a copy of the hash while it is rebuilt
+            var tmp = 0;
+            safe { tmp = memCharge(4 * BITVEC_NINT); }
+            if (tmp == 0) { return SQLITE_NOMEM; }
             let values = this.aHash;
             this.aHash = [];
             var k = 0;
@@ -117,6 +137,7 @@ pub class Bitvec {
             for (v in values) {
                 if (v != 0) { rc = rc | this.set(v); }
             }
+            safe { memRelease(tmp); }
             return rc;
         }
         this.nSet += 1;
@@ -161,6 +182,43 @@ pub class Bitvec {
     pub func size(): int {
         return this.iSize;
     }
+
+    # Gives back the charges of the node and of its sub-nodes.
+    # C: sqlite3BitvecDestroy
+    pub modifier func destroy(): void {
+        if (this.iDivisor != 0) {
+            var i = 0;
+            while (i < BITVEC_NPTR) {
+                match (this.apSub[i]) {
+                    Some(sub) => { safe { sub.destroy(); } }
+                    None => {}
+                }
+                this.apSub[i] = None;
+                i += 1;
+            }
+        }
+        safe { memRelease(this.charge); }
+        this.charge = 0;
+    }
+}
+
+# A new bitmap object able to handle bits between 0 and iSize, inclusive. None if malloc fails.
+# C: sqlite3BitvecCreate
+pub safe func bitvecCreate(iSize: int): Option[Bitvec] {
+    let charge = memCharge(BITVEC_SZ);
+    if (charge == 0) { return None; }
+    let p = Bitvec(iSize);
+    p.charge = charge;
+    return Some(p);
+}
+
+# Destroy a bitmap object. Reclaim all memory used.
+# C: sqlite3BitvecDestroy
+pub safe func bitvecDestroy(p0: Option[Bitvec]): void {
+    match (p0) {
+        Some(p) => { p.destroy(); }
+        None => {}
+    }
 }
 
 func zeros(n: int): list[int] {
@@ -199,7 +257,18 @@ pub func bitvecTest(p: Option[Bitvec], i: int): bool {
 # SQLITE_TESTCTRL_BITVEC_TEST.
 # C: sqlite3BitvecBuiltinTest
 pub safe func bitvecBuiltinTest(sz: int, edits aOp: list[int]): int {
-    let bv = Bitvec(sz);
+    # C also allocates the plain bitmap and the scratch buffer of sqlite3BitvecClear, and answers -1 if any of
+    # the three allocations fails.
+    let made = bitvecCreate(sz);
+    if (made == None) { return -1; }
+    let bv = made.unwrap();
+    let rc0 = builtinTest(bv, sz, edits: aOp);
+    bitvecDestroy(made);
+    return rc0;
+}
+
+safe func builtinTest(bv0: Bitvec, sz: int, edits aOp: list[int]): int {
+    let bv = bv0;
     var v = zeros8(sz / 8 + 2);
     var pc = 0;
     var i = 0;
