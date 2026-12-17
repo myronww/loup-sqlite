@@ -23,7 +23,7 @@
 # - sqlite3_log is not ported: an aborted statement is not logged.
 # Left out, each with what brings it:
 # - the opcodes that read or write a cursor, the b-tree or the schema, and OP_Savepoint, OP_Transaction and
-#   the cookies (E08, E10 s3, E13, E23); the function and aggregate opcodes (later in E10 s2). OP_Column
+#   the cookies (E08, E10 s3, E13, E23). OP_Column
 #   reads the row of a pseudo-table only, and OP_NullRow does not clear a b-tree cursor: both stop the program
 #   on a b-tree cursor (E08). An opcode that is not ported stops the program, saying which it is;
 # - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
@@ -57,17 +57,20 @@ from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int,
                                  memMakeWriteable, expandBlob, memExpandBlob, memStringify, memRelease, intValue,
                                  realValue, booleanValue, memIntegerify, memRealify, memCast, memSetNull,
                                  memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove,
-                                 memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet);
+                                 memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet,
+                                 memInit);
 from sqlite.vdbe.record import (makeRecord, recordColumn);
 from sqlite.vdbe.opcodes import (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_BitAnd, OP_BitOr, OP_ShiftLeft,
                                  OP_Ne, OP_Eq, OP_Gt, OP_Le, OP_Lt, OP_Ge, OP_And, OP_Once, OP_String,
-                                 OP_Trace, opcodeName);
-from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, P4_DYNAMIC, P4_MEM, SQLITE_PREPARE_SAVESQL,
+                                 OP_Trace, OP_AggStep1, opcodeName);
+from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, Sqlite3Context, P4_DYNAMIC, P4_MEM,
+                                 P4_FUNCCTX, SQLITE_PREPARE_SAVESQL, SIZEOF_CONTEXT,
                                  SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE,
                                  CURTYPE_BTREE, CURTYPE_PSEUDO, CACHE_STALE);
 from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
                                  transferError, setChanges, frameRestore, frameMemDel, initMemArray, freeCursor,
-                                 freeCursorNN);
+                                 freeCursorNN, deleteAuxData);
+from sqlite.vdbe.vdbeapi import (callStep, memFinalize, memAggValue, valueTextUtf8);
 
 const LARGEST_INT64: int = 9223372036854775807;
 const SMALLEST_INT64: int = -9223372036854775807 - 1;
@@ -218,6 +221,29 @@ func filterHash(p: Vdbe, pOp: VdbeOp): wrapping uint64 {
         i += 1;
     }
     return h;
+}
+
+# sqlite3_value_text(pMem) as the argument of a "%s": the text, or C's NULL pointer.
+safe func memTextArg(pMem: Mem): PrintfArg {
+    let m = pMem;
+    if (!valueTextUtf8(edits: m)) {
+        return PrintfArg.Null;
+    }
+    var z: list[uint8] = [];
+    var i = 0;
+    while (i < m.n) {
+        z.push(getByte(m.z, m.zOff + i) as uint8);
+        i += 1;
+    }
+    return PrintfArg.Text(z);
+}
+
+# True if the context's register is pMem (C: compares the pointers).
+func isMem(a: Option[Mem], pMem: Mem): bool {
+    match (a) {
+        Some(m) => { return m == pMem; }
+        None => { return false; }
+    }
 }
 
 # Return the symbolic name for the data type of a pMem
@@ -2391,6 +2417,150 @@ safe func opDecrJumpZero(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: AggStep * P2 P3 P4 P5
+# Synopsis: accum=r[P3] step(r[P2@P5])
+#
+# Execute the xStep function for an aggregate. The function has P5 arguments. P4 is a pointer to the FuncDef
+# structure that specifies the function. Register P3 is the accumulator.
+#
+# The P5 arguments are taken from register P2 and its successors.
+#
+# Opcode: AggInverse * P2 P3 P4 P5
+# Synopsis: accum=r[P3] inverse(r[P2@P5])
+#
+# Execute the xInverse function for an aggregate. The function has P5 arguments. P4 is a pointer to the
+# FuncDef structure that specifies the function. Register P3 is the accumulator.
+#
+# The P5 arguments are taken from register P2 and its successors.
+#
+# This opcode is initially coded as OP_AggStep0. On first evaluation, the FuncDef stored in P4 is converted into
+# an sqlite3_context and the opcode is changed. In this way, the initialization of the sqlite3_context only
+# happens once, instead of on each call to the step function.
+# C: case OP_AggInverse, OP_AggStep
+safe func opAggStep(x: Exec, pOp0: VdbeOp): int {
+    let pOp = pOp0;
+    let p = x.p;
+    let db = x.db;
+    let n = pOp.p5;
+    let charge = dbMallocRaw(Some(db), n * SIZEOF_PTR + (SIZEOF_CONTEXT + SIZEOF_MEM - SIZEOF_PTR));
+    if (charge == 0) { return D_NOMEM; }
+    let pCtx = Sqlite3Context();
+    pCtx.charge = charge;
+    pCtx.pMem = None;
+    pCtx.pOut = Some(memInit(Some(db), MEM_Null));
+    pCtx.pFunc = pOp.pFunc;
+    pCtx.iOp = x.pc;
+    pCtx.pVdbe = Some(p);
+    pCtx.skipFlag = 0;
+    pCtx.isError = 0;
+    pCtx.enc = x.encoding;
+    pCtx.argc = n;
+    pOp.p4type = P4_FUNCCTX;
+    pOp.pCtx = Some(pCtx);
+
+    # OP_AggInverse must have P1==1 and OP_AggStep must have P1==0
+    pOp.opcode = OP_AggStep1;
+    # Fall through into OP_AggStep
+    return opAggStep1(x, pOp);
+}
+
+# Opcode: AggStep1 P1 P2 P3 P4 P5
+# Synopsis: accum=r[P3] step(r[P2@P5])
+#
+# Execute the xStep (if P1==0) or xInverse (if P1!=0) function for an aggregate. The function has P5
+# arguments. P4 is a pointer to the FuncDef structure that specifies the function. Register P3 is the
+# accumulator.
+#
+# The P5 arguments are taken from register P2 and its successors.
+# C: case OP_AggStep1
+safe func opAggStep1(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pCtx = pOp.pCtx.unwrap();
+    let pMem = p.aMem[pOp.p3];
+
+    # If this function is inside of a trigger, the register array in aMem[] might change from one evaluation to
+    # the next. The next block of code checks to see if the register array has changed, and if so it
+    # reinitializes the relevant parts of the sqlite3_context object
+    if (!isMem(pCtx.pMem, pMem)) {
+        pCtx.pMem = Some(pMem);
+        var argv: list[Mem] = [];
+        var i = 0;
+        while (i < pCtx.argc) {
+            argv.push(p.aMem[pOp.p2 + i]);
+            i += 1;
+        }
+        pCtx.argv = argv;
+    }
+
+    pMem.n += 1;
+    let pFunc = pCtx.pFunc.unwrap();
+    if (pOp.p1 != 0) {
+        callStep(pFunc.xInverse, pCtx, pCtx.argc, pCtx.argv);
+    } else {
+        callStep(pFunc.xSFunc, pCtx, pCtx.argc, pCtx.argv);
+    }
+
+    if (pCtx.isError != 0) {
+        let pOut = pCtx.pOut.unwrap();
+        if (pCtx.isError > 0) {
+            vdbeError(p, "%s", [memTextArg(pOut)]);
+            x.rc = pCtx.isError;
+        }
+        if (pCtx.skipFlag != 0) {
+            let i = p.aOp[x.pc - 1].p1;
+            if (i != 0) { memSetInt64(edits: p.aMem[i], 1); }
+            pCtx.skipFlag = 0;
+        }
+        memRelease(edits: pOut);
+        pOut.flags = MEM_Null;
+        pCtx.isError = 0;
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: AggFinal P1 P2 * P4 *
+# Synopsis: accum=r[P1] N=P2
+#
+# P1 is the memory location that is the accumulator for an aggregate or window function. Execute the finalizer
+# function for an aggregate and store the result in P1.
+#
+# P2 is the number of arguments that the step function takes and P4 is a pointer to the FuncDef for this
+# function. The P2 argument is not used by this opcode. It is only there to disambiguate functions that can
+# take varying numbers of arguments. The P4 argument is only needed for the case where the step function was
+# not previously called.
+#
+# Opcode: AggValue * P2 P3 P4 *
+# Synopsis: r[P3]=value N=P2
+#
+# Invoke the xValue() function and store the result in register P3.
+#
+# P2 is the number of arguments that the step function takes and P4 is a pointer to the FuncDef for this
+# function. The P2 argument is not used by this opcode. It is only there to disambiguate functions that can
+# take varying numbers of arguments. The P4 argument is only needed for the case where the step function was
+# not previously called.
+# C: case OP_AggValue, OP_AggFinal
+safe func opAggFinal(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    var pMem = p.aMem[pOp.p1];
+    var rc = SQLITE_OK;
+    if (pOp.p3 != 0) {
+        rc = memAggValue(pMem, p.aMem[pOp.p3], pOp.pFunc.unwrap());
+        pMem = p.aMem[pOp.p3];
+    } else {
+        rc = memFinalize(pMem, pOp.pFunc.unwrap());
+    }
+    if (rc != SQLITE_OK) {
+        vdbeError(p, "%s", [memTextArg(pMem)]);
+        x.rc = rc;
+        return D_ERROR;
+    }
+    changeEncoding(edits: pMem, x.encoding);
+    return D_NEXT;
+}
+
 # Opcode: Expire P1 P2 * * *
 #
 # Cause precompiled statements to expire. When an expired statement is executed using sqlite3_step() it will
@@ -2410,6 +2580,115 @@ safe func opExpire(x: Exec, pOp: VdbeOp): int {
     } else {
         let link = x.p.link;
         link.expired = pOp.p2 + 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: Function P1 P2 P3 P4 *
+# Synopsis: r[P3]=func(r[P2@NP])
+#
+# Invoke a user function (P4 is a pointer to an sqlite3_context object that contains a pointer to the function
+# to be run) with arguments taken from register P2 and successors. The number of arguments is in the
+# sqlite3_context object that P4 points to. The result of the function is stored in register P3. Register P3
+# must not be one of the function inputs.
+#
+# P1 is a 32-bit bitmask indicating whether or not each argument to the function was determined to be constant
+# at compile time. If the first argument was constant then bit 0 of P1 is set. This is used to determine
+# whether meta data associated with a user function argument using the sqlite3_set_auxdata() API may be
+# safely retained until the next invocation of this opcode.
+#
+# See also: AggStep, AggFinal, PureFunc
+#
+# Opcode: PureFunc P1 P2 P3 P4 *
+# Synopsis: r[P3]=func(r[P2@NP])
+#
+# This opcode works exactly like OP_Function. The only difference is in its name. This opcode is used in
+# places where the function must be purely non-deterministic. Some built-in date/time functions can be either
+# deterministic of non-deterministic, depending on their arguments. When those function are used in a
+# non-deterministic way, they will check to see if they were called using OP_PureFunc instead of OP_Function,
+# and if they were, they throw an error.
+#
+# See also: AggStep, AggFinal, Function
+# C: case OP_PureFunc, OP_Function
+safe func opFunction(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pCtx = pOp.pCtx.unwrap();
+
+    # If this function is inside of a trigger, the register array in aMem[] might change from one evaluation to
+    # the next. The next block of code checks to see if the register array has changed, and if so it
+    # reinitializes the relevant parts of the sqlite3_context object
+    let pOut = p.aMem[pOp.p3];
+    if (!isMem(pCtx.pOut, pOut)) {
+        pCtx.pVdbe = Some(p);
+        pCtx.pOut = Some(pOut);
+        pCtx.enc = x.encoding;
+        var argv: list[Mem] = [];
+        var i = 0;
+        while (i < pCtx.argc) {
+            argv.push(p.aMem[pOp.p2 + i]);
+            i += 1;
+        }
+        pCtx.argv = argv;
+    }
+    memSetTypeFlag(edits: pOut, MEM_Null);
+    callStep(pCtx.pFunc.unwrap().xSFunc, pCtx, pCtx.argc, pCtx.argv);
+
+    # If the function returned an error, throw an exception
+    if (pCtx.isError != 0) {
+        if (pCtx.isError > 0) {
+            vdbeError(p, "%s", [memTextArg(pOut)]);
+            x.rc = pCtx.isError;
+        }
+        p.pAuxData = deleteAuxData(x.db, p.pAuxData, pCtx.iOp, pOp.p1);
+        pCtx.isError = 0;
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: ClrSubtype P1 * * * *
+# Synopsis:  r[P1].subtype = 0
+#
+# Clear the subtype from register P1.
+# C: case OP_ClrSubtype
+safe func opClrSubtype(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    pIn1.flags = pIn1.flags & bnot MEM_Subtype;
+    return D_NEXT;
+}
+
+# Opcode: GetSubtype P1 P2 * * *
+# Synopsis:  r[P2] = r[P1].subtype
+#
+# Extract the subtype value from register P1 and write that subtype into register P2. If P1 has no subtype,
+# then P1 gets a NULL.
+# C: case OP_GetSubtype
+safe func opGetSubtype(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    let pOut = x.p.aMem[pOp.p2];
+    if ((pIn1.flags & MEM_Subtype) != 0) {
+        memSetInt64(edits: pOut, pIn1.eSubtype);
+    } else {
+        memSetNull(edits: pOut);
+    }
+    return D_NEXT;
+}
+
+# Opcode: SetSubtype P1 P2 * * *
+# Synopsis:  r[P2].subtype = r[P1]
+#
+# Set the subtype value of register P2 to the integer from register P1. If P1 is NULL, clear the subtype from
+# p2.
+# C: case OP_SetSubtype
+safe func opSetSubtype(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    let pOut = x.p.aMem[pOp.p2];
+    if ((pIn1.flags & MEM_Null) != 0) {
+        pOut.flags = pOut.flags & bnot MEM_Subtype;
+    } else {
+        pOut.flags = pOut.flags | MEM_Subtype;
+        pOut.eSubtype = pIn1.i & 0xff;
     }
     return D_NEXT;
 }
@@ -2541,6 +2820,8 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         60 => { return opIfNotZero(x, pOp); }           # OP_IfNotZero
         61 => { return opDecrJumpZero(x, pOp); }        # OP_DecrJumpZero
         64 => { return opFilter(x, pOp); }              # OP_Filter
+        65 => { return opFunction(x, pOp); }            # OP_PureFunc
+        66 => { return opFunction(x, pOp); }            # OP_Function
         67 => { return opReturn(x, pOp); }              # OP_Return
         68 => { return opEndCoroutine(x, pOp); }        # OP_EndCoroutine
         69 => { return opHaltIfNull(x, pOp); }          # OP_HaltIfNull
@@ -2595,7 +2876,15 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         158 => { return opFkCounter(x, pOp); }          # OP_FkCounter
         159 => { return opMemMax(x, pOp); }             # OP_MemMax
         160 => { return opOffsetLimit(x, pOp); }        # OP_OffsetLimit
+        161 => { return opAggStep(x, pOp); }            # OP_AggInverse
+        162 => { return opAggStep(x, pOp); }            # OP_AggStep
+        163 => { return opAggStep1(x, pOp); }           # OP_AggStep1
+        164 => { return opAggFinal(x, pOp); }           # OP_AggValue
+        165 => { return opAggFinal(x, pOp); }           # OP_AggFinal
         166 => { return opExpire(x, pOp); }             # OP_Expire
+        180 => { return opClrSubtype(x, pOp); }         # OP_ClrSubtype
+        181 => { return opGetSubtype(x, pOp); }         # OP_GetSubtype
+        182 => { return opSetSubtype(x, pOp); }         # OP_SetSubtype
         183 => { return opFilterAdd(x, pOp); }          # OP_FilterAdd
         184 => { return opInit(x, pOp); }               # OP_Trace
         186 => { return opNoop(x, pOp); }               # OP_ReleaseReg

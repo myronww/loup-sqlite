@@ -3212,6 +3212,7 @@ static void kvCell(Mem *p){
     if( p->flags & MEM_Zero ) printf(" zero=%d", p->u.nZero);
   }
   if( p->flags & MEM_Subtype ) printf(" sub=%d", p->eSubtype);
+  if( p->flags & MEM_Agg ) printf(" n=%d", p->n);
 }
 /* The progress handler: it says it was called, and interrupts at its kvProgStop-th call. */
 static int kvProgN, kvProgStop, kvProgMode;
@@ -3270,6 +3271,109 @@ static int kvAuthorizer(void *p, int op, const char *z1, const char *z2, const c
 }
 static void kvAuxDel(void *p){
   printf("< auxdel %d\n", (int)SQLITE_PTR_TO_INT(p));
+}
+/* The SQL functions of the interpreter cases: kt_fn(mode, x) makes the API call that mode names (kt_fns is the
+** same, declared SQLITE_RESULT_SUBTYPE); kt_sum(x) is a window aggregate keeping a count and a sum, whose text
+** arguments "err", "nomem", "code", "skip" and "zero" make errors; its final says it ran. The port's test registers the same. */
+static void ktAuxDel(void *p){
+  printf("< ktauxdel %d\n", (int)SQLITE_PTR_TO_INT(p));
+}
+static void ktFn(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  int mode = sqlite3_value_int(argv[0]);
+  sqlite3_value *x = argc>1 ? argv[1] : argv[0];
+  switch( mode ){
+    case 0: sqlite3_result_value(ctx, x); break;
+    case 1: sqlite3_result_int64(ctx, sqlite3_value_int64(x)); break;
+    case 2: sqlite3_result_double(ctx, sqlite3_value_double(x)); break;
+    case 3: {
+      const unsigned char *z = sqlite3_value_text(x);
+      sqlite3_result_text(ctx, (const char*)z, sqlite3_value_bytes(x), SQLITE_TRANSIENT);
+      break;
+    }
+    case 4: {
+      const void *z = sqlite3_value_blob(x);
+      sqlite3_result_blob(ctx, z, sqlite3_value_bytes(x), SQLITE_TRANSIENT);
+      break;
+    }
+    case 5: sqlite3_result_null(ctx); break;
+    case 6: sqlite3_result_error(ctx, "kt error", -1); break;
+    case 7: sqlite3_result_error_code(ctx, SQLITE_CONSTRAINT); break;
+    case 8: sqlite3_result_error_toobig(ctx); break;
+    case 9: sqlite3_result_error_nomem(ctx); break;
+    case 10: sqlite3_result_zeroblob(ctx, sqlite3_value_int(x)); break;
+    case 11: sqlite3_result_int(ctx, 1); sqlite3_result_subtype(ctx, sqlite3_value_int(x)); break;
+    case 12: sqlite3_result_int(ctx, sqlite3_value_subtype(x)); break;
+    case 13: case 21: {
+      int iArg = mode==13 ? 1 : -1;
+      void *pAux = sqlite3_get_auxdata(ctx, iArg);
+      if( pAux ){
+        sqlite3_result_int(ctx, (int)SQLITE_PTR_TO_INT(pAux));
+      }else{
+        sqlite3_set_auxdata(ctx, iArg, SQLITE_INT_TO_PTR(sqlite3_value_int(x)), ktAuxDel);
+        sqlite3_result_int(ctx, -1);
+      }
+      break;
+    }
+    case 14: sqlite3_result_int(ctx, (int)SQLITE_PTR_TO_INT(sqlite3_user_data(ctx))); break;
+    case 15: sqlite3_result_int(ctx, sqlite3_value_bytes(x)); break;
+    case 16: sqlite3_result_int(ctx, sqlite3_value_type(x)); break;
+    case 17: sqlite3_result_int(ctx, sqlite3_value_int(x)); break;
+    case 18: sqlite3_result_error_code(ctx, 0); break;
+    case 19: sqlite3_result_text(ctx, "abc\0def", -1, SQLITE_STATIC); break;
+    case 20: sqlite3_result_error(ctx, "partial message", 7); break;
+    case 22: sqlite3_result_text64(ctx, "a\0b\0c", 5, SQLITE_TRANSIENT, SQLITE_UTF16LE); break;
+    case 23: sqlite3_result_error(ctx, "first", -1); sqlite3_result_error_code(ctx, SQLITE_BUSY); break;
+    case 25: sqlite3_result_text(ctx, "ten bytes!", 10, SQLITE_STATIC); break;
+    case 26: sqlite3_result_text64(ctx, "a\0b\0", 4, SQLITE_TRANSIENT, SQLITE_UTF16); break;
+    case 27: sqlite3_result_text64(ctx, "abcdef", 3, SQLITE_TRANSIENT, SQLITE_UTF8); break;
+    case 28:
+      sqlite3_set_auxdata(ctx, 1, SQLITE_INT_TO_PTR(sqlite3_value_int(x)), ktAuxDel);
+      sqlite3_result_int(ctx, sqlite3_value_int(x));
+      break;
+    case 29: sqlite3_result_text(ctx, "abc", -1, SQLITE_STATIC); sqlite3_result_error_nomem(ctx); break;
+    default: sqlite3_result_int(ctx, argc); break;
+  }
+}
+typedef struct KtSum { sqlite3_int64 n, s; } KtSum;
+static void ktSumStep(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  KtSum *p = (KtSum*)sqlite3_aggregate_context(ctx, sizeof(KtSum));
+  if( p==0 ) return;
+  if( sqlite3_value_type(argv[0])==SQLITE_TEXT ){
+    const char *z = (const char*)sqlite3_value_text(argv[0]);
+    if( strcmp(z, "err")==0 ){ sqlite3_result_error(ctx, "step error", -1); return; }
+    if( strcmp(z, "nomem")==0 ){ sqlite3_result_error_nomem(ctx); return; }
+    if( strcmp(z, "code")==0 ){ sqlite3_result_error_code(ctx, SQLITE_ABORT); return; }
+    if( strcmp(z, "skip")==0 ){ ctx->isError = -1; ctx->skipFlag = 1; return; }
+    if( strcmp(z, "zero")==0 ){ sqlite3_result_error_code(ctx, 0); return; }
+  }
+  p->n++;
+  p->s += sqlite3_value_int64(argv[0]);
+}
+static void ktSumInverse(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  KtSum *p = (KtSum*)sqlite3_aggregate_context(ctx, sizeof(KtSum));
+  if( p==0 ) return;
+  p->n--;
+  p->s -= sqlite3_value_int64(argv[0]);
+}
+static void ktSumResult(sqlite3_context *ctx, KtSum *p){
+  if( p==0 ){
+    sqlite3_result_null(ctx);
+  }else if( p->s==666 ){
+    sqlite3_result_error(ctx, "final error", -1);
+  }else if( p->s==555 ){
+    /* no result */
+  }else if( p->s==777 ){
+    sqlite3_result_text(ctx, "seven", -1, SQLITE_STATIC);
+  }else{
+    sqlite3_result_int64(ctx, p->s*1000 + p->n);
+  }
+}
+static void ktSumValue(sqlite3_context *ctx){
+  ktSumResult(ctx, (KtSum*)sqlite3_aggregate_context(ctx, 0));
+}
+static void ktSumFinal(sqlite3_context *ctx){
+  printf("< ktsumfinal\n");
+  ktSumResult(ctx, (KtSum*)sqlite3_aggregate_context(ctx, 0));
 }
 static void kvCommand(char *zLine){
   char *a[KV_MAXTOK];
@@ -5538,11 +5642,205 @@ static void katVdbe(void){
     "reg 14 i 99\nreg 15 i 45\nreg 16 i 6\nreg 17 r c000000000000000\nreg 19 i 0\nreg 20 i 0\nstep\n"
     "regs 1 2\nregs 18 1\ncounter 7\ncounter 8\nstep\nregs 19 2\ncounter 7\ncounter 8\ncounter 4\nsreset\n"
     "counter 7\ncounter 8\nend",
+    /* Function: kt_fn's result calls, each into its own register, with the subtype opcodes */
+    "new\nop Integer 0 1 0\nop4 String8 0 2 0 0 abc\nfunccall 0 1 20 2 kt_fn 0\nop Integer 1 1 0\n"
+    "op4real Real 0 2 0 4004000000000000\nfunccall 0 1 21 2 kt_fn 0\nop Integer 2 1 0\nop Integer 7 2 0\n"
+    "funccall 0 1 22 2 kt_fn 0\nop Integer 3 1 0\nop Integer 42 2 0\nfunccall 0 1 23 2 kt_fn 0\n"
+    "op Integer 4 1 0\nop4 String8 0 2 0 0 hey\nfunccall 0 1 24 2 kt_fn 0\nop Integer 5 1 0\n"
+    "op Integer 1 2 0\nfunccall 0 1 25 2 kt_fn 0\nop Integer 10 1 0\nop Integer 4 2 0\n"
+    "funccall 0 1 26 2 kt_fn 0\nop Integer 12 1 0\nop Integer 9 3 0\nop Integer 1 2 0\nop SetSubtype 3 2 0\n"
+    "funccall 0 1 27 2 kt_fn 0\nop Integer 14 1 0\nfunccall 0 1 28 2 kt_fn 0\nop Integer 14 1 0\n"
+    "funccall 0 1 29 2 kt_fns 0\nop Integer 15 1 0\nop Integer 12345 2 0\nfunccall 0 1 30 2 kt_fn 0\n"
+    "op Integer 16 1 0\nop4real Real 0 2 0 4004000000000000\nfunccall 0 1 31 2 kt_fn 0\nop Integer 17 1 0\n"
+    "op4i64 Int64 0 2 0 5000000000\nfunccall 0 1 32 2 kt_fn 0\nop Integer 18 1 0\nfunccall 0 1 33 2 kt_fn 0\n"
+    "op Integer 19 1 0\nfunccall 0 1 34 2 kt_fn 0\nop Integer 22 1 0\nfunccall 0 1 35 2 kt_fn 0\n"
+    "op Integer 25 1 0\nfunccall 0 1 36 2 kt_fn 0\nop Integer 99 1 0\nfunccall 0 1 37 2 kt_fn 0\n"
+    "op Integer 11 1 0\nop Integer 300 2 0\nfunccall 0 1 38 2 kt_fns 0\nop Integer 26 1 0\n"
+    "funccall 0 1 39 2 kt_fn 0\nop Integer 27 1 0\nfunccall 0 1 40 2 kt_fn 0\nop Integer 0 1 0\n"
+    "op Null 0 2 0\nfunccall 0 1 41 2 kt_fn 0\nop Integer 3 1 0\nop Null 0 2 0\nfunccall 0 1 42 2 kt_fn 0\n"
+    "op Integer 4 1 0\nop Null 0 2 0\nfunccall 0 1 43 2 kt_fn 0\nop Integer 4 1 0\nop Integer 0 2 0\n"
+    "op Blob 0 2 0\nfunccall 0 1 44 2 kt_fn 0\nop Integer 15 1 0\nop Null 0 2 0\nfunccall 0 1 45 2 kt_fn 0\n"
+    "op ResultRow 20 26 0\nop GetSubtype 38 46 0\nop GetSubtype 20 47 0\nop Null 0 5 0\n"
+    "op SetSubtype 5 38 0\nop GetSubtype 38 48 0\nop Integer 263 5 0\nop SetSubtype 5 38 0\n"
+    "op GetSubtype 38 49 0\nop ClrSubtype 38 0 0\nop GetSubtype 38 50 0\nop ResultRow 46 5 0\nop Halt 0 0 0\n"
+    "set nMem 50\nready\nstep\nregs 1 3\nregs 20 26\nstep\nregs 46 5\nstep\nvst\ndbst\ndump\nend",
+    /* Function in a UTF-16 database: results are in the database's encoding */
+    "new\nenc 2\nop Integer 26 1 0\nfunccall 0 1 20 2 kt_fn 0\nop Integer 27 1 0\nfunccall 0 1 21 2 kt_fn 0\n"
+    "op Integer 0 1 0\nop4 String8 0 2 0 0 abc\nfunccall 0 1 22 2 kt_fn 0\nop Integer 3 1 0\n"
+    "op Integer 42 2 0\nfunccall 0 1 23 2 kt_fn 0\nop Integer 19 1 0\nfunccall 0 1 24 2 kt_fn 0\n"
+    "op Integer 22 1 0\nfunccall 0 1 25 2 kt_fn 0\nop Integer 25 1 0\nfunccall 0 1 26 2 kt_fn 0\n"
+    "op Integer 15 1 0\nop4 String8 0 2 0 0 abc\nfunccall 0 1 27 2 kt_fn 0\nop Integer 4 1 0\n"
+    "op4 String8 0 2 0 0 hey\nfunccall 0 1 28 2 kt_fn 0\nop ResultRow 20 9 0\nop Halt 0 0 0\nset nMem 28\n"
+    "ready\nstep\nregs 20 9\nend",
+    /* Function fails: sqlite3_result_error */
+    "new\nop Integer 6 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: sqlite3_result_error_code with no result */
+    "new\nop Integer 7 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: sqlite3_result_error_toobig */
+    "new\nop Integer 8 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: sqlite3_result_error_nomem */
+    "new\nop Integer 9 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: sqlite3_result_error of seven bytes of a message */
+    "new\nop Integer 20 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: sqlite3_result_error, then sqlite3_result_error_code */
+    "new\nop Integer 23 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: a result, then sqlite3_result_error_nomem */
+    "new\nop Integer 29 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function fails: nothing: sqlite3_result_subtype by a function not declared to */
+    "new\nop Integer 11 1 0\nop Integer 5 2 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nreg 3 s was3\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function results past the length limit: text, a copied value and a zero blob are too big */
+    "new\nop Integer 25 1 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "limitlen 9\nstep\nregs 3 1\nvst\ndbst\nsreset\nlimitlen 10\nstep\nregs 3 1\nend",
+    /* Function result past the length limit (mode 0) */
+    "new\nop Integer 0 1 0\nop4 String8 0 2 0 0 0123456789\nop Integer 99 4 0\nlimitlen 9\n"
+    "funccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 1\nvst\n"
+    "dbst\nend",
+    /* Function result past the length limit (mode 10) */
+    "new\nop Integer 10 1 0\nop Integer 10 2 0\nop Integer 99 4 0\nlimitlen 9\nfunccall 0 1 3 2 kt_fn 0\n"
+    "op ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* Function result past the length limit (mode 3) */
+    "new\nop Integer 3 1 0\nop Integer 1234567890 2 0\nop Integer 99 4 0\nlimitlen 9\n"
+    "funccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 1\nvst\n"
+    "dbst\nend",
+    /* PureFunc is called as Function is */
+    "new\nop Integer 99 1 0\nop Integer 7 2 0\nfunccall 0 1 3 2 kt_fn 1\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nstep\nregs 3 1\ndump\nend",
+    /* a result too big once it is converted to the database's UTF-16 */
+    "new\nenc 2\nop Integer 3 1 0\nop Integer 12345 2 0\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\n"
+    "op Halt 0 0 0\nset nMem 3\nready\nlimitlen 9\nstep\nregs 3 1\nvst\ndbst\nend",
+    /* a result that cannot be copied: sqlite3_result_blob out of memory */
+    "new\nop Integer 4 1 0\nop4 String8 0 2 0 0 hey\nfunccall 0 1 3 2 kt_fn 0\nop ResultRow 3 1 0\n"
+    "op Halt 0 0 0\nset nMem 3\nready\nheaplimit 1\nstep\nheaplimit 0\nregs 3 1\nvst\ndbst\nend",
+    /* aux data of argument 1 belongs to its call; of argument -1, to the statement */
+    "new\nop Integer 13 1 0\nop Integer 5 2 0\nfunccall 2 1 3 2 kt_fn 0\nop Integer 6 2 0\n"
+    "funccall 2 1 4 2 kt_fn 0\nop Integer 21 1 0\nop Integer 7 2 0\nfunccall 0 1 5 2 kt_fn 0\n"
+    "op Integer 8 2 0\nfunccall 0 1 6 2 kt_fn 0\nop ResultRow 3 4 0\nop Halt 0 0 0\nset nMem 6\nready\nstep\n"
+    "regs 3 4\nauxlist\nstep\nauxlist\nsreset\nauxlist\nend",
+    /* sqlite3_set_auxdata over aux data that is there: its destructor runs; another call's is its own */
+    "new\nop Integer 2 6 0\nop Integer 28 1 0\nop Integer 5 2 0\nfunccall 2 1 3 2 kt_fn 0\nop Integer 6 2 0\n"
+    "funccall 2 1 4 2 kt_fn 0\nop ResultRow 3 2 0\nop DecrJumpZero 6 10 0\nop Goto 0 2 0\nop Halt 0 0 0\n"
+    "set nMem 6\nready\nstep\nauxlist\nstep\nauxlist\nstep\nauxlist\nsreset\nauxlist\nend",
+    /* aux data of a Function whose constant-argument mask is 0: kept for the next call, or deleted at once */
+    "new\nop Integer 3 6 0\nop Integer 13 1 0\nop Integer 5 2 0\nfunccall 0 1 3 2 kt_fn 0\n"
+    "op Integer 21 1 0\nop Integer 8 2 0\nfunccall 0 1 4 2 kt_fn 0\nop ResultRow 3 2 0\nop AddImm 2 1 0\n"
+    "op DecrJumpZero 6 12 0\nop Goto 0 2 0\nop Halt 0 0 0\nset nMem 6\nready\nstep\nregs 3 2\nauxlist\nstep\n"
+    "regs 3 2\nauxlist\nstep\nregs 3 2\nauxlist\nstep\nvst\nauxlist\nsreset\nauxlist\nend",
+    /* aux data of a Function whose constant-argument mask is 2: kept for the next call, or deleted at once */
+    "new\nop Integer 3 6 0\nop Integer 13 1 0\nop Integer 5 2 0\nfunccall 2 1 3 2 kt_fn 0\n"
+    "op Integer 21 1 0\nop Integer 8 2 0\nfunccall 0 1 4 2 kt_fn 0\nop ResultRow 3 2 0\nop AddImm 2 1 0\n"
+    "op DecrJumpZero 6 12 0\nop Goto 0 2 0\nop Halt 0 0 0\nset nMem 6\nready\nstep\nregs 3 2\nauxlist\nstep\n"
+    "regs 3 2\nauxlist\nstep\nregs 3 2\nauxlist\nstep\nvst\nauxlist\nsreset\nauxlist\nend",
+    /* aux data of a Function whose constant-argument mask is 3: kept for the next call, or deleted at once */
+    "new\nop Integer 3 6 0\nop Integer 13 1 0\nop Integer 5 2 0\nfunccall 3 1 3 2 kt_fn 0\n"
+    "op Integer 21 1 0\nop Integer 8 2 0\nfunccall 0 1 4 2 kt_fn 0\nop ResultRow 3 2 0\nop AddImm 2 1 0\n"
+    "op DecrJumpZero 6 12 0\nop Goto 0 2 0\nop Halt 0 0 0\nset nMem 6\nready\nstep\nregs 3 2\nauxlist\nstep\n"
+    "regs 3 2\nauxlist\nstep\nregs 3 2\nauxlist\nstep\nvst\nauxlist\nsreset\nauxlist\nend",
+    /* aux data that cannot be allocated: its destructor is called at once */
+    "new\nop Integer 13 1 0\nop Integer 5 2 0\nfunccall 2 1 3 2 kt_fn 0\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nheaplimit 1\nstep\nheaplimit 0\nregs 3 1\nvst\ndbst\nauxlist\ncounter 4\nend",
+    /* AggStep, AggValue, AggInverse and AggFinal; AggStep becomes AggStep1 when it first runs; a final of no rows */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop Integer 7 1 0\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggValue 3 1 4 kt_sum 1\nop ResultRow 3 2 0\n"
+    "op Integer 5 1 0\nop4func AggInverse 1 1 3 kt_sum 1\nchp5 1\nop4func AggValue 3 1 5 kt_sum 1\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 3 0\nop4func AggFinal 6 1 0 kt_sum 1\n"
+    "op ResultRow 6 1 0\nop Halt 0 0 0\nset nMem 6\nready\ndump\nstep\nregs 3 2\ndump\nstep\nregs 3 3\nstep\n"
+    "regs 6 1\nstep\nvst\nend",
+    /* aggregates in a UTF-16 database: a text result is converted */
+    "new\nenc 2\nop Null 0 3 0\nop Integer 777 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggValue 0 1 4 kt_sum 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 2 0\nop Halt 0 0 0\n"
+    "set nMem 4\nready\nstep\nregs 3 2\nend",
+    /* an aggregate's register released before its final: the final runs then, and the step starts again */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop ResultRow 3 1 0\n"
+    "op Integer 7 1 0\nop Null 0 3 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\nop Integer 7 3 0\nop4func AggStep 0 1 3 kt_sum 1\n"
+    "chp5 1\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nstep\nregs 3 1\nstep\nregs 3 1\nstep\n"
+    "regs 3 1\nstep\nvst\ncounter 4\nend",
+    /* aux data set by an aggregate's step: kept with the step's address */
+    "new\nop Null 0 3 0\nop Integer 2 6 0\nop4func AggStep 0 4 3 kt_fn 2\nchp5 2\nop ResultRow 3 1 0\n"
+    "op DecrJumpZero 6 7 0\nop Goto 0 3 0\nop Halt 0 0 0\nset nMem 6\nready\nreg 4 i 13\nreg 5 i 9\nstep\n"
+    "regs 3 1\nauxlist\nstep\nregs 3 1\nauxlist\nstep\nvst\nend",
+    /* an aggregate's step fails, and the statement runs again: the context starts without the error */
+    "new\nop Null 0 3 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\n"
+    "op ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 s err\nstep\nvst\nsreset\nreg 1 i 6\nstep\n"
+    "regs 3 1\nvst\nend",
+    /* an aggregate's step without a result: sqlite3_result_error_code(0) after a skip leaves the CollSeq's register */
+    "new\nop Null 0 3 0\nop Integer 0 6 0\nop4 String8 0 1 0 0 skip\nop4coll CollSeq 6 0 0 BINARY\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop ResultRow 6 1 0\nop Integer 0 6 0\nop4 String8 0 1 0 0 zero\n"
+    "op4coll CollSeq 6 0 0 BINARY\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop Integer 4 1 0\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 4 0\n"
+    "op Halt 0 0 0\nset nMem 6\nready\nstep\nregs 6 1\nstep\nregs 3 4\nvst\nend",
+    /* a skip, then sqlite3_result_error_code(0) at the same step: the skip is not repeated */
+    "new\nop Null 0 3 0\nop4coll CollSeq 6 0 0 BINARY\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op ResultRow 6 1 0\nop Goto 0 2 0\nset nMem 6\nready\nreg 1 s skip\nstep\nregs 6 1\nreg 1 s zero\nstep\n"
+    "regs 6 1\nreg 1 i 5\nstep\nregs 3 1\nend",
+    /* AggValue of a register that holds no aggregate: the value function's context sets it NULL */
+    "new\nop Integer 5 3 0\nop Integer 9 4 0\nop4func AggValue 3 1 4 kt_sum 1\nop ResultRow 3 2 0\n"
+    "op Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 2\nend",
+    /* an aggregate's context in a register that held a long string: the bytes are zeroed */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop ResultRow 3 1 0\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 3 s 0123456789abcdefghijklmnopqrstuvwxyz\nstep\nregs 3 1\nstep\nregs 3 1\nend",
+    /* an aggregate whose value and final set no result: NULL */
+    "new\nop Null 0 3 0\nop Integer 555 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop Integer 9 4 0\n"
+    "op4func AggValue 3 1 4 kt_sum 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 2 0\nop Halt 0 0 0\n"
+    "set nMem 4\nready\nstep\nregs 3 2\nend",
+    /* an aggregate's step fails: sqlite3_result_error */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4 String8 0 1 0 0 err\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\n"
+    "op Halt 0 0 0\nset nMem 3\nready\nstep\nregs 3 1\nvst\ndbst\nsreset\nregs 3 1\nend",
+    /* an aggregate's step fails: sqlite3_result_error_nomem */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4 String8 0 1 0 0 nomem\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\n"
+    "op ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nstep\nregs 3 1\nvst\ndbst\nsreset\nregs 3 1\nend",
+    /* an aggregate's step fails: sqlite3_result_error_code */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4 String8 0 1 0 0 code\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\n"
+    "op Halt 0 0 0\nset nMem 3\nready\nstep\nregs 3 1\nvst\ndbst\nsreset\nregs 3 1\nend",
+    /* an aggregate's step that skips: the CollSeq before it gets 1 in its register */
+    "new\nop Null 0 3 0\nop Integer 0 6 0\nop4 String8 0 1 0 0 skip\nop4coll CollSeq 6 0 0 BINARY\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop Integer 4 1 0\nop4coll CollSeq 0 0 0 BINARY\n"
+    "op4func AggStep 0 1 3 kt_sum 1\nchp5 1\nop4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 4 0\n"
+    "op Halt 0 0 0\nset nMem 6\nready\nstep\nregs 3 4\nend",
+    /* an aggregate's final fails (AggFinal) */
+    "new\nop Null 0 3 0\nop Integer 666 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 2 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 2\n"
+    "vst\ndbst\nend",
+    /* an aggregate's final fails (AggValue) */
+    "new\nop Null 0 3 0\nop Integer 666 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggValue 3 1 4 kt_sum 1\nop ResultRow 3 2 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nregs 3 2\n"
+    "vst\ndbst\nend",
+    /* an aggregate's step that cannot allocate its context */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nheaplimit 100\n"
+    "step\nheaplimit 0\nregs 3 1\nvst\ndbst\ncounter 4\nend",
+    /* an aggregate's step that cannot allocate the bytes of its aggregate context */
+    "new\nop Null 0 3 0\nop Integer 5 1 0\nop4func AggStep 0 1 3 kt_sum 1\nchp5 1\n"
+    "op4func AggFinal 3 1 0 kt_sum 1\nop ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nheaplimit 120\n"
+    "step\nheaplimit 0\nregs 3 1\nvst\ndbst\ncounter 4\nend",
+    /* the context of an aggregate step of three arguments is charged 128 bytes: heap room of 128 */
+    "new\nop Null 0 3 0\nop4func AggStep 0 4 3 kt_fn 3\nchp5 3\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "set nMem 6\nready\nreg 4 i 99\nheaplimit 128\nstep\nheaplimit 0\nvst\nregs 3 1\nend",
+    /* the context of an aggregate step of three arguments is charged 128 bytes: heap room of 129 */
+    "new\nop Null 0 3 0\nop4func AggStep 0 4 3 kt_fn 3\nchp5 3\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "set nMem 6\nready\nreg 4 i 99\nheaplimit 129\nstep\nheaplimit 0\nvst\nregs 3 1\nend",
     /* ---- end of the interpreter cases ---- */
   };
   int i;
   if( sqlite3_open(":memory:", &kvDb)!=SQLITE_OK ){ printf("open failed\n"); exit(1); }
   sqlite3_db_config(kvDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
+  sqlite3_create_function_v2(kvDb, "kt_fn", -1, SQLITE_UTF8, SQLITE_INT_TO_PTR(77), ktFn, 0, 0, 0);
+  sqlite3_create_function_v2(kvDb, "kt_fns", -1, SQLITE_UTF8|SQLITE_RESULT_SUBTYPE, SQLITE_INT_TO_PTR(78), ktFn,
+                             0, 0, 0);
+  sqlite3_create_window_function(kvDb, "kt_sum", 1, SQLITE_UTF8, 0, ktSumStep, ktSumFinal, ktSumValue,
+                                 ktSumInverse, 0);
   sqlite3_exec(kvDb, "create table t1(a,b); create table t2(c,d);"
                "create table t3(i int, r real, t text, b blob, a any, n integer,"
                " g int generated always as (i+1) stored, v int as (i+2) virtual) strict;", 0, 0, 0);

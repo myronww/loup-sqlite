@@ -17,6 +17,11 @@ behind the rules are in `docs/decisions/`.
 - **Keep SQLite's comments that explain why.** Drop comments that only describe C mechanics.
 - **Keep magic numbers and error strings byte-identical.** Error messages are part of the observable behaviour the
   oracle checks.
+- **Port the branch of an `#ifdef` that the build compiles.** `oracle/compile-options.txt` is the build; an
+  option it does not name is off. So `sqlite3_result_subtype` has no misuse error (no `SQLITE_STRICT_SUBTYPE`),
+  and the API takes no extra checks of its arguments (no `SQLITE_ENABLE_API_ARMOR`). Where the unchecked C is
+  undefined, as `sqlite3_result_blob` of a negative length is, the port need not match it, and the oracle does
+  not test it.
 
 ## 2. Package layout
 

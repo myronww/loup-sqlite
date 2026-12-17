@@ -20,7 +20,8 @@
 # Not in the known answers, and tested here directly: P4_TABLEREF, which C prints as raw memory.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_LENGTH,
-                           SQLITE_LIMIT_TRIGGER_DEPTH);
+                           SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_CONSTRAINT, SQLITE_BUSY, SQLITE_ABORT, SQLITE_UTF16LE,
+                           SQLITE_RESULT_SUBTYPE, SQLITE_UTF16);
 from sqlite.db import (Sqlite3, Savepoint, newConnection, SQLITE_MAX_VDBE_OP, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP,
                        SQLITE_DeferFKs, SQLITE_CorruptRdOnly, DBFLAG_SchemaChange, expirePreparedStatements);
 from sqlite.api.main import (rollbackAll, closeSavepoints);
@@ -29,27 +30,34 @@ from sqlite.collseq import (CollSeq);
 from sqlite.funcs.core import (registerBuiltinFunctions);
 from sqlite.parse.context import (Parse);
 from sqlite.compile.objects import (FuncDef, Table, Column, COLTYPE_ANY, COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER,
-                                    COLTYPE_REAL, COLTYPE_TEXT, COLFLAG_STORED, COLFLAG_VIRTUAL);
+                                    COLTYPE_REAL, COLTYPE_TEXT, COLFLAG_STORED, COLFLAG_VIRTUAL, SQLITE_FUNC_ENCMASK,
+                                    SQLITE_FUNC_UNSAFE);
 from sqlite.api.main import (progressHandler, interrupt);
 from sqlite.vdbe.vdbe import (step, reset, finalize);
 from sqlite.compile.callback import (findCollSeq, findFunction, setTextEncoding);
 from sqlite.compile.auth import (setAuthorizer);
-from sqlite.mem.malloc import (memoryUsed, oomFault, hardHeapLimit64);
-from sqlite.util.bytes import (fromList, getByte, textBytes);
+from sqlite.mem.malloc import (memoryUsed, oomFault, hardHeapLimit64, dbMallocRaw);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes, getBE, putBE);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
 from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Int, MEM_Str, MEM_Real, MEM_AffMask, MEM_Blob, MEM_IntReal, MEM_Zero,
-                                 MEM_Subtype, MEM_Dyn, SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_INTEGER,
+                                 MEM_Subtype, MEM_Dyn, MEM_Agg, SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_INTEGER,
                                  SQLITE_AFF_REAL, memSetInt64, memSetDouble, memSetStr, valueNew,
                                  valueFree, memCopy, memSetZeroBlob, changeEncoding, xdelStatic, xdelTransient,
-                                 xdelFunc, memStringify);
+                                 xdelFunc, memStringify, valueType);
 from sqlite.vdbe.vdbetrace import (vdbeExpandSql);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueInt, valueInt64, valueDouble, valueTextUtf8,
+                                 valueBlob, valueBytes, valueSubtype, resultValue, resultInt, resultInt64,
+                                 resultDouble, resultText, resultText64, resultBlob, resultNull, resultError,
+                                 resultErrorCode, resultErrorToobig, resultErrorNomem, resultZeroblob, resultSubtype,
+                                 getAuxdata, setAuxdata, userData, aggregateContext);
 from sqlite.vdbe.record import (KeyInfo, keyInfoAlloc);
 from sqlite.vdbe.opcodes import (OP_COUNT, OP_Init, OP_Noop, OP_Halt, OP_OpenDup, OP_Eq, OP_Abortable,
                                  OPFLG_JUMP, OPFLG_JUMP0, SQLITE_MX_JUMP_OPCODE, opcodeName, opcodeByName,
                                  opcodeProperty);
 from sqlite.util.vlist import (vlistAdd);
 from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, P4_STATIC, P4_DYNAMIC, P4_TABLE, P4_TABLEREF,
-                                 P4_NOTUSED, COLNAME_N, VDBE_READY_STATE, VDBE_RUN_STATE, ADDR, AuxData, CACHE_STALE);
+                                 P4_NOTUSED, COLNAME_N, VDBE_READY_STATE, VDBE_RUN_STATE, ADDR, AuxData, CACHE_STALE,
+                                 Sqlite3Context, SIZEOF_AUXDATA);
 from sqlite.vdbe.vdbeaux import (vdbeCreate, vdbeSetSql, addDblquoteStr, usesDoubleQuotedString, addOp0, addOp1,
                                  addOp2, addOp3, addOp4Int, vdbeGoto, loadString, multiLoad, addOp4, addOp4Coll,
                                  addOp4KeyInfo, addOp4Func, addOp4Mem, addOp4Table, addOp4Program,
@@ -238,6 +246,7 @@ func cellOut(p: Mem, nFrame: int): string {
         if ((p.flags & MEM_Zero) != 0) { out = out + " zero=" + str(p.i); }
     }
     if ((p.flags & MEM_Subtype) != 0) { out = out + " sub=" + str(p.eSubtype); }
+    if ((p.flags & MEM_Agg) != 0) { out = out + " n=" + str(p.n); }
     return out;
 }
 
@@ -318,6 +327,179 @@ class Rig {
 
 # What the hooks and destructors that ran in a command said, in order.
 var gLog: list[string] = [];
+
+# The SQL functions of the interpreter cases, as kat.c defines them: kt_fn(mode, x) makes the API call that mode
+# names (kt_fns is the same, declared SQLITE_RESULT_SUBTYPE); kt_sum(x) is a window aggregate keeping a count and
+# a sum, whose text arguments "err", "nomem", "code", "skip" and "zero" make errors; its final says it ran.
+safe func ktAuxDeleter(v: int): fn(): void {
+    return func(): void {
+        global gLog;
+        gLog.push("ktauxdel " + str(v));
+    };
+}
+
+safe func ktFn(pCtx0: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let ctx = pCtx0;
+    let mode = valueInt(argv[0]);
+    let x = if (argc > 1) { argv[1] } else { argv[0] };
+    if (mode == 0) { resultValue(ctx, x); }
+    else if (mode == 1) { resultInt64(ctx, valueInt64(x)); }
+    else if (mode == 2) { resultDouble(ctx, valueDouble(x)); }
+    else if (mode == 3) {
+        let has = valueTextUtf8(edits: x);
+        let n = valueBytes(edits: x);
+        resultText(ctx, if (has) { Some(x.z) } else { None }, x.zOff, n, xdelTransient());
+    } else if (mode == 4) {
+        let has = valueBlob(edits: x);
+        let n = valueBytes(edits: x);
+        resultBlob(ctx, if (has) { Some(x.z) } else { None }, x.zOff, n, xdelTransient());
+    } else if (mode == 5) { resultNull(ctx); }
+    else if (mode == 6) { resultError(ctx, Some(fromList(textBytes("kt error"))), 0, -1); }
+    else if (mode == 7) { resultErrorCode(ctx, SQLITE_CONSTRAINT); }
+    else if (mode == 8) { resultErrorToobig(ctx); }
+    else if (mode == 9) { resultErrorNomem(ctx); }
+    else if (mode == 10) { resultZeroblob(ctx, valueInt(x)); }
+    else if (mode == 11) { resultInt(ctx, 1); resultSubtype(ctx, valueInt(x)); }
+    else if (mode == 12) { resultInt(ctx, valueSubtype(x)); }
+    else if (mode == 13 || mode == 21) {
+        let iArg = if (mode == 13) { 1 } else { -1 };
+        match (getAuxdata(ctx, iArg)) {
+            Some(a) => { resultInt(ctx, a); }
+            None => {
+                let v = valueInt(x);
+                setAuxdata(ctx, iArg, v, ktAuxDeleter(v), true);
+                resultInt(ctx, -1);
+            }
+        }
+    } else if (mode == 14) { resultInt(ctx, userData(ctx)); }
+    else if (mode == 15) { resultInt(ctx, valueBytes(edits: x)); }
+    else if (mode == 16) { resultInt(ctx, valueType(x)); }
+    else if (mode == 17) { resultInt(ctx, valueInt(x)); }
+    else if (mode == 18) { resultErrorCode(ctx, 0); }
+    else if (mode == 19) {
+        resultText(ctx, Some(fromList([97 as uint8, 98 as uint8, 99 as uint8, 0 as uint8, 100 as uint8, 101 as uint8,
+                                       102 as uint8, 0 as uint8])), 0, -1, xdelStatic());
+    } else if (mode == 20) { resultError(ctx, Some(fromList(textBytes("partial message"))), 0, 7); }
+    else if (mode == 22) {
+        resultText64(ctx, Some(fromList([97 as uint8, 0 as uint8, 98 as uint8, 0 as uint8, 99 as uint8, 0 as uint8])), 0, 5,
+                     xdelTransient(), SQLITE_UTF16LE);
+    } else if (mode == 23) {
+        resultError(ctx, Some(fromList(textBytes("first"))), 0, -1);
+        resultErrorCode(ctx, SQLITE_BUSY);
+    } else if (mode == 25) { resultText(ctx, Some(fromList(textBytes("ten bytes!"))), 0, 10, xdelStatic()); }
+    else if (mode == 26) {
+        resultText64(ctx, Some(fromList([97 as uint8, 0 as uint8, 98 as uint8, 0 as uint8, 0 as uint8])), 0, 4,
+                     xdelTransient(), SQLITE_UTF16);
+    } else if (mode == 27) {
+        resultText64(ctx, Some(fromList(textBytes("abcdef"))), 0, 3, xdelTransient(), SQLITE_UTF8);
+    } else if (mode == 28) {
+        let v = valueInt(x);
+        setAuxdata(ctx, 1, v, ktAuxDeleter(v), true);
+        resultInt(ctx, v);
+    } else if (mode == 29) {
+        resultText(ctx, Some(fromList([97 as uint8, 98 as uint8, 99 as uint8, 0 as uint8])), 0, -1, xdelStatic());
+        resultErrorNomem(ctx);
+    }
+    else { resultInt(ctx, argc); }
+}
+
+# KtSum: a count and a sum, as two 8-byte integers in the aggregate context.
+func ktGet(z: ByteBuf, i: int): int {
+    return ((getBE(z, i * 8, 8) as wrapping uint64) as wrapping int64) as int;
+}
+
+func ktPut(edits z: ByteBuf, i: int, v: int): void {
+    putBE(edits: z, i * 8, 8, ((v as wrapping int64) as wrapping uint64) as uint64);
+}
+
+safe func ktIsText(x: Mem, s: string): bool {
+    let m = x;
+    if (!valueTextUtf8(edits: m)) { return false; }
+    let b = textBytes(s);
+    if (m.n != b.len()) { return false; }
+    var i = 0;
+    while (i < m.n) {
+        if (getByte(m.z, m.zOff + i) != b[i] as int) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+safe func ktSumStep(pCtx0: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let ctx = pCtx0;
+    let pz = aggregateContext(ctx, 16);
+    if (pz == None) { return; }
+    var z = pz.unwrap();
+    if (valueType(argv[0]) == 3) {
+        if (ktIsText(argv[0], "err")) { resultError(ctx, Some(fromList(textBytes("step error"))), 0, -1); return; }
+        if (ktIsText(argv[0], "nomem")) { resultErrorNomem(ctx); return; }
+        if (ktIsText(argv[0], "code")) { resultErrorCode(ctx, SQLITE_ABORT); return; }
+        if (ktIsText(argv[0], "skip")) { ctx.isError = -1; ctx.skipFlag = 1; return; }
+        if (ktIsText(argv[0], "zero")) { resultErrorCode(ctx, 0); return; }
+    }
+    ktPut(edits: z, 0, ktGet(z, 0) + 1);
+    ktPut(edits: z, 1, ktGet(z, 1) + valueInt64(argv[0]));
+}
+
+safe func ktSumInverse(pCtx0: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pz = aggregateContext(pCtx0, 16);
+    if (pz == None) { return; }
+    var z = pz.unwrap();
+    ktPut(edits: z, 0, ktGet(z, 0) - 1);
+    ktPut(edits: z, 1, ktGet(z, 1) - valueInt64(argv[0]));
+}
+
+safe func ktSumResult(ctx: Sqlite3Context, pz: Option[ByteBuf]): void {
+    match (pz) {
+        None => { resultNull(ctx); }
+        Some(z) => {
+            let s = ktGet(z, 1);
+            if (s == 555) {
+                # no result
+            } else if (s == 666) {
+                resultError(ctx, Some(fromList(textBytes("final error"))), 0, -1);
+            } else if (s == 777) {
+                resultText(ctx, Some(fromList(textBytes("seven"))), 0, -1, xdelStatic());
+            } else {
+                resultInt64(ctx, s * 1000 + ktGet(z, 0));
+            }
+        }
+    }
+}
+
+safe func ktSumValue(ctx: Sqlite3Context): void {
+    ktSumResult(ctx, aggregateContext(ctx, 0));
+}
+
+safe func ktSumFinal(ctx: Sqlite3Context): void {
+    global gLog;
+    gLog.push("ktsumfinal");
+    ktSumResult(ctx, aggregateContext(ctx, 0));
+}
+
+# As sqlite3_create_function_v2 and sqlite3_create_window_function define them (sqlite3CreateFunc).
+safe func ktDefine(db: Sqlite3, zName: string, nArg: int, flags: int, pUserData: int, xSFunc: string, xFinal: string,
+                   xValue: string, xInverse: string): void {
+    let p = findFunction(db, textBytes(zName), nArg, SQLITE_UTF8, true).unwrap();
+    p.funcFlags = (p.funcFlags & SQLITE_FUNC_ENCMASK) | flags | SQLITE_FUNC_UNSAFE;
+    p.xSFunc = xSFunc;
+    p.xFinalize = xFinal;
+    p.xValue = xValue;
+    p.xInverse = xInverse;
+    p.pUserData = pUserData;
+    p.nArg = nArg;
+}
+
+safe func registerKtFunctions(db: Sqlite3): void {
+    registerStep("ktFn", ktFn);
+    registerStep("ktSumStep", ktSumStep);
+    registerStep("ktSumInverse", ktSumInverse);
+    registerFinal("ktSumValue", ktSumValue);
+    registerFinal("ktSumFinal", ktSumFinal);
+    ktDefine(db, "kt_fn", -1, 0, 77, "ktFn", "", "", "");
+    ktDefine(db, "kt_fns", -1, SQLITE_RESULT_SUBTYPE, 78, "ktFn", "", "", "");
+    ktDefine(db, "kt_sum", 1, 0, 0, "ktSumStep", "ktSumFinal", "ktSumValue", "ktSumInverse");
+}
 
 safe func logCommitHook(): int {
     gLog.push("hook commit");
@@ -972,6 +1154,7 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
     } else if (cmd == "aux" || cmd == "aux0") {
         # As sqlite3_set_auxdata adds one; aux0 has no destructor.
         let pAux = AuxData();
+        pAux.charge = dbMallocRaw(Some(g.db), SIZEOF_AUXDATA);
         pAux.iAuxOp = decimal(f[1]);
         pAux.iAuxArg = decimal(f[2]);
         if (cmd == "aux") {
@@ -1140,6 +1323,7 @@ func test_assembler_known_answers(): void {
     safe { installCompiler(); }
     let lines = katLines("vdbe.kat");
     var g = Rig();
+    registerKtFunctions(g.db);
     var pos = 0;
     var nCase = 0;
     var nCmd = 0;
@@ -1172,9 +1356,9 @@ func test_assembler_known_answers(): void {
         }
         expectEq(got.len(), k, caseName + ": answers to \"" + line + "\"");
     }
-    expectEq(nCase, 304, "cases");
-    expectEq(nCmd, 8735, "commands run");
-    expectEq(nAnswer, 8617, "answers compared");
+    expectEq(nCase, 347, "cases");
+    expectEq(nCmd, 9605, "commands run");
+    expectEq(nAnswer, 9554, "answers compared");
 }
 
 # The opcode table is C's: the numbers that code relies on, every name, and the jump opcodes first.

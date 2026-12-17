@@ -912,6 +912,164 @@ case("FilterAdd and Filter: the hash of integers, reals, text, blobs, NULL and s
           run=["step", "regs 1 2", "regs 18 1", "counter 7", "counter 8", "step", "regs 19 2", "counter 7",
                "counter 8", "counter 4", "sreset", "counter 7", "counter 8"]))
 
+# -- SQL functions (kt_fn, kt_fns and kt_sum: see kat.c) and the subtype opcodes
+def fn_calls(calls, nmem0=20):
+    """Each call (mode, ops that set register 2, function): kt_fn(mode, r[2]) into its own register from 20."""
+    ops = []
+    for k, (mode, setx, name) in enumerate(calls):
+        ops += [f"op Integer {mode} 1 0"] + setx + [f"funccall 0 1 {nmem0 + k} 2 {name} 0"]
+    return ops, nmem0 + len(calls) - 1
+OK_CALLS = [(0, ["op4 String8 0 2 0 0 abc"], "kt_fn"), (1, [f"op4real Real 0 2 0 4004000000000000"], "kt_fn"),
+            (2, ["op Integer 7 2 0"], "kt_fn"), (3, ["op Integer 42 2 0"], "kt_fn"),
+            (4, ["op4 String8 0 2 0 0 hey"], "kt_fn"), (5, ["op Integer 1 2 0"], "kt_fn"),
+            (10, ["op Integer 4 2 0"], "kt_fn"), (12, ["op Integer 9 3 0", "op Integer 1 2 0", "op SetSubtype 3 2 0"], "kt_fn"),
+            (14, [], "kt_fn"), (14, [], "kt_fns"), (15, ["op Integer 12345 2 0"], "kt_fn"),
+            (16, [f"op4real Real 0 2 0 4004000000000000"], "kt_fn"), (17, ["op4i64 Int64 0 2 0 5000000000"], "kt_fn"),
+            (18, [], "kt_fn"), (19, [], "kt_fn"), (22, [], "kt_fn"), (25, [], "kt_fn"), (99, [], "kt_fn"),
+            (11, ["op Integer 300 2 0"], "kt_fns"), (26, [], "kt_fn"), (27, [], "kt_fn"), (0, ["op Null 0 2 0"], "kt_fn"), (3, ["op Null 0 2 0"], "kt_fn"),
+            (4, ["op Null 0 2 0"], "kt_fn"), (4, ["op Integer 0 2 0", "op Blob 0 2 0"], "kt_fn"), (15, ["op Null 0 2 0"], "kt_fn")]
+ops, last = fn_calls(OK_CALLS)
+n = last - 19
+sub = 20 + [c[0] for c in OK_CALLS].index(11)       # kt_fns(11, 300): the register with a subtype
+case("Function: kt_fn's result calls, each into its own register, with the subtype opcodes",
+     prog(ops + [f"op ResultRow 20 {n} 0", f"op GetSubtype {sub} {last + 1} 0", f"op GetSubtype 20 {last + 2} 0",
+                 "op Null 0 5 0", f"op SetSubtype 5 {sub} 0", f"op GetSubtype {sub} {last + 3} 0",
+                 "op Integer 263 5 0", f"op SetSubtype 5 {sub} 0", f"op GetSubtype {sub} {last + 4} 0",
+                 f"op ClrSubtype {sub} 0 0", f"op GetSubtype {sub} {last + 5} 0",
+                 f"op ResultRow {last + 1} 5 0", "op Halt 0 0 0"], last + 5,
+          run=["step", f"regs 1 3", f"regs 20 {n}", "step", f"regs {last + 1} 5", "step", "vst", "dbst", "dump"]))
+U16 = [(26, [], "kt_fn"), (27, [], "kt_fn"), (0, ["op4 String8 0 2 0 0 abc"], "kt_fn"), (3, ["op Integer 42 2 0"], "kt_fn"), (19, [], "kt_fn"), (22, [], "kt_fn"),
+       (25, [], "kt_fn"), (15, ["op4 String8 0 2 0 0 abc"], "kt_fn"), (4, ["op4 String8 0 2 0 0 hey"], "kt_fn")]
+ops, last = fn_calls(U16)
+case("Function in a UTF-16 database: results are in the database's encoding",
+     prog(ops + [f"op ResultRow 20 {last - 19} 0", "op Halt 0 0 0"], last, pre=["enc 2"],
+          run=["step", f"regs 20 {last - 19}"]))
+for mode, setx, what in ((6, [], "sqlite3_result_error"), (7, [], "sqlite3_result_error_code with no result"),
+                         (8, [], "sqlite3_result_error_toobig"), (9, [], "sqlite3_result_error_nomem"),
+                         (20, [], "sqlite3_result_error of seven bytes of a message"),
+                         (23, [], "sqlite3_result_error, then sqlite3_result_error_code"),
+                         (29, [], "a result, then sqlite3_result_error_nomem"),
+                         (11, ["op Integer 5 2 0"], "nothing: sqlite3_result_subtype by a function not declared to")):
+    case(f"Function fails: {what}",
+         prog([f"op Integer {mode} 1 0"] + setx + ["funccall 0 1 3 2 kt_fn 0", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+              setup=["reg 3 s was3"], run=["step", "regs 3 1", "vst", "dbst"]))
+case("Function results past the length limit: text, a copied value and a zero blob are too big",
+     prog(["op Integer 25 1 0", "funccall 0 1 3 2 kt_fn 0", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+          setup=["limitlen 9"], run=["step", "regs 3 1", "vst", "dbst", "sreset", "limitlen 10", "step", "regs 3 1"]))
+for mode, setx in ((0, ["op4 String8 0 2 0 0 0123456789"]), (10, ["op Integer 10 2 0"]), (3, ["op Integer 1234567890 2 0"])):
+    case(f"Function result past the length limit (mode {mode})",
+         prog([f"op Integer {mode} 1 0"] + setx + ["op Integer 99 4 0", "limitlen 9", "funccall 0 1 3 2 kt_fn 0",
+                                                   "op ResultRow 3 1 0", "op Halt 0 0 0"], 4,
+              run=["step", "regs 3 1", "vst", "dbst"]))
+case("PureFunc is called as Function is",
+     prog(["op Integer 99 1 0", "op Integer 7 2 0", "funccall 0 1 3 2 kt_fn 1", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+          run=["step", "regs 3 1", "dump"]))
+case("a result too big once it is converted to the database's UTF-16",
+     prog(["op Integer 3 1 0", "op Integer 12345 2 0", "funccall 0 1 3 2 kt_fn 0", "op ResultRow 3 1 0",
+           "op Halt 0 0 0"], 3, pre=["enc 2"], setup=["limitlen 9"], run=["step", "regs 3 1", "vst", "dbst"]))
+case("a result that cannot be copied: sqlite3_result_blob out of memory",
+     prog(["op Integer 4 1 0", "op4 String8 0 2 0 0 hey", "funccall 0 1 3 2 kt_fn 0", "op ResultRow 3 1 0",
+           "op Halt 0 0 0"], 3, setup=["heaplimit 1"], run=["step", "heaplimit 0", "regs 3 1", "vst", "dbst"]))
+case("aux data of argument 1 belongs to its call; of argument -1, to the statement",
+     prog(["op Integer 13 1 0", "op Integer 5 2 0", "funccall 2 1 3 2 kt_fn 0", "op Integer 6 2 0",
+           "funccall 2 1 4 2 kt_fn 0", "op Integer 21 1 0", "op Integer 7 2 0", "funccall 0 1 5 2 kt_fn 0",
+           "op Integer 8 2 0", "funccall 0 1 6 2 kt_fn 0", "op ResultRow 3 4 0", "op Halt 0 0 0"], 6,
+          run=["step", "regs 3 4", "auxlist", "step", "auxlist", "sreset", "auxlist"]))
+case("sqlite3_set_auxdata over aux data that is there: its destructor runs; another call's is its own",
+     prog(["op Integer 2 6 0", "op Integer 28 1 0", "op Integer 5 2 0", "funccall 2 1 3 2 kt_fn 0",
+           "op Integer 6 2 0", "funccall 2 1 4 2 kt_fn 0", "op ResultRow 3 2 0", "op DecrJumpZero 6 @9 0",
+           "op Goto 0 @1 0", "op Halt 0 0 0"], 6,
+          run=["step", "auxlist", "step", "auxlist", "step", "auxlist", "sreset", "auxlist"]))
+# aux data
+AUXLOOP = ["op Integer 3 6 0", "op Integer 13 1 0", "op Integer 5 2 0", "funccall {m} 1 3 2 kt_fn 0",
+           "op Integer 21 1 0", "op Integer 8 2 0", "funccall 0 1 4 2 kt_fn 0", "op ResultRow 3 2 0",
+           "op AddImm 2 1 0", "op DecrJumpZero 6 @11 0", "op Goto 0 @1 0", "op Halt 0 0 0"]
+for m in (0, 2, 3):
+    case(f"aux data of a Function whose constant-argument mask is {m}: kept for the next call, or deleted at once",
+         prog([l.replace("{m}", str(m)) for l in AUXLOOP], 6,
+              run=["step", "regs 3 2", "auxlist", "step", "regs 3 2", "auxlist", "step", "regs 3 2", "auxlist", "step",
+                   "vst", "auxlist", "sreset", "auxlist"]))
+case("aux data that cannot be allocated: its destructor is called at once",
+     prog(["op Integer 13 1 0", "op Integer 5 2 0", "funccall 2 1 3 2 kt_fn 0", "op ResultRow 3 1 0",
+           "op Halt 0 0 0"], 3, setup=["heaplimit 1"],
+          run=["step", "heaplimit 0", "regs 3 1", "vst", "dbst", "auxlist", "counter 4"]))
+# aggregates
+AGG = ["op Null 0 3 0", "op Integer 5 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op Integer 7 1 0",
+       "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op4func AggValue 3 1 4 kt_sum 1", "op ResultRow 3 2 0",
+       "op Integer 5 1 0", "op4func AggInverse 1 1 3 kt_sum 1", "chp5 1", "op4func AggValue 3 1 5 kt_sum 1",
+       "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 3 0", "op4func AggFinal 6 1 0 kt_sum 1",
+       "op ResultRow 6 1 0", "op Halt 0 0 0"]
+case("AggStep, AggValue, AggInverse and AggFinal; AggStep becomes AggStep1 when it first runs; a final of no rows",
+     ["new"] + AGG + ["set nMem 6", "ready", "dump", "step", "regs 3 2", "dump", "step", "regs 3 3", "step", "regs 6 1",
+                      "step", "vst", "end"])
+case("aggregates in a UTF-16 database: a text result is converted",
+     prog(["op Null 0 3 0", "op Integer 777 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+           "op4func AggValue 0 1 4 kt_sum 1", "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 2 0",
+           "op Halt 0 0 0"], 4, pre=["enc 2"], run=["step", "regs 3 2"]))
+case("an aggregate's register released before its final: the final runs then, and the step starts again",
+     prog(["op Null 0 3 0", "op Integer 5 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op ResultRow 3 1 0",
+           "op Integer 7 1 0", "op Null 0 3 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+           "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 1 0", "op Integer 7 3 0", "op4func AggStep 0 1 3 kt_sum 1",
+           "chp5 1", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+          run=["step", "regs 3 1", "step", "regs 3 1", "step", "regs 3 1", "step", "vst", "counter 4"]))
+case("aux data set by an aggregate's step: kept with the step's address",
+     prog(["op Null 0 3 0", "op Integer 2 6 0", "op4func AggStep 0 4 3 kt_fn 2", "chp5 2", "op ResultRow 3 1 0",
+           "op DecrJumpZero 6 @6 0", "op Goto 0 @2 0", "op Halt 0 0 0"], 6,
+          setup=["reg 4 i 13", "reg 5 i 9"], run=["step", "regs 3 1", "auxlist", "step", "regs 3 1", "auxlist",
+                                                  "step", "vst"]))
+case("an aggregate's step fails, and the statement runs again: the context starts without the error",
+     prog(["op Null 0 3 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op4func AggFinal 3 1 0 kt_sum 1",
+           "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+          setup=["reg 1 s err"], run=["step", "vst", "sreset", "reg 1 i 6", "step", "regs 3 1", "vst"]))
+case("an aggregate's step without a result: sqlite3_result_error_code(0) after a skip leaves the CollSeq's register",
+     prog(["op Null 0 3 0", "op Integer 0 6 0", "op4 String8 0 1 0 0 skip", "op4coll CollSeq 6 0 0 BINARY",
+           "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op ResultRow 6 1 0", "op Integer 0 6 0",
+           "op4 String8 0 1 0 0 zero", "op4coll CollSeq 6 0 0 BINARY", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+           "op Integer 4 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op4func AggFinal 3 1 0 kt_sum 1",
+           "op ResultRow 3 4 0", "op Halt 0 0 0"], 6, run=["step", "regs 6 1", "step", "regs 3 4", "vst"]))
+case("a skip, then sqlite3_result_error_code(0) at the same step: the skip is not repeated",
+     prog(["op Null 0 3 0", "op4coll CollSeq 6 0 0 BINARY", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+           "op ResultRow 6 1 0", "op Goto 0 @1 0"], 6,
+          setup=["reg 1 s skip"], run=["step", "regs 6 1", "reg 1 s zero", "step", "regs 6 1", "reg 1 i 5", "step",
+                                       "regs 3 1"]))
+case("AggValue of a register that holds no aggregate: the value function's context sets it NULL",
+     prog(["op Integer 5 3 0", "op Integer 9 4 0", "op4func AggValue 3 1 4 kt_sum 1", "op ResultRow 3 2 0",
+           "op Halt 0 0 0"], 4, run=["step", "regs 3 2"]))
+case("an aggregate's context in a register that held a long string: the bytes are zeroed",
+     prog(["op Null 0 3 0", "op Integer 5 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op ResultRow 3 1 0",
+           "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+          setup=["reg 3 s 0123456789abcdefghijklmnopqrstuvwxyz"], run=["step", "regs 3 1", "step", "regs 3 1"]))
+case("an aggregate whose value and final set no result: NULL",
+     prog(["op Null 0 3 0", "op Integer 555 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op Integer 9 4 0",
+           "op4func AggValue 3 1 4 kt_sum 1", "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 2 0",
+           "op Halt 0 0 0"], 4, run=["step", "regs 3 2"]))
+for word, what in (("err", "sqlite3_result_error"), ("nomem", "sqlite3_result_error_nomem"),
+                   ("code", "sqlite3_result_error_code")):
+    case(f"an aggregate's step fails: {what}",
+         prog(["op Null 0 3 0", "op Integer 5 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+               f"op4 String8 0 1 0 0 {word}", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+               "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+              run=["step", "regs 3 1", "vst", "dbst", "sreset", "regs 3 1"]))
+case("an aggregate's step that skips: the CollSeq before it gets 1 in its register",
+     prog(["op Null 0 3 0", "op Integer 0 6 0", "op4 String8 0 1 0 0 skip", "op4coll CollSeq 6 0 0 BINARY",
+           "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op Integer 4 1 0", "op4coll CollSeq 0 0 0 BINARY",
+           "op4func AggStep 0 1 3 kt_sum 1", "chp5 1", "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 4 0",
+           "op Halt 0 0 0"], 6, run=["step", "regs 3 4"]))
+for v, op in ((666, "AggFinal 3 1 0"), (666, "AggValue 3 1 4")):
+    case(f"an aggregate's final fails ({op.split()[0]})",
+         prog(["op Null 0 3 0", f"op Integer {v} 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+               f"op4func {op} kt_sum 1", "op ResultRow 3 2 0", "op Halt 0 0 0"], 4,
+              run=["step", "regs 3 2", "vst", "dbst"]))
+for lim, what in ((100, "its context"), (120, "the bytes of its aggregate context")):
+    case(f"an aggregate's step that cannot allocate {what}",
+         prog(["op Null 0 3 0", "op Integer 5 1 0", "op4func AggStep 0 1 3 kt_sum 1", "chp5 1",
+               "op4func AggFinal 3 1 0 kt_sum 1", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3,
+              setup=[f"heaplimit {lim}"], run=["step", "heaplimit 0", "regs 3 1", "vst", "dbst", "counter 4"]))
+for lim in (128, 129):
+    case(f"the context of an aggregate step of three arguments is charged 128 bytes: heap room of {lim}",
+         prog(["op Null 0 3 0", "op4func AggStep 0 4 3 kt_fn 3", "chp5 3", "op ResultRow 3 1 0", "op Halt 0 0 0"], 6,
+              setup=["reg 4 i 99", f"heaplimit {lim}"], run=["step", "heaplimit 0", "vst", "regs 3 1"]))
+
 if __name__ == "__main__":
     def cstr(lines):
         out, cur = [], ""

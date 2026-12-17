@@ -1,0 +1,506 @@
+@mode(host.native)
+
+# Port of vdbeapi.c (SQLite 3.46.0 amalgamation), the part that SQL functions use: the sqlite3_value_* calls
+# on their arguments, the sqlite3_result_* calls on their result, sqlite3_aggregate_context, sqlite3_user_data,
+# sqlite3_context_db_handle and the aux data. Before them, from vdbemem.c, sqlite3VdbeMemFinalize and
+# sqlite3VdbeMemAggValue, which call an aggregate's xFinalize and xValue with a context of their own.
+#
+# Functions are called through a registry (decision 0007): a FuncDef names its implementations (xSFunc,
+# xFinalize, xValue, xInverse), and the name maps here to a step function, for xSFunc and xInverse, or a final
+# function, for xFinalize and xValue. Whoever defines a function registers its implementations: the built-in
+# functions with their definitions (E19, E20, E17), an application's with sqlite3_create_function (E24).
+# installFunctionCalls() installs sqlite3VdbeMemFinalize in sqlite.vdbe.vdbemem, which releases aggregates'
+# contexts; sqlite.compile.prepare's installCompiler() runs it.
+#
+# Differences from C:
+# - A pointer argument becomes what the Mem holds: sqlite3_value_text and sqlite3_value_blob convert the
+#   value in place and return whether it has bytes, which are then the Mem's (z, zOff, n); a result's bytes are
+#   (buffer, offset, length). The aggregate context is the register's zMalloc, nByte zeroed bytes.
+# - The aux data of sqlite3_set_auxdata is an integer handle (decision 0007), and its destructor a closure.
+# - sqlite3_result_error_code does not set Vdbe.rcApp, which only debug builds have.
+# Left out, each with its first user: the rest of vdbeapi.c, the statement API (E24); sqlite3_value_pointer
+# and sqlite3_result_pointer (JSON, E20); the UTF-16 forms of the calls (E24); sqlite3_value_nochange and
+# sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind, sqlite3_value_dup and sqlite3_value_free (E24).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16,
+                           SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3);
+from sqlite.api.main import (errStr);
+from sqlite.compile.objects import (FuncDef);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
+from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList);
+from sqlite.util.hash import (Hash);
+from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Str, MEM_Blob, MEM_Agg, MEM_Subtype, XDEL_STATIC,
+                                 XDEL_TRANSIENT, memInit, memSetNull, memRelease, memMove, memSetStr, memSetInt64,
+                                 memSetDouble, memSetZeroBlob, memCopy, memClearAndResize, memTooBig,
+                                 memZeroTerminateIfAble, changeEncoding, expandBlob, intValue, realValue, valueText,
+                                 valueBytesIn, xdelStatic, xdelTransient, installMemFinalize);
+from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, AuxData, SIZEOF_AUXDATA);
+
+# ---- the registry of implementations (decision 0007)
+
+# The implementations a name stands for: a step function (C: xSFunc, xInverse) or a final function (C:
+# xFinalize, xValue). Plain fn fields with no-op defaults: Some(f) of a closure parameter takes no reference
+# natively (ask ak_A4AWT06P4GZ1).
+pub class FuncImpl {
+    pub var xStep: fn(Sqlite3Context, int, list[Mem]): void = noStep;
+    pub var hasStep: bool = false;
+    pub var xFinal: fn(Sqlite3Context): void = noFinal;
+    pub var hasFinal: bool = false;
+
+    pub new() {}
+}
+
+safe func noStep(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+}
+
+safe func noFinal(pCtx: Sqlite3Context): void {
+}
+
+var gImpls: Hash[FuncImpl] = Hash[FuncImpl]();
+
+safe func implFor(zName: string): FuncImpl {
+    let key = textBytes(zName);
+    match (gImpls.find(key)) {
+        Some(x) => { return x; }
+        None => {
+            let x = FuncImpl();
+            safe { gImpls.insert(key, Some(x)); }
+            return x;
+        }
+    }
+}
+
+# Registers the step function that a FuncDef's xSFunc or xInverse names.
+pub safe func registerStep(zName: string, xStep: fn(Sqlite3Context, int, list[Mem]): void): void {
+    let x = implFor(zName);
+    x.xStep = xStep;
+    x.hasStep = true;
+}
+
+# Registers the final function that a FuncDef's xFinalize or xValue names.
+pub safe func registerFinal(zName: string, xFinal: fn(Sqlite3Context): void): void {
+    let x = implFor(zName);
+    x.xFinal = xFinal;
+    x.hasFinal = true;
+}
+
+safe func unported(zName: string): void {
+    panic("sqlite.vdbe.vdbeapi: no implementation of " + zName + " is registered: the function is not ported yet");
+}
+
+# Calls a step function by name: (*pFunc->xSFunc)(pCtx, argc, argv), or xInverse.
+pub safe func callStep(zName: string, pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (gImpls.find(textBytes(zName))) {
+        Some(x) => {
+            if (x.hasStep) {
+                x.xStep(pCtx, argc, argv);
+                return;
+            }
+        }
+        None => {}
+    }
+    unported(zName);
+}
+
+# Calls a final function by name: pFunc->xFinalize(pCtx), or xValue.
+pub safe func callFinal(zName: string, pCtx: Sqlite3Context): void {
+    match (gImpls.find(textBytes(zName))) {
+        Some(x) => {
+            if (x.hasFinal) {
+                x.xFinal(pCtx);
+                return;
+            }
+        }
+        None => {}
+    }
+    unported(zName);
+}
+
+# Installs the calls that the modules below this one make to SQL functions. Running it again changes nothing.
+pub safe func installFunctionCalls(): void {
+    installMemFinalize(memFinalize);
+}
+
+# ---- vdbemem.c
+
+# Memory cell pMem contains the context of an aggregate function. This routine calls the finalize method for
+# that function. The result of the aggregate is stored back into pMem.
+#
+# Return SQLITE_ERROR if the finalizer reports an error. SQLITE_OK otherwise.
+# C: sqlite3VdbeMemFinalize
+pub safe func memFinalize(pMem0: Mem, pFunc: FuncDef): int {
+    let pMem = pMem0;
+    let ctx = Sqlite3Context();
+    let t = memInit(pMem.db, MEM_Null);
+    ctx.pOut = Some(t);
+    ctx.pMem = Some(pMem);
+    ctx.pFunc = Some(pFunc);
+    ctx.enc = pMem.db.unwrap().enc;
+    callFinal(pFunc.xFinalize, ctx);
+    if (pMem.szMalloc > 0) {
+        dbFree(pMem.db, pMem.szMalloc);
+    }
+    # memcpy(pMem, &t, sizeof(t)): pMem's own memory is gone, so it gives nothing back first.
+    pMem.flags = MEM_Null;
+    pMem.szMalloc = 0;
+    memMove(edits: pMem, edits: t);
+    return ctx.isError;
+}
+
+# Memory cell pAccum contains the context of an aggregate function. This routine calls the xValue method for
+# that function and stores the results in memory cell pMem.
+#
+# SQLITE_ERROR is returned if xValue() reports an error. SQLITE_OK otherwise.
+# C: sqlite3VdbeMemAggValue
+pub safe func memAggValue(pAccum: Mem, pOut0: Mem, pFunc: FuncDef): int {
+    let ctx = Sqlite3Context();
+    let pOut = pOut0;
+    memSetNull(edits: pOut);
+    ctx.pOut = Some(pOut);
+    ctx.pMem = Some(pAccum);
+    ctx.pFunc = Some(pFunc);
+    ctx.enc = pAccum.db.unwrap().enc;
+    callFinal(pFunc.xValue, ctx);
+    return ctx.isError;
+}
+
+# ---- vdbeapi.c: the values of the arguments
+
+# The bytes of a BLOB (or of any value as text): true if pVal then holds bytes (z, zOff, n with n > 0), false
+# for C's NULL pointer.
+# C: sqlite3_value_blob
+pub safe func valueBlob(edits p: Mem): bool {
+    if ((p.flags & (MEM_Blob | MEM_Str)) != 0) {
+        if (expandBlob(edits: p) != SQLITE_OK) {
+            return false;
+        }
+        p.flags = p.flags | MEM_Blob;
+        return p.n != 0;
+    } else {
+        return valueTextUtf8(edits: p);
+    }
+}
+
+# C: sqlite3_value_bytes
+pub safe func valueBytes(edits pVal: Mem): int {
+    return valueBytesIn(edits: pVal, SQLITE_UTF8);
+}
+
+# C: sqlite3_value_double
+pub safe func valueDouble(pVal: Mem): float {
+    return realValue(pVal);
+}
+
+# C: sqlite3_value_int
+pub safe func valueInt(pVal: Mem): int {
+    let v = intValue(pVal);
+    # (int) of the 64-bit value: its low 32 bits, as a signed number
+    let lo = v & 0xffffffff;
+    return if (lo >= 0x80000000) { lo - 0x100000000 } else { lo };
+}
+
+# C: sqlite3_value_int64
+pub safe func valueInt64(pVal: Mem): int {
+    return intValue(pVal);
+}
+
+# C: sqlite3_value_subtype
+pub safe func valueSubtype(pMem: Mem): int {
+    return if ((pMem.flags & MEM_Subtype) != 0) { pMem.eSubtype } else { 0 };
+}
+
+# pVal as zero-terminated UTF-8 text: true if pVal.z then holds it, false for C's NULL pointer.
+# C: sqlite3_value_text
+pub safe func valueTextUtf8(edits pVal: Mem): bool {
+    return valueText(edits: pVal, SQLITE_UTF8);
+}
+
+# ---- vdbeapi.c: the result
+
+# A C string constant: its bytes and the terminator.
+safe func cString(s: string): ByteBuf {
+    var z = textBytes(s);
+    z.push(0 as uint8);
+    return fromList(z);
+}
+
+# The result is a string or blob, or an error if it cannot be set.
+# C: setResultStrOrError
+safe func setResultStrOrError(pCtx: Sqlite3Context, z: Option[ByteBuf], off: int, n: int, enc: int,
+                              xDel: Xdel): void {
+    let pOut = pCtx.pOut.unwrap();
+    let rc = memSetStr(edits: pOut, z, off, n, enc, xDel);
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_TOOBIG) {
+            resultErrorToobig(pCtx);
+        } else {
+            # The only errors possible from sqlite3VdbeMemSetStr are SQLITE_TOOBIG and SQLITE_NOMEM
+            resultErrorNomem(pCtx);
+        }
+    }
+    changeEncoding(edits: pOut, pCtx.enc);
+    if (memTooBig(pOut)) {
+        resultErrorToobig(pCtx);
+    }
+}
+
+# Calls the destructor of a value that is not used, and sets SQLITE_TOOBIG on the context if there is one.
+# C: invokeValueDestructor
+safe func invokeValueDestructor(z: Option[ByteBuf], xDel: Xdel, pCtx: Option[Sqlite3Context]): int {
+    if (xDel.kind != XDEL_STATIC && xDel.kind != XDEL_TRANSIENT) {
+        match (z) {
+            Some(b) => { xDel.f(b); }
+            None => {}
+        }
+    }
+    match (pCtx) {
+        Some(c) => { resultErrorToobig(c); }
+        None => {}
+    }
+    return SQLITE_TOOBIG;
+}
+
+# C: sqlite3_result_blob
+pub safe func resultBlob(pCtx: Sqlite3Context, z: Option[ByteBuf], off: int, n: int, xDel: Xdel): void {
+    setResultStrOrError(pCtx, z, off, n, 0, xDel);
+}
+
+# C: sqlite3_result_double
+pub safe func resultDouble(pCtx: Sqlite3Context, rVal: float): void {
+    memSetDouble(edits: pCtx.pOut.unwrap(), rVal);
+}
+
+# The function failed with the message z (n bytes, or to its terminator if n is negative).
+# C: sqlite3_result_error
+pub safe func resultError(pCtx0: Sqlite3Context, z: Option[ByteBuf], off: int, n: int): void {
+    let pCtx = pCtx0;
+    pCtx.isError = SQLITE_ERROR;
+    memSetStr(edits: pCtx.pOut.unwrap(), z, off, n, SQLITE_UTF8, xdelTransient());
+}
+
+# C: sqlite3_result_int
+pub safe func resultInt(pCtx: Sqlite3Context, iVal: int): void {
+    memSetInt64(edits: pCtx.pOut.unwrap(), iVal);
+}
+
+# C: sqlite3_result_int64
+pub safe func resultInt64(pCtx: Sqlite3Context, iVal: int): void {
+    memSetInt64(edits: pCtx.pOut.unwrap(), iVal);
+}
+
+# C: sqlite3_result_null
+pub safe func resultNull(pCtx: Sqlite3Context): void {
+    memSetNull(edits: pCtx.pOut.unwrap());
+}
+
+# The build has no SQLITE_STRICT_SUBTYPE, so a function not declared SQLITE_RESULT_SUBTYPE may set a subtype too.
+# C: sqlite3_result_subtype
+pub safe func resultSubtype(pCtx: Sqlite3Context, eSubtype: int): void {
+    let pOut = pCtx.pOut.unwrap();
+    pOut.eSubtype = eSubtype & 0xff;
+    pOut.flags = pOut.flags | MEM_Subtype;
+}
+
+# C: sqlite3_result_text
+pub safe func resultText(pCtx: Sqlite3Context, z: Option[ByteBuf], off: int, n: int, xDel: Xdel): void {
+    setResultStrOrError(pCtx, z, off, n, SQLITE_UTF8, xDel);
+}
+
+# C: sqlite3_result_text64
+pub safe func resultText64(pCtx: Sqlite3Context, z: Option[ByteBuf], off: int, n0: int, xDel: Xdel,
+                           enc0: int): void {
+    var n = n0;
+    var enc = enc0;
+    if (enc != SQLITE_UTF8) {
+        if (enc == SQLITE_UTF16) { enc = SQLITE_UTF16LE; }
+        n = n & bnot 1;
+    }
+    if (n > 0x7fffffff) {
+        invokeValueDestructor(z, xDel, Some(pCtx));
+    } else {
+        setResultStrOrError(pCtx, z, off, n, enc, xDel);
+        memZeroTerminateIfAble(edits: pCtx.pOut.unwrap());
+    }
+}
+
+# C: sqlite3_result_value
+pub safe func resultValue(pCtx: Sqlite3Context, pValue: Mem): void {
+    let pOut = pCtx.pOut.unwrap();
+    memCopy(edits: pOut, pValue);
+    changeEncoding(edits: pOut, pCtx.enc);
+    if (memTooBig(pOut)) {
+        resultErrorToobig(pCtx);
+    }
+}
+
+# C: sqlite3_result_zeroblob
+pub safe func resultZeroblob(pCtx: Sqlite3Context, n: int): void {
+    resultZeroblob64(pCtx, if (n > 0) { n } else { 0 });
+}
+
+# C: sqlite3_result_zeroblob64
+pub safe func resultZeroblob64(pCtx: Sqlite3Context, n: int): int {
+    let pOut = pCtx.pOut.unwrap();
+    if (n > pOut.db.unwrap().aLimit[SQLITE_LIMIT_LENGTH]) {
+        resultErrorToobig(pCtx);
+        return SQLITE_TOOBIG;
+    }
+    memSetZeroBlob(edits: pOut, n);
+    return SQLITE_OK;
+}
+
+# C: sqlite3_result_error_code
+pub safe func resultErrorCode(pCtx0: Sqlite3Context, errCode: int): void {
+    let pCtx = pCtx0;
+    pCtx.isError = if (errCode != 0) { errCode } else { -1 };
+    if ((pCtx.pOut.unwrap().flags & MEM_Null) != 0) {
+        setResultStrOrError(pCtx, Some(cString(errStr(errCode))), 0, -1, SQLITE_UTF8, xdelStatic());
+    }
+}
+
+# Force an SQLITE_TOOBIG error.
+# C: sqlite3_result_error_toobig
+pub safe func resultErrorToobig(pCtx0: Sqlite3Context): void {
+    let pCtx = pCtx0;
+    pCtx.isError = SQLITE_TOOBIG;
+    memSetStr(edits: pCtx.pOut.unwrap(), Some(cString("string or blob too big")), 0, -1, SQLITE_UTF8, xdelStatic());
+}
+
+# An SQLITE_NOMEM error.
+# C: sqlite3_result_error_nomem
+pub safe func resultErrorNomem(pCtx0: Sqlite3Context): void {
+    let pCtx = pCtx0;
+    let pOut = pCtx.pOut.unwrap();
+    memSetNull(edits: pOut);
+    pCtx.isError = SQLITE_NOMEM;
+    oomFault(pOut.db.unwrap());
+}
+
+# ---- vdbeapi.c: the context
+
+# Extract the user data from a sqlite3_context structure and return a pointer to it.
+# C: sqlite3_user_data
+pub safe func userData(p: Sqlite3Context): int {
+    return p.pFunc.unwrap().pUserData;
+}
+
+# Extract the user data from a sqlite3_context structure and return a pointer to it.
+#
+# IMPLEMENTATION-OF: R-46798-50301 The sqlite3_context_db_handle() interface returns a copy of the pointer to
+# the database connection (the 1st parameter) of the sqlite3_create_function() and
+# sqlite3_create_function16() routines that originally registered the application defined function.
+# C: sqlite3_context_db_handle
+pub safe func contextDbHandle(p: Sqlite3Context): Sqlite3 {
+    return p.pOut.unwrap().db.unwrap();
+}
+
+# Create a new aggregate context for p and return a pointer to its pMem->z element.
+# C: createAggContext
+safe func createAggContext(p: Sqlite3Context, nByte: int): Option[ByteBuf] {
+    let pMem = p.pMem.unwrap();
+    if (nByte <= 0) {
+        memSetNull(edits: pMem);
+        return None;
+    }
+    memClearAndResize(edits: pMem, nByte);
+    pMem.flags = MEM_Agg;
+    pMem.pDef = p.pFunc;
+    if (pMem.szMalloc == 0) {
+        return None;
+    }
+    let z = pMem.z;
+    fill(edits: z, pMem.zOff, nByte, 0);
+    return Some(z);
+}
+
+# Allocate or return the aggregate context for a user function. A new context is initialized to zero.
+# C: sqlite3_aggregate_context
+pub safe func aggregateContext(p: Sqlite3Context, nByte: int): Option[ByteBuf] {
+    let pMem = p.pMem.unwrap();
+    if ((pMem.flags & MEM_Agg) == 0) {
+        return createAggContext(p, nByte);
+    }
+    if (pMem.szMalloc == 0) {
+        return None;
+    }
+    return Some(pMem.z);
+}
+
+# Return the auxiliary data pointer, if any, for the iArg'th argument to the user function defined by pCtx.
+#
+# The left-most argument is 0.
+#
+# Undocumented behavior: If iArg is negative then access a cache of auxiliary data pointers that is available
+# to all functions within a single prepared statement. The iArg values must match.
+# C: sqlite3_get_auxdata
+pub safe func getAuxdata(pCtx: Sqlite3Context, iArg: int): Option[int] {
+    match (pCtx.pVdbe) {
+        Some(v) => {
+            var pAuxData = v.pAuxData;
+            while (pAuxData != None) {
+                let a = pAuxData.unwrap();
+                if (a.iAuxArg == iArg && (a.iAuxOp == pCtx.iOp || iArg < 0)) {
+                    return Some(a.pAux);
+                }
+                pAuxData = a.pNextAux;
+            }
+            return None;
+        }
+        None => { return None; }
+    }
+}
+
+# Set the auxiliary data pointer and delete function, for the iArg'th argument to the user-function defined by
+# pCtx.
+#
+# The left-most argument is 0.
+#
+# Undocumented behavior: If iArg is negative then make the data available to all functions within the current
+# prepared statement using iArg as an access code.
+# C: sqlite3_set_auxdata
+pub safe func setAuxdata(pCtx0: Sqlite3Context, iArg: int, pAux: int, xDelete: fn(): void, hasDelete: bool): void {
+    let pCtx = pCtx0;
+    match (pCtx.pVdbe) {
+        Some(v) => {
+            let pVdbe = v;
+            var found: Option[AuxData] = None;
+            var p = pVdbe.pAuxData;
+            while (p != None) {
+                let a = p.unwrap();
+                if (a.iAuxArg == iArg && (a.iAuxOp == pCtx.iOp || iArg < 0)) {
+                    found = Some(a);
+                    break;
+                }
+                p = a.pNextAux;
+            }
+            if (found == None) {
+                let charge = dbMallocRaw(Some(pVdbe.db), SIZEOF_AUXDATA);
+                if (charge == 0) {
+                    # failed:
+                    if (hasDelete) { xDelete(); }
+                    return;
+                }
+                let pNew = AuxData();
+                pNew.charge = charge;
+                pNew.iAuxOp = pCtx.iOp;
+                pNew.iAuxArg = iArg;
+                pNew.pNextAux = pVdbe.pAuxData;
+                pVdbe.pAuxData = Some(pNew);
+                if (pCtx.isError == 0) { pCtx.isError = -1; }
+                found = Some(pNew);
+            } else {
+                let a = found.unwrap();
+                if (a.hasDeleteAux) { a.xDeleteAux(); }
+            }
+            let pAuxData = found.unwrap();
+            pAuxData.pAux = pAux;
+            pAuxData.xDeleteAux = xDelete;
+            pAuxData.hasDeleteAux = hasDelete;
+        }
+        None => {
+            # SQLITE_ENABLE_STAT4: with no statement (a function run to analyze an index), goto failed
+            if (hasDelete) { xDelete(); }
+        }
+    }
+}
