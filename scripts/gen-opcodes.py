@@ -3,13 +3,21 @@
 
 Writes:
   packages/sqlite/vdbe/opcodes.lphc   opcodes.h (the OP_* numbers, the OPFLG_* properties) and opcodes.c (the names)
+  packages/sqlite/vdbe/vdbe.lphc      its dispatch() only: the switch of sqlite3VdbeExec
 
 Both C files are generated in SQLite too (by tool/mkopcodeh.tcl and tool/mkopcodec.tcl); this copies their output,
 so the port uses exactly the opcode numbers of 3.46.0, which EXPLAIN shows and the jump-resolution code relies on.
+
+The interpreter has a function for each case of C's switch, with a line "# C: case OP_A, OP_B" above it. Loup's
+match takes literal numbers only, so dispatch() is written here, from those lines and the opcode numbers: an
+opcode no function names goes to opNotPorted.
+
 Run after oracle/fetch.sh: python3 scripts/gen-opcodes.py
+With --check nothing is written: the exit status is 1 if a file is not what would be written.
 """
 import pathlib
 import re
+import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = (ROOT / "oracle/vendor/sqlite3.c").read_text(errors="replace")
@@ -119,5 +127,49 @@ w("        i += 1;")
 w("    }")
 w("    return -1;")
 w("}")
-OUT.write_text("\n".join(out) + "\n")
-print(f"wrote {OUT.relative_to(ROOT)} ({len(ops)} opcodes)")
+CHECK = "--check" in sys.argv[1:]
+stale = []
+
+
+def emit(path: pathlib.Path, text: str, what: str) -> None:
+    if path.exists() and path.read_text() == text:
+        return
+    if CHECK:
+        stale.append(str(path.relative_to(ROOT)))
+    else:
+        path.write_text(text)
+        print(f"wrote {path.relative_to(ROOT)} ({what})")
+
+
+emit(OUT, "\n".join(out) + "\n", f"{len(ops)} opcodes")
+
+# ---- the dispatch of the interpreter ----
+
+VDBE = ROOT / "packages/sqlite/vdbe/vdbe.lphc"
+BEGIN = "# ---- dispatch: written by scripts/gen-opcodes.py from the \"# C: case\" lines above; do not edit by hand ----\n"
+END = "# ---- end of dispatch ----\n"
+if VDBE.exists():
+    src = VDBE.read_text()
+    number = {n: num for n, num, _ in ops}
+    handler = {}
+    for m in re.finditer(r"^# C: case (OP_\w+(?:, OP_\w+)*)[^\n]*\n(?:#[^\n]*\n)*safe func (\w+)\(", src, re.M):
+        for name in m.group(1).split(", "):
+            name = name[3:]
+            if name not in number:
+                sys.exit(f"gen-opcodes: {m.group(2)} names OP_{name}, which is not an opcode")
+            if name in handler:
+                sys.exit(f"gen-opcodes: OP_{name} is named by {handler[name]} and {m.group(2)}")
+            handler[name] = m.group(2)
+    body = ["# C: switch( pOp->opcode ) in sqlite3VdbeExec", "safe func dispatch(x: Exec, pOp: VdbeOp): int {",
+            "    match (pOp.opcode) {"]
+    for name, num, _ in ops:
+        if name in handler:
+            arm = f"        {num} => {{ return {handler[name]}(x, pOp); }}"
+            body.append(f"{arm:<56}# OP_{name}")
+    body += ["        _ => { return opNotPorted(x, pOp); }", "    }", "}", ""]
+    a = src.index(BEGIN) + len(BEGIN)
+    b = src.index(END, a)
+    emit(VDBE, src[:a] + "\n".join(body) + src[b:], f"dispatch of {len(handler)} opcodes")
+
+if stale:
+    sys.exit("gen-opcodes: not up to date (run scripts/gen-opcodes.py): " + ", ".join(stale))

@@ -1,0 +1,2400 @@
+@mode(host.native)
+
+# Port of vdbe.c (SQLite 3.46.0 amalgamation): the interpreter of the bytecode engine, sqlite3VdbeExec. After
+# it, the functions of vdbeapi.c that run a statement: sqlite3Step, sqlite3_step, sqlite3_reset and
+# sqlite3_finalize.
+#
+# In C sqlite3VdbeExec is one function: a loop around a switch with a case for each opcode. The cases share its
+# local variables and leave through its labels. Here each case is a function named after its opcode (cases
+# that share their code share a function, named after the first), in C's order, and the loop is vdbeExec:
+# - the local variables the cases share are the fields of an Exec. C's pOp is the index pc, and aOp and aMem
+#   are read from the Vdbe (p.aOp, p.aMem), which OP_Program and OP_Halt switch to another program;
+# - where a case ends with a goto, its function returns the label as a D_* code: D_NEXT is C's break.
+# The switch is dispatch(), a match of the opcode's number (Loup matches literals only): scripts/gen-opcodes.py
+# writes it from the "# C: case OP_..." line of each function, and scripts/test.sh checks it is up to date.
+#
+# Differences from C:
+# - An OP_String reads its text from the instruction's p4buf, which OP_String8 makes (sqlite.vdbe.vdbeint says
+#   why).
+# - The encoder of OP_MakeRecord is sqlite.vdbe.record's makeRecord, with the record format.
+# - The frame of a sub-program is an object, and the register that holds it in C refers to it by its number
+#   in the Vdbe's aFrame. A Loup list is copied when it is assigned, so a frame's copy of its caller's cursors
+#   (apCsr) is taken each time the sub-program is called, not only when the frame is made.
+# - sqlite3_log is not ported: an aborted statement is not logged.
+# Left out, each with what brings it:
+# - the opcodes that read or write a cursor, the b-tree or the schema, and OP_Savepoint, OP_Transaction and
+#   the cookies (E08, E10 s3, E13, E23); the RowSet, Bloom filter, function and aggregate opcodes, OP_IsType
+#   and OP_Column over a pseudo-table (later in E10 s2). An opcode that is not ported stops the program,
+#   saying which it is;
+# - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
+#   sqlite3ResetOneSchema after a failed schema change (with OP_SetCookie and OP_ParseSchema), sqlite3VdbeEnter
+#   and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
+#   SQLITE_ENABLE_STMT_SCANSTATUS add;
+# - in sqlite3Step, the profile callback (E24) and the WAL callbacks (doWalCallbacks, E07); in sqlite3_step,
+#   the recompilation of a statement whose schema changed (sqlite3Reprepare, E24): it returns SQLITE_SCHEMA.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
+                           SQLITE_DONE, SQLITE_SCHEMA, SQLITE_TOOBIG, SQLITE_MISMATCH, SQLITE_CORRUPT,
+                           SQLITE_IOERR_NOMEM, SQLITE_IOERR_CORRUPTFS, SQLITE_ABORT_ROLLBACK,
+                           SQLITE_CONSTRAINT_DATATYPE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH,
+                           SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_STMTSTATUS_VM_STEP, SQLITE_STMTSTATUS_RUN);
+from sqlite.db import (Sqlite3, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, expirePreparedStatements);
+from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit);
+from sqlite.mem.malloc import (dbMallocRaw, oomFault);
+from sqlite.compile.objects import (OE_Ignore, OPFLAG_PERMUTE, SQLITE_JUMPIFNULL, SQLITE_NULLEQ,
+                                    KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL, COLFLAG_GENERATED,
+                                    COLFLAG_VIRTUAL, COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL,
+                                    COLTYPE_TEXT, stdType);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes);
+from sqlite.util.util import (strlen30, addInt64, subInt64, mulInt64, atoF, atoi64);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int, MEM_Real, MEM_Blob, MEM_IntReal,
+                                 MEM_AffMask, MEM_FromBind, MEM_Cleared, MEM_Term, MEM_Zero, MEM_Subtype,
+                                 MEM_TypeMask, MEM_Dyn, MEM_Static, MEM_Ephem, SQLITE_AFF_TEXT,
+                                 SQLITE_AFF_NUMERIC, SQLITE_AFF_REAL, SQLITE_AFF_MASK, noBuf, xdelStatic,
+                                 memSetTypeFlag, vdbeMemDynamic, changeEncoding, memGrow,
+                                 memMakeWriteable, expandBlob, memExpandBlob, memStringify, memRelease, intValue,
+                                 realValue, booleanValue, memIntegerify, memRealify, memCast, memSetNull,
+                                 memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove,
+                                 memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare);
+from sqlite.vdbe.record import (makeRecord);
+from sqlite.vdbe.opcodes import (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_BitAnd, OP_BitOr, OP_ShiftLeft,
+                                 OP_Ne, OP_Eq, OP_Gt, OP_Le, OP_Lt, OP_Ge, OP_And, OP_Once, OP_String,
+                                 OP_Trace, opcodeName);
+from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, P4_DYNAMIC, SQLITE_PREPARE_SAVESQL,
+                                 SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE);
+from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
+                                 transferError, setChanges, frameRestore, frameMemDel, initMemArray);
+
+const LARGEST_INT64: int = 9223372036854775807;
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+
+# C: ROUND8(sizeof(VdbeFrame)) on the oracle build: what a frame is charged before its registers, cursors and
+# OP_Once flags (decision 0005)
+const SIZEOF_FRAME: int = 112;
+
+# C: sqlite3GlobalConfig.iOnceResetThreshold (SQLITE_DEFAULT_..., 0x7ffffffe)
+const ONCE_RESET_THRESHOLD: int = 0x7ffffffe;
+
+# What the loop does after an opcode (C: the break of its case, or the label it jumps to).
+const D_NEXT: int = 0;          # break: go on with the next instruction
+const D_JUMP: int = 1;          # jump_to_p2
+const D_JUMP_CHECK: int = 2;    # jump_to_p2_and_check_for_interrupt
+const D_CHECK: int = 3;         # check_for_interrupt
+const D_ERROR: int = 4;         # abort_due_to_error, with rc set
+const D_NOMEM: int = 5;         # no_mem
+const D_TOOBIG: int = 6;        # too_big
+const D_INTERRUPT: int = 7;     # abort_due_to_interrupt
+const D_RETURN: int = 8;        # vdbe_return, with rc set
+
+# The local variables of sqlite3VdbeExec that its cases share.
+class Exec {
+    pub var p: Vdbe;                          # The VDBE
+    pub var db: Sqlite3;                      # The database
+    pub var pc: int = 0;                      # The current operation (C: pOp - aOp)
+    pub var rc: int = SQLITE_OK;              # Value to return
+    pub var encoding: int = SQLITE_UTF8;      # The database encoding
+    pub var iCompare: int = 0;                # Result of last comparison
+    pub var nVmStep: int = 0;                 # Number of virtual machine steps
+    pub var nProgressLimit: int = LARGEST_INT64;   # Invoke xProgress() when nVmStep reaches this
+
+    pub new(p: Vdbe) {
+        this.p = p;
+        this.db = p.db;
+    }
+}
+
+# Try to convert the type of a function argument or a result column into a numeric representation. Use either
+# INTEGER or REAL whichever is appropriate. But only do the conversion if it is possible without loss of
+# information and return the revised type of the argument.
+#
+# pMem currently only holds a string type (or blob): the value is left in pMem.i (MEM_Int) or pMem.r.
+# C: computeNumericType
+safe func computeNumericType(edits pMem: Mem): int {
+    if (expandBlob(edits: pMem) != SQLITE_OK) {
+        pMem.i = 0;
+        return MEM_Int;
+    }
+    let (rc, r) = atoF(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+    pMem.r = r;
+    if (rc <= 0) {
+        if (rc == 0) {
+            let (rc2, ix) = atoi64(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+            if (rc2 <= 1) {
+                pMem.i = ix;
+                return MEM_Int;
+            }
+        }
+        return MEM_Real;
+    } else if (rc == 1) {
+        let (rc2, ix) = atoi64(pMem.z, pMem.zOff, pMem.n, pMem.enc);
+        if (rc2 == 0) {
+            pMem.i = ix;
+            return MEM_Int;
+        }
+    }
+    return MEM_Real;
+}
+
+# Return the numeric type for pMem, either MEM_Int or MEM_Real or both or none.
+#
+# Unlike applyNumericAffinity(), this routine does not modify pMem.flags. But it does set pMem.r and pMem.i
+# appropriately.
+# C: numericType
+safe func numericType(edits pMem: Mem): int {
+    if ((pMem.flags & (MEM_Int | MEM_Real | MEM_IntReal | MEM_Null)) != 0) {
+        return pMem.flags & (MEM_Int | MEM_Real | MEM_IntReal | MEM_Null);
+    }
+    return computeNumericType(edits: pMem);
+}
+
+# Return the register of P2 after first preparing it to be overwritten with an integer value.
+# C: out2Prerelease, out2PrereleaseWithClear
+safe func out2Prerelease(p: Vdbe, pOp: VdbeOp): Mem {
+    let pOut = p.aMem[pOp.p2];
+    if (vdbeMemDynamic(pOut)) {
+        memSetNull(edits: pOut);
+    }
+    pOut.flags = MEM_Int;
+    return pOut;
+}
+
+# Return the symbolic name for the data type of a pMem
+# C: vdbeMemTypeName
+func vdbeMemTypeName(pMem: Mem): string {
+    let azTypes = ["INT", "REAL", "TEXT", "BLOB", "NULL"];
+    return azTypes[valueType(pMem) - 1];
+}
+
+# The comparison opcodes are true for these results of the comparison (they are consecutive, in the order NE
+# EQ GT LE LT GE).
+# C: sqlite3aLTb (global.c)
+func trueIfLess(op: int): bool {
+    return op == OP_Ne || op == OP_Le || op == OP_Lt;
+}
+# C: sqlite3aEQb (global.c)
+func trueIfEqual(op: int): bool {
+    return op == OP_Eq || op == OP_Le || op == OP_Ge;
+}
+# C: sqlite3aGTb (global.c)
+func trueIfGreater(op: int): bool {
+    return op == OP_Ne || op == OP_Gt || op == OP_Ge;
+}
+
+# The text z with a zero terminator, as a buffer.
+# C: p4.z of an OP_String8, which C's strings end with a zero
+func terminatedBuf(z: list[uint8]): ByteBuf {
+    var t = z;
+    t.push(0 as uint8);
+    return fromList(t);
+}
+
+# C: Deephemeralize: an ephemeral string or blob gets its own copy. False if that could not be allocated.
+safe func deephemeralize(edits pMem: Mem): bool {
+    if ((pMem.flags & MEM_Ephem) != 0 && memMakeWriteable(edits: pMem) != SQLITE_OK) {
+        return false;
+    }
+    return true;
+}
+
+# Calls the progress handler if it is configured and the required number of VDBE ops have been executed (either
+# since this invocation of sqlite3VdbeExec() or since last time the progress callback was called). If the
+# progress callback returns non-zero, exits the virtual machine with a return code SQLITE_INTERRUPT.
+# C: check_for_interrupt (a label of sqlite3VdbeExec)
+safe func checkForInterrupt(x0: Exec): int {
+    let x = x0;
+    let db = x.db;
+    if (db.isInterrupted) { return D_INTERRUPT; }
+    while (x.nVmStep >= x.nProgressLimit && db.hasProgress) {
+        x.nProgressLimit += db.nProgressOps;
+        if (db.xProgress() != 0) {
+            x.nProgressLimit = LARGEST_INT64;
+            x.rc = SQLITE_INTERRUPT;
+            return D_ERROR;
+        }
+    }
+    return D_NEXT;
+}
+
+# Opcode:  Goto * P2 * * *
+#
+# An unconditional jump to address P2. The next instruction executed will be the one at index P2 from the
+# beginning of the program.
+# C: case OP_Goto
+safe func opGoto(x: Exec, pOp: VdbeOp): int {
+    return D_JUMP_CHECK;
+}
+
+# Opcode:  Gosub P1 P2 * * *
+#
+# Write the current address onto register P1 and then jump to address P2.
+# C: case OP_Gosub
+safe func opGosub(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    pIn1.flags = MEM_Int;
+    pIn1.i = x.pc;
+    return D_JUMP_CHECK;
+}
+
+# Opcode:  Return P1 P2 P3 * *
+#
+# Jump to the address stored in register P1. If P1 is a return address register, then this accomplishes a
+# return from a subroutine.
+#
+# If P3 is 1, then the jump is only taken if register P1 holds an integer value, otherwise execution falls
+# through to the next opcode, and the OP_Return becomes a no-op.
+# C: case OP_Return
+safe func opReturn(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pIn1 = x.p.aMem[pOp.p1];
+    if ((pIn1.flags & MEM_Int) != 0) {
+        x.pc = pIn1.i;
+    }
+    return D_NEXT;
+}
+
+# Opcode: InitCoroutine P1 P2 P3 * *
+#
+# Set up register P1 so that it will Yield to the coroutine located at address P3.
+#
+# If P2!=0 then the coroutine implementation immediately follows this opcode. So jump over the coroutine
+# implementation to address P2.
+# C: case OP_InitCoroutine
+safe func opInitCoroutine(x: Exec, pOp: VdbeOp): int {
+    let pOut = x.p.aMem[pOp.p1];
+    pOut.i = pOp.p3 - 1;
+    pOut.flags = MEM_Int;
+    if (pOp.p2 == 0) { return D_NEXT; }
+    return D_JUMP;
+}
+
+# Opcode:  EndCoroutine P1 * * * *
+#
+# The instruction at the address in register P1 is a Yield. Jump to the P2 parameter of that Yield. After the
+# jump, the value register P1 is left with a value such that subsequent OP_Yields go back to the this same
+# OP_EndCoroutine instruction.
+# C: case OP_EndCoroutine
+safe func opEndCoroutine(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pCaller = p.aOp[pIn1.i];
+    pIn1.i = x.pc - 1;
+    x.pc = pCaller.p2 - 1;
+    return D_NEXT;
+}
+
+# Opcode:  Yield P1 P2 * * *
+#
+# Swap the program counter with the value in register P1. This has the effect of yielding to a coroutine.
+#
+# If the coroutine that is launched by this instruction ends with Yield or Return then continue to the next
+# instruction. But if the coroutine launched by this instruction ends with EndCoroutine, then jump to P2 rather
+# than continuing with the next instruction.
+# C: case OP_Yield
+safe func opYield(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pIn1 = x.p.aMem[pOp.p1];
+    pIn1.flags = MEM_Int;
+    let pcDest = pIn1.i;
+    pIn1.i = x.pc;
+    x.pc = pcDest;
+    return D_NEXT;
+}
+
+# Opcode:  HaltIfNull  P1 P2 P3 P4 P5
+#
+# Check the value in register P3. If it is NULL then Halt using parameter P1, P2, and P4 as if this were a Halt
+# instruction. If the value in register P3 is not NULL, then this routine is a no-op. The P5 parameter should
+# be 1.
+# C: case OP_HaltIfNull
+safe func opHaltIfNull(x: Exec, pOp: VdbeOp): int {
+    let pIn3 = x.p.aMem[pOp.p3];
+    if ((pIn3.flags & MEM_Null) == 0) { return D_NEXT; }
+    return opHalt(x, pOp);
+}
+
+# Opcode:  Halt P1 P2 * P4 P5
+#
+# Exit immediately. All open cursors, etc are closed automatically.
+#
+# P1 is the result code returned by sqlite3_exec(), sqlite3_reset(), or sqlite3_finalize(). For a normal halt,
+# this should be SQLITE_OK (0). For errors, it can be some other value. If P1!=0 then P2 will determine whether
+# or not to rollback the current transaction. Do not rollback if P2==OE_Fail. Do the rollback if
+# P2==OE_Rollback. If P2==OE_Abort, then back out all changes that have occurred during this execution of the
+# VDBE, but do not rollback the transaction.
+#
+# If P4 is not null then it is an error message string.
+#
+# P5 is a value between 0 and 4, inclusive, that modifies the P4 string.
+#
+#    0:  (no change)
+#    1:  NOT NULL constraint failed: P4
+#    2:  UNIQUE constraint failed: P4
+#    3:  CHECK constraint failed: P4
+#    4:  FOREIGN KEY constraint failed: P4
+#
+# If P5 is not zero and P4 is NULL, then everything after the ":" is omitted.
+#
+# There is an implied "Halt 0 0 0" instruction inserted at the very end of every program. So a jump past the
+# last instruction of the program is the same as executing Halt.
+# C: case OP_Halt
+safe func opHalt(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    if (p.pFrame != None && pOp.p1 == SQLITE_OK) {
+        # Halt the sub-program. Return control to the parent frame.
+        let pFrame = p.pFrame.unwrap();
+        p.pFrame = pFrame.pParent;
+        p.nFrame -= 1;
+        setChanges(db, p.nChange);
+        var pcx = frameRestore(pFrame);
+        if (pOp.p2 == OE_Ignore) {
+            # Instruction pcx is the OP_Program that invoked the sub-program currently being halted. If the p2
+            # instruction of this OP_Halt (OP_Halt.p2) is set to OE_Ignore, then the sub-program is throwing an
+            # IGNORE exception. In this case jump to the address specified as the p2 of the calling OP_Program.
+            pcx = p.aOp[pcx].p2 - 1;
+        }
+        x.pc = pcx;
+        return D_NEXT;
+    }
+    p.rc = pOp.p1;
+    p.errorAction = pOp.p2;
+    if (p.rc != 0) {
+        var zP4 = PrintfArg.Null;
+        match (pOp.p4z) {
+            Some(z) => { zP4 = PrintfArg.Text(z); }
+            None => {}
+        }
+        if (pOp.p5 != 0) {
+            let azType = ["NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"];
+            if (pOp.p4z != None) {
+                vdbeError(p, "%s constraint failed: %s", [PrintfArg.Text(textBytes(azType[pOp.p5 - 1])), zP4]);
+            } else {
+                vdbeError(p, "%s constraint failed", [PrintfArg.Text(textBytes(azType[pOp.p5 - 1]))]);
+            }
+        } else {
+            vdbeError(p, "%s", [zP4]);
+        }
+    }
+    x.rc = vdbeHalt(p);
+    if (x.rc == SQLITE_BUSY) {
+        p.rc = SQLITE_BUSY;
+    } else {
+        x.rc = if (p.rc != 0) { SQLITE_ERROR } else { SQLITE_DONE };
+    }
+    return D_RETURN;
+}
+
+# Opcode: Integer P1 P2 * * *
+#
+# The 32-bit integer value P1 is written into register P2.
+# C: case OP_Integer
+safe func opInteger(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    pOut.i = pOp.p1;
+    return D_NEXT;
+}
+
+# Opcode: Int64 * P2 * P4 *
+#
+# P4 is a pointer to a 64-bit integer value. Write that value into register P2.
+# C: case OP_Int64
+safe func opInt64(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    pOut.i = pOp.p4i;
+    return D_NEXT;
+}
+
+# Opcode: Real * P2 * P4 *
+#
+# P4 is a pointer to a 64-bit floating point value. Write that value into register P2.
+# C: case OP_Real
+safe func opReal(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    pOut.flags = MEM_Real;
+    pOut.r = pOp.p4r;
+    return D_NEXT;
+}
+
+# Opcode: String8 * P2 * P4 *
+#
+# P4 points to a nul terminated UTF-8 string. This opcode is transformed into a String opcode before it is
+# executed for the first time. During this transformation, the length of string P4 is computed and stored as
+# the P1 parameter.
+# C: case OP_String8
+safe func opString8(x: Exec, pOp0: VdbeOp): int {
+    let pOp = pOp0;
+    let p = x.p;
+    let db = x.db;
+    let pOut = out2Prerelease(p, pOp);
+    let z = pOp.p4z.unwrap();
+    pOp.p1 = strlen30(z);
+    pOp.p4buf = terminatedBuf(z);
+    if (x.encoding != SQLITE_UTF8) {
+        let rc = memSetStr(edits: pOut, Some(pOp.p4buf), 0, -1, SQLITE_UTF8, xdelStatic());
+        if (rc != SQLITE_OK) { return D_TOOBIG; }
+        if (changeEncoding(edits: pOut, x.encoding) != SQLITE_OK) { return D_NOMEM; }
+        # The instruction takes the converted text, and its charge, from the register.
+        pOp.p4Charge = pOut.szMalloc;
+        pOut.szMalloc = 0;
+        pOut.flags = pOut.flags | MEM_Static;
+        pOp.p4type = P4_DYNAMIC;
+        pOp.p4buf = pOut.z;
+        pOp.p1 = pOut.n;
+        var seen: list[uint8] = [];
+        var i = 0;
+        while (i < pOut.n && getByte(pOut.z, pOut.zOff + i) != 0) {
+            seen.push(getByte(pOut.z, pOut.zOff + i) as uint8);
+            i += 1;
+        }
+        pOp.p4z = Some(seen);
+    }
+    if (pOp.p1 > db.aLimit[SQLITE_LIMIT_LENGTH]) {
+        return D_TOOBIG;
+    }
+    pOp.opcode = OP_String;
+    return opString(x, pOp);
+}
+
+# Opcode: String P1 P2 P3 P4 P5
+#
+# The string value P4 of length P1 (bytes) is stored in register P2.
+#
+# If P3 is not zero and the content of register P3 is equal to P5, then the datatype of the register P2 is
+# converted to BLOB. The content is the same sequence of bytes, it is merely interpreted as a BLOB instead of a
+# string, as if it had been CAST. In other words:
+#
+# if( P3!=0 and reg[P3]==P5 ) reg[P2] := CAST(reg[P2] as BLOB)
+# C: case OP_String
+safe func opString(x: Exec, pOp0: VdbeOp): int {
+    let pOp = pOp0;
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    if (pOp.p4buf.len() == 0) {
+        # An OP_String that was not an OP_String8 first: SQLite codes none, but C would run it
+        match (pOp.p4z) {
+            Some(z) => { pOp.p4buf = terminatedBuf(z); }
+            None => {}
+        }
+    }
+    pOut.flags = MEM_Str | MEM_Static | MEM_Term;
+    pOut.z = pOp.p4buf;
+    pOut.zOff = 0;
+    pOut.n = pOp.p1;
+    pOut.enc = x.encoding;
+    if (pOp.p3 > 0) {
+        let pIn3 = p.aMem[pOp.p3];
+        if (pIn3.i == pOp.p5) { pOut.flags = MEM_Blob | MEM_Static | MEM_Term; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: BeginSubrtn * P2 * * *
+#
+# Mark the beginning of a subroutine that can be entered in-line or that can be called using OP_Gosub. The
+# subroutine should be terminated by an OP_Return instruction that has a P1 operand that is the same as the P2
+# operand to this opcode and that has P3 set to 1. If the subroutine is entered in-line, then the OP_Return
+# will simply fall through. But if the subroutine is entered using OP_Gosub, then the OP_Return will jump back
+# to the first instruction after the OP_Gosub.
+#
+# This routine works by loading a NULL into the P2 register. When the return address register contains a NULL,
+# the OP_Return instruction is a no-op that simply falls through to the next instruction (assuming that the
+# OP_Return opcode has a P3 value of 1). Thus if the subroutine is entered in-line, then the OP_Return will
+# cause in-line execution to continue. But if the subroutine is entered via OP_Gosub, then the OP_Return will
+# cause a return to the address following the OP_Gosub.
+#
+# This opcode is identical to OP_Null. It has a different name only to make the byte code easier to read and
+# verify.
+#
+# Opcode: Null P1 P2 P3 * *
+#
+# Write a NULL into registers P2. If P3 greater than P2, then also write NULL into register P3 and every
+# register in between P2 and P3. If P3 is less than P2 (typically P3 is zero) then only register P2 is set to
+# NULL.
+#
+# If the P1 value is non-zero, then also set the MEM_Cleared flag so that NULL values will not compare equal
+# even if SQLITE_NULLEQ is set on OP_Ne or OP_Eq.
+# C: case OP_BeginSubrtn, OP_Null
+safe func opNull(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pOut0 = out2Prerelease(p, pOp);
+    var cnt = pOp.p3 - pOp.p2;
+    let nullFlag = if (pOp.p1 != 0) { MEM_Null | MEM_Cleared } else { MEM_Null };
+    pOut0.flags = nullFlag;
+    pOut0.n = 0;
+    var i = pOp.p2;
+    while (cnt > 0) {
+        i += 1;
+        let pOut = p.aMem[i];
+        memSetNull(edits: pOut);
+        pOut.flags = nullFlag;
+        pOut.n = 0;
+        cnt -= 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: SoftNull P1 * * * *
+#
+# Set register P1 to have the value NULL as seen by the OP_MakeRecord instruction, but do not free any string
+# or blob memory associated with the register, so that if the value was a string or blob that was previously
+# copied using OP_SCopy, the copies will continue to be valid.
+# C: case OP_SoftNull
+safe func opSoftNull(x: Exec, pOp: VdbeOp): int {
+    let pOut = x.p.aMem[pOp.p1];
+    pOut.flags = (pOut.flags & bnot (MEM_Undefined | MEM_AffMask)) | MEM_Null;
+    return D_NEXT;
+}
+
+# Opcode: Blob P1 P2 * P4 *
+#
+# P4 points to a blob of data P1 bytes long. Store this blob in register P2. If P4 is a NULL pointer, then
+# construct a zero-filled blob that is P1 bytes long in P2.
+# C: case OP_Blob
+safe func opBlob(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    match (pOp.p4z) {
+        None => {
+            memSetZeroBlob(edits: pOut, pOp.p1);
+            if (memExpandBlob(edits: pOut) != SQLITE_OK) { return D_NOMEM; }
+        }
+        Some(z) => {
+            memSetStr(edits: pOut, Some(fromList(z)), 0, pOp.p1, 0, xdelStatic());
+        }
+    }
+    pOut.enc = x.encoding;
+    return D_NEXT;
+}
+
+# Opcode: Variable P1 P2 * * *
+#
+# Transfer the values of bound parameter P1 into register P2.
+# C: case OP_Variable
+safe func opVariable(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pVar = p.aVar[pOp.p1 - 1];
+    if (memTooBig(pVar)) {
+        return D_TOOBIG;
+    }
+    let pOut = p.aMem[pOp.p2];
+    if (vdbeMemDynamic(pOut)) { memSetNull(edits: pOut); }
+    copyCell(edits: pOut, pVar);
+    pOut.flags = pOut.flags & bnot (MEM_Dyn | MEM_Ephem);
+    pOut.flags = pOut.flags | MEM_Static | MEM_FromBind;
+    return D_NEXT;
+}
+
+# Opcode: Move P1 P2 P3 * *
+#
+# Move the P3 values in register P1..P1+P3-1 over into registers P2..P2+P3-1. Registers P1..P1+P3-1 are left
+# holding a NULL. It is an error for register ranges P1..P1+P3-1 and P2..P2+P3-1 to overlap. It is an error for
+# P3 to be less than 1.
+# C: case OP_Move
+safe func opMove(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    var n = pOp.p3;
+    var p1 = pOp.p1;
+    var p2 = pOp.p2;
+    while (true) {
+        let pIn1 = p.aMem[p1];
+        let pOut = p.aMem[p2];
+        memMove(edits: pOut, edits: pIn1);
+        if (!deephemeralize(edits: pOut)) { return D_NOMEM; }
+        p1 += 1;
+        p2 += 1;
+        n -= 1;
+        if (n == 0) { break; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: Copy P1 P2 P3 * P5
+#
+# Make a copy of registers P1..P1+P3 into registers P2..P2+P3.
+#
+# If the 0x0002 bit of P5 is set then also clear the MEM_Subtype flag in the destination. The 0x0001 bit of P5
+# indicates that this Copy opcode cannot be merged. The 0x0001 bit is used by the query planner and does not
+# come into play during query execution.
+#
+# This instruction makes a deep copy of the value. A duplicate is made of any string or blob constant. See also
+# OP_SCopy.
+# C: case OP_Copy
+safe func opCopy(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    var n = pOp.p3;
+    var p1 = pOp.p1;
+    var p2 = pOp.p2;
+    while (true) {
+        let pIn1 = p.aMem[p1];
+        let pOut = p.aMem[p2];
+        memShallowCopy(edits: pOut, pIn1, MEM_Ephem);
+        if (!deephemeralize(edits: pOut)) { return D_NOMEM; }
+        if ((pOut.flags & MEM_Subtype) != 0 && (pOp.p5 & 0x0002) != 0) {
+            pOut.flags = pOut.flags & bnot MEM_Subtype;
+        }
+        if (n == 0) { break; }
+        n -= 1;
+        p2 += 1;
+        p1 += 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: SCopy P1 P2 * * *
+#
+# Make a shallow copy of register P1 into register P2.
+#
+# This instruction makes a shallow copy of the value. If the value is a string or blob, then the copy is only a
+# pointer to the original and hence if the original changes so will the copy. Worse, if the original is
+# deallocated, the copy becomes invalid. Thus the program must guarantee that the original will not change
+# during the lifetime of the copy. Use OP_Copy to make a complete copy.
+# C: case OP_SCopy
+safe func opSCopy(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pOut = p.aMem[pOp.p2];
+    memShallowCopy(edits: pOut, pIn1, MEM_Ephem);
+    return D_NEXT;
+}
+
+# Opcode: IntCopy P1 P2 * * *
+#
+# Transfer the integer value held in register P1 into register P2.
+#
+# This is an optimized version of SCopy that works only for integer values.
+# C: case OP_IntCopy
+safe func opIntCopy(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pOut = p.aMem[pOp.p2];
+    memSetInt64(edits: pOut, pIn1.i);
+    return D_NEXT;
+}
+
+# Opcode: FkCheck * * * * *
+#
+# Halt with an SQLITE_CONSTRAINT error if there are any unresolved foreign key constraint violations. If there
+# are no foreign key constraint violations, this is a no-op.
+#
+# FK constraint violations are also checked when the prepared statement exits. This opcode is used to raise
+# foreign key constraint errors prior to returning results such as a row change count or the result of a
+# RETURNING clause.
+# C: case OP_FkCheck
+safe func opFkCheck(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    x.rc = checkFk(x.p, false);
+    if (x.rc != SQLITE_OK) {
+        return D_ERROR;
+    }
+    return D_NEXT;
+}
+
+# Opcode: ResultRow P1 P2 * * *
+#
+# The registers P1 through P1+P2-1 contain a single row of results. This opcode causes the sqlite3_step() call
+# to terminate with an SQLITE_ROW return code and it sets up the sqlite3_stmt structure to provide access to
+# the r(P1)..r(P1+P2-1) values as the result row.
+# C: case OP_ResultRow
+safe func opResultRow(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    p.cacheCtr = (p.cacheCtr + 2) | 1;
+    p.iResultRow = pOp.p1;
+    if (x.db.mallocFailed) { return D_NOMEM; }
+    p.pc = x.pc + 1;
+    x.rc = SQLITE_ROW;
+    return D_RETURN;
+}
+
+# Opcode: Concat P1 P2 P3 * *
+#
+# Add the text in register P1 onto the end of the text in register P2 and store the result in register P3. If
+# either the P1 or P2 text are NULL then store NULL in P3.
+#
+#   P3 = P2 || P1
+#
+# It is illegal for P1 and P3 to be the same register. Sometimes, if P3 is the same register as P2, the
+# implementation is able to avoid a memcpy().
+# C: case OP_Concat
+safe func opConcat(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let encoding = x.encoding;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn2 = p.aMem[pOp.p2];
+    let pOut = p.aMem[pOp.p3];
+    var flags1 = pIn1.flags;
+    if (((flags1 | pIn2.flags) & MEM_Null) != 0) {
+        memSetNull(edits: pOut);
+        return D_NEXT;
+    }
+    if ((flags1 & (MEM_Str | MEM_Blob)) == 0) {
+        if (memStringify(edits: pIn1, encoding, false) != SQLITE_OK) { return D_NOMEM; }
+        flags1 = pIn1.flags & bnot MEM_Str;
+    } else if ((flags1 & MEM_Zero) != 0) {
+        if (memExpandBlob(edits: pIn1) != SQLITE_OK) { return D_NOMEM; }
+        flags1 = pIn1.flags & bnot MEM_Str;
+    }
+    var flags2 = pIn2.flags;
+    if ((flags2 & (MEM_Str | MEM_Blob)) == 0) {
+        if (memStringify(edits: pIn2, encoding, false) != SQLITE_OK) { return D_NOMEM; }
+        flags2 = pIn2.flags & bnot MEM_Str;
+    } else if ((flags2 & MEM_Zero) != 0) {
+        if (memExpandBlob(edits: pIn2) != SQLITE_OK) { return D_NOMEM; }
+        flags2 = pIn2.flags & bnot MEM_Str;
+    }
+    var nByte = pIn1.n + pIn2.n;
+    if (nByte > x.db.aLimit[SQLITE_LIMIT_LENGTH]) {
+        return D_TOOBIG;
+    }
+    let inPlace = pOp.p3 == pOp.p2;
+    if (memGrow(edits: pOut, nByte + 2, inPlace) != SQLITE_OK) {
+        return D_NOMEM;
+    }
+    memSetTypeFlag(edits: pOut, MEM_Str);
+    if (!inPlace) {
+        copy(edits: pOut.z, pOut.zOff, pIn2.z, pIn2.zOff, pIn2.n);
+        pIn2.flags = flags2;
+    }
+    copy(edits: pOut.z, pOut.zOff + pIn2.n, pIn1.z, pIn1.zOff, pIn1.n);
+    pIn1.flags = flags1;
+    if (encoding > SQLITE_UTF8) { nByte = nByte & bnot 1; }
+    putByte(edits: pOut.z, pOut.zOff + nByte, 0);
+    putByte(edits: pOut.z, pOut.zOff + nByte + 1, 0);
+    pOut.flags = pOut.flags | MEM_Term;
+    pOut.n = nByte;
+    pOut.enc = encoding;
+    return D_NEXT;
+}
+
+# Opcode: Add P1 P2 P3 * *
+#
+# Add the value in register P1 to the value in register P2 and store the result in register P3. If either input
+# is NULL, the result is NULL.
+#
+# Opcode: Multiply P1 P2 P3 * *
+#
+# Multiply the value in register P1 by the value in register P2 and store the result in register P3. If either
+# input is NULL, the result is NULL.
+#
+# Opcode: Subtract P1 P2 P3 * *
+#
+# Subtract the value in register P1 from the value in register P2 and store the result in register P3. If
+# either input is NULL, the result is NULL.
+#
+# Opcode: Divide P1 P2 P3 * *
+#
+# Divide the value in register P1 by the value in register P2 and store the result in register P3 (P3=P2/P1).
+# If the value in register P1 is zero, then the result is NULL. If either input is NULL, the result is NULL.
+#
+# Opcode: Remainder P1 P2 P3 * *
+#
+# Compute the remainder after integer register P2 is divided by register P1 and store the result in register
+# P3. If the value in register P1 is zero the result is NULL. If either operand is NULL, the result is NULL.
+# C: case OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_Remainder
+safe func opAdd(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let op = pOp.opcode;
+    let pIn1 = p.aMem[pOp.p1];
+    var type1 = pIn1.flags;
+    let pIn2 = p.aMem[pOp.p2];
+    var type2 = pIn2.flags;
+    let pOut = p.aMem[pOp.p3];
+    var intMath = (type1 & type2 & MEM_Int) != 0;
+    if (!intMath) {
+        if (((type1 | type2) & MEM_Null) != 0) {
+            memSetNull(edits: pOut);
+            return D_NEXT;
+        }
+        type1 = numericType(edits: pIn1);
+        type2 = numericType(edits: pIn2);
+        intMath = (type1 & type2 & MEM_Int) != 0;
+    }
+    if (intMath) {
+        var iA = pIn1.i;
+        var iB = pIn2.i;
+        var fpMath = false;
+        if (op == OP_Add) {
+            let r = addInt64(iB, iA);
+            if (r.0 != 0) { fpMath = true; } else { iB = r.1; }
+        } else if (op == OP_Subtract) {
+            let r = subInt64(iB, iA);
+            if (r.0 != 0) { fpMath = true; } else { iB = r.1; }
+        } else if (op == OP_Multiply) {
+            let r = mulInt64(iB, iA);
+            if (r.0 != 0) { fpMath = true; } else { iB = r.1; }
+        } else if (op == OP_Divide) {
+            if (iA == 0) {
+                memSetNull(edits: pOut);
+                return D_NEXT;
+            }
+            if (iA == -1 && iB == SMALLEST_INT64) { fpMath = true; } else { iB = iB / iA; }
+        } else {
+            if (iA == 0) {
+                memSetNull(edits: pOut);
+                return D_NEXT;
+            }
+            if (iA == -1) { iA = 1; }
+            iB = iB % iA;
+        }
+        if (!fpMath) {
+            pOut.i = iB;
+            memSetTypeFlag(edits: pOut, MEM_Int);
+            return D_NEXT;
+        }
+    }
+    let rA = realValue(pIn1);
+    var rB = realValue(pIn2);
+    if (op == OP_Add) {
+        rB = rB + rA;
+    } else if (op == OP_Subtract) {
+        rB = rB - rA;
+    } else if (op == OP_Multiply) {
+        rB = rB * rA;
+    } else if (op == OP_Divide) {
+        if (rA == 0.0) {
+            memSetNull(edits: pOut);
+            return D_NEXT;
+        }
+        rB = rB / rA;
+    } else {
+        var iA = intValue(pIn1);
+        let iB = intValue(pIn2);
+        if (iA == 0) {
+            memSetNull(edits: pOut);
+            return D_NEXT;
+        }
+        if (iA == -1) { iA = 1; }
+        rB = (iB % iA) as float;
+    }
+    if (rB != rB) {
+        memSetNull(edits: pOut);
+        return D_NEXT;
+    }
+    pOut.r = rB;
+    memSetTypeFlag(edits: pOut, MEM_Real);
+    return D_NEXT;
+}
+
+# Opcode: CollSeq P1 * * P4
+#
+# P4 is a pointer to a CollSeq object. If the next call to a user function or aggregate calls
+# sqlite3GetFuncCollSeq(), this collation sequence will be returned. This is used by the built-in min(), max()
+# and nullif() functions.
+#
+# If P1 is not zero, then it is a register that a subsequent min() or max() aggregate will set to 1 if the
+# current row is not the minimum or maximum. The P1 register is initialized to 0 by this instruction.
+#
+# The interface used by the implementation of the aforementioned functions to retrieve the collation sequence
+# set by this opcode is not available publicly. Only built-in functions have access to this feature.
+# C: case OP_CollSeq
+safe func opCollSeq(x: Exec, pOp: VdbeOp): int {
+    if (pOp.p1 != 0) {
+        memSetInt64(edits: x.p.aMem[pOp.p1], 0);
+    }
+    return D_NEXT;
+}
+
+# Opcode: BitAnd P1 P2 P3 * *
+#
+# Take the bit-wise AND of the values in register P1 and P2 and store the result in register P3. If either
+# input is NULL, the result is NULL.
+#
+# Opcode: BitOr P1 P2 P3 * *
+#
+# Take the bit-wise OR of the values in register P1 and P2 and store the result in register P3. If either input
+# is NULL, the result is NULL.
+#
+# Opcode: ShiftLeft P1 P2 P3 * *
+#
+# Shift the integer value in register P2 to the left by the number of bits specified by the integer in register
+# P1. Store the result in register P3. If either input is NULL, the result is NULL.
+#
+# Opcode: ShiftRight P1 P2 P3 * *
+#
+# Shift the integer value in register P2 to the right by the number of bits specified by the integer in
+# register P1. Store the result in register P3. If either input is NULL, the result is NULL.
+# C: case OP_BitAnd, OP_BitOr, OP_ShiftLeft, OP_ShiftRight
+safe func opBitAnd(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn2 = p.aMem[pOp.p2];
+    let pOut = p.aMem[pOp.p3];
+    if (((pIn1.flags | pIn2.flags) & MEM_Null) != 0) {
+        memSetNull(edits: pOut);
+        return D_NEXT;
+    }
+    var iA = intValue(pIn2);
+    var iB = intValue(pIn1);
+    var op = pOp.opcode;
+    if (op == OP_BitAnd) {
+        iA = iA & iB;
+    } else if (op == OP_BitOr) {
+        iA = iA | iB;
+    } else if (iB != 0) {
+        # If shifting by a negative amount, shift in the other direction
+        if (iB < 0) {
+            op = 2 * OP_ShiftLeft + 1 - op;
+            iB = if (iB > -64) { -iB } else { 64 };
+        }
+        if (iB >= 64) {
+            iA = if (iA >= 0 || op == OP_ShiftLeft) { 0 } else { -1 };
+        } else {
+            var uA = (iA as wrapping int64) as wrapping uint64;
+            let n = iB as uint64;
+            if (op == OP_ShiftLeft) {
+                uA = uA << n;
+            } else {
+                uA = uA >> n;
+                # Sign-extend on a right shift of a negative number
+                if (iA < 0) {
+                    let ones = (-1 as wrapping int64) as wrapping uint64;
+                    uA = uA | (ones << ((64 - iB) as uint64));
+                }
+            }
+            iA = (uA as wrapping int64) as int;
+        }
+    }
+    pOut.i = iA;
+    memSetTypeFlag(edits: pOut, MEM_Int);
+    return D_NEXT;
+}
+
+# Opcode: AddImm  P1 P2 * * *
+#
+# Add the constant P2 to the value in register P1. The result is always an integer.
+#
+# To force any register to be an integer, just add 0.
+# C: case OP_AddImm
+safe func opAddImm(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    memIntegerify(edits: pIn1);
+    let r = addInt64(pIn1.i, pOp.p2);
+    pIn1.i = r.1;
+    return D_NEXT;
+}
+
+# Opcode: MustBeInt P1 P2 * * *
+#
+# Force the value in register P1 to be an integer. If the value in P1 is not an integer and cannot be converted
+# into an integer without data loss, then jump immediately to P2, or if P2==0 raise an SQLITE_MISMATCH
+# exception.
+# C: case OP_MustBeInt
+safe func opMustBeInt(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pIn1 = x.p.aMem[pOp.p1];
+    if ((pIn1.flags & MEM_Int) == 0) {
+        applyAffinity(edits: pIn1, SQLITE_AFF_NUMERIC, x.encoding);
+        if ((pIn1.flags & MEM_Int) == 0) {
+            if (pOp.p2 == 0) {
+                x.rc = SQLITE_MISMATCH;
+                return D_ERROR;
+            } else {
+                return D_JUMP;
+            }
+        }
+    }
+    memSetTypeFlag(edits: pIn1, MEM_Int);
+    return D_NEXT;
+}
+
+# Opcode: RealAffinity P1 * * * *
+#
+# If register P1 holds an integer convert it to a real value.
+#
+# This opcode is used when extracting information from a column that has REAL affinity. Such column values may
+# still be stored as integers, for space efficiency, but after extraction we want them to have only a real
+# value.
+# C: case OP_RealAffinity
+safe func opRealAffinity(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if ((pIn1.flags & (MEM_Int | MEM_IntReal)) != 0) {
+        memRealify(edits: pIn1);
+    }
+    return D_NEXT;
+}
+
+# Opcode: Cast P1 P2 * * *
+#
+# Force the value in register P1 to be the type defined by P2.
+#
+# <ul>
+# <li> P2=='A' &rarr; BLOB
+# <li> P2=='B' &rarr; TEXT
+# <li> P2=='C' &rarr; NUMERIC
+# <li> P2=='D' &rarr; INTEGER
+# <li> P2=='E' &rarr; REAL
+# </ul>
+#
+# A NULL value is not changed by this routine. It remains NULL.
+# C: case OP_Cast
+safe func opCast(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pIn1 = x.p.aMem[pOp.p1];
+    x.rc = expandBlob(edits: pIn1);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    x.rc = memCast(edits: pIn1, pOp.p2, x.encoding);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: Eq P1 P2 P3 P4 P5
+#
+# Compare the values in register P1 and P3. If reg(P3)==reg(P1) then jump to address P2.
+#
+# The SQLITE_AFF_MASK portion of P5 must be an affinity character - SQLITE_AFF_TEXT, SQLITE_AFF_INTEGER, and so
+# forth. An attempt is made to coerce both inputs according to this affinity before the comparison is made. If
+# the SQLITE_AFF_MASK is 0x00, then numeric affinity is used. Note that the affinity conversions are stored
+# back into the input registers P1 and P3. So this opcode can cause persistent changes to registers P1 and P3.
+#
+# Once any conversions have taken place, and neither value is NULL, the values are compared. If both values are
+# blobs then memcmp() is used to determine the results of the comparison. If both values are text, then the
+# appropriate collating function specified in P4 is used to do the comparison. If P4 is not specified then
+# memcmp() is used to compare text string. If both values are numeric, then a numeric comparison is used. If
+# the two values are of different types, then numbers are considered less than strings and strings are
+# considered less than blobs.
+#
+# If SQLITE_NULLEQ is set in P5 then the result of comparison is always either true or false and is never NULL.
+# If both operands are NULL then the result of comparison is true. If either operand is NULL then the result is
+# false. If neither operand is NULL the result is the same as it would be if the SQLITE_NULLEQ flag were
+# omitted from P5.
+#
+# This opcode saves the result of comparison for use by the new OP_Jump opcode.
+#
+# Opcode: Ne P1 P2 P3 P4 P5
+#
+# This works just like the Eq opcode except that the jump is taken if the operands in registers P1 and P3 are
+# not equal. See the Eq opcode for additional information.
+#
+# Opcode: Lt P1 P2 P3 P4 P5
+#
+# Compare the values in register P1 and P3. If reg(P3)<reg(P1) then jump to address P2.
+#
+# If the SQLITE_JUMPIFNULL bit of P5 is set and either reg(P1) or reg(P3) is NULL then the take the jump. If
+# the SQLITE_JUMPIFNULL bit is clear then fall through if either operand is NULL.
+#
+# The SQLITE_AFF_MASK portion of P5 must be an affinity character - SQLITE_AFF_TEXT, SQLITE_AFF_INTEGER, and so
+# forth. An attempt is made to coerce both inputs according to this affinity before the comparison is made. If
+# the SQLITE_AFF_MASK is 0x00, then numeric affinity is used. Note that the affinity conversions are stored
+# back into the input registers P1 and P3. So this opcode can cause persistent changes to registers P1 and P3.
+#
+# Once any conversions have taken place, and neither value is NULL, the values are compared. If both values are
+# blobs then memcmp() is used to determine the results of the comparison. If both values are text, then the
+# appropriate collating function specified in P4 is used to do the comparison. If P4 is not specified then
+# memcmp() is used to compare text string. If both values are numeric, then a numeric comparison is used. If
+# the two values are of different types, then numbers are considered less than strings and strings are
+# considered less than blobs.
+#
+# This opcode saves the result of comparison for use by the new OP_Jump opcode.
+#
+# Opcode: Le P1 P2 P3 P4 P5
+#
+# This works just like the Lt opcode except that the jump is taken if the content of register P3 is less than
+# or equal to the content of register P1. See the Lt opcode for additional information.
+#
+# Opcode: Gt P1 P2 P3 P4 P5
+#
+# This works just like the Lt opcode except that the jump is taken if the content of register P3 is greater
+# than the content of register P1. See the Lt opcode for additional information.
+#
+# Opcode: Ge P1 P2 P3 P4 P5
+#
+# This works just like the Lt opcode except that the jump is taken if the content of register P3 is greater
+# than or equal to the content of register P1. See the Lt opcode for additional information.
+# C: case OP_Eq, OP_Ne, OP_Lt, OP_Le, OP_Gt, OP_Ge
+safe func opEq(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let op = pOp.opcode;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn3 = p.aMem[pOp.p3];
+    var flags1 = pIn1.flags;
+    var flags3 = pIn3.flags;
+    var res = 0;
+    if ((flags1 & flags3 & MEM_Int) != 0) {
+        # Common case of comparison of two integers
+        if (pIn3.i > pIn1.i) {
+            if (trueIfGreater(op)) { return D_JUMP; }
+            x.iCompare = 1;
+        } else if (pIn3.i < pIn1.i) {
+            if (trueIfLess(op)) { return D_JUMP; }
+            x.iCompare = -1;
+        } else {
+            if (trueIfEqual(op)) { return D_JUMP; }
+            x.iCompare = 0;
+        }
+        return D_NEXT;
+    }
+    if (((flags1 | flags3) & MEM_Null) != 0) {
+        # One or both operands are NULL
+        if ((pOp.p5 & SQLITE_NULLEQ) != 0) {
+            # If SQLITE_NULLEQ is set (which will only happen if the operator is OP_Eq or OP_Ne) then take the
+            # jump or not depending on whether or not both operands are null.
+            if ((flags1 & flags3 & MEM_Null) != 0 && (flags3 & MEM_Cleared) == 0) {
+                res = 0;    # Operands are equal
+            } else {
+                res = if ((flags3 & MEM_Null) != 0) { -1 } else { 1 };    # Operands are not equal
+            }
+        } else {
+            # SQLITE_NULLEQ is clear and at least one operand is NULL, then the result is always NULL. The jump
+            # is taken if the SQLITE_JUMPIFNULL bit is set.
+            if ((pOp.p5 & SQLITE_JUMPIFNULL) != 0) {
+                return D_JUMP;
+            }
+            x.iCompare = 1;    # Operands are not equal
+            return D_NEXT;
+        }
+    } else {
+        # Neither operand is NULL and we couldn't do the special high-speed integer comparison case. So do a
+        # general-case comparison.
+        let affinity = pOp.p5 & SQLITE_AFF_MASK;
+        let numMask = MEM_Int | MEM_IntReal | MEM_Real;
+        if (affinity >= SQLITE_AFF_NUMERIC) {
+            if (((flags1 | flags3) & MEM_Str) != 0) {
+                if ((flags1 & (numMask | MEM_Str)) == MEM_Str) {
+                    applyNumericAffinity(edits: pIn1, false);
+                    flags3 = pIn3.flags;
+                }
+                if ((flags3 & (numMask | MEM_Str)) == MEM_Str) {
+                    applyNumericAffinity(edits: pIn3, false);
+                }
+            }
+        } else if (affinity == SQLITE_AFF_TEXT && ((flags1 | flags3) & MEM_Str) != 0) {
+            if ((flags1 & MEM_Str) != 0) {
+                pIn1.flags = pIn1.flags & bnot numMask;
+            } else if ((flags1 & numMask) != 0) {
+                memStringify(edits: pIn1, x.encoding, true);
+                flags1 = (pIn1.flags & bnot MEM_TypeMask) | (flags1 & MEM_TypeMask);
+                if (pOp.p1 == pOp.p3) { flags3 = flags1 | MEM_Str; }
+            }
+            if ((flags3 & MEM_Str) != 0) {
+                pIn3.flags = pIn3.flags & bnot numMask;
+            } else if ((flags3 & numMask) != 0) {
+                memStringify(edits: pIn3, x.encoding, true);
+                flags3 = (pIn3.flags & bnot MEM_TypeMask) | (flags3 & MEM_TypeMask);
+            }
+        }
+        res = memCompare(pIn3, pIn1, pOp.pColl);
+    }
+
+    # At this point, res is negative, zero, or positive if reg[P1] is less than, equal to, or greater than
+    # reg[P3], respectively. Compute the answer to this operator in res2, depending on the kind of operator.
+    var res2 = false;
+    if (res < 0) {
+        res2 = trueIfLess(op);
+    } else if (res == 0) {
+        res2 = trueIfEqual(op);
+    } else {
+        res2 = trueIfGreater(op);
+    }
+    x.iCompare = res;
+
+    # Undo any changes made by applyAffinity() to the input registers.
+    pIn3.flags = flags3;
+    pIn1.flags = flags1;
+
+    if (res2) {
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# Opcode: ElseEq * P2 * * *
+#
+# This opcode must follow an OP_Lt or OP_Gt comparison operator. There can be zero or more OP_ReleaseReg
+# opcodes intervening, but no other opcodes are allowed to occur between this instruction and the previous
+# OP_Lt or OP_Gt.
+#
+# If the result of an OP_Eq comparison on the same two operands as the prior OP_Lt or OP_Gt would have been
+# true, then jump to P2. If the result of an OP_Eq comparison on the two previous operands would have been
+# false or NULL, then fall through.
+# C: case OP_ElseEq
+safe func opElseEq(x: Exec, pOp: VdbeOp): int {
+    if (x.iCompare == 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: Permutation * * * P4 *
+#
+# Set the permutation used by the OP_Compare operator in the next instruction. The permutation is stored in the
+# P4 operand.
+#
+# The permutation is only valid for the next opcode which must be an OP_Compare that has the OPFLAG_PERMUTE bit
+# set in P5.
+#
+# The first integer in the P4 integer array is the length of the array and does not become part of the
+# permutation.
+# C: case OP_Permutation
+safe func opPermutation(x: Exec, pOp: VdbeOp): int {
+    return D_NEXT;
+}
+
+# Opcode: Compare P1 P2 P3 P4 P5
+#
+# Compare two vectors of registers in reg(P1)..reg(P1+P3-1) (call this vector "A") and in reg(P2)..reg(P2+P3-1)
+# ("B"). Save the result of the comparison for use by the next OP_Jump instruct.
+#
+# If P5 has the OPFLAG_PERMUTE bit set, then the order of comparison is determined by the most recent
+# OP_Permutation operator. If the OPFLAG_PERMUTE bit is clear, then register are compared in sequential order.
+#
+# P4 is a KeyInfo structure that defines collating sequences and sort orders for the comparison. The
+# permutation applies to registers only. The KeyInfo elements are used sequentially.
+#
+# The comparison is a sort comparison, so NULLs compare equal, NULLs are less than numbers, numbers are less
+# than strings, and strings are less than blobs.
+#
+# This opcode must be immediately followed by an OP_Jump opcode.
+# C: case OP_Compare
+safe func opCompare(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let permute = (pOp.p5 & OPFLAG_PERMUTE) != 0;
+    var aPermute: list[int] = [];
+    if (permute) {
+        aPermute = p.aOp[x.pc - 1].p4ai;
+    }
+    let n = pOp.p3;
+    let pKeyInfo = pOp.pKeyInfo.unwrap();
+    let p1 = pOp.p1;
+    let p2 = pOp.p2;
+    var i = 0;
+    while (i < n) {
+        let idx = if (permute) { aPermute[i + 1] } else { i };
+        let pColl = pKeyInfo.aColl[i];
+        let bRev = (pKeyInfo.aSortFlags[i] & KEYINFO_ORDER_DESC) != 0;
+        let a = p.aMem[p1 + idx];
+        let b = p.aMem[p2 + idx];
+        x.iCompare = memCompare(a, b, pColl);
+        if (x.iCompare != 0) {
+            if ((pKeyInfo.aSortFlags[i] & KEYINFO_ORDER_BIGNULL) != 0
+                && ((a.flags & MEM_Null) != 0 || (b.flags & MEM_Null) != 0)) {
+                x.iCompare = -x.iCompare;
+            }
+            if (bRev) { x.iCompare = -x.iCompare; }
+            break;
+        }
+        i += 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: Jump P1 P2 P3 * *
+#
+# Jump to the instruction at address P1, P2, or P3 depending on whether in the most recent OP_Compare
+# instruction the P1 vector was less than, equal to, or greater than the P2 vector, respectively.
+#
+# This opcode must immediately follow an OP_Compare opcode.
+# C: case OP_Jump
+safe func opJump(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    if (x.iCompare < 0) {
+        x.pc = pOp.p1 - 1;
+    } else if (x.iCompare == 0) {
+        x.pc = pOp.p2 - 1;
+    } else {
+        x.pc = pOp.p3 - 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: And P1 P2 P3 * *
+#
+# Take the logical AND of the values in registers P1 and P2 and write the result into register P3.
+#
+# If either P1 or P2 is 0 (false) then the result is 0 even if the other input is NULL. A NULL and true or two
+# NULLs give a NULL output.
+#
+# Opcode: Or P1 P2 P3 * *
+#
+# Take the logical OR of the values in register P1 and P2 and store the answer in register P3.
+#
+# If either P1 or P2 is nonzero (true) then the result is 1 (true) even if the other input is NULL. A NULL and
+# false or two NULLs give a NULL output.
+# C: case OP_And, OP_Or
+safe func opAnd(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    # 0==FALSE, 1==TRUE, 2==UNKNOWN or NULL
+    var v1 = booleanValue(p.aMem[pOp.p1], 2);
+    let v2 = booleanValue(p.aMem[pOp.p2], 2);
+    if (pOp.opcode == OP_And) {
+        let and_logic = [0, 0, 0, 0, 1, 2, 0, 2, 2];
+        v1 = and_logic[v1 * 3 + v2];
+    } else {
+        let or_logic = [0, 1, 2, 1, 1, 1, 2, 1, 2];
+        v1 = or_logic[v1 * 3 + v2];
+    }
+    let pOut = p.aMem[pOp.p3];
+    if (v1 == 2) {
+        memSetTypeFlag(edits: pOut, MEM_Null);
+    } else {
+        pOut.i = v1;
+        memSetTypeFlag(edits: pOut, MEM_Int);
+    }
+    return D_NEXT;
+}
+
+# Opcode: IsTrue P1 P2 P3 P4 *
+#
+# This opcode implements the IS TRUE, IS FALSE, IS NOT TRUE, and IS NOT FALSE operators.
+#
+# Interpret the value in register P1 as a boolean value. Store that boolean (a 0 or 1) in register P2. Or if
+# the value in register P1 is NULL, then the P3 is stored in register P2. Invert the answer if P4 is 1.
+#
+# The logic is summarized like this:
+#
+# <ul>
+# <li> If P3==0 and P4==0  then  r[P2] := r[P1] IS TRUE
+# <li> If P3==1 and P4==1  then  r[P2] := r[P1] IS FALSE
+# <li> If P3==0 and P4==1  then  r[P2] := r[P1] IS NOT TRUE
+# <li> If P3==1 and P4==0  then  r[P2] := r[P1] IS NOT FALSE
+# </ul>
+# C: case OP_IsTrue
+safe func opIsTrue(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let b = booleanValue(p.aMem[pOp.p1], pOp.p3);
+    # C: b ^ pOp->p4.i, where P4 is 0 or 1
+    memSetInt64(edits: p.aMem[pOp.p2], if (b != pOp.p4i) { 1 } else { 0 });
+    return D_NEXT;
+}
+
+# Opcode: Not P1 P2 * * *
+#
+# Interpret the value in register P1 as a boolean value. Store the boolean complement in register P2. If the
+# value in register P1 is NULL, then a NULL is stored in P2.
+# C: case OP_Not
+safe func opNot(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pOut = p.aMem[pOp.p2];
+    if ((pIn1.flags & MEM_Null) == 0) {
+        memSetInt64(edits: pOut, if (booleanValue(pIn1, 0) != 0) { 0 } else { 1 });
+    } else {
+        memSetNull(edits: pOut);
+    }
+    return D_NEXT;
+}
+
+# Opcode: BitNot P1 P2 * * *
+#
+# Interpret the content of register P1 as an integer. Store the ones-complement of the P1 value into register
+# P2. If P1 holds a NULL then store a NULL in P2.
+# C: case OP_BitNot
+safe func opBitNot(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pOut = p.aMem[pOp.p2];
+    memSetNull(edits: pOut);
+    if ((pIn1.flags & MEM_Null) == 0) {
+        pOut.flags = MEM_Int;
+        pOut.i = bnot intValue(pIn1);
+    }
+    return D_NEXT;
+}
+
+# Opcode: Once P1 P2 * * *
+#
+# Fall through to the next instruction the first time this opcode is encountered on each invocation of the
+# byte-code program. Jump to P2 on the second and all subsequent encounters during the same invocation.
+#
+# Top-level programs determine first invocation by comparing the P1 operand against the P1 operand on the
+# OP_Init opcode at the beginning of the program. If the P1 values differ, then fall through and make the P1 of
+# this opcode equal to the P1 of OP_Init. If P1 values are the same then take the jump.
+#
+# For subprograms, there is a bitmask in the VdbeFrame that determines whether or not the jump should be taken.
+# The bitmask is necessary because the self-altering code trick does not work for recursive triggers.
+# C: case OP_Once
+safe func opOnce(x: Exec, pOp0: VdbeOp): int {
+    let pOp = pOp0;
+    let p = x.p;
+    if (p.pFrame != None) {
+        let pFrame = p.pFrame.unwrap();
+        let iAddr = x.pc;
+        if ((pFrame.aOnce[iAddr / 8] & (1 << (iAddr & 7))) != 0) {
+            return D_JUMP;
+        }
+        pFrame.aOnce[iAddr / 8] = pFrame.aOnce[iAddr / 8] | (1 << (iAddr & 7));
+    } else {
+        if (p.aOp[0].p1 == pOp.p1) {
+            return D_JUMP;
+        }
+    }
+    pOp.p1 = p.aOp[0].p1;
+    return D_NEXT;
+}
+
+# Opcode: If P1 P2 P3 * *
+#
+# Jump to P2 if the value in register P1 is true. The value is considered true if it is numeric and non-zero.
+# If the value in P1 is NULL then take the jump if and only if P3 is non-zero.
+# C: case OP_If
+safe func opIf(x: Exec, pOp: VdbeOp): int {
+    let c = booleanValue(x.p.aMem[pOp.p1], pOp.p3);
+    if (c != 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: IfNot P1 P2 P3 * *
+#
+# Jump to P2 if the value in register P1 is False. The value is considered false if it has a numeric value of
+# zero. If the value in P1 is NULL then take the jump if and only if P3 is non-zero.
+# C: case OP_IfNot
+safe func opIfNot(x: Exec, pOp: VdbeOp): int {
+    let c = booleanValue(x.p.aMem[pOp.p1], if (pOp.p3 != 0) { 0 } else { 1 });
+    if (c == 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: IsNull P1 P2 * * *
+#
+# Jump to P2 if the value in register P1 is NULL.
+# C: case OP_IsNull
+safe func opIsNull(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if ((pIn1.flags & MEM_Null) != 0) {
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# Opcode: ZeroOrNull P1 P2 P3 * *
+#
+# If both registers P1 and P3 are NOT NULL, then store a zero in register P2. If either registers P1 or P3 are
+# NULL then put a NULL in register P2.
+# C: case OP_ZeroOrNull
+safe func opZeroOrNull(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    if ((p.aMem[pOp.p1].flags & MEM_Null) != 0 || (p.aMem[pOp.p3].flags & MEM_Null) != 0) {
+        memSetNull(edits: p.aMem[pOp.p2]);
+    } else {
+        memSetInt64(edits: p.aMem[pOp.p2], 0);
+    }
+    return D_NEXT;
+}
+
+# Opcode: NotNull P1 P2 * * *
+#
+# Jump to P2 if the value in register P1 is not NULL.
+# C: case OP_NotNull
+safe func opNotNull(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if ((pIn1.flags & MEM_Null) == 0) {
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# True for an integer that a REAL column keeps as an integer (48 bits).
+# C: the test of pIn1->u.i against 140737488355327 and -140737488355328 in OP_TypeCheck and OP_Affinity
+func fitsIntReal(i: int): bool {
+    return i <= 140737488355327 && i >= -140737488355328;
+}
+
+# Opcode: TypeCheck P1 P2 P3 P4 *
+#
+# Apply affinities to the range of P2 registers beginning with P1. Take the affinities from the Table object in
+# P4. If any value cannot be coerced into the correct type, then raise an error.
+#
+# This opcode is similar to OP_Affinity except that this opcode forces the register type to the Table column
+# type. This is used to implement "strict affinity".
+#
+# GENERATED ALWAYS AS ... STATIC columns are only checked if P3 is zero. When P3 is non-zero, no type checking
+# occurs for static generated columns. Virtual columns are computed at query time and so they are never
+# checked.
+#
+# Preconditions:
+#
+# <ul>
+# <li> P2 should be the number of non-virtual columns in the table of P4.
+# <li> Table P4 should be a STRICT table.
+# </ul>
+#
+# If any precondition is false, an assertion fault occurs.
+# C: case OP_TypeCheck
+safe func opTypeCheck(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pTab = pOp.pTab.unwrap();
+    var iReg = pOp.p1;
+    var i = 0;
+    while (i < pTab.nCol()) {
+        let col = pTab.aCol[i];
+        var skip = false;
+        if ((col.colFlags & COLFLAG_GENERATED) != 0) {
+            if ((col.colFlags & COLFLAG_VIRTUAL) != 0) {
+                skip = true;
+            } else if (pOp.p3 != 0) {
+                iReg += 1;
+                skip = true;
+            }
+        }
+        if (!skip) {
+            let pIn1 = p.aMem[iReg];
+            applyAffinity(edits: pIn1, col.affinity, x.encoding);
+            if ((pIn1.flags & MEM_Null) == 0) {
+                var typeError = false;
+                let eCType = col.eCType;
+                if (eCType == COLTYPE_BLOB) {
+                    typeError = (pIn1.flags & MEM_Blob) == 0;
+                } else if (eCType == COLTYPE_INTEGER || eCType == COLTYPE_INT) {
+                    typeError = (pIn1.flags & MEM_Int) == 0;
+                } else if (eCType == COLTYPE_TEXT) {
+                    typeError = (pIn1.flags & MEM_Str) == 0;
+                } else if (eCType == COLTYPE_REAL) {
+                    if ((pIn1.flags & MEM_Int) != 0) {
+                        # When applying REAL affinity, if the result is still an MEM_Int that will fit in 6
+                        # bytes or less, then keep it as an integer with the MEM_IntReal flag.
+                        if (fitsIntReal(pIn1.i)) {
+                            pIn1.flags = pIn1.flags | MEM_IntReal;
+                            pIn1.flags = pIn1.flags & bnot MEM_Int;
+                        } else {
+                            pIn1.r = pIn1.i as float;
+                            pIn1.flags = pIn1.flags | MEM_Real;
+                            pIn1.flags = pIn1.flags & bnot MEM_Int;
+                        }
+                    } else if ((pIn1.flags & (MEM_Real | MEM_IntReal)) == 0) {
+                        typeError = true;
+                    }
+                }
+                # COLTYPE_ANY accepts anything.
+                if (typeError) {
+                    vdbeError(p, "cannot store %s value in %s column %s.%s",
+                              [PrintfArg.Text(textBytes(vdbeMemTypeName(pIn1))),
+                               PrintfArg.Text(stdType(col.eCType - 1)), PrintfArg.Text(pTab.zName),
+                               PrintfArg.Text(col.zCnName)]);
+                    x.rc = SQLITE_CONSTRAINT_DATATYPE;
+                    return D_ERROR;
+                }
+            }
+            iReg += 1;
+        }
+        i += 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: Affinity P1 P2 * P4 *
+#
+# Apply affinities to a range of P2 registers starting with P1.
+#
+# P4 is a string that is P2 characters long. The N-th character of the string indicates the column affinity
+# that should be used for the N-th memory cell in the range.
+# C: case OP_Affinity
+safe func opAffinity(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let zAffinity = pOp.p4z.unwrap();
+    var k = 0;
+    var iReg = pOp.p1;
+    while (true) {
+        let pIn1 = p.aMem[iReg];
+        let aff = if (k < zAffinity.len()) { zAffinity[k] as int } else { 0 };
+        applyAffinity(edits: pIn1, aff, x.encoding);
+        if (aff == SQLITE_AFF_REAL && (pIn1.flags & MEM_Int) != 0) {
+            # When applying REAL affinity, if the result is still an MEM_Int that will fit in 6 bytes or less,
+            # then keep it as an integer with the MEM_IntReal flag.
+            if (fitsIntReal(pIn1.i)) {
+                pIn1.flags = pIn1.flags | MEM_IntReal;
+                pIn1.flags = pIn1.flags & bnot MEM_Int;
+            } else {
+                pIn1.r = pIn1.i as float;
+                pIn1.flags = pIn1.flags | MEM_Real;
+                pIn1.flags = pIn1.flags & bnot (MEM_Int | MEM_Str);
+            }
+        }
+        k += 1;
+        if (k >= zAffinity.len() || zAffinity[k] == 0) { break; }
+        iReg += 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: MakeRecord P1 P2 P3 P4 *
+#
+# Convert P2 registers beginning with P1 into the record format use as a data record in a database table or as
+# a key in an index. The OP_Column opcode can decode the record later.
+#
+# P4 may be a string that is P2 characters long. The N-th character of the string indicates the column affinity
+# that should be used for the N-th field of the index key.
+#
+# The mapping from character to affinity is given by the SQLITE_AFF_ macros defined in sqliteInt.h.
+#
+# If P4 is NULL then all index fields have the affinity BLOB.
+#
+# The meaning of P5 depends on whether or not the SQLITE_ENABLE_NULL_TRIM compile-time option is enabled: it is
+# not, so P5 is ignored.
+# C: case OP_MakeRecord (the encoder is sqlite.vdbe.record's makeRecord)
+safe func opMakeRecord(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    var zAffinity: list[int] = [];
+    match (pOp.p4z) {
+        Some(z) => {
+            var i = 0;
+            while (i < z.len() && z[i] != 0) {
+                zAffinity.push(z[i] as int);
+                i += 1;
+            }
+        }
+        None => {}
+    }
+    let rc = makeRecord(p.aMem, pOp.p1, pOp.p2, zAffinity, x.encoding, p.minWriteFileFormat,
+                        edits: p.aMem[pOp.p3], x.db);
+    if (rc == SQLITE_TOOBIG) { return D_TOOBIG; }
+    if (rc != SQLITE_OK) { return D_NOMEM; }
+    return D_NEXT;
+}
+
+# Opcode: AutoCommit P1 P2 * * *
+#
+# Set the database auto-commit flag to P1 (1 or 0). If P2 is true, roll back any currently active btree
+# transactions. If there are any active VMs (apart from this one), then a ROLLBACK fails. A COMMIT fails if
+# there are active writing VMs or active VMs that use shared cache.
+#
+# This instruction causes the VM to halt.
+# C: case OP_AutoCommit
+safe func opAutoCommit(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let desiredAutoCommit = pOp.p1 != 0;
+    let iRollback = pOp.p2;
+    if (desiredAutoCommit != db.autoCommit) {
+        if (iRollback != 0) {
+            rollbackAll(db, SQLITE_ABORT_ROLLBACK);
+            db.autoCommit = true;
+        } else if (desiredAutoCommit && db.nVdbeWrite > 0) {
+            # If this instruction implements a COMMIT and other VMs are writing return an error indicating that
+            # the other VMs must complete first.
+            vdbeError(p, "cannot commit transaction - SQL statements in progress", []);
+            x.rc = SQLITE_BUSY;
+            return D_ERROR;
+        } else {
+            x.rc = checkFk(p, true);
+            if (x.rc != SQLITE_OK) {
+                return D_RETURN;
+            }
+            db.autoCommit = desiredAutoCommit;
+        }
+        if (vdbeHalt(p) == SQLITE_BUSY) {
+            p.pc = x.pc;
+            db.autoCommit = !desiredAutoCommit;
+            p.rc = SQLITE_BUSY;
+            x.rc = SQLITE_BUSY;
+            return D_RETURN;
+        }
+        closeSavepoints(db);
+        if (p.rc == SQLITE_OK) {
+            x.rc = SQLITE_DONE;
+        } else {
+            x.rc = SQLITE_ERROR;
+        }
+        return D_RETURN;
+    }
+    if (!desiredAutoCommit) {
+        vdbeError(p, "cannot start a transaction within a transaction", []);
+    } else if (iRollback != 0) {
+        vdbeError(p, "cannot rollback - no transaction is active", []);
+    } else {
+        vdbeError(p, "cannot commit - no transaction is active", []);
+    }
+    x.rc = SQLITE_ERROR;
+    return D_ERROR;
+}
+
+# Opcode: ResetCount * * * * *
+#
+# The value of the change counter is copied to the database handle change counter (returned by subsequent calls
+# to sqlite3_changes()). Then the VMs internal change counter resets to 0. This is used by trigger programs.
+# C: case OP_ResetCount
+safe func opResetCount(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    setChanges(x.db, p.nChange);
+    p.nChange = 0;
+    return D_NEXT;
+}
+
+# Makes the frame of a sub-program, held by register pRt: its registers, and the room for its cursors and
+# OP_Once flags (C: one allocation). Returns D_NEXT, or D_NOMEM.
+# C: the part of OP_Program's case for a register that holds no frame yet
+safe func newFrame(x: Exec, pOp: VdbeOp, edits pRt: Mem): int {
+    let p = x.p;
+    let db = x.db;
+    let pProgram = pOp.pProgram.unwrap();
+    # SubProgram.nMem is set to the number of memory cells used by the program stored in SubProgram.aOp. As
+    # well as these, one memory cell is required for each cursor used by the program. Set local variable nMem
+    # (and later, VdbeFrame.nChildMem) to this value.
+    var nMem = pProgram.nMem + pProgram.nCsr;
+    if (pProgram.nCsr == 0) { nMem += 1; }
+    let nByte = SIZEOF_FRAME + nMem * SIZEOF_MEM + pProgram.nCsr * SIZEOF_PTR + (pProgram.nOp + 7) / 8;
+    let charge = dbMallocRaw(Some(db), nByte);
+    if (charge == 0) {
+        return D_NOMEM;
+    }
+    memRelease(edits: pRt);
+    let pFrame = VdbeFrame(p);
+    pFrame.charge = charge;
+    pFrame.nChildMem = nMem;
+    pFrame.nChildCsr = pProgram.nCsr;
+    pFrame.pc = x.pc;
+    pFrame.aMem = p.aMem;
+    pFrame.nMem = p.nMem;
+    pFrame.nCursor = p.nCursor;
+    pFrame.aOp = p.aOp;
+    pFrame.nOp = p.nOp;
+    pFrame.token = pProgram.token;
+    pFrame.aChildMem = initMemArray(nMem, db, MEM_Undefined);
+    p.aFrame.push(pFrame);
+    pRt.flags = MEM_Blob | MEM_Dyn;
+    pRt.z = noBuf();
+    pRt.zOff = 0;
+    pRt.n = nByte;
+    pRt.i = p.aFrame.len();
+    pRt.xDel = frameDeleter(pFrame);
+    return D_NEXT;
+}
+
+# The destructor of a register that holds a frame.
+# C: sqlite3VdbeFrameMemDel as the xDel of the register
+safe func frameDeleter(pFrame: VdbeFrame): fn(ByteBuf): void {
+    return func(b: ByteBuf): void {
+        frameMemDel(pFrame);
+    };
+}
+
+# Opcode: Program P1 P2 P3 P4 P5
+#
+# Execute the trigger program passed as P4 (type P4_SUBPROGRAM).
+#
+# P1 contains the address of the memory cell that contains the first memory cell in an array of values used as
+# arguments to the sub-program. P2 contains the address to jump to if the sub-program throws an IGNORE
+# exception using the RAISE() function. P2 might be zero, if there is no possibility that an IGNORE exception
+# will be raised. Register P3 contains the address of a memory cell in this (the parent) VM that is used to
+# allocate the memory required by the sub-vdbe at runtime.
+#
+# P4 is a pointer to the VM containing the trigger program.
+#
+# If P5 is non-zero, then recursive program invocation is enabled.
+# C: case OP_Program
+safe func opProgram(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let pProgram = pOp.pProgram.unwrap();
+    let pRt = p.aMem[pOp.p3];
+
+    # If the p5 flag is clear, then recursive invocation of triggers is disabled for backwards compatibility
+    # (p5 is set if this sub-program is really a trigger, not a foreign key action, and the flag set and
+    # cleared by the "PRAGMA recursive_triggers" command is clear).
+    #
+    # It is recursive invocation of triggers, at the SQL level, that is disabled. In some cases a single
+    # trigger may generate more than one SubProgram (if the trigger may be executed with more than one
+    # different ON CONFLICT algorithm). SubProgram structures associated with a single trigger all have the
+    # same value for the SubProgram.token variable.
+    if (pOp.p5 != 0) {
+        let t = pProgram.token;
+        var pF = p.pFrame;
+        while (pF != None) {
+            let f = pF.unwrap();
+            if (f.token == t) { return D_NEXT; }
+            pF = f.pParent;
+        }
+    }
+
+    if (p.nFrame >= db.aLimit[SQLITE_LIMIT_TRIGGER_DEPTH]) {
+        x.rc = SQLITE_ERROR;
+        vdbeError(p, "too many levels of trigger recursion", []);
+        return D_ERROR;
+    }
+
+    # Register pRt is used to store the memory required to save the state of the current program, and the
+    # memory required at runtime to execute the trigger program. If this trigger has been fired before, then
+    # pRt is already allocated. Otherwise, it must be initialized.
+    if ((pRt.flags & MEM_Blob) == 0) {
+        let d = newFrame(x, pOp, edits: pRt);
+        if (d != D_NEXT) { return d; }
+    }
+    let pFrame = p.aFrame[pRt.i - 1];
+    # The caller's cursors, as they are now (the list is a copy).
+    pFrame.apCsr = p.apCsr;
+
+    p.nFrame += 1;
+    pFrame.pParent = p.pFrame;
+    pFrame.lastRowid = db.lastRowid;
+    pFrame.nChange = p.nChange;
+    pFrame.nDbChange = db.nChange;
+    pFrame.pAuxData = p.pAuxData;
+    p.pAuxData = None;
+    p.nChange = 0;
+    p.pFrame = Some(pFrame);
+    p.aMem = pFrame.aChildMem;
+    p.nMem = pFrame.nChildMem;
+    p.nCursor = pFrame.nChildCsr;
+    var apCsr: list[Option[VdbeCursor]] = [];
+    var i = 0;
+    while (i < pProgram.nCsr) {
+        apCsr.push(None);
+        i += 1;
+    }
+    p.apCsr = apCsr;
+    var aOnce: list[int] = [];
+    i = 0;
+    while (i < (pProgram.nOp + 7) / 8) {
+        aOnce.push(0);
+        i += 1;
+    }
+    pFrame.aOnce = aOnce;
+    p.aOp = pProgram.aOp;
+    p.nOp = pProgram.nOp;
+    x.pc = -1;
+    return D_CHECK;
+}
+
+# Opcode: Param P1 P2 * * *
+#
+# This opcode is only ever present in sub-programs called via the OP_Program instruction. Copy a value
+# currently stored in a memory cell of the calling (parent) frame to cell P2 in the current frames address
+# space. This is used by trigger programs to access the new.* and old.* values.
+#
+# The address of the cell in the parent frame is determined by adding the value of the P1 argument to the value
+# of the P1 argument to the calling OP_Program instruction.
+# C: case OP_Param
+safe func opParam(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    let pFrame = p.pFrame.unwrap();
+    let pIn = pFrame.aMem[pOp.p1 + pFrame.aOp[pFrame.pc].p1];
+    memShallowCopy(edits: pOut, pIn, MEM_Ephem);
+    return D_NEXT;
+}
+
+# Opcode: FkCounter P1 P2 * * *
+#
+# Increment a "constraint counter" by P2 (P2 may be negative or positive). If P1 is non-zero, the database
+# constraint counter is incremented (deferred foreign key constraints). Otherwise, if P1 is zero, the statement
+# counter is incremented (immediate foreign key constraints).
+# C: case OP_FkCounter
+safe func opFkCounter(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let db = x.db;
+    if ((db.flags & SQLITE_DeferFKs) != 0) {
+        db.nDeferredImmCons += pOp.p2;
+    } else if (pOp.p1 != 0) {
+        db.nDeferredCons += pOp.p2;
+    } else {
+        p.nFkConstraint += pOp.p2;
+    }
+    return D_NEXT;
+}
+
+# Opcode: FkIfZero P1 P2 * * *
+#
+# This opcode tests if a foreign key constraint-counter is currently zero. If so, jump to instruction P2.
+# Otherwise, fall through to the next instruction.
+#
+# If P1 is non-zero, then the jump is taken if the database constraint-counter is zero (the one that counts
+# deferred constraint violations). If P1 is zero, the jump is taken if the statement constraint-counter is zero
+# (immediate foreign key constraint violations).
+# C: case OP_FkIfZero
+safe func opFkIfZero(x: Exec, pOp: VdbeOp): int {
+    let db = x.db;
+    if (pOp.p1 != 0) {
+        if (db.nDeferredCons == 0 && db.nDeferredImmCons == 0) { return D_JUMP; }
+    } else {
+        if (x.p.nFkConstraint == 0 && db.nDeferredImmCons == 0) { return D_JUMP; }
+    }
+    return D_NEXT;
+}
+
+# Register i of the main program, whatever sub-program is running.
+# C: the walk to the root frame in OP_MemMax
+safe func rootRegister(p: Vdbe, i: int): Mem {
+    var pF = p.pFrame;
+    while (pF != None) {
+        let pFrame = pF.unwrap();
+        if (pFrame.pParent == None) {
+            return pFrame.aMem[i];
+        }
+        pF = pFrame.pParent;
+    }
+    return p.aMem[i];
+}
+
+# Opcode: MemMax P1 P2 * * *
+#
+# P1 is a register in the root frame of this VM (the root frame is different from the current frame if this
+# instruction is being executed within a sub-program). Set the value of register P1 to the maximum of its
+# current value and the value in register P2.
+#
+# This instruction throws an error if the memory cell is not initially an integer.
+# C: case OP_MemMax
+safe func opMemMax(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = rootRegister(p, pOp.p1);
+    memIntegerify(edits: pIn1);
+    let pIn2 = p.aMem[pOp.p2];
+    memIntegerify(edits: pIn2);
+    if (pIn1.i < pIn2.i) {
+        pIn1.i = pIn2.i;
+    }
+    return D_NEXT;
+}
+
+# Opcode: IfPos P1 P2 P3 * *
+#
+# Register P1 must contain an integer. If the value of register P1 is 1 or greater, subtract P3 from the value
+# in P1 and jump to P2.
+#
+# If the initial value of register P1 is less than 1, then the value is unchanged and control passes through to
+# the next instruction.
+# C: case OP_IfPos
+safe func opIfPos(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if (pIn1.i > 0) {
+        pIn1.i -= pOp.p3;
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# Opcode: OffsetLimit P1 P2 P3 * *
+#
+# This opcode performs a commonly used computation associated with LIMIT and OFFSET processing. r[P1] holds the
+# limit counter. r[P3] holds the offset counter. The opcode computes the combined value of the LIMIT and OFFSET
+# and stores that value in r[P2]. The r[P2] value computed is the total number of rows that will need to be
+# visited in order to complete the query.
+#
+# If r[P3] is zero or negative, that means there is no OFFSET and r[P2] is set to be the value of the LIMIT,
+# r[P1].
+#
+# if r[P1] is zero or negative, that means there is no LIMIT and r[P2] is set to -1.
+#
+# Otherwise, r[P2] is set to the sum of r[P1] and r[P3].
+# C: case OP_OffsetLimit
+safe func opOffsetLimit(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn3 = p.aMem[pOp.p3];
+    let pOut = out2Prerelease(p, pOp);
+    let limit = pIn1.i;
+    let r = addInt64(limit, if (pIn3.i > 0) { pIn3.i } else { 0 });
+    if (limit <= 0 || r.0 != 0) {
+        # If the LIMIT is less than or equal to zero, loop forever. This is documented. But also, if the
+        # LIMIT+OFFSET exceeds 2^63 then it is not possible to do OFFSET + LIMIT, so also loop forever.
+        pOut.i = -1;
+    } else {
+        pOut.i = r.1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: IfNotZero P1 P2 * * *
+#
+# Register P1 must contain an integer. If the content of register P1 is initially greater than zero, then
+# decrement the value in register P1. If it is non-zero (negative or positive) and then also jump to P2. If
+# register P1 is initially zero, leave it unchanged and fall through.
+# C: case OP_IfNotZero
+safe func opIfNotZero(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if (pIn1.i != 0) {
+        if (pIn1.i > 0) { pIn1.i -= 1; }
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# Opcode: DecrJumpZero P1 P2 * * *
+#
+# Register P1 must hold an integer. Decrement the value in P1 and jump to P2 if the new value is exactly zero.
+# C: case OP_DecrJumpZero
+safe func opDecrJumpZero(x: Exec, pOp: VdbeOp): int {
+    let pIn1 = x.p.aMem[pOp.p1];
+    if (pIn1.i > SMALLEST_INT64) { pIn1.i -= 1; }
+    if (pIn1.i == 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: Expire P1 P2 * * *
+#
+# Cause precompiled statements to expire. When an expired statement is executed using sqlite3_step() it will
+# either automatically reprepare itself (if it was originally created using sqlite3_prepare_v2()) or it will
+# fail with SQLITE_SCHEMA.
+#
+# If P1 is 0, then all SQL statements become expired. If P1 is non-zero, then only the currently executing
+# statement is expired.
+#
+# If P2 is 0, then SQL statements are expired immediately. If P2 is 1, then running SQL statements are allowed
+# to continue to run to completion. The P2==1 case occurs when a CREATE INDEX or similar schema change happens
+# that might help the statement run faster but which does not affect the correctness of operation.
+# C: case OP_Expire
+safe func opExpire(x: Exec, pOp: VdbeOp): int {
+    if (pOp.p1 == 0) {
+        expirePreparedStatements(x.db, pOp.p2);
+    } else {
+        let link = x.p.link;
+        link.expired = pOp.p2 + 1;
+    }
+    return D_NEXT;
+}
+
+# Opcode: Trace P1 P2 * P4 *
+#
+# Write P4 on the statement trace output if statement tracing is enabled.
+#
+# Operand P1 must be 0x7fffffff and P2 must positive.
+#
+# Opcode: Init P1 P2 P3 P4 *
+#
+# Programs contain a single instance of this opcode as the very first opcode.
+#
+# If tracing is enabled (by the sqlite3_trace()) interface, then the UTF-8 string contained in P4 is emitted on
+# the trace callback. Or if P4 is blank, use the string returned by sqlite3_sql().
+#
+# If P2 is not zero, jump to instruction P2.
+#
+# Increment the value of P1 so that OP_Once opcodes will jump the first time they are evaluated for this run.
+#
+# If P3 is not zero, then it is an address to jump to if an SQLITE_CORRUPT error is encountered.
+# C: case OP_Trace, OP_Init
+safe func opInit(x: Exec, pOp0: VdbeOp): int {
+    let pOp = pOp0;
+    let p = x.p;
+    if (pOp.p1 >= ONCE_RESET_THRESHOLD) {
+        if (pOp.opcode == OP_Trace) { return D_NEXT; }
+        var i = 1;
+        while (i < p.nOp) {
+            let o = p.aOp[i];
+            if (o.opcode == OP_Once) { o.p1 = 0; }
+            i += 1;
+        }
+        pOp.p1 = 0;
+    }
+    pOp.p1 += 1;
+    p.aCounter[SQLITE_STMTSTATUS_RUN] += 1;
+    return D_JUMP;
+}
+
+# Opcode: Noop * * * * *
+#
+# Do nothing. This instruction is often useful as a jump destination.
+#
+# OP_Explain does nothing when it runs, and OP_Abortable and OP_ReleaseReg do something in a build with
+# SQLITE_DEBUG only.
+# C: case OP_Noop, OP_Explain, OP_Abortable, OP_ReleaseReg (the default of the switch)
+safe func opNoop(x: Exec, pOp: VdbeOp): int {
+    return D_NEXT;
+}
+
+# An opcode that is not ported yet.
+# C: none (the cases still to come stop the program here)
+safe func opNotPorted(x: Exec, pOp: VdbeOp): int {
+    panic("sqlite.vdbe.vdbe: OP_" + opcodeName(pOp.opcode) + " is not ported yet (the header says what brings it)");
+}
+
+# ---- dispatch: written by scripts/gen-opcodes.py from the "# C: case" lines above; do not edit by hand ----
+# C: switch( pOp->opcode ) in sqlite3VdbeExec
+safe func dispatch(x: Exec, pOp: VdbeOp): int {
+    match (pOp.opcode) {
+        1 => { return opAutoCommit(x, pOp); }           # OP_AutoCommit
+        8 => { return opInit(x, pOp); }                 # OP_Init
+        9 => { return opGoto(x, pOp); }                 # OP_Goto
+        10 => { return opGosub(x, pOp); }               # OP_Gosub
+        11 => { return opInitCoroutine(x, pOp); }       # OP_InitCoroutine
+        12 => { return opYield(x, pOp); }               # OP_Yield
+        13 => { return opMustBeInt(x, pOp); }           # OP_MustBeInt
+        14 => { return opJump(x, pOp); }                # OP_Jump
+        15 => { return opOnce(x, pOp); }                # OP_Once
+        16 => { return opIf(x, pOp); }                  # OP_If
+        17 => { return opIfNot(x, pOp); }               # OP_IfNot
+        19 => { return opNot(x, pOp); }                 # OP_Not
+        43 => { return opAnd(x, pOp); }                 # OP_Or
+        44 => { return opAnd(x, pOp); }                 # OP_And
+        48 => { return opProgram(x, pOp); }             # OP_Program
+        49 => { return opFkIfZero(x, pOp); }            # OP_FkIfZero
+        50 => { return opIsNull(x, pOp); }              # OP_IsNull
+        51 => { return opNotNull(x, pOp); }             # OP_NotNull
+        52 => { return opEq(x, pOp); }                  # OP_Ne
+        53 => { return opEq(x, pOp); }                  # OP_Eq
+        54 => { return opEq(x, pOp); }                  # OP_Gt
+        55 => { return opEq(x, pOp); }                  # OP_Le
+        56 => { return opEq(x, pOp); }                  # OP_Lt
+        57 => { return opEq(x, pOp); }                  # OP_Ge
+        58 => { return opElseEq(x, pOp); }              # OP_ElseEq
+        59 => { return opIfPos(x, pOp); }               # OP_IfPos
+        60 => { return opIfNotZero(x, pOp); }           # OP_IfNotZero
+        61 => { return opDecrJumpZero(x, pOp); }        # OP_DecrJumpZero
+        67 => { return opReturn(x, pOp); }              # OP_Return
+        68 => { return opEndCoroutine(x, pOp); }        # OP_EndCoroutine
+        69 => { return opHaltIfNull(x, pOp); }          # OP_HaltIfNull
+        70 => { return opHalt(x, pOp); }                # OP_Halt
+        71 => { return opInteger(x, pOp); }             # OP_Integer
+        72 => { return opInt64(x, pOp); }               # OP_Int64
+        73 => { return opString(x, pOp); }              # OP_String
+        74 => { return opNull(x, pOp); }                # OP_BeginSubrtn
+        75 => { return opNull(x, pOp); }                # OP_Null
+        76 => { return opSoftNull(x, pOp); }            # OP_SoftNull
+        77 => { return opBlob(x, pOp); }                # OP_Blob
+        78 => { return opVariable(x, pOp); }            # OP_Variable
+        79 => { return opMove(x, pOp); }                # OP_Move
+        80 => { return opCopy(x, pOp); }                # OP_Copy
+        81 => { return opSCopy(x, pOp); }               # OP_SCopy
+        82 => { return opIntCopy(x, pOp); }             # OP_IntCopy
+        83 => { return opFkCheck(x, pOp); }             # OP_FkCheck
+        84 => { return opResultRow(x, pOp); }           # OP_ResultRow
+        85 => { return opCollSeq(x, pOp); }             # OP_CollSeq
+        86 => { return opAddImm(x, pOp); }              # OP_AddImm
+        87 => { return opRealAffinity(x, pOp); }        # OP_RealAffinity
+        88 => { return opCast(x, pOp); }                # OP_Cast
+        89 => { return opPermutation(x, pOp); }         # OP_Permutation
+        90 => { return opCompare(x, pOp); }             # OP_Compare
+        91 => { return opIsTrue(x, pOp); }              # OP_IsTrue
+        92 => { return opZeroOrNull(x, pOp); }          # OP_ZeroOrNull
+        95 => { return opTypeCheck(x, pOp); }           # OP_TypeCheck
+        96 => { return opAffinity(x, pOp); }            # OP_Affinity
+        97 => { return opMakeRecord(x, pOp); }          # OP_MakeRecord
+        102 => { return opBitAnd(x, pOp); }             # OP_BitAnd
+        103 => { return opBitAnd(x, pOp); }             # OP_BitOr
+        104 => { return opBitAnd(x, pOp); }             # OP_ShiftLeft
+        105 => { return opBitAnd(x, pOp); }             # OP_ShiftRight
+        106 => { return opAdd(x, pOp); }                # OP_Add
+        107 => { return opAdd(x, pOp); }                # OP_Subtract
+        108 => { return opAdd(x, pOp); }                # OP_Multiply
+        109 => { return opAdd(x, pOp); }                # OP_Divide
+        110 => { return opAdd(x, pOp); }                # OP_Remainder
+        111 => { return opConcat(x, pOp); }             # OP_Concat
+        114 => { return opBitNot(x, pOp); }             # OP_BitNot
+        117 => { return opString8(x, pOp); }            # OP_String8
+        131 => { return opResetCount(x, pOp); }         # OP_ResetCount
+        153 => { return opReal(x, pOp); }               # OP_Real
+        157 => { return opParam(x, pOp); }              # OP_Param
+        158 => { return opFkCounter(x, pOp); }          # OP_FkCounter
+        159 => { return opMemMax(x, pOp); }             # OP_MemMax
+        160 => { return opOffsetLimit(x, pOp); }        # OP_OffsetLimit
+        166 => { return opExpire(x, pOp); }             # OP_Expire
+        184 => { return opInit(x, pOp); }               # OP_Trace
+        186 => { return opNoop(x, pOp); }               # OP_ReleaseReg
+        187 => { return opNoop(x, pOp); }               # OP_Noop
+        188 => { return opNoop(x, pOp); }               # OP_Explain
+        189 => { return opNoop(x, pOp); }               # OP_Abortable
+        _ => { return opNotPorted(x, pOp); }
+    }
+}
+# ---- end of dispatch ----
+
+# Execute as much of a VDBE program as we can. This is the core of sqlite3_step().
+# C: sqlite3VdbeExec
+pub safe func vdbeExec(p0: Vdbe): int {
+    let p = p0;
+    let db = p.db;
+    let x = Exec(p);
+    x.encoding = db.enc;
+    var d = D_NEXT;
+    if (p.eVdbeState != VDBE_RUN_STATE) { panic("sqlite.vdbe.vdbe: vdbeExec: the statement is not running"); }
+    if (db.hasProgress) {
+        let iPrior = p.aCounter[SQLITE_STMTSTATUS_VM_STEP];
+        x.nProgressLimit = db.nProgressOps - (iPrior % db.nProgressOps);
+    } else {
+        x.nProgressLimit = LARGEST_INT64;
+    }
+    if (p.rc == SQLITE_NOMEM) {
+        # This happens if a malloc() inside a call to sqlite3_column_text() or sqlite3_column_text16() failed.
+        d = D_NOMEM;
+    } else {
+        p.rc = SQLITE_OK;
+        p.iCurrentTime = 0;
+        if (db.isInterrupted) { d = D_INTERRUPT; }
+    }
+    x.pc = p.pc - 1;
+    while (true) {
+        # The loop through the opcodes. Errors are detected by individual opcodes, with an immediate jump to
+        # abort_due_to_error.
+        while (d <= D_CHECK) {
+            if (d == D_JUMP || d == D_JUMP_CHECK) {
+                x.pc = p.aOp[x.pc].p2 - 1;
+            }
+            if (d >= D_JUMP_CHECK) {
+                # Opcodes that are used as the bottom of a loop (OP_Next, OP_Prev, OP_VNext, or OP_SorterNext)
+                # all jump here upon completion. Check to see if sqlite3_interrupt() has been called or if the
+                # progress callback needs to be invoked.
+                d = checkForInterrupt(x);
+                if (d != D_NEXT) { break; }
+            }
+            x.pc += 1;
+            x.nVmStep += 1;
+            d = dispatch(x, p.aOp[x.pc]);
+        }
+
+        if (d == D_TOOBIG) {
+            # Jump to here if a string or blob larger than SQLITE_MAX_LENGTH is encountered.
+            vdbeError(p, "string or blob too big", []);
+            x.rc = SQLITE_TOOBIG;
+            d = D_ERROR;
+        } else if (d == D_NOMEM) {
+            # Jump to here if a malloc() fails.
+            oomFault(db);
+            vdbeError(p, "out of memory", []);
+            x.rc = SQLITE_NOMEM;
+            d = D_ERROR;
+        } else if (d == D_INTERRUPT) {
+            # Jump to here if the sqlite3_interrupt() API sets the interrupt flag.
+            x.rc = SQLITE_INTERRUPT;
+            d = D_ERROR;
+        }
+        if (d == D_ERROR) {
+            # If we reach this point, it means that execution is finished with an error of some kind.
+            if (db.mallocFailed) {
+                x.rc = SQLITE_NOMEM;
+            } else if (x.rc == SQLITE_IOERR_CORRUPTFS) {
+                x.rc = SQLITE_CORRUPT;
+            }
+            if (p.zErrMsg == None && x.rc != SQLITE_IOERR_NOMEM) {
+                vdbeError(p, "%s", [PrintfArg.Text(textBytes(errStr(x.rc)))]);
+            }
+            p.rc = x.rc;
+            systemError(db, x.rc);
+            if (p.eVdbeState == VDBE_RUN_STATE) { vdbeHalt(p); }
+            if (x.rc == SQLITE_IOERR_NOMEM) { oomFault(db); }
+            if (x.rc == SQLITE_CORRUPT && !db.autoCommit) {
+                db.flags = db.flags | SQLITE_CorruptRdOnly;
+            }
+            x.rc = SQLITE_ERROR;
+        }
+
+        # This is the only way out of this procedure (C: vdbe_return).
+        var interrupted = false;
+        while (x.nVmStep >= x.nProgressLimit && db.hasProgress) {
+            x.nProgressLimit += db.nProgressOps;
+            if (db.xProgress() != 0) {
+                x.nProgressLimit = LARGEST_INT64;
+                x.rc = SQLITE_INTERRUPT;
+                interrupted = true;
+                break;
+            }
+        }
+        if (!interrupted) { break; }
+        d = D_ERROR;
+    }
+    p.aCounter[SQLITE_STMTSTATUS_VM_STEP] += x.nVmStep;
+    return x.rc;
+}
+
+# ---- vdbeapi.c ----
+
+# The following routine destroys a virtual machine that is created by the sqlite3_compile() routine. The
+# integer returned is an SQLITE_ success/failure code that describes the result of executing the virtual
+# machine.
+#
+# This routine sets the error code and string returned by sqlite3_errcode(), sqlite3_errmsg() and
+# sqlite3_errmsg16(). A statement that is None is a harmless no-op.
+# C: sqlite3_finalize (the zombie connection it may close comes with sqlite3_close, E24)
+pub safe func finalize(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        None => { return SQLITE_OK; }
+        Some(v) => {
+            let db = v.db;
+            var rc = vdbeReset(v);
+            vdbeDelete(v);
+            rc = apiExit(db, rc);
+            return rc;
+        }
+    }
+}
+
+# Terminate the current execution of an SQL statement and reset it back to its starting state so that it can be
+# reused. A success code from the prior execution is returned.
+#
+# This routine sets the error code and string returned by sqlite3_errcode(), sqlite3_errmsg() and
+# sqlite3_errmsg16().
+# C: sqlite3_reset
+pub safe func reset(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        None => { return SQLITE_OK; }
+        Some(v) => {
+            let db = v.db;
+            var rc = vdbeReset(v);
+            vdbeRewind(v);
+            rc = apiExit(db, rc);
+            return rc;
+        }
+    }
+}
+
+# Execute the statement pStmt, either until a row of data is ready, the statement is completely executed or an
+# error occurs.
+#
+# This routine implements the bulk of the logic behind the sqlite_step() API. The only thing omitted is the
+# automatic recompile if a schema change has occurred. That detail is handled by the outer sqlite3_step()
+# wrapper procedure.
+# C: sqlite3Step
+safe func sqlite3Step(p0: Vdbe): int {
+    let p = p0;
+    let db = p.db;
+    var rc = SQLITE_OK;
+    if (p.eVdbeState != VDBE_RUN_STATE) {
+        if (p.eVdbeState == VDBE_HALT_STATE) {
+            # We used to require that sqlite3_reset() be called before retrying sqlite3_step() after any error
+            # or after SQLITE_DONE. But beginning with version 3.7.0, we changed this so that sqlite3_reset()
+            # would be called automatically instead of throwing the SQLITE_MISUSE error.
+            reset(Some(p));
+        }
+        if (p.eVdbeState == VDBE_READY_STATE) {
+            if (p.link.expired != 0) {
+                p.rc = SQLITE_SCHEMA;
+                rc = SQLITE_ERROR;
+                if ((p.prepFlags & SQLITE_PREPARE_SAVESQL) != 0) {
+                    # If this statement was prepared using saved SQL and an error has occurred, then return the
+                    # error code in p.rc to the caller. Set the error code in the database handle as well.
+                    rc = transferError(p);
+                }
+                return rc & db.errMask;
+            }
+
+            # If there are no other statements currently running, then reset the interrupt flag. This prevents
+            # a call to sqlite3_interrupt from interrupting a statement that has not yet started.
+            if (db.nVdbeActive == 0) {
+                db.isInterrupted = false;
+            }
+
+            db.nVdbeActive += 1;
+            if (!p.readOnly) { db.nVdbeWrite += 1; }
+            if (p.bIsReader) { db.nVdbeRead += 1; }
+            p.pc = 0;
+            p.eVdbeState = VDBE_RUN_STATE;
+        }
+    }
+    if (p.explain != 0) {
+        rc = vdbeList(p);
+    } else {
+        db.nVdbeExec += 1;
+        rc = vdbeExec(p);
+        db.nVdbeExec -= 1;
+    }
+
+    if (rc == SQLITE_ROW) {
+        db.errCode = SQLITE_ROW;
+        return SQLITE_ROW;
+    } else {
+        p.iResultRow = -1;
+        if (rc == SQLITE_DONE && db.autoCommit) {
+            # C: p->rc = doWalCallbacks(db), SQLITE_OK without a write-ahead log
+            p.rc = SQLITE_OK;
+        } else if (rc != SQLITE_DONE && (p.prepFlags & SQLITE_PREPARE_SAVESQL) != 0) {
+            # If this statement was prepared using saved SQL and an error has occurred, then return the error
+            # code in p.rc to the caller. Set the error code in the database handle as well.
+            rc = transferError(p);
+        }
+    }
+
+    db.errCode = rc;
+    if (SQLITE_NOMEM == apiExit(p.db, p.rc)) {
+        p.rc = SQLITE_NOMEM;
+        if ((p.prepFlags & SQLITE_PREPARE_SAVESQL) != 0) { rc = p.rc; }
+    }
+    # There are only a limited number of result codes allowed from the statements prepared using the legacy
+    # sqlite3_prepare() interface.
+    return rc & db.errMask;
+}
+
+# This is the top-level implementation of sqlite3_step(). Call sqlite3Step() to do most of the work.
+# C: sqlite3_step (a statement whose schema changed is not prepared again: sqlite3Reprepare comes with E24)
+pub safe func step(v: Vdbe): int {
+    return sqlite3Step(v);
+}

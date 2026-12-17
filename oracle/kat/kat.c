@@ -3032,12 +3032,22 @@ static void katParser(void){
   }
 }
 
-/* ---- vdbe: the program assembler of vdbeaux.c ----
+/* ---- vdbe: the program assembler of vdbeaux.c, and the interpreter of vdbe.c ----
 **
 ** Each case is a script of commands; "> command" echoes one, and each "< ..." line after it is a result. The port's
-** test (tests/vdbeaux_test.lpscr) runs the same commands through sqlite.vdbe.vdbeaux and compares the results.
+** test (tests/vdbeaux_test.lpscr) runs the same commands through sqlite.vdbe.vdbeaux and sqlite.vdbe.vdbe and
+** compares the results.
 ** Operands: a number, or L<k> for the k-th label made by "label". Text runs to the end of the line; "~" is NULL
-** and "^" the empty string.
+** and "^" the empty string. "labels N" makes N labels at once (to resolve one, give its number: the first label
+** of a program is -1), and "pst" prints what sqlite3ProgressCheck leaves in the Parse.
+**
+** The interpreter's cases assemble a program, make it ready and run it: "step" is sqlite3Step (its result code,
+** and the result row if there is one), "reg i <value>" sets a register, "regs i n" prints n registers from i (the
+** flags of each and what they say it holds), "sreset" is sqlite3_reset, "end 1" ends the case with
+** sqlite3_finalize, "progress N stop" installs a progress handler, "heaplimit N" makes larger allocations fail,
+** "other" makes a second statement on the connection ("other st", "other end").
+** Every program has the OP_Init that sqlite3VdbeCreate puts at address 0, so the first instruction of a case is
+** at address 1. A halted statement has no registers: a case prints them at an OP_ResultRow.
 */
 #define KV_MAXTOK 64
 static sqlite3 *kvDb;
@@ -3045,6 +3055,10 @@ static Parse kvTop, kvSub;
 static Parse *kvParse;            /* the Parse being coded into: &kvTop or &kvSub */
 static Vdbe *kvV;                 /* its program */
 static Vdbe *kvTopV;
+static int nKvBindDel;            /* calls of the destructor of "bind N d" */
+static void kvBindDel(void *p){ nKvBindDel++; sqlite3_free(p); }
+static Parse kvOther;             /* "other": a second statement of the connection */
+static Vdbe *kvOtherV;
 static int kvInSub;
 static int aKvLabel[64], nKvLabel;
 static SubProgram *apKvProg[8];
@@ -3174,6 +3188,37 @@ static void kvMemOut(Mem *p){
   else printf("?");
 }
 
+/* A register or a result column: its flags and what they say it holds. */
+static void kvCell(Mem *p){
+  printf("f=%04x", p->flags);
+  if( (p->flags & MEM_Dyn)!=0 && p->xDel==sqlite3VdbeFrameMemDel ){
+    printf(" frame n=%d", p->n);
+    return;
+  }
+  if( p->flags & (MEM_Int|MEM_IntReal) ) printf(" i=%lld", (long long)p->u.i);
+  if( p->flags & MEM_Real ){
+    u64 b; memcpy(&b, &p->u.r, 8);
+    printf(" r=%016llx", (unsigned long long)b);
+  }
+  if( p->flags & (MEM_Str|MEM_Blob) ){
+    printf(" n=%d enc=%d [", p->n, p->enc);
+    kvPrintEscaped(p->z, p->n);
+    printf("]");
+    if( p->flags & MEM_Zero ) printf(" zero=%d", p->u.nZero);
+  }
+  if( p->flags & MEM_Subtype ) printf(" sub=%d", p->eSubtype);
+}
+/* The progress handler: it says it was called, and interrupts at its kvProgStop-th call. */
+static int kvProgN, kvProgStop, kvProgMode;
+static int kvProgress(void *p){
+  kvProgN++;
+  printf("< progress %d\n", kvProgN);
+  if( kvProgStop>0 && kvProgN>=kvProgStop ){
+    if( kvProgMode==0 ) return 1;
+    sqlite3_interrupt(kvDb);
+  }
+  return 0;
+}
 /* The state of the statement, and of its connection. */
 static void kvVst(void){
   printf("< vst state=%d pc=%d rc=%d errorAction=%d nChange=%lld iStatement=%d expired=%d msg=%s\n",
@@ -3224,7 +3269,7 @@ static void kvAuxDel(void *p){
 static void kvCommand(char *zLine){
   char *a[KV_MAXTOK];
   char *z;
-  int n = 0, addr, rcEnd;
+  int n = 0, addr, rcEnd, oomEnd;
   const char *zCmd;
   static char zCopy[1000];
   printf("> %s\n", zLine);
@@ -3237,7 +3282,7 @@ static void kvCommand(char *zLine){
     sqlite3ParseObjectInit(&kvTop, kvDb);
     kvParse = &kvTop;
     kvV = kvTopV = sqlite3VdbeCreate(&kvTop);
-    kvInSub = 0; nKvLabel = 0; nKvProg = 0;
+    kvInSub = 0; nKvLabel = 0; nKvProg = 0; nKvBindDel = 0;
   }else if( strcmp(zCmd, "newfail")==0 ){
     Vdbe *pNew;
     sqlite3ParseObjectInit(&kvTop, kvDb);
@@ -3349,6 +3394,12 @@ static void kvCommand(char *zLine){
     printf("< %d\n", aKvLabel[nKvLabel++]);
   }else if( strcmp(zCmd, "resolve")==0 ){
     sqlite3VdbeResolveLabel(kvV, kvNum(a[1]));
+  }else if( strcmp(zCmd, "labels")==0 ){
+    /* labels N: N more labels, of which none is kept (they are the numbers below the last one) */
+    int k;
+    for(k=0; k<atoi(a[1]); k++) sqlite3VdbeMakeLabel(kvParse);
+  }else if( strcmp(zCmd, "pst")==0 ){
+    printf("< pst rc=%d nErr=%d nProgressSteps=%d\n", kvParse->rc, kvParse->nErr, kvParse->nProgressSteps);
   }else if( strcmp(zCmd, "chop")==0 ){
     sqlite3VdbeChangeOpcode(kvV, atoi(a[1]), (u8)kvOpcode(a[2]));
   }else if( strcmp(zCmd, "chp1")==0 ){
@@ -3437,12 +3488,26 @@ static void kvCommand(char *zLine){
     Mem *pVar = &kvV->aVar[atoi(a[1])-1];
     if( a[2][0]=='z' ){
       sqlite3VdbeMemSetZeroBlob(pVar, atoi(a[3]));
+    }else if( a[2][0]=='d' ){
+      /* as sqlite3_bind_text with a destructor: "bindst" prints how often it was called */
+      sqlite3VdbeMemSetStr(pVar, sqlite3_mprintf("%s", kvText(3)), -1, SQLITE_UTF8, kvBindDel);
     }else{
       sqlite3_value *pNew = kvValue(2);
       sqlite3VdbeMemCopy(pVar, pNew);
       sqlite3ValueFree(pNew);
       if( pVar->flags & MEM_Str ) sqlite3VdbeChangeEncoding(pVar, ENC(kvDb));
     }
+  }else if( strcmp(zCmd, "bindst")==0 ){
+    printf("< bindst del=%d\n", nKvBindDel);
+  }else if( strcmp(zCmd, "lastrowid")==0 ){
+    /* lastrowid [N]: sets the connection's last insert rowid if N is given, and prints it */
+    if( n>1 ) sqlite3_set_last_insert_rowid(kvDb, strtoll(a[1], 0, 10));
+    printf("< lastrowid %lld\n", sqlite3_last_insert_rowid(kvDb));
+  }else if( strcmp(zCmd, "cachectr")==0 ){
+    printf("< cachectr %u\n", kvTopV->cacheCtr);
+  }else if( strcmp(zCmd, "regtext")==0 ){
+    /* regtext i: the register is given a text form and keeps its number, as sqlite3_value_text does */
+    sqlite3VdbeMemStringify(&kvTopV->aMem[atoi(a[1])], ENC(kvDb), 0);
   }else if( strcmp(zCmd, "enc")==0 ){
     kvDb->enc = (u8)atoi(a[1]);
   }else if( strcmp(zCmd, "nexec")==0 ){
@@ -3621,6 +3686,18 @@ static void kvCommand(char *zLine){
     sqlite3_set_authorizer(kvDb, atoi(a[1]) ? kvAuthorizer : 0, 0);
   }else if( strcmp(zCmd, "setenc")==0 ){
     sqlite3SetTextEncoding(kvDb, (u8)atoi(a[1]));
+  }else if( strcmp(zCmd, "other")==0 ){
+    /* other: a second statement on the connection; "other st" prints its expired flag, "other end" deletes it */
+    if( n>1 && strcmp(a[1], "st")==0 ){
+      printf("< other expired=%d stmts=%d\n", kvOtherV->expired, kvStmtCount());
+    }else if( n>1 && strcmp(a[1], "end")==0 ){
+      sqlite3VdbeDelete(kvOtherV);
+      kvOtherV = 0;
+      sqlite3ParseObjectReset(&kvOther);
+    }else{
+      sqlite3ParseObjectInit(&kvOther, kvDb);
+      kvOtherV = sqlite3VdbeCreate(&kvOther);
+    }
   }else if( strcmp(zCmd, "expired")==0 ){
     printf("< expired %d %d\n", kvTopV->expired, kvV->expired);
   }else if( strcmp(zCmd, "setchanges")==0 ){
@@ -3663,6 +3740,60 @@ static void kvCommand(char *zLine){
     printf("< aux");
     for(pAux=kvV->pAuxData; pAux; pAux=pAux->pNextAux) printf(" %d:%d", pAux->iAuxOp, pAux->iAuxArg);
     printf("\n");
+  }else if( strcmp(zCmd, "step")==0 ){
+    /* sqlite3Step: the result code, then the row */
+    int rc = sqlite3Step(kvV), k;
+    printf("< step %d pc=%d\n", rc, kvV->pc);
+    for(k=0; rc==SQLITE_ROW && k<kvV->nResColumn; k++){
+      printf("< col %d ", k);
+      kvCell(&kvV->pResultRow[k]);
+      printf("\n");
+    }
+  }else if( strcmp(zCmd, "sreset")==0 ){
+    printf("< sreset %d\n", sqlite3_reset((sqlite3_stmt*)kvV));
+  }else if( strcmp(zCmd, "regs")==0 ){
+    int k;
+    for(k=0; k<atoi(a[2]); k++){
+      printf("< reg %d ", atoi(a[1])+k);
+      kvCell(&kvV->aMem[atoi(a[1])+k]);
+      printf("\n");
+    }
+  }else if( strcmp(zCmd, "reg")==0 ){
+    /* reg i kind value: sets a register, text in the encoding of the database */
+    Mem *pReg = &kvV->aMem[atoi(a[1])];
+    if( a[2][0]=='z' ){
+      sqlite3VdbeMemSetZeroBlob(pReg, atoi(a[3]));
+    }else{
+      sqlite3_value *pNew = kvValue(2);
+      sqlite3VdbeMemCopy(pReg, pNew);
+      sqlite3ValueFree(pNew);
+      if( pReg->flags & MEM_Str ) sqlite3VdbeChangeEncoding(pReg, ENC(kvDb));
+    }
+  }else if( strcmp(zCmd, "regsub")==0 ){
+    Mem *pReg = &kvV->aMem[atoi(a[1])];
+    pReg->flags |= MEM_Subtype;
+    pReg->eSubtype = (u8)atoi(a[2]);
+  }else if( strcmp(zCmd, "progress")==0 ){
+    /* progress N stop [1]: every N instructions; its stop-th call interrupts, by its result or (1) by
+    ** sqlite3_interrupt */
+    kvProgN = 0;
+    kvProgStop = atoi(a[2]);
+    kvProgMode = n>3 ? atoi(a[3]) : 0;
+    sqlite3_progress_handler(kvDb, atoi(a[1]), atoi(a[1])>0 ? kvProgress : 0, 0);
+  }else if( strcmp(zCmd, "heaplimit")==0 ){
+    /* heaplimit N: no allocation may take the memory in use more than N bytes further; 0 removes the limit */
+    sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
+  }else if( strcmp(zCmd, "counter")==0 ){
+    printf("< counter %u\n", kvV->aCounter[atoi(a[1])]);
+  }else if( strcmp(zCmd, "subtoken")==0 ){
+    apKvProg[atoi(a[1])]->token = (void*)(sqlite3_int64)atoi(a[2]);
+  }else if( strcmp(zCmd, "triggerdepth")==0 ){
+    kvDb->aLimit[SQLITE_LIMIT_TRIGGER_DEPTH] = atoi(a[1]);
+  }else if( strcmp(zCmd, "frames")==0 ){
+    int nDel = 0; VdbeFrame *pF;
+    for(pF=kvV->pDelFrame; pF; pF=pF->pParent) nDel++;
+    printf("< frames nFrame=%d hasFrame=%d del=%d nMem=%d nCursor=%d nOp=%d\n", kvV->nFrame, kvV->pFrame!=0, nDel,
+           kvV->nMem, kvV->nCursor, kvV->nOp);
   }else if( strcmp(zCmd, "list1")==0 ){
     /* one step of the listing: its row stays in the registers */
     int rc, k;
@@ -3684,16 +3815,21 @@ static void kvCommand(char *zLine){
     kvDb->enc = SQLITE_UTF8;
     kvDb->nVdbeExec = 0;
     kvDb->aLimit[SQLITE_LIMIT_LENGTH] = SQLITE_MAX_LENGTH;
-    rcEnd = sqlite3VdbeFinalize(kvTopV);
+    /* "end 1" finalizes as the application does */
+    rcEnd = n>1 ? sqlite3_finalize((sqlite3_stmt*)kvTopV) : sqlite3VdbeFinalize(kvTopV);
+    oomEnd = kvDb->mallocFailed;      /* whether the connection is left with a failed allocation */
     sqlite3ParseObjectReset(&kvTop);
     sqlite3OomClear(kvDb);
     sqlite3_limit(kvDb, SQLITE_LIMIT_VDBE_OP, SQLITE_MAX_VDBE_OP);
-    printf("< end %d active=%d read=%d write=%d stmts=%d\n", rcEnd, kvDb->nVdbeActive, kvDb->nVdbeRead,
-           kvDb->nVdbeWrite, kvStmtCount());
+    printf("< end %d active=%d read=%d write=%d stmts=%d oom=%d\n", rcEnd, kvDb->nVdbeActive, kvDb->nVdbeRead,
+           kvDb->nVdbeWrite, kvStmtCount(), oomEnd);
     /* the connection as a new one for the next case, but for the value of its error message (pErr) */
     sqlite3_commit_hook(kvDb, 0, 0);
     sqlite3_rollback_hook(kvDb, 0, 0);
     sqlite3_set_authorizer(kvDb, 0, 0);
+    sqlite3_progress_handler(kvDb, 0, 0, 0);
+    sqlite3_hard_heap_limit64(0);
+    kvDb->aLimit[SQLITE_LIMIT_TRIGGER_DEPTH] = SQLITE_MAX_TRIGGER_DEPTH;
     sqlite3CloseSavepoints(kvDb);
     kvDb->autoCommit = 1;
     kvDb->nDeferredCons = 0;
@@ -4069,11 +4205,1015 @@ static void katVdbe(void){
     "new\nsetsql 0 9 select 1; select 2\nusesdq abc\ndblquote abc\ndblquote two words\nusesdq abc\nusesdq ab\n"
     "usesdq two words\nusesdq ABC\nend",
     "new\nsetsql 129 400 select \"a\" from t1\nend",
+    /* ---- the interpreter: sqlite3Step over programs of opcodes that need no cursor ----
+    ** (written by oracle/kat/vdbe-cases.py: change the cases there) */
+    /* constants: Integer, Int64, Real, Null over a range and with MEM_Cleared, SoftNull; then the halt */
+    "new\nop Integer 7 1 0\nop4i64 Int64 0 2 0 -9223372036854775808\nop4real Real 0 3 0 400921fb54442d18\n"
+    "op Null 0 4 6\nop Null 1 7 0\nop Integer 5 8 0\nop SoftNull 8 0 0\nop BeginSubrtn 0 9 0\n"
+    "op Null 1 10 12\nop Null 0 13 9\nop ResultRow 1 0 0\nop Integer 9 1 0\nop Halt 0 0 0\nset nMem 13\n"
+    "ready\nreg 4 s was\\20text\nreg 5 i 3\nreg 8 s soft\nreg 2 s overwritten\nvst\ndbst\nstep\nregs 1 13\n"
+    "vst\ndbst\ncounter 4\ncounter 6\nstep\nregs 1 13\nvst\ndbst\ncounter 4\nstep\nregs 1 3\ncounter 4\n"
+    "sreset\nvst\ndbst\nend",
+    /* String8 becomes String; its P3 and P5 make a blob; Blob with and without P4; Variable */
+    "new\nop4 String8 0 1 0 0 hello\nop4 String8 0 2 3 0 as blob\nchp5 5\nop4 String8 0 4 3 0 not blob\n"
+    "chp5 6\nop4 String8 0 5 0 static ^\nop4 Blob 3 6 0 3 xyz\nop Blob 4 7 0\nop Blob 0 8 0\n"
+    "op Variable 1 9 0\nop Variable 2 10 0\nop Variable 3 11 0\nop Variable 4 12 0\n"
+    "op4 String 3 13 0 0 abcdef\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 13\nset nVar 4\nready\n"
+    "reg 3 i 5\nbind 1 s bound text\nbind 2 i 9\nbind 4 z 5\nreg 9 s old\ndump\nstep\nregs 1 13\ndump\n"
+    "sreset\nstep\nregs 1 13\nsreset\nregs 1 2\nend",
+    /* a String8, a Variable and a Concat past the length limit */
+    "new\nop4 String8 0 1 0 0 hello\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\nlimitlen 4\nstep\n"
+    "vst\ndbst\ndump\nsreset\nlimitlen 5\nstep\nregs 1 1\ndump\nend",
+    /* a Variable past the length limit */
+    "new\nop Variable 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nset nVar 1\nready\n"
+    "bind 1 s hello\nlimitlen 4\nstep\nvst\ndbst\nsreset\nlimitlen 5\nstep\nregs 1 1\nend",
+    /* a Concat past the length limit, with saved SQL: the code is returned */
+    "new\nsetsql 129 8 select 1\nop Concat 1 2 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 1 s abc\nreg 2 s de\nlimitlen 4\nstep\nvst\ndbst\nsreset\ndbst\nreg 1 s abc\nreg 2 s d\nstep\n"
+    "regs 1 3\nend",
+    /* String8 in a UTF-16 database (encoding 2): the instruction takes the converted text */
+    "new\nenc 2\nop4 String8 0 1 0 0 h\\c3\\a9llo\nop4 String8 0 2 0 static w\nop Concat 2 1 3\n"
+    "op Concat 4 3 3\nop4 String8 0 5 0 0 ^\nop4 Blob 2 6 0 2 xy\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 6\nready\nreg 4 i 12\ndump\nstep\nregs 1 6\ndump\nsreset\nreg 4 i 12\nstep\nregs 1 6\nsreset\n"
+    "end",
+    /* String8 in a UTF-16 database (encoding 3): the instruction takes the converted text */
+    "new\nenc 3\nop4 String8 0 1 0 0 h\\c3\\a9llo\nop4 String8 0 2 0 static w\nop Concat 2 1 3\n"
+    "op Concat 4 3 3\nop4 String8 0 5 0 0 ^\nop4 Blob 2 6 0 2 xy\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 6\nready\nreg 4 i 12\ndump\nstep\nregs 1 6\ndump\nsreset\nreg 4 i 12\nstep\nregs 1 6\nsreset\n"
+    "end",
+    /* a String8 too long for the limit once it is UTF-16 */
+    "new\nenc 2\nop4 String8 0 1 0 0 abc\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\nlimitlen 5\n"
+    "step\nvst\ndump\nsreset\nend",
+    /* a String8 too long for the limit before it is converted to UTF-16 */
+    "new\nenc 2\nop4 String8 0 1 0 0 abc\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\nlimitlen 2\n"
+    "step\nvst\ndump\nsreset\nend",
+    /* a String8 whose conversion to UTF-16 cannot be allocated */
+    "new\nenc 2\nop4 String8 0 1 0 0 abcdefgh\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\ndump\nsreset\ndbst\nstep\nregs 1 1\ndump\n"
+    "counter 4\nend",
+    /* Move, Copy, SCopy and IntCopy: what is copied, what is shared and what is left behind */
+    "new\nop SCopy 1 3 0\nop Move 3 4 1\nop Copy 1 5 0\nop Copy 1 6 2\nop Move 6 10 3\nop SCopy 2 13 0\n"
+    "op IntCopy 2 14 0\nop Copy 15 16 1\nchp5 2\nop Copy 15 18 0\nop SCopy 20 21 0\nop Copy 21 22 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 22\nready\nreg 1 s some text\nreg 2 i 42\nreg 7 x \\00\\01\n"
+    "reg 8 n\nreg 14 s was text\nreg 15 s sub\nregsub 15 74\nreg 17 r 3ff8000000000000\nreg 20 z 4\nstep\n"
+    "regs 1 22\nend",
+    /* Concat: text, numbers made text, NULL, blobs, zero blobs, and in place */
+    "new\nop Concat 1 2 10\nop Concat 3 1 11\nop Concat 1 4 12\nop Concat 5 1 13\nop Concat 1 6 14\n"
+    "op Concat 6 6 15\nop Concat 7 1 16\nop Concat 1 8 8\nop Concat 9 9 17\nop Concat 3 4 18\n"
+    "op Concat 1 19 19\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 19\nready\nreg 1 s abc\nreg 2 s de\n"
+    "reg 3 i -7\nreg 4 r 4004000000000000\nreg 5 n\nreg 6 x \\00\\ff\nreg 7 z 3\nreg 8 s in place\n"
+    "reg 9 s ^\nreg 19 i 5\nstep\nregs 1 19\nend",
+    /* arithmetic: integers, overflow into reals, division by zero, text and blobs as numbers, NULL and NaN */
+    "new\nop Add 1 2 20\nop Subtract 1 2 21\nop Multiply 1 2 22\nop Divide 2 1 23\nop Remainder 2 1 24\n"
+    "op Add 3 1 25\nop Subtract 1 4 26\nop Multiply 3 3 27\nop Divide 5 4 28\nop Remainder 5 4 29\n"
+    "op Divide 6 1 30\nop Remainder 6 1 31\nop Add 7 8 32\nop Add 7 1 33\nop Add 9 1 34\nop Add 1 9 35\n"
+    "op Add 10 1 36\nop Divide 10 1 37\nop Remainder 10 1 38\nop Add 11 1 39\nop Subtract 12 12 40\n"
+    "op Divide 13 1 41\nop Remainder 13 10 42\nop Remainder 5 10 43\nop Multiply 10 10 44\nop Add 6 14 45\n"
+    "op Add 6 15 46\nop Add 6 16 47\nop Add 6 17 48\nop Add 6 18 49\nop Subtract 3 4 50\nop Multiply 4 5 51\n"
+    "op Remainder 2 19 52\nop Divide 2 19 53\nop Subtract 10 7 54\nop Multiply 8 8 55\nop Divide 8 7 56\n"
+    "op Remainder 8 1 57\nop Add 5 4 58\nop Add 3 5 59\nop Subtract 5 3 60\nop Subtract 4 6 61\n"
+    "op Multiply 2 4 62\nop Multiply 6 3 63\nop Remainder 6 10 64\nop Divide 12 1 65\nop Multiply 12 6 66\n"
+    "op Add 9 9 67\nop Remainder 1 11 68\nop Divide 1 11 69\nop Divide 5 1 70\nop Divide 2 4 71\n"
+    "op Remainder 5 1 72\nop Remainder 2 4 73\nop Divide 5 5 74\nop Remainder 4 4 75\nop Add 1 1 1\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 76\nready\nreg 1 i 7\nreg 2 i 3\n"
+    "reg 3 i 9223372036854775807\nreg 4 i -9223372036854775808\nreg 5 i -1\nreg 6 i 0\nreg 7 s 12\n"
+    "reg 8 s 3.5\nreg 9 n\nreg 10 r 4004000000000000\nreg 11 s abc\nreg 12 r 7ff0000000000000\n"
+    "reg 13 r 0000000000000000\nreg 14 s 9223372036854775808\nreg 15 b 42\nreg 16 z 3\nreg 17 s 1e3\n"
+    "reg 18 s \\2012\\20\nreg 19 i -7\nstep\nregs 1 76\nend",
+    /* BitAnd, BitOr, ShiftLeft and ShiftRight: every shift distance and sign */
+    "new\nop BitAnd 1 2 20\nop BitOr 1 2 21\nop BitAnd 3 1 22\nop BitOr 3 1 23\nop BitAnd 4 1 24\n"
+    "op BitOr 1 4 25\nop ShiftLeft 4 1 26\nop ShiftRight 1 4 27\nop BitAnd 16 17 28\nop BitOr 16 17 29\n"
+    "op ShiftLeft 5 1 30\nop ShiftRight 5 1 31\nop ShiftLeft 5 3 32\nop ShiftRight 5 3 33\n"
+    "op ShiftLeft 5 15 34\nop ShiftRight 5 15 35\nop ShiftLeft 5 14 36\nop ShiftRight 5 14 37\n"
+    "op ShiftLeft 6 1 38\nop ShiftRight 6 1 39\nop ShiftLeft 6 3 40\nop ShiftRight 6 3 41\n"
+    "op ShiftLeft 6 15 42\nop ShiftRight 6 15 43\nop ShiftLeft 6 14 44\nop ShiftRight 6 14 45\n"
+    "op ShiftLeft 7 1 46\nop ShiftRight 7 1 47\nop ShiftLeft 7 3 48\nop ShiftRight 7 3 49\n"
+    "op ShiftLeft 7 15 50\nop ShiftRight 7 15 51\nop ShiftLeft 7 14 52\nop ShiftRight 7 14 53\n"
+    "op ShiftLeft 8 1 54\nop ShiftRight 8 1 55\nop ShiftLeft 8 3 56\nop ShiftRight 8 3 57\n"
+    "op ShiftLeft 8 15 58\nop ShiftRight 8 15 59\nop ShiftLeft 8 14 60\nop ShiftRight 8 14 61\n"
+    "op ShiftLeft 9 1 62\nop ShiftRight 9 1 63\nop ShiftLeft 9 3 64\nop ShiftRight 9 3 65\n"
+    "op ShiftLeft 9 15 66\nop ShiftRight 9 15 67\nop ShiftLeft 9 14 68\nop ShiftRight 9 14 69\n"
+    "op ShiftLeft 10 1 70\nop ShiftRight 10 1 71\nop ShiftLeft 10 3 72\nop ShiftRight 10 3 73\n"
+    "op ShiftLeft 10 15 74\nop ShiftRight 10 15 75\nop ShiftLeft 10 14 76\nop ShiftRight 10 14 77\n"
+    "op ShiftLeft 11 1 78\nop ShiftRight 11 1 79\nop ShiftLeft 11 3 80\nop ShiftRight 11 3 81\n"
+    "op ShiftLeft 11 15 82\nop ShiftRight 11 15 83\nop ShiftLeft 11 14 84\nop ShiftRight 11 14 85\n"
+    "op ShiftLeft 12 1 86\nop ShiftRight 12 1 87\nop ShiftLeft 12 3 88\nop ShiftRight 12 3 89\n"
+    "op ShiftLeft 12 15 90\nop ShiftRight 12 15 91\nop ShiftLeft 12 14 92\nop ShiftRight 12 14 93\n"
+    "op ShiftLeft 13 1 94\nop ShiftRight 13 1 95\nop ShiftLeft 13 3 96\nop ShiftRight 13 3 97\n"
+    "op ShiftLeft 13 15 98\nop ShiftRight 13 15 99\nop ShiftLeft 13 14 100\nop ShiftRight 13 14 101\n"
+    "op ShiftLeft 14 1 102\nop ShiftRight 14 1 103\nop ShiftLeft 14 3 104\nop ShiftRight 14 3 105\n"
+    "op ShiftLeft 14 15 106\nop ShiftRight 14 15 107\nop ShiftLeft 14 14 108\nop ShiftRight 14 14 109\n"
+    "op ShiftLeft 15 1 110\nop ShiftRight 15 1 111\nop ShiftLeft 15 3 112\nop ShiftRight 15 3 113\n"
+    "op ShiftLeft 15 15 114\nop ShiftRight 15 15 115\nop ShiftLeft 15 14 116\nop ShiftRight 15 14 117\n"
+    "op ShiftLeft 18 1 118\nop ShiftRight 18 1 119\nop ShiftLeft 18 3 120\nop ShiftRight 18 3 121\n"
+    "op ShiftLeft 18 15 122\nop ShiftRight 18 15 123\nop ShiftLeft 18 14 124\nop ShiftRight 18 14 125\n"
+    "op ShiftLeft 19 1 126\nop ShiftRight 19 1 127\nop ShiftLeft 19 3 128\nop ShiftRight 19 3 129\n"
+    "op ShiftLeft 19 15 130\nop ShiftRight 19 15 131\nop ShiftLeft 19 14 132\nop ShiftRight 19 14 133\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 134\nready\nreg 1 i 12\nreg 2 i 10\nreg 3 i -8\nreg 4 n\n"
+    "reg 5 i 0\nreg 6 i 1\nreg 7 i 63\nreg 8 i 64\nreg 9 i 65\nreg 10 i -1\nreg 11 i -63\nreg 12 i -64\n"
+    "reg 13 i -65\nreg 14 i -9223372036854775808\nreg 15 i 9223372036854775807\nreg 16 s 6\n"
+    "reg 17 r 4004000000000000\nreg 18 i 4\nreg 19 i -4\nstep\nregs 20 114\nend",
+    /* AddImm, RealAffinity, CollSeq, MustBeInt that passes or jumps, and the opcodes that do nothing */
+    "new\nop AddImm 1 5 0\nop AddImm 2 -3 0\nop AddImm 3 1 0\nop AddImm 4 0 0\nop AddImm 5 2 0\n"
+    "op RealAffinity 6 0 0\nop RealAffinity 7 0 0\nop RealAffinity 8 0 0\nop CollSeq 9 0 0\n"
+    "op CollSeq 0 0 0\nop MustBeInt 10 14 0\nop MustBeInt 11 14 0\nop Integer 1 20 0\nop MustBeInt 12 16 0\n"
+    "op Integer 1 21 0\nop MustBeInt 13 18 0\nop Integer 1 22 0\nop MustBeInt 14 20 0\nop Integer 1 23 0\n"
+    "op Noop 0 0 0\nop Explain 0 0 0\nop Abortable 0 0 0\nop ReleaseReg 1 3 0\nop MustBeInt 15 26 0\n"
+    "op Integer 1 24 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 24\nready\nreg 1 i 7\nreg 2 s 10\n"
+    "reg 3 i 9223372036854775807\nreg 4 r 400c000000000000\nreg 5 n\nreg 6 i 4\nreg 7 s 4\n"
+    "reg 8 r 3ff8000000000000\nreg 9 s x\nreg 10 i 3\nreg 11 s 12\nreg 12 s 1.5\nreg 13 r 4008000000000000\n"
+    "reg 14 n\nreg 15 s 7\\20\nstep\nregs 1 24\nend",
+    /* MustBeInt without a jump address fails with a mismatch (s) */
+    "new\nop Integer 3 2 0\nop MustBeInt 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "reg 1 s 1.5\nstep\nvst\ndbst\nregs 1 2\nsreset\ndbst\nend",
+    /* MustBeInt without a jump address fails with a mismatch (n) */
+    "new\nop Integer 3 2 0\nop MustBeInt 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "reg 1 n\nstep\nvst\ndbst\nregs 1 2\nsreset\ndbst\nend",
+    /* MustBeInt without a jump address fails with a mismatch (x) */
+    "new\nop Integer 3 2 0\nop MustBeInt 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "reg 1 x \\01\nstep\nvst\ndbst\nregs 1 2\nsreset\ndbst\nend",
+    /* Cast to BLOB, TEXT, NUMERIC, INTEGER and REAL */
+    "new\nop Cast 1 65 0\nop Cast 2 65 0\nop Cast 3 65 0\nop Cast 4 65 0\nop Cast 5 65 0\nop Cast 6 65 0\n"
+    "op Cast 7 65 0\nop Cast 8 65 0\nop Cast 9 65 0\nop Cast 10 66 0\nop Cast 11 66 0\nop Cast 12 66 0\n"
+    "op Cast 13 66 0\nop Cast 14 66 0\nop Cast 15 66 0\nop Cast 16 66 0\nop Cast 17 66 0\nop Cast 18 66 0\n"
+    "op Cast 19 67 0\nop Cast 20 67 0\nop Cast 21 67 0\nop Cast 22 67 0\nop Cast 23 67 0\nop Cast 24 67 0\n"
+    "op Cast 25 67 0\nop Cast 26 67 0\nop Cast 27 67 0\nop Cast 28 68 0\nop Cast 29 68 0\nop Cast 30 68 0\n"
+    "op Cast 31 68 0\nop Cast 32 68 0\nop Cast 33 68 0\nop Cast 34 68 0\nop Cast 35 68 0\nop Cast 36 68 0\n"
+    "op Cast 37 69 0\nop Cast 38 69 0\nop Cast 39 69 0\nop Cast 40 69 0\nop Cast 41 69 0\nop Cast 42 69 0\n"
+    "op Cast 43 69 0\nop Cast 44 69 0\nop Cast 45 69 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 46\n"
+    "ready\nreg 1 s 12abc\nreg 2 s 3.0\nreg 3 i -5\nreg 4 r 4004000000000000\nreg 5 x \\31\\32\nreg 6 n\n"
+    "reg 7 z 2\nreg 8 s 9223372036854775808\nreg 9 s ^\nreg 10 s 12abc\nreg 11 s 3.0\nreg 12 i -5\n"
+    "reg 13 r 4004000000000000\nreg 14 x \\31\\32\nreg 15 n\nreg 16 z 2\nreg 17 s 9223372036854775808\n"
+    "reg 18 s ^\nreg 19 s 12abc\nreg 20 s 3.0\nreg 21 i -5\nreg 22 r 4004000000000000\nreg 23 x \\31\\32\n"
+    "reg 24 n\nreg 25 z 2\nreg 26 s 9223372036854775808\nreg 27 s ^\nreg 28 s 12abc\nreg 29 s 3.0\n"
+    "reg 30 i -5\nreg 31 r 4004000000000000\nreg 32 x \\31\\32\nreg 33 n\nreg 34 z 2\n"
+    "reg 35 s 9223372036854775808\nreg 36 s ^\nreg 37 s 12abc\nreg 38 s 3.0\nreg 39 i -5\n"
+    "reg 40 r 4004000000000000\nreg 41 x \\31\\32\nreg 42 n\nreg 43 z 2\nreg 44 s 9223372036854775808\n"
+    "reg 45 s ^\nstep\nregs 1 45\nend",
+    /* Cast to TEXT in a UTF-16 database */
+    "new\nenc 2\nop Cast 1 66 0\nop Cast 2 66 0\nop Cast 3 65 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nreg 1 i 12\nreg 2 x \\41\\00\\42\nreg 3 s ab\nstep\nregs 1 3\nend",
+    /* comparisons of integers: the six operators over less, equal and greater */
+    "new\nop Null 1 5 0\nop Eq 1 4 2\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\nop Ne 1 8 2\n"
+    "op Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Lt 1 12 2\nop Integer 1 22 0\n"
+    "op ElseEq 0 14 0\nop Integer 1 23 0\nop Le 1 16 2\nop Integer 1 24 0\nop ElseEq 0 18 0\n"
+    "op Integer 1 25 0\nop Gt 1 20 2\nop Integer 1 26 0\nop ElseEq 0 22 0\nop Integer 1 27 0\nop Ge 1 24 2\n"
+    "op Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\nop Eq 2 28 1\nop Integer 1 30 0\n"
+    "op ElseEq 0 30 0\nop Integer 1 31 0\nop Ne 2 32 1\nop Integer 1 32 0\nop ElseEq 0 34 0\n"
+    "op Integer 1 33 0\nop Lt 2 36 1\nop Integer 1 34 0\nop ElseEq 0 38 0\nop Integer 1 35 0\nop Le 2 40 1\n"
+    "op Integer 1 36 0\nop ElseEq 0 42 0\nop Integer 1 37 0\nop Gt 2 44 1\nop Integer 1 38 0\n"
+    "op ElseEq 0 46 0\nop Integer 1 39 0\nop Ge 2 48 1\nop Integer 1 40 0\nop ElseEq 0 50 0\n"
+    "op Integer 1 41 0\nop Eq 1 52 3\nop Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\nop Ne 1 56 3\n"
+    "op Integer 1 44 0\nop ElseEq 0 58 0\nop Integer 1 45 0\nop Lt 1 60 3\nop Integer 1 46 0\n"
+    "op ElseEq 0 62 0\nop Integer 1 47 0\nop Le 1 64 3\nop Integer 1 48 0\nop ElseEq 0 66 0\n"
+    "op Integer 1 49 0\nop Gt 1 68 3\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\nop Ge 1 72 3\n"
+    "op Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\nop Eq 1 76 1\nop Integer 1 54 0\n"
+    "op ElseEq 0 78 0\nop Integer 1 55 0\nop Ne 1 80 1\nop Integer 1 56 0\nop ElseEq 0 82 0\n"
+    "op Integer 1 57 0\nop Lt 1 84 1\nop Integer 1 58 0\nop ElseEq 0 86 0\nop Integer 1 59 0\nop Le 1 88 1\n"
+    "op Integer 1 60 0\nop ElseEq 0 90 0\nop Integer 1 61 0\nop Gt 1 92 1\nop Integer 1 62 0\n"
+    "op ElseEq 0 94 0\nop Integer 1 63 0\nop Ge 1 96 1\nop Integer 1 64 0\nop ElseEq 0 98 0\n"
+    "op Integer 1 65 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 65\nready\nreg 1 i 5\nreg 2 i 7\n"
+    "reg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\nreg 9 r 4014000000000000\n"
+    "reg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\nreg 14 s \\207\n"
+    "reg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 65\nend",
+    /* comparisons with NULL: SQLITE_NULLEQ, a NULL that is MEM_Cleared, SQLITE_JUMPIFNULL */
+    "new\nop Null 1 5 0\nop Eq 4 4 1\nchp5 128\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Ne 4 8 1\nchp5 128\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Eq 1 12 4\nchp5 128\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop Ne 1 16 4\nchp5 128\nop Integer 1 24 0\n"
+    "op ElseEq 0 18 0\nop Integer 1 25 0\nop Eq 4 20 4\nchp5 128\nop Integer 1 26 0\nop ElseEq 0 22 0\n"
+    "op Integer 1 27 0\nop Ne 4 24 4\nchp5 128\nop Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\n"
+    "op Eq 5 28 4\nchp5 128\nop Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop Ne 5 32 4\nchp5 128\n"
+    "op Integer 1 32 0\nop ElseEq 0 34 0\nop Integer 1 33 0\nop Eq 4 36 5\nchp5 128\nop Integer 1 34 0\n"
+    "op ElseEq 0 38 0\nop Integer 1 35 0\nop Ne 4 40 5\nchp5 128\nop Integer 1 36 0\nop ElseEq 0 42 0\n"
+    "op Integer 1 37 0\nop Eq 5 44 5\nchp5 128\nop Integer 1 38 0\nop ElseEq 0 46 0\nop Integer 1 39 0\n"
+    "op Ne 5 48 5\nchp5 128\nop Integer 1 40 0\nop ElseEq 0 50 0\nop Integer 1 41 0\nop Lt 4 52 1\nchp5 16\n"
+    "op Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\nop Lt 4 56 1\nop Integer 1 44 0\n"
+    "op ElseEq 0 58 0\nop Integer 1 45 0\nop Eq 4 60 1\nop Integer 1 46 0\nop ElseEq 0 62 0\n"
+    "op Integer 1 47 0\nop Ne 4 64 1\nchp5 16\nop Integer 1 48 0\nop ElseEq 0 66 0\nop Integer 1 49 0\n"
+    "op Ge 4 68 1\nchp5 83\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\nop Gt 4 72 1\nchp5 67\n"
+    "op Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\nop Lt 1 76 4\nchp5 16\nop Integer 1 54 0\n"
+    "op ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 1 80 4\nop Integer 1 56 0\nop ElseEq 0 82 0\n"
+    "op Integer 1 57 0\nop Eq 1 84 4\nop Integer 1 58 0\nop ElseEq 0 86 0\nop Integer 1 59 0\nop Ne 1 88 4\n"
+    "chp5 16\nop Integer 1 60 0\nop ElseEq 0 90 0\nop Integer 1 61 0\nop Ge 1 92 4\nchp5 83\n"
+    "op Integer 1 62 0\nop ElseEq 0 94 0\nop Integer 1 63 0\nop Gt 1 96 4\nchp5 67\nop Integer 1 64 0\n"
+    "op ElseEq 0 98 0\nop Integer 1 65 0\nop Lt 4 100 4\nchp5 16\nop Integer 1 66 0\nop ElseEq 0 102 0\n"
+    "op Integer 1 67 0\nop Lt 4 104 4\nop Integer 1 68 0\nop ElseEq 0 106 0\nop Integer 1 69 0\n"
+    "op Eq 4 108 4\nop Integer 1 70 0\nop ElseEq 0 110 0\nop Integer 1 71 0\nop Ne 4 112 4\nchp5 16\n"
+    "op Integer 1 72 0\nop ElseEq 0 114 0\nop Integer 1 73 0\nop Ge 4 116 4\nchp5 83\nop Integer 1 74 0\n"
+    "op ElseEq 0 118 0\nop Integer 1 75 0\nop Gt 4 120 4\nchp5 67\nop Integer 1 76 0\nop ElseEq 0 122 0\n"
+    "op Integer 1 77 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 77\nready\nreg 1 i 5\nreg 2 i 7\n"
+    "reg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\nreg 9 r 4014000000000000\n"
+    "reg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\nreg 14 s \\207\n"
+    "reg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 77\nend",
+    /* comparisons with numeric affinity: text that is a number is compared as one */
+    "new\nop Null 1 5 0\nop Eq 6 4 2\nchp5 67\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Lt 6 8 2\nchp5 67\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Eq 2 12 6\nchp5 67\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop Lt 2 16 6\nchp5 67\nop Integer 1 24 0\n"
+    "op ElseEq 0 18 0\nop Integer 1 25 0\nop Eq 6 20 1\nchp5 67\nop Integer 1 26 0\nop ElseEq 0 22 0\n"
+    "op Integer 1 27 0\nop Lt 6 24 1\nchp5 67\nop Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\n"
+    "op Eq 1 28 6\nchp5 67\nop Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop Lt 1 32 6\nchp5 67\n"
+    "op Integer 1 32 0\nop ElseEq 0 34 0\nop Integer 1 33 0\nop Eq 6 36 9\nchp5 67\nop Integer 1 34 0\n"
+    "op ElseEq 0 38 0\nop Integer 1 35 0\nop Lt 6 40 9\nchp5 67\nop Integer 1 36 0\nop ElseEq 0 42 0\n"
+    "op Integer 1 37 0\nop Eq 12 44 1\nchp5 67\nop Integer 1 38 0\nop ElseEq 0 46 0\nop Integer 1 39 0\n"
+    "op Lt 12 48 1\nchp5 67\nop Integer 1 40 0\nop ElseEq 0 50 0\nop Integer 1 41 0\nop Eq 7 52 1\nchp5 67\n"
+    "op Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\nop Lt 7 56 1\nchp5 67\nop Integer 1 44 0\n"
+    "op ElseEq 0 58 0\nop Integer 1 45 0\nop Eq 1 60 7\nchp5 67\nop Integer 1 46 0\nop ElseEq 0 62 0\n"
+    "op Integer 1 47 0\nop Lt 1 64 7\nchp5 67\nop Integer 1 48 0\nop ElseEq 0 66 0\nop Integer 1 49 0\n"
+    "op Eq 14 68 2\nchp5 67\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\nop Lt 14 72 2\nchp5 67\n"
+    "op Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\nop Eq 17 76 2\nchp5 67\nop Integer 1 54 0\n"
+    "op ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 17 80 2\nchp5 67\nop Integer 1 56 0\nop ElseEq 0 82 0\n"
+    "op Integer 1 57 0\nop Eq 6 84 12\nchp5 67\nop Integer 1 58 0\nop ElseEq 0 86 0\nop Integer 1 59 0\n"
+    "op Lt 6 88 12\nchp5 67\nop Integer 1 60 0\nop ElseEq 0 90 0\nop Integer 1 61 0\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 61\nready\nreg 1 i 5\nreg 2 i 7\nreg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\n"
+    "reg 8 s ABC\nreg 9 r 4014000000000000\nreg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\n"
+    "reg 13 s abd\nreg 14 s \\207\nreg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\n"
+    "regs 1 61\nend",
+    /* comparisons with numeric affinity, greater; integer and real affinity */
+    "new\nop Null 1 5 0\nop Gt 6 4 2\nchp5 67\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Gt 2 8 6\nchp5 67\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Gt 6 12 1\nchp5 67\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop Gt 1 16 6\nchp5 67\nop Integer 1 24 0\n"
+    "op ElseEq 0 18 0\nop Integer 1 25 0\nop Gt 6 20 9\nchp5 67\nop Integer 1 26 0\nop ElseEq 0 22 0\n"
+    "op Integer 1 27 0\nop Gt 12 24 1\nchp5 67\nop Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\n"
+    "op Gt 7 28 1\nchp5 67\nop Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop Gt 1 32 7\nchp5 67\n"
+    "op Integer 1 32 0\nop ElseEq 0 34 0\nop Integer 1 33 0\nop Eq 6 36 1\nchp5 68\nop Integer 1 34 0\n"
+    "op ElseEq 0 38 0\nop Integer 1 35 0\nop Lt 6 40 1\nchp5 68\nop Integer 1 36 0\nop ElseEq 0 42 0\n"
+    "op Integer 1 37 0\nop Eq 6 44 1\nchp5 69\nop Integer 1 38 0\nop ElseEq 0 46 0\nop Integer 1 39 0\n"
+    "op Lt 6 48 1\nchp5 69\nop Integer 1 40 0\nop ElseEq 0 50 0\nop Integer 1 41 0\nop Eq 12 52 9\nchp5 68\n"
+    "op Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\nop Lt 12 56 9\nchp5 68\nop Integer 1 44 0\n"
+    "op ElseEq 0 58 0\nop Integer 1 45 0\nop Eq 12 60 9\nchp5 69\nop Integer 1 46 0\nop ElseEq 0 62 0\n"
+    "op Integer 1 47 0\nop Lt 12 64 9\nchp5 69\nop Integer 1 48 0\nop ElseEq 0 66 0\nop Integer 1 49 0\n"
+    "op Eq 1 68 12\nchp5 68\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\nop Lt 1 72 12\nchp5 68\n"
+    "op Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\nop Eq 1 76 12\nchp5 69\nop Integer 1 54 0\n"
+    "op ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 1 80 12\nchp5 69\nop Integer 1 56 0\nop ElseEq 0 82 0\n"
+    "op Integer 1 57 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 57\nready\nreg 1 i 5\nreg 2 i 7\n"
+    "reg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\nreg 9 r 4014000000000000\n"
+    "reg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\nreg 14 s \\207\n"
+    "reg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 57\nend",
+    /* comparisons with text affinity: numbers are compared as text */
+    "new\nop Null 1 5 0\nop Eq 6 4 1\nchp5 66\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Lt 6 8 1\nchp5 66\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Gt 6 12 1\nchp5 66\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop Eq 1 16 6\nchp5 66\nop Integer 1 24 0\n"
+    "op ElseEq 0 18 0\nop Integer 1 25 0\nop Lt 1 20 6\nchp5 66\nop Integer 1 26 0\nop ElseEq 0 22 0\n"
+    "op Integer 1 27 0\nop Gt 1 24 6\nchp5 66\nop Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\n"
+    "op Eq 6 28 7\nchp5 66\nop Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop Lt 6 32 7\nchp5 66\n"
+    "op Integer 1 32 0\nop ElseEq 0 34 0\nop Integer 1 33 0\nop Gt 6 36 7\nchp5 66\nop Integer 1 34 0\n"
+    "op ElseEq 0 38 0\nop Integer 1 35 0\nop Eq 9 40 12\nchp5 66\nop Integer 1 36 0\nop ElseEq 0 42 0\n"
+    "op Integer 1 37 0\nop Lt 9 44 12\nchp5 66\nop Integer 1 38 0\nop ElseEq 0 46 0\nop Integer 1 39 0\n"
+    "op Gt 9 48 12\nchp5 66\nop Integer 1 40 0\nop ElseEq 0 50 0\nop Integer 1 41 0\nop Eq 12 52 9\nchp5 66\n"
+    "op Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\nop Lt 12 56 9\nchp5 66\nop Integer 1 44 0\n"
+    "op ElseEq 0 58 0\nop Integer 1 45 0\nop Gt 12 60 9\nchp5 66\nop Integer 1 46 0\nop ElseEq 0 62 0\n"
+    "op Integer 1 47 0\nop Eq 7 64 2\nchp5 66\nop Integer 1 48 0\nop ElseEq 0 66 0\nop Integer 1 49 0\n"
+    "op Lt 7 68 2\nchp5 66\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\nop Gt 7 72 2\nchp5 66\n"
+    "op Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\nop Eq 10 76 6\nchp5 66\nop Integer 1 54 0\n"
+    "op ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 10 80 6\nchp5 66\nop Integer 1 56 0\nop ElseEq 0 82 0\n"
+    "op Integer 1 57 0\nop Gt 10 84 6\nchp5 66\nop Integer 1 58 0\nop ElseEq 0 86 0\nop Integer 1 59 0\n"
+    "op Eq 1 88 2\nchp5 66\nop Integer 1 60 0\nop ElseEq 0 90 0\nop Integer 1 61 0\nop Lt 1 92 2\nchp5 66\n"
+    "op Integer 1 62 0\nop ElseEq 0 94 0\nop Integer 1 63 0\nop Gt 1 96 2\nchp5 66\nop Integer 1 64 0\n"
+    "op ElseEq 0 98 0\nop Integer 1 65 0\nop Eq 11 100 1\nchp5 66\nop Integer 1 66 0\nop ElseEq 0 102 0\n"
+    "op Integer 1 67 0\nop Lt 11 104 1\nchp5 66\nop Integer 1 68 0\nop ElseEq 0 106 0\nop Integer 1 69 0\n"
+    "op Gt 11 108 1\nchp5 66\nop Integer 1 70 0\nop ElseEq 0 110 0\nop Integer 1 71 0\nop Eq 1 112 11\n"
+    "chp5 66\nop Integer 1 72 0\nop ElseEq 0 114 0\nop Integer 1 73 0\nop Lt 1 116 11\nchp5 66\n"
+    "op Integer 1 74 0\nop ElseEq 0 118 0\nop Integer 1 75 0\nop Gt 1 120 11\nchp5 66\nop Integer 1 76 0\n"
+    "op ElseEq 0 122 0\nop Integer 1 77 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 77\nready\nreg 1 i 5\n"
+    "reg 2 i 7\nreg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\nreg 9 r 4014000000000000\n"
+    "reg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\nreg 14 s \\207\n"
+    "reg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 77\nend",
+    /* comparisons without affinity: the classes of values, reals and integers, blobs */
+    "new\nop Null 1 5 0\nop Eq 6 4 1\nchp5 65\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Lt 6 8 1\nchp5 65\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Eq 6 12 1\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop Lt 6 16 1\nop Integer 1 24 0\n"
+    "op ElseEq 0 18 0\nop Integer 1 25 0\nop Eq 1 20 6\nchp5 65\nop Integer 1 26 0\nop ElseEq 0 22 0\n"
+    "op Integer 1 27 0\nop Lt 1 24 6\nchp5 65\nop Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\n"
+    "op Eq 1 28 6\nop Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop Lt 1 32 6\nop Integer 1 32 0\n"
+    "op ElseEq 0 34 0\nop Integer 1 33 0\nop Eq 9 36 1\nchp5 65\nop Integer 1 34 0\nop ElseEq 0 38 0\n"
+    "op Integer 1 35 0\nop Lt 9 40 1\nchp5 65\nop Integer 1 36 0\nop ElseEq 0 42 0\nop Integer 1 37 0\n"
+    "op Eq 9 44 1\nop Integer 1 38 0\nop ElseEq 0 46 0\nop Integer 1 39 0\nop Lt 9 48 1\nop Integer 1 40 0\n"
+    "op ElseEq 0 50 0\nop Integer 1 41 0\nop Eq 1 52 9\nchp5 65\nop Integer 1 42 0\nop ElseEq 0 54 0\n"
+    "op Integer 1 43 0\nop Lt 1 56 9\nchp5 65\nop Integer 1 44 0\nop ElseEq 0 58 0\nop Integer 1 45 0\n"
+    "op Eq 1 60 9\nop Integer 1 46 0\nop ElseEq 0 62 0\nop Integer 1 47 0\nop Lt 1 64 9\nop Integer 1 48 0\n"
+    "op ElseEq 0 66 0\nop Integer 1 49 0\nop Eq 10 68 1\nchp5 65\nop Integer 1 50 0\nop ElseEq 0 70 0\n"
+    "op Integer 1 51 0\nop Lt 10 72 1\nchp5 65\nop Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\n"
+    "op Eq 10 76 1\nop Integer 1 54 0\nop ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 10 80 1\n"
+    "op Integer 1 56 0\nop ElseEq 0 82 0\nop Integer 1 57 0\nop Eq 1 84 10\nchp5 65\nop Integer 1 58 0\n"
+    "op ElseEq 0 86 0\nop Integer 1 59 0\nop Lt 1 88 10\nchp5 65\nop Integer 1 60 0\nop ElseEq 0 90 0\n"
+    "op Integer 1 61 0\nop Eq 1 92 10\nop Integer 1 62 0\nop ElseEq 0 94 0\nop Integer 1 63 0\n"
+    "op Lt 1 96 10\nop Integer 1 64 0\nop ElseEq 0 98 0\nop Integer 1 65 0\nop Eq 11 100 7\nchp5 65\n"
+    "op Integer 1 66 0\nop ElseEq 0 102 0\nop Integer 1 67 0\nop Lt 11 104 7\nchp5 65\nop Integer 1 68 0\n"
+    "op ElseEq 0 106 0\nop Integer 1 69 0\nop Eq 11 108 7\nop Integer 1 70 0\nop ElseEq 0 110 0\n"
+    "op Integer 1 71 0\nop Lt 11 112 7\nop Integer 1 72 0\nop ElseEq 0 114 0\nop Integer 1 73 0\n"
+    "op Eq 7 116 11\nchp5 65\nop Integer 1 74 0\nop ElseEq 0 118 0\nop Integer 1 75 0\nop Lt 7 120 11\n"
+    "chp5 65\nop Integer 1 76 0\nop ElseEq 0 122 0\nop Integer 1 77 0\nop Eq 7 124 11\nop Integer 1 78 0\n"
+    "op ElseEq 0 126 0\nop Integer 1 79 0\nop Lt 7 128 11\nop Integer 1 80 0\nop ElseEq 0 130 0\n"
+    "op Integer 1 81 0\nop Eq 15 132 16\nchp5 65\nop Integer 1 82 0\nop ElseEq 0 134 0\nop Integer 1 83 0\n"
+    "op Lt 15 136 16\nchp5 65\nop Integer 1 84 0\nop ElseEq 0 138 0\nop Integer 1 85 0\nop Eq 15 140 16\n"
+    "op Integer 1 86 0\nop ElseEq 0 142 0\nop Integer 1 87 0\nop Lt 15 144 16\nop Integer 1 88 0\n"
+    "op ElseEq 0 146 0\nop Integer 1 89 0\nop Eq 16 148 15\nchp5 65\nop Integer 1 90 0\nop ElseEq 0 150 0\n"
+    "op Integer 1 91 0\nop Lt 16 152 15\nchp5 65\nop Integer 1 92 0\nop ElseEq 0 154 0\nop Integer 1 93 0\n"
+    "op Eq 16 156 15\nop Integer 1 94 0\nop ElseEq 0 158 0\nop Integer 1 95 0\nop Lt 16 160 15\n"
+    "op Integer 1 96 0\nop ElseEq 0 162 0\nop Integer 1 97 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 97\nready\nreg 1 i 5\nreg 2 i 7\nreg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\n"
+    "reg 9 r 4014000000000000\nreg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\n"
+    "reg 14 s \\207\nreg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 97\nend",
+    /* comparisons of text with a collation, and of a register with itself */
+    "new\nop Null 1 5 0\nop Eq 7 4 8\nchp5 66\nop Integer 1 18 0\nop ElseEq 0 6 0\nop Integer 1 19 0\n"
+    "op Lt 7 8 8\nchp5 66\nop Integer 1 20 0\nop ElseEq 0 10 0\nop Integer 1 21 0\nop Gt 7 12 8\nchp5 65\n"
+    "op Integer 1 22 0\nop ElseEq 0 14 0\nop Integer 1 23 0\nop4coll Eq 7 16 8 NOCASE\nchp5 66\n"
+    "op Integer 1 24 0\nop ElseEq 0 18 0\nop Integer 1 25 0\nop4coll Lt 7 20 8 NOCASE\nchp5 66\n"
+    "op Integer 1 26 0\nop ElseEq 0 22 0\nop Integer 1 27 0\nop4coll Gt 7 24 8 NOCASE\nchp5 65\n"
+    "op Integer 1 28 0\nop ElseEq 0 26 0\nop Integer 1 29 0\nop4coll Eq 7 28 8 BINARY\nchp5 66\n"
+    "op Integer 1 30 0\nop ElseEq 0 30 0\nop Integer 1 31 0\nop4coll Lt 7 32 8 BINARY\nchp5 66\n"
+    "op Integer 1 32 0\nop ElseEq 0 34 0\nop Integer 1 33 0\nop4coll Gt 7 36 8 BINARY\nchp5 65\n"
+    "op Integer 1 34 0\nop ElseEq 0 38 0\nop Integer 1 35 0\nop Eq 8 40 7\nchp5 66\nop Integer 1 36 0\n"
+    "op ElseEq 0 42 0\nop Integer 1 37 0\nop Lt 8 44 7\nchp5 66\nop Integer 1 38 0\nop ElseEq 0 46 0\n"
+    "op Integer 1 39 0\nop Gt 8 48 7\nchp5 65\nop Integer 1 40 0\nop ElseEq 0 50 0\nop Integer 1 41 0\n"
+    "op4coll Eq 8 52 7 NOCASE\nchp5 66\nop Integer 1 42 0\nop ElseEq 0 54 0\nop Integer 1 43 0\n"
+    "op4coll Lt 8 56 7 NOCASE\nchp5 66\nop Integer 1 44 0\nop ElseEq 0 58 0\nop Integer 1 45 0\n"
+    "op4coll Gt 8 60 7 NOCASE\nchp5 65\nop Integer 1 46 0\nop ElseEq 0 62 0\nop Integer 1 47 0\n"
+    "op4coll Eq 8 64 7 BINARY\nchp5 66\nop Integer 1 48 0\nop ElseEq 0 66 0\nop Integer 1 49 0\n"
+    "op4coll Lt 8 68 7 BINARY\nchp5 66\nop Integer 1 50 0\nop ElseEq 0 70 0\nop Integer 1 51 0\n"
+    "op4coll Gt 8 72 7 BINARY\nchp5 65\nop Integer 1 52 0\nop ElseEq 0 74 0\nop Integer 1 53 0\n"
+    "op Eq 7 76 13\nchp5 66\nop Integer 1 54 0\nop ElseEq 0 78 0\nop Integer 1 55 0\nop Lt 7 80 13\nchp5 66\n"
+    "op Integer 1 56 0\nop ElseEq 0 82 0\nop Integer 1 57 0\nop Gt 7 84 13\nchp5 65\nop Integer 1 58 0\n"
+    "op ElseEq 0 86 0\nop Integer 1 59 0\nop4coll Eq 7 88 13 NOCASE\nchp5 66\nop Integer 1 60 0\n"
+    "op ElseEq 0 90 0\nop Integer 1 61 0\nop4coll Lt 7 92 13 NOCASE\nchp5 66\nop Integer 1 62 0\n"
+    "op ElseEq 0 94 0\nop Integer 1 63 0\nop4coll Gt 7 96 13 NOCASE\nchp5 65\nop Integer 1 64 0\n"
+    "op ElseEq 0 98 0\nop Integer 1 65 0\nop4coll Eq 7 100 13 BINARY\nchp5 66\nop Integer 1 66 0\n"
+    "op ElseEq 0 102 0\nop Integer 1 67 0\nop4coll Lt 7 104 13 BINARY\nchp5 66\nop Integer 1 68 0\n"
+    "op ElseEq 0 106 0\nop Integer 1 69 0\nop4coll Gt 7 108 13 BINARY\nchp5 65\nop Integer 1 70 0\n"
+    "op ElseEq 0 110 0\nop Integer 1 71 0\nop Eq 7 112 7\nchp5 66\nop Integer 1 72 0\nop ElseEq 0 114 0\n"
+    "op Integer 1 73 0\nop Lt 7 116 7\nchp5 66\nop Integer 1 74 0\nop ElseEq 0 118 0\nop Integer 1 75 0\n"
+    "op Gt 7 120 7\nchp5 65\nop Integer 1 76 0\nop ElseEq 0 122 0\nop Integer 1 77 0\n"
+    "op4coll Eq 7 124 7 NOCASE\nchp5 66\nop Integer 1 78 0\nop ElseEq 0 126 0\nop Integer 1 79 0\n"
+    "op4coll Lt 7 128 7 NOCASE\nchp5 66\nop Integer 1 80 0\nop ElseEq 0 130 0\nop Integer 1 81 0\n"
+    "op4coll Gt 7 132 7 NOCASE\nchp5 65\nop Integer 1 82 0\nop ElseEq 0 134 0\nop Integer 1 83 0\n"
+    "op4coll Eq 7 136 7 BINARY\nchp5 66\nop Integer 1 84 0\nop ElseEq 0 138 0\nop Integer 1 85 0\n"
+    "op4coll Lt 7 140 7 BINARY\nchp5 66\nop Integer 1 86 0\nop ElseEq 0 142 0\nop Integer 1 87 0\n"
+    "op4coll Gt 7 144 7 BINARY\nchp5 65\nop Integer 1 88 0\nop ElseEq 0 146 0\nop Integer 1 89 0\n"
+    "op Eq 1 148 1\nchp5 67\nop Integer 1 90 0\nop ElseEq 0 150 0\nop Integer 1 91 0\nop Ne 1 152 1\n"
+    "chp5 67\nop Integer 1 92 0\nop ElseEq 0 154 0\nop Integer 1 93 0\nop Le 1 156 1\nchp5 67\n"
+    "op Integer 1 94 0\nop ElseEq 0 158 0\nop Integer 1 95 0\nop Eq 6 160 6\nchp5 67\nop Integer 1 96 0\n"
+    "op ElseEq 0 162 0\nop Integer 1 97 0\nop Ne 6 164 6\nchp5 67\nop Integer 1 98 0\nop ElseEq 0 166 0\n"
+    "op Integer 1 99 0\nop Le 6 168 6\nchp5 67\nop Integer 1 100 0\nop ElseEq 0 170 0\nop Integer 1 101 0\n"
+    "op Eq 4 172 4\nchp5 67\nop Integer 1 102 0\nop ElseEq 0 174 0\nop Integer 1 103 0\nop Ne 4 176 4\n"
+    "chp5 67\nop Integer 1 104 0\nop ElseEq 0 178 0\nop Integer 1 105 0\nop Le 4 180 4\nchp5 67\n"
+    "op Integer 1 106 0\nop ElseEq 0 182 0\nop Integer 1 107 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 107\nready\nreg 1 i 5\nreg 2 i 7\nreg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\n"
+    "reg 9 r 4014000000000000\nreg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\n"
+    "reg 14 s \\207\nreg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 1 107\nend",
+    /* comparison with text affinity in a UTF-16 database (encoding 2): the number becomes UTF-16 text */
+    "new\nenc 2\nop Eq 1 4 2\nchp5 66\nop Integer 1 3 0\nop Lt 2 6 1\nchp5 66\nop Integer 1 4 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 1 i 5\nreg 2 s 5\nstep\nregs 1 4\nend",
+    /* comparison with text affinity in a UTF-16 database (encoding 3): the number becomes UTF-16 text */
+    "new\nenc 3\nop Eq 1 4 2\nchp5 66\nop Integer 1 3 0\nop Lt 2 6 1\nchp5 66\nop Integer 1 4 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 1 i 5\nreg 2 s 5\nstep\nregs 1 4\nend",
+    /* a comparison leaves less, equal or greater for OP_Jump: integers, NULLs with SQLITE_NULLEQ, text */
+    "new\nop Eq 1 2 2\nop Jump 7 5 3\nop Integer 3 30 0\nop Goto 0 9 0\nop Integer 2 30 0\nop Goto 0 9 0\n"
+    "op Integer 1 30 0\nop Noop 0 0 0\nop Eq 2 10 1\nop Jump 15 13 11\nop Integer 3 31 0\nop Goto 0 17 0\n"
+    "op Integer 2 31 0\nop Goto 0 17 0\nop Integer 1 31 0\nop Noop 0 0 0\nop Ne 1 18 3\nop Jump 23 21 19\n"
+    "op Integer 3 32 0\nop Goto 0 25 0\nop Integer 2 32 0\nop Goto 0 25 0\nop Integer 1 32 0\nop Noop 0 0 0\n"
+    "op Eq 4 26 1\nchp5 128\nop Jump 31 29 27\nop Integer 3 33 0\nop Goto 0 33 0\nop Integer 2 33 0\n"
+    "op Goto 0 33 0\nop Integer 1 33 0\nop Noop 0 0 0\nop Eq 1 34 4\nchp5 128\nop Jump 39 37 35\n"
+    "op Integer 3 34 0\nop Goto 0 41 0\nop Integer 2 34 0\nop Goto 0 41 0\nop Integer 1 34 0\nop Noop 0 0 0\n"
+    "op Ne 4 42 4\nchp5 128\nop Jump 47 45 43\nop Integer 3 35 0\nop Goto 0 49 0\nop Integer 2 35 0\n"
+    "op Goto 0 49 0\nop Integer 1 35 0\nop Noop 0 0 0\nop Lt 7 50 13\nop Jump 55 53 51\nop Integer 3 36 0\n"
+    "op Goto 0 57 0\nop Integer 2 36 0\nop Goto 0 57 0\nop Integer 1 36 0\nop Noop 0 0 0\nop Gt 13 58 7\n"
+    "op Jump 63 61 59\nop Integer 3 37 0\nop Goto 0 65 0\nop Integer 2 37 0\nop Goto 0 65 0\n"
+    "op Integer 1 37 0\nop Noop 0 0 0\nop Le 7 66 7\nop Jump 71 69 67\nop Integer 3 38 0\nop Goto 0 73 0\n"
+    "op Integer 2 38 0\nop Goto 0 73 0\nop Integer 1 38 0\nop Noop 0 0 0\nop Lt 9 74 10\nop Jump 79 77 75\n"
+    "op Integer 3 39 0\nop Goto 0 81 0\nop Integer 2 39 0\nop Goto 0 81 0\nop Integer 1 39 0\nop Noop 0 0 0\n"
+    "op Ge 10 82 9\nop Jump 87 85 83\nop Integer 3 40 0\nop Goto 0 89 0\nop Integer 2 40 0\nop Goto 0 89 0\n"
+    "op Integer 1 40 0\nop Noop 0 0 0\nop Eq 9 90 1\nop Jump 95 93 91\nop Integer 3 41 0\nop Goto 0 97 0\n"
+    "op Integer 2 41 0\nop Goto 0 97 0\nop Integer 1 41 0\nop Noop 0 0 0\nop Eq 6 98 1\nchp5 67\n"
+    "op Jump 103 101 99\nop Integer 3 42 0\nop Goto 0 105 0\nop Integer 2 42 0\nop Goto 0 105 0\n"
+    "op Integer 1 42 0\nop Noop 0 0 0\nop Lt 2 106 6\nchp5 67\nop Jump 111 109 107\nop Integer 3 43 0\n"
+    "op Goto 0 113 0\nop Integer 2 43 0\nop Goto 0 113 0\nop Integer 1 43 0\nop Noop 0 0 0\nop Eq 11 114 7\n"
+    "op Jump 119 117 115\nop Integer 3 44 0\nop Goto 0 121 0\nop Integer 2 44 0\nop Goto 0 121 0\n"
+    "op Integer 1 44 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 45\nready\nreg 1 i 5\n"
+    "reg 2 i 7\nreg 3 i 5\nreg 4 n\nreg 6 s 5\nreg 7 s abc\nreg 8 s ABC\nreg 9 r 4014000000000000\n"
+    "reg 10 r 4016000000000000\nreg 11 b abc\nreg 12 s 5.0\nreg 13 s abd\nreg 14 s \\207\n"
+    "reg 15 i 9007199254740993\nreg 16 r 4340000000000000\nreg 17 s 7x\nstep\nregs 30 15\nend",
+    /* Compare and Jump: rows compared in order, binary */
+    "new\nop4key Compare 1 4 3 3 0 0:~ 0:~ 0:~\nop Jump 3 5 7\nop Integer 1 30 0\nop Goto 0 9 0\n"
+    "op Integer 2 30 0\nop Goto 0 9 0\nop Integer 3 30 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 1 3 3 0 0:~ 0:~ 0:~\nop Jump 11 13 15\nop Integer 1 31 0\nop Goto 0 17 0\n"
+    "op Integer 2 31 0\nop Goto 0 17 0\nop Integer 3 31 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 7 3 3 0 0:~ 0:~ 0:~\nop Jump 19 21 23\nop Integer 1 32 0\nop Goto 0 25 0\n"
+    "op Integer 2 32 0\nop Goto 0 25 0\nop Integer 3 32 0\nop Noop 0 0 0\n"
+    "op4key Compare 7 1 3 3 0 0:~ 0:~ 0:~\nop Jump 27 29 31\nop Integer 1 33 0\nop Goto 0 33 0\n"
+    "op Integer 2 33 0\nop Goto 0 33 0\nop Integer 3 33 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 10 3 3 0 0:~ 0:~ 0:~\nop Jump 35 37 39\nop Integer 1 34 0\nop Goto 0 41 0\n"
+    "op Integer 2 34 0\nop Goto 0 41 0\nop Integer 3 34 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 1 3 3 0 0:~ 0:~ 0:~\nop Jump 43 45 47\nop Integer 1 35 0\nop Goto 0 49 0\n"
+    "op Integer 2 35 0\nop Goto 0 49 0\nop Integer 3 35 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 7 3 3 0 0:~ 0:~ 0:~\nop Jump 51 53 55\nop Integer 1 36 0\nop Goto 0 57 0\n"
+    "op Integer 2 36 0\nop Goto 0 57 0\nop Integer 3 36 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 1 3 3 0 0:~ 0:~ 0:~\nop Jump 59 61 63\nop Integer 1 37 0\nop Goto 0 65 0\n"
+    "op Integer 2 37 0\nop Goto 0 65 0\nop Integer 3 37 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 13 3 3 0 0:~ 0:~ 0:~\nop Jump 67 69 71\nop Integer 1 38 0\nop Goto 0 73 0\n"
+    "op Integer 2 38 0\nop Goto 0 73 0\nop Integer 3 38 0\nop Noop 0 0 0\n"
+    "op4key Compare 13 1 3 3 0 0:~ 0:~ 0:~\nop Jump 75 77 79\nop Integer 1 39 0\nop Goto 0 81 0\n"
+    "op Integer 2 39 0\nop Goto 0 81 0\nop Integer 3 39 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 13 3 3 0 0:~ 0:~ 0:~\nop Jump 83 85 87\nop Integer 1 40 0\nop Goto 0 89 0\n"
+    "op Integer 2 40 0\nop Goto 0 89 0\nop Integer 3 40 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 41\nready\nreg 1 i 1\nreg 2 s b\nreg 3 n\nreg 4 i 1\nreg 5 s B\nreg 6 n\nreg 7 i 2\nreg 8 s a\n"
+    "reg 9 i 0\nreg 10 i 1\nreg 11 s b\nreg 12 i 9\nreg 13 n\nreg 14 s b\nreg 15 n\nstep\nregs 30 11\nend",
+    /* Compare with a collation and descending columns */
+    "new\nop4key Compare 1 4 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 3 5 7\nop Integer 1 30 0\nop Goto 0 9 0\n"
+    "op Integer 2 30 0\nop Goto 0 9 0\nop Integer 3 30 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 1 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 11 13 15\nop Integer 1 31 0\nop Goto 0 17 0\n"
+    "op Integer 2 31 0\nop Goto 0 17 0\nop Integer 3 31 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 7 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 19 21 23\nop Integer 1 32 0\nop Goto 0 25 0\n"
+    "op Integer 2 32 0\nop Goto 0 25 0\nop Integer 3 32 0\nop Noop 0 0 0\n"
+    "op4key Compare 7 1 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 27 29 31\nop Integer 1 33 0\nop Goto 0 33 0\n"
+    "op Integer 2 33 0\nop Goto 0 33 0\nop Integer 3 33 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 10 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 35 37 39\nop Integer 1 34 0\nop Goto 0 41 0\n"
+    "op Integer 2 34 0\nop Goto 0 41 0\nop Integer 3 34 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 1 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 43 45 47\nop Integer 1 35 0\nop Goto 0 49 0\n"
+    "op Integer 2 35 0\nop Goto 0 49 0\nop Integer 3 35 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 7 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 51 53 55\nop Integer 1 36 0\nop Goto 0 57 0\n"
+    "op Integer 2 36 0\nop Goto 0 57 0\nop Integer 3 36 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 1 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 59 61 63\nop Integer 1 37 0\nop Goto 0 65 0\n"
+    "op Integer 2 37 0\nop Goto 0 65 0\nop Integer 3 37 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 13 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 67 69 71\nop Integer 1 38 0\nop Goto 0 73 0\n"
+    "op Integer 2 38 0\nop Goto 0 73 0\nop Integer 3 38 0\nop Noop 0 0 0\n"
+    "op4key Compare 13 1 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 75 77 79\nop Integer 1 39 0\nop Goto 0 81 0\n"
+    "op Integer 2 39 0\nop Goto 0 81 0\nop Integer 3 39 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 13 3 3 0 1:~ 0:NOCASE 1:~\nop Jump 83 85 87\nop Integer 1 40 0\nop Goto 0 89 0\n"
+    "op Integer 2 40 0\nop Goto 0 89 0\nop Integer 3 40 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 41\nready\nreg 1 i 1\nreg 2 s b\nreg 3 n\nreg 4 i 1\nreg 5 s B\nreg 6 n\nreg 7 i 2\nreg 8 s a\n"
+    "reg 9 i 0\nreg 10 i 1\nreg 11 s b\nreg 12 i 9\nreg 13 n\nreg 14 s b\nreg 15 n\nstep\nregs 30 11\nend",
+    /* Compare with NULLs last (KEYINFO_ORDER_BIGNULL), ascending and descending */
+    "new\nop4key Compare 1 4 3 3 0 2:~ 0:BINARY 3:~\nop Jump 3 5 7\nop Integer 1 30 0\nop Goto 0 9 0\n"
+    "op Integer 2 30 0\nop Goto 0 9 0\nop Integer 3 30 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 1 3 3 0 2:~ 0:BINARY 3:~\nop Jump 11 13 15\nop Integer 1 31 0\nop Goto 0 17 0\n"
+    "op Integer 2 31 0\nop Goto 0 17 0\nop Integer 3 31 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 7 3 3 0 2:~ 0:BINARY 3:~\nop Jump 19 21 23\nop Integer 1 32 0\nop Goto 0 25 0\n"
+    "op Integer 2 32 0\nop Goto 0 25 0\nop Integer 3 32 0\nop Noop 0 0 0\n"
+    "op4key Compare 7 1 3 3 0 2:~ 0:BINARY 3:~\nop Jump 27 29 31\nop Integer 1 33 0\nop Goto 0 33 0\n"
+    "op Integer 2 33 0\nop Goto 0 33 0\nop Integer 3 33 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 10 3 3 0 2:~ 0:BINARY 3:~\nop Jump 35 37 39\nop Integer 1 34 0\nop Goto 0 41 0\n"
+    "op Integer 2 34 0\nop Goto 0 41 0\nop Integer 3 34 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 1 3 3 0 2:~ 0:BINARY 3:~\nop Jump 43 45 47\nop Integer 1 35 0\nop Goto 0 49 0\n"
+    "op Integer 2 35 0\nop Goto 0 49 0\nop Integer 3 35 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 7 3 3 0 2:~ 0:BINARY 3:~\nop Jump 51 53 55\nop Integer 1 36 0\nop Goto 0 57 0\n"
+    "op Integer 2 36 0\nop Goto 0 57 0\nop Integer 3 36 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 1 3 3 0 2:~ 0:BINARY 3:~\nop Jump 59 61 63\nop Integer 1 37 0\nop Goto 0 65 0\n"
+    "op Integer 2 37 0\nop Goto 0 65 0\nop Integer 3 37 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 13 3 3 0 2:~ 0:BINARY 3:~\nop Jump 67 69 71\nop Integer 1 38 0\nop Goto 0 73 0\n"
+    "op Integer 2 38 0\nop Goto 0 73 0\nop Integer 3 38 0\nop Noop 0 0 0\n"
+    "op4key Compare 13 1 3 3 0 2:~ 0:BINARY 3:~\nop Jump 75 77 79\nop Integer 1 39 0\nop Goto 0 81 0\n"
+    "op Integer 2 39 0\nop Goto 0 81 0\nop Integer 3 39 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 13 3 3 0 2:~ 0:BINARY 3:~\nop Jump 83 85 87\nop Integer 1 40 0\nop Goto 0 89 0\n"
+    "op Integer 2 40 0\nop Goto 0 89 0\nop Integer 3 40 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 41\nready\nreg 1 i 1\nreg 2 s b\nreg 3 n\nreg 4 i 1\nreg 5 s B\nreg 6 n\nreg 7 i 2\nreg 8 s a\n"
+    "reg 9 i 0\nreg 10 i 1\nreg 11 s b\nreg 12 i 9\nreg 13 n\nreg 14 s b\nreg 15 n\nstep\nregs 30 11\nend",
+    /* Compare under a Permutation: the registers are permuted, the key columns are not */
+    "new\nop4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 1 4 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\n"
+    "op Jump 4 6 8\nop Integer 1 30 0\nop Goto 0 10 0\nop Integer 2 30 0\nop Goto 0 10 0\nop Integer 3 30 0\n"
+    "op Noop 0 0 0\nop4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 4 1 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\n"
+    "op Jump 13 15 17\nop Integer 1 31 0\nop Goto 0 19 0\nop Integer 2 31 0\nop Goto 0 19 0\n"
+    "op Integer 3 31 0\nop Noop 0 0 0\nop4arr Permutation 0 0 0 3 1 2 0\n"
+    "op4key Compare 1 7 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 22 24 26\nop Integer 1 32 0\nop Goto 0 28 0\n"
+    "op Integer 2 32 0\nop Goto 0 28 0\nop Integer 3 32 0\nop Noop 0 0 0\nop4arr Permutation 0 0 0 3 1 2 0\n"
+    "op4key Compare 7 1 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 31 33 35\nop Integer 1 33 0\nop Goto 0 37 0\n"
+    "op Integer 2 33 0\nop Goto 0 37 0\nop Integer 3 33 0\nop Noop 0 0 0\nop4arr Permutation 0 0 0 3 1 2 0\n"
+    "op4key Compare 1 10 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 40 42 44\nop Integer 1 34 0\n"
+    "op Goto 0 46 0\nop Integer 2 34 0\nop Goto 0 46 0\nop Integer 3 34 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 10 1 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 49 51 53\n"
+    "op Integer 1 35 0\nop Goto 0 55 0\nop Integer 2 35 0\nop Goto 0 55 0\nop Integer 3 35 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 4 7 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 58 60 62\n"
+    "op Integer 1 36 0\nop Goto 0 64 0\nop Integer 2 36 0\nop Goto 0 64 0\nop Integer 3 36 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 1 1 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 67 69 71\n"
+    "op Integer 1 37 0\nop Goto 0 73 0\nop Integer 2 37 0\nop Goto 0 73 0\nop Integer 3 37 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 1 13 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 76 78 80\n"
+    "op Integer 1 38 0\nop Goto 0 82 0\nop Integer 2 38 0\nop Goto 0 82 0\nop Integer 3 38 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 13 1 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\nop Jump 85 87 89\n"
+    "op Integer 1 39 0\nop Goto 0 91 0\nop Integer 2 39 0\nop Goto 0 91 0\nop Integer 3 39 0\nop Noop 0 0 0\n"
+    "op4arr Permutation 0 0 0 3 1 2 0\nop4key Compare 10 13 3 3 0 0:NOCASE 1:~ 0:~\nchp5 1\n"
+    "op Jump 94 96 98\nop Integer 1 40 0\nop Goto 0 100 0\nop Integer 2 40 0\nop Goto 0 100 0\n"
+    "op Integer 3 40 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 41\nready\nreg 1 i 1\n"
+    "reg 2 s b\nreg 3 n\nreg 4 i 1\nreg 5 s B\nreg 6 n\nreg 7 i 2\nreg 8 s a\nreg 9 i 0\nreg 10 i 1\n"
+    "reg 11 s b\nreg 12 i 9\nreg 13 n\nreg 14 s b\nreg 15 n\nstep\nregs 30 11\nend",
+    /* Compare of fewer columns than the key has */
+    "new\nop4key Compare 1 4 2 3 0 0:~ 1:~ 0:~\nop Jump 3 5 7\nop Integer 1 30 0\nop Goto 0 9 0\n"
+    "op Integer 2 30 0\nop Goto 0 9 0\nop Integer 3 30 0\nop Noop 0 0 0\n"
+    "op4key Compare 4 1 2 3 0 0:~ 1:~ 0:~\nop Jump 11 13 15\nop Integer 1 31 0\nop Goto 0 17 0\n"
+    "op Integer 2 31 0\nop Goto 0 17 0\nop Integer 3 31 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 7 2 3 0 0:~ 1:~ 0:~\nop Jump 19 21 23\nop Integer 1 32 0\nop Goto 0 25 0\n"
+    "op Integer 2 32 0\nop Goto 0 25 0\nop Integer 3 32 0\nop Noop 0 0 0\n"
+    "op4key Compare 7 1 2 3 0 0:~ 1:~ 0:~\nop Jump 27 29 31\nop Integer 1 33 0\nop Goto 0 33 0\n"
+    "op Integer 2 33 0\nop Goto 0 33 0\nop Integer 3 33 0\nop Noop 0 0 0\n"
+    "op4key Compare 1 10 2 3 0 0:~ 1:~ 0:~\nop Jump 35 37 39\nop Integer 1 34 0\nop Goto 0 41 0\n"
+    "op Integer 2 34 0\nop Goto 0 41 0\nop Integer 3 34 0\nop Noop 0 0 0\n"
+    "op4key Compare 10 1 2 3 0 0:~ 1:~ 0:~\nop Jump 43 45 47\nop Integer 1 35 0\nop Goto 0 49 0\n"
+    "op Integer 2 35 0\nop Goto 0 49 0\nop Integer 3 35 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 36\nready\nreg 1 i 1\nreg 2 s b\nreg 3 n\nreg 4 i 1\nreg 5 s B\nreg 6 n\nreg 7 i 2\nreg 8 s a\n"
+    "reg 9 i 0\nreg 10 i 1\nreg 11 s b\nreg 12 i 9\nreg 13 n\nreg 14 s b\nreg 15 n\nstep\nregs 30 6\nend",
+    /* And, Or, Not, BitNot and IsTrue: three-valued logic over every kind of value */
+    "new\nop And 1 1 20\nop Or 1 1 21\nop And 1 2 22\nop Or 1 2 23\nop And 1 3 24\nop Or 1 3 25\n"
+    "op And 2 1 26\nop Or 2 1 27\nop And 2 2 28\nop Or 2 2 29\nop And 2 3 30\nop Or 2 3 31\nop And 3 1 32\n"
+    "op Or 3 1 33\nop And 3 2 34\nop Or 3 2 35\nop And 3 3 36\nop Or 3 3 37\nop And 4 2 38\nop Or 1 4 39\n"
+    "op And 5 2 40\nop Or 1 5 41\nop And 6 2 42\nop Or 1 6 43\nop And 7 2 44\nop Or 1 7 45\nop And 8 2 46\n"
+    "op Or 1 8 47\nop And 9 2 48\nop Or 1 9 49\nop And 10 2 50\nop Or 1 10 51\nop Not 1 52 0\n"
+    "op BitNot 1 53 0\nop Not 2 54 0\nop BitNot 2 55 0\nop Not 3 56 0\nop BitNot 3 57 0\nop Not 4 58 0\n"
+    "op BitNot 4 59 0\nop Not 5 60 0\nop BitNot 5 61 0\nop Not 6 62 0\nop BitNot 6 63 0\nop Not 7 64 0\n"
+    "op BitNot 7 65 0\nop Not 8 66 0\nop BitNot 8 67 0\nop Not 9 68 0\nop BitNot 9 69 0\nop Not 10 70 0\n"
+    "op BitNot 10 71 0\nop4int IsTrue 1 72 0 0\nop4int IsTrue 1 73 1 1\nop4int IsTrue 1 74 0 1\n"
+    "op4int IsTrue 1 75 1 0\nop4int IsTrue 2 76 0 0\nop4int IsTrue 2 77 1 1\nop4int IsTrue 2 78 0 1\n"
+    "op4int IsTrue 2 79 1 0\nop4int IsTrue 3 80 0 0\nop4int IsTrue 3 81 1 1\nop4int IsTrue 3 82 0 1\n"
+    "op4int IsTrue 3 83 1 0\nop4int IsTrue 6 84 0 0\nop4int IsTrue 6 85 1 1\nop4int IsTrue 6 86 0 1\n"
+    "op4int IsTrue 6 87 1 0\nop4int IsTrue 7 88 0 0\nop4int IsTrue 7 89 1 1\nop4int IsTrue 7 90 0 1\n"
+    "op4int IsTrue 7 91 1 0\nop Not 1 1 0\nop BitNot 2 2 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 92\n"
+    "ready\nreg 1 i 0\nreg 2 i 1\nreg 3 n\nreg 4 i -3\nreg 5 s 0.0\nreg 6 s abc\nreg 7 r 3fb999999999999a\n"
+    "reg 8 s 1e0\nreg 9 x \\31\nreg 10 r 0000000000000000\nstep\nregs 1 2\nregs 20 72\nend",
+    /* If, IfNot, IsNull, NotNull and ZeroOrNull */
+    "new\nop If 1 3 0\nop Integer 1 20 0\nop If 1 5 1\nop Integer 1 21 0\nop If 2 7 0\nop Integer 1 22 0\n"
+    "op If 2 9 1\nop Integer 1 23 0\nop If 3 11 0\nop Integer 1 24 0\nop If 3 13 1\nop Integer 1 25 0\n"
+    "op If 5 15 0\nop Integer 1 26 0\nop If 5 17 1\nop Integer 1 27 0\nop If 6 19 0\nop Integer 1 28 0\n"
+    "op If 6 21 1\nop Integer 1 29 0\nop If 7 23 0\nop Integer 1 30 0\nop If 7 25 1\nop Integer 1 31 0\n"
+    "op IfNot 1 27 0\nop Integer 1 32 0\nop IfNot 1 29 1\nop Integer 1 33 0\nop IfNot 2 31 0\n"
+    "op Integer 1 34 0\nop IfNot 2 33 1\nop Integer 1 35 0\nop IfNot 3 35 0\nop Integer 1 36 0\n"
+    "op IfNot 3 37 1\nop Integer 1 37 0\nop IfNot 5 39 0\nop Integer 1 38 0\nop IfNot 5 41 1\n"
+    "op Integer 1 39 0\nop IfNot 6 43 0\nop Integer 1 40 0\nop IfNot 6 45 1\nop Integer 1 41 0\n"
+    "op IfNot 7 47 0\nop Integer 1 42 0\nop IfNot 7 49 1\nop Integer 1 43 0\nop IsNull 1 51 0\n"
+    "op Integer 1 44 0\nop IsNull 2 53 0\nop Integer 1 45 0\nop IsNull 3 55 0\nop Integer 1 46 0\n"
+    "op IsNull 5 57 0\nop Integer 1 47 0\nop IsNull 6 59 0\nop Integer 1 48 0\nop IsNull 7 61 0\n"
+    "op Integer 1 49 0\nop NotNull 1 63 0\nop Integer 1 50 0\nop NotNull 2 65 0\nop Integer 1 51 0\n"
+    "op NotNull 3 67 0\nop Integer 1 52 0\nop NotNull 5 69 0\nop Integer 1 53 0\nop NotNull 6 71 0\n"
+    "op Integer 1 54 0\nop NotNull 7 73 0\nop Integer 1 55 0\nop ZeroOrNull 1 56 2\nop ZeroOrNull 1 57 3\n"
+    "op ZeroOrNull 3 58 1\nop ZeroOrNull 3 59 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 60\nready\n"
+    "reg 1 i 0\nreg 2 i 1\nreg 3 n\nreg 4 i -3\nreg 5 s 0.0\nreg 6 s abc\nreg 7 r 3fb999999999999a\n"
+    "reg 8 s 1e0\nreg 9 x \\31\nreg 10 r 0000000000000000\nstep\nregs 20 40\nend",
+    /* a loop: DecrJumpZero, IfPos, IfNotZero, AddImm and Goto */
+    "new\nop Integer 3 1 0\nop Integer 0 2 0\nop AddImm 2 10 0\nop DecrJumpZero 1 6 0\nop Goto 0 3 0\n"
+    "op Integer 5 3 0\nop AddImm 4 1 0\nop IfPos 3 7 2\nop Integer 2 5 0\nop AddImm 6 1 0\n"
+    "op IfNotZero 5 10 0\nop Integer -2 7 0\nop AddImm 8 1 0\nop IfNotZero 7 17 0\nop Integer 1 9 0\n"
+    "op Noop 0 0 0\nop DecrJumpZero 10 20 0\nop DecrJumpZero 11 20 0\nop Integer 1 12 0\nop IfPos 13 22 1\n"
+    "op Integer 1 14 0\nop IfNotZero 15 24 0\nop Integer 1 16 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 16\nready\nreg 4 i 0\nreg 6 i 0\nreg 8 i 0\nreg 10 i -9223372036854775808\nreg 11 i 1\n"
+    "reg 13 i 0\nreg 15 i 0\nstep\nregs 1 16\ncounter 4\nend",
+    /* OffsetLimit, and MemMax in the main program */
+    "new\nop OffsetLimit 1 2 3\nop OffsetLimit 4 5 6\nop OffsetLimit 7 8 9\nop OffsetLimit 10 11 12\n"
+    "op OffsetLimit 13 14 15\nop OffsetLimit 16 17 18\nop OffsetLimit 19 20 21\nop OffsetLimit 22 23 24\n"
+    "op MemMax 1 4 0\nop MemMax 4 1 0\nop MemMax 25 26 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 26\n"
+    "ready\nreg 1 i 10\nreg 3 i 5\nreg 4 i 10\nreg 6 i 0\nreg 7 i 10\nreg 9 i -3\nreg 10 i 0\nreg 12 i 5\n"
+    "reg 13 i -1\nreg 15 i 5\nreg 16 i 9223372036854775807\nreg 18 i 1\nreg 19 i 9223372036854775807\n"
+    "reg 21 i 0\nreg 22 i 1\nreg 24 i 1\nreg 25 s 7\nreg 26 r 4022000000000000\nreg 2 s old\nstep\n"
+    "regs 1 26\nend",
+    /* a subroutine entered in line (BeginSubrtn, a Return with P3 that falls through) and then by Gosub */
+    "new\nop Integer 0 2 0\nop BeginSubrtn 0 3 0\nop AddImm 2 100 0\nop Return 3 0 1\nop IfPos 4 7 1\n"
+    "op Goto 0 8 0\nop Gosub 3 3 0\nop Return 5 0 0\nop Return 5 0 1\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 5\nready\nreg 4 i 1\nreg 5 s not an address\nstep\nregs 1 5\nvst\nend",
+    /* a subroutine: Gosub jumps to its P2 and Return comes back to the instruction after the Gosub */
+    "new\nop Integer 0 2 0\nop Gosub 1 6 0\nop Gosub 1 6 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "op AddImm 2 1 0\nop Return 1 0 0\nset nMem 2\nready\nstep\nregs 1 2\nvst\nstep\nvst\nend",
+    /* a co-routine: InitCoroutine, Yield back and forth, EndCoroutine */
+    "new\nnumcols 3\nop InitCoroutine 1 8 2\nop Integer 10 2 0\nop Yield 1 0 0\nop Integer 20 2 0\n"
+    "op Yield 1 0 0\nop EndCoroutine 1 0 0\nop Noop 0 0 0\nop Integer 0 3 0\nop Yield 1 13 0\n"
+    "op AddImm 3 1 0\nop ResultRow 1 3 0\nop Goto 0 9 0\nop InitCoroutine 4 0 2\nop ResultRow 1 3 0\n"
+    "op Yield 1 16 0\nop Halt 0 0 0\nset nMem 4\nready\nstep\nstep\nstep\nregs 1 4\nstep\nstep\nvst\n"
+    "counter 4\nend",
+    /* Init jumps and counts runs; Once runs once in each run; Trace */
+    "new\nchp2 0 6\nop AddImm 1 1 0\nop Once 0 4 0\nop AddImm 2 1 0\nop IfPos 3 1 1\nop Goto 0 8 0\n"
+    "op Integer 2 3 0\nop Goto 0 1 0\nop Trace 0 10 0\nop Integer 1 4 0\nop Trace 2147483647 12 0\n"
+    "op Integer 1 5 0\nop Once 1 14 0\nop Integer 1 6 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 6\n"
+    "ready\ndump\nstep\nregs 1 6\ndump\ncounter 6\nsreset\nstep\nregs 1 6\ndump\ncounter 6\ncounter 4\nend",
+    /* an Init whose counter reached the threshold clears every Once and starts again (P1 2147483646) */
+    "new\nchp1 0 2147483646\nop Once 5 3 0\nop Integer 1 1 0\nop Once 2147483646 5 0\nop Integer 1 2 0\n"
+    "op Once 0 7 0\nop Integer 1 3 0\nop Once 1 9 0\nop Integer 1 4 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 4\nready\ndump\nstep\nregs 1 4\ndump\nsreset\nstep\nregs 1 4\ndump\ncounter 6\nend",
+    /* an Init whose counter reached the threshold clears every Once and starts again (P1 2147483645) */
+    "new\nchp1 0 2147483645\nop Once 5 3 0\nop Integer 1 1 0\nop Once 2147483646 5 0\nop Integer 1 2 0\n"
+    "op Once 0 7 0\nop Integer 1 3 0\nop Once 1 9 0\nop Integer 1 4 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 4\nready\ndump\nstep\nregs 1 4\ndump\nsreset\nstep\nregs 1 4\ndump\ncounter 6\nend",
+    /* Halt with an error code, P5 0, a message */
+    "new\nop Integer 1 1 0\nop4 Halt 19 2 0 0 a message\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\ndbst\n"
+    "sreset\nvst\ndbst\nend",
+    /* Halt with an error code, P5 0, no message */
+    "new\nop Integer 1 1 0\nop Halt 19 2 0\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\ndbst\nsreset\nvst\n"
+    "dbst\nend",
+    /* Halt with an error code, P5 1, a message */
+    "new\nop Integer 1 1 0\nop4 Halt 19 2 0 0 t1.a\nchp5 1\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\n"
+    "dbst\nsreset\nvst\ndbst\nend",
+    /* Halt with an error code, P5 2, a message */
+    "new\nop Integer 1 1 0\nop4 Halt 19 2 0 static t1.a, t1.b\nchp5 2\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "step\nvst\ndbst\nsreset\nvst\ndbst\nend",
+    /* Halt with an error code, P5 3, a message */
+    "new\nop Integer 1 1 0\nop4 Halt 19 2 0 0 positive\nchp5 3\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\n"
+    "dbst\nsreset\nvst\ndbst\nend",
+    /* Halt with an error code, P5 4, no message */
+    "new\nop Integer 1 1 0\nop Halt 19 2 0\nchp5 4\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\ndbst\n"
+    "sreset\nvst\ndbst\nend",
+    /* Halt with an error code, P5 2, no message */
+    "new\nop Integer 1 1 0\nop Halt 19 2 0\nchp5 2\nop Halt 0 0 0\nset nMem 1\nready\nstep\nvst\ndbst\n"
+    "sreset\nvst\ndbst\nend",
+    /* Halt with an error in a statement with saved SQL: the code is returned, and sqlite3_finalize returns it */
+    "new\nsetsql 129 8 select 1\nop4 Halt 1811 1 0 0 from halt\nset nMem 1\nready\nstep\nvst\ndbst\nstep\n"
+    "vst\nend 1",
+    /* HaltIfNull: a NULL halts as Halt does, anything else goes on */
+    "new\nop4 HaltIfNull 19 2 1 0 t1.a\nchp5 1\nop Integer 1 3 0\nop4 HaltIfNull 1299 3 2 0 t1.b\nchp5 1\n"
+    "op Integer 1 4 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 1 i 0\nreg 2 n\nstep\nvst\ndbst\nregs 1 4\n"
+    "sreset\nend",
+    /* sqlite3_reset and sqlite3_finalize of a statement that has a row */
+    "new\nnumcols 2\nop Integer 4 1 0\nop4 String8 0 2 0 0 row\nop ResultRow 1 2 0\nop Goto 0 3 0\n"
+    "set nMem 2\nready\nstep\nvst\ndbst\nstep\nsreset\nvst\ndbst\nstep\nend 1",
+    /* sqlite3_step of an EXPLAIN lists the program */
+    "new\nset explain 1\nop Integer 4 1 0\nop Halt 0 0 0\nready\nstep\nstep\nstep\nvst\nend",
+    /* AutoCommit 0 0 with autoCommit 1 */
+    "new\nop AutoCommit 0 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 1 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 1 1 with autoCommit 1 */
+    "new\nop AutoCommit 1 1 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 0 0 with autoCommit 0 */
+    "new\nop AutoCommit 0 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 1 1 with autoCommit 0 */
+    "new\nop AutoCommit 1 1 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\ndbst\n"
+    "hooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, dbset nVdbeWrite 1 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbset nVdbeWrite 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\n"
+    "sreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, dbset nDeferredCons 2 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbset nDeferredCons 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\n"
+    "sreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, dbset nDeferredImmCons 1 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbset nDeferredImmCons 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\n"
+    "dbset nVdbeWrite 0\nsreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 1 with autoCommit 0, dbset nDeferredCons 2 */
+    "new\nop AutoCommit 1 1 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\ndbset nDeferredCons 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\n"
+    "sreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, savepoint 2 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "dbset autoCommit 0\nsavepoint 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\n"
+    "vst\ndbst\nhooks 0\nend",
+    /* AutoCommit 0 0 with autoCommit 0, hooks */
+    "new\nop AutoCommit 0 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\n"
+    "dbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, hooks */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\n"
+    "dbst\nhooks 0\nend",
+    /* AutoCommit 1 1 with autoCommit 0, hooks */
+    "new\nop AutoCommit 1 1 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\nsreset\nvst\n"
+    "dbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, hooks, dbset nDeferredCons 2 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbset nDeferredCons 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\n"
+    "dbset nVdbeWrite 0\nsreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, hooks, dbset nDeferredImmCons 1 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbset nDeferredImmCons 1\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\n"
+    "dbset nVdbeWrite 0\nsreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 1 with autoCommit 0, hooks, dbset nDeferredCons 2 */
+    "new\nop AutoCommit 1 1 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\ndbset nDeferredCons 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\n"
+    "dbset nVdbeWrite 0\nsreset\nvst\ndbst\nhooks 0\nend",
+    /* AutoCommit 1 0 with autoCommit 0, hooks, savepoint 2 */
+    "new\nop AutoCommit 1 0 0\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "hooks 1\ndbset autoCommit 0\nsavepoint 2\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\ndbset nVdbeWrite 0\n"
+    "sreset\nvst\ndbst\nhooks 0\nend",
+    /* FkCounter and FkIfZero: the statement's counter and the connection's */
+    "new\nop FkIfZero 0 3 0\nop Integer 1 1 0\nop FkIfZero 1 5 0\nop Integer 1 2 0\nop FkCounter 0 2 0\n"
+    "op FkCounter 1 3 0\nop FkIfZero 0 9 0\nop Integer 1 3 0\nop FkIfZero 1 11 0\nop Integer 1 4 0\n"
+    "op FkCounter 0 -2 0\nop FkCounter 1 -3 0\nop FkIfZero 0 15 0\nop Integer 1 5 0\nop FkIfZero 1 17 0\n"
+    "op Integer 1 6 0\nop ResultRow 1 0 0\nop FkCounter 0 1 0\nop ResultRow 1 0 0\nop FkCheck 0 0 0\n"
+    "op Halt 0 0 0\nset nMem 6\nready\nstep\nregs 1 6\ndbst\nstep\ndbst\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* FkIfZero when only the statement's counter is not zero */
+    "new\nop FkCounter 0 2 0\nop FkIfZero 0 4 0\nop Integer 1 1 0\nop FkIfZero 1 6 0\nop Integer 1 2 0\n"
+    "op ResultRow 1 0 0\nop FkCounter 0 -2 0\nop Halt 0 0 0\nset nMem 2\nready\ndbset autoCommit 0\nstep\n"
+    "regs 1 2\ndbst\nstep\nvst\ndbst\nend",
+    /* FkIfZero when only the connection's counter is not zero */
+    "new\nop FkCounter 1 3 0\nop FkIfZero 0 4 0\nop Integer 1 1 0\nop FkIfZero 1 6 0\nop Integer 1 2 0\n"
+    "op ResultRow 1 0 0\nop FkCounter 1 -3 0\nop Halt 0 0 0\nset nMem 2\nready\ndbset autoCommit 0\nstep\n"
+    "regs 1 2\ndbst\nstep\nvst\ndbst\nend",
+    /* FkCounter with deferred foreign keys (SQLITE_DeferFKs), and FkIfZero seeing them */
+    "new\nop FkCounter 0 2 0\nop FkCounter 1 3 0\nop FkIfZero 0 5 0\nop Integer 1 1 0\nop FkIfZero 1 7 0\n"
+    "op Integer 1 2 0\nop ResultRow 1 0 0\nop FkCheck 0 0 0\nop FkCounter 0 -5 0\nop FkCheck 0 0 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\ndbset autoCommit 0\ndbset deferFKs 1\nstep\n"
+    "regs 1 2\ndbst\nstep\ndbst\nvst\nstep\nvst\ndbst\nend",
+    /* FkCheck that passes; ResetCount */
+    "new\nop FkCheck 0 0 0\nop ResetCount 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "start\nvset nChange 7\ndbst\nstep\nvst\ndbst\nstep\nvst\ndbst\nend",
+    /* Expire: this statement, or every statement; a step of an expired statement fails with SQLITE_SCHEMA */
+    "new\nop Expire 1 1 0\nop ResultRow 1 0 0\nop Expire 1 0 0\nop ResultRow 1 0 0\nop Expire 0 1 0\n"
+    "op ResultRow 1 0 0\nop Expire 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nstep\n"
+    "expired\nstep\nexpired\nstep\nexpired\nstep\nexpired\nstep\nvst\nstep\nvst\ndbst\nexpired\nend",
+    /* Expire 1 0 with a second statement on the connection */
+    "new\nother\nop Expire 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nother st\nstep\n"
+    "expired\nother st\nother end\nend",
+    /* Expire 1 1 with a second statement on the connection */
+    "new\nother\nop Expire 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nother st\nstep\n"
+    "expired\nother st\nother end\nend",
+    /* Expire 0 0 with a second statement on the connection */
+    "new\nother\nop Expire 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nother st\nstep\n"
+    "expired\nother st\nother end\nend",
+    /* Expire 0 1 with a second statement on the connection */
+    "new\nother\nop Expire 0 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nother st\nstep\n"
+    "expired\nother st\nother end\nend",
+    /* a step of an expired statement with saved SQL returns SQLITE_SCHEMA */
+    "new\nsetsql 129 8 select 1\nop Expire 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "step\nexpired\nstep\nvst\ndbst\nstep\nvst\ndbst\nend 1",
+    /* TypeCheck of a row of a STRICT table that fits, with conversions */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop4tab TypeCheck 11 7 1 t3\nop4tab TypeCheck 21 7 0 t3\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 28\nready\nreg 1 i 5\nreg 2 r 3ff8000000000000\n"
+    "reg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\nreg 11 s 5\nreg 12 i 7\nreg 13 i 12\n"
+    "reg 14 x \\41\nreg 15 r 4004000000000000\nreg 16 s 44\nreg 17 s not checked\nreg 21 r 4014000000000000\n"
+    "reg 22 i 281474976710656\nreg 23 r 3ff8000000000000\nreg 24 z 3\nreg 25 n\nreg 26 r 4022000000000000\n"
+    "reg 27 n\nreg 28 s after\nstep\nregs 1 28\nend",
+    /* TypeCheck: column 1 cannot hold the value (s) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 1 s five\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 1 cannot hold the value (r) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 1 r 3ff8000000000000\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 2 cannot hold the value (s) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\nreg 2 s x\n"
+    "step\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 2 cannot hold the value (x) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 2 x \\31\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 3 cannot hold the value (x) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 3 x \\41\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 4 cannot hold the value (s) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 4 s text\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 4 cannot hold the value (i) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\nreg 4 i 1\n"
+    "step\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 6 cannot hold the value (r) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 6 r 3ff8000000000000\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 7 cannot hold the value (s) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 7 s gen\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck: column 1 cannot hold the value (x) */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 1 x \\35\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* TypeCheck that fails, with saved SQL: the constraint code is returned */
+    "new\nsetsql 129 8 select 1\nop4tab TypeCheck 1 7 1 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\n"
+    "ready\nreg 1 i 5\nreg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\n"
+    "reg 7 i 6\nreg 7 s skipped\nreg 6 s x\nstep\nvst\ndbst\nend",
+    /* TypeCheck that fails when its message cannot be allocated: out of memory, not the constraint */
+    "new\nop4tab TypeCheck 1 7 0 t3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 7\nready\nreg 1 i 5\n"
+    "reg 2 r 3ff8000000000000\nreg 3 s text\nreg 4 x \\00\\01\nreg 5 s any\nreg 6 i 9\nreg 7 i 6\n"
+    "reg 1 s five\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nend",
+    /* sqlite3_reset of a failed statement whose message the connection cannot copy */
+    "new\nop Integer 1 1 0\n"
+    "op4 Halt 19 2 0 0 a message longer than any other: the connection must allocate to take it long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-\n"
+    "op Halt 0 0 0\nset nMem 1\nready\nstep\nvst\nheaplimit 1\nsreset\nheaplimit 0\nst\nvst\ndbst\nend",
+    /* sqlite3_finalize of a failed statement whose message the connection cannot copy */
+    "new\nop Integer 1 1 0\n"
+    "op4 Halt 19 2 0 0 a message longer than any other: the connection must allocate to take it long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long-long- again\n"
+    "op Halt 0 0 0\nset nMem 1\nready\nstep\nvst\nheaplimit 1\nend 1",
+    /* sqlite3_reset after an allocation failed outside of a step: out of memory, and the connection recovers */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nstep\noom\nst\nsreset\nst\n"
+    "dbst\nstep\nsreset\nend",
+    /* sqlite3_finalize after an allocation failed outside of a step */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nstep\noom\nst\nend 1",
+    /* a step that starts after an allocation failed: a mismatch is reported as out of memory */
+    "new\nop MustBeInt 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\nreg 1 s x\noom\nstep\n"
+    "st\nvst\ndbst\nsreset\ndbst\nend",
+    /* Affinity over a range of registers */
+    "new\nop4 Affinity 1 5 0 0 ABCDE\nop4 Affinity 6 5 0 0 EEEEE\nop4 Affinity 11 4 0 0 DCBB\n"
+    "op4 Affinity 15 1 0 0 E\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 16\nready\nreg 1 s 12\nreg 2 i 12\n"
+    "reg 3 s 12\nreg 4 s 12.0\nreg 5 s 12\nreg 6 i 7\nreg 7 i 281474976710656\nreg 8 s 9\nreg 9 s 1.5\n"
+    "reg 10 n\nreg 11 r 4008000000000000\nreg 12 s 0x10\nreg 13 r 3ff8000000000000\nreg 14 x \\31\n"
+    "reg 15 i -140737488355329\nreg 16 s 3\nstep\nregs 1 16\nend",
+    /* MakeRecord: with affinities, without, and of every kind of value */
+    "new\nop4 MakeRecord 1 6 10 0 BDEACA\nop MakeRecord 1 6 11\nop MakeRecord 7 1 12\nop MakeRecord 12 1 13\n"
+    "op4 MakeRecord 8 2 14 0 EE\nop MakeRecord 8 2 14\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 14\n"
+    "ready\nreg 1 i 300\nreg 2 s 17\nreg 3 i 2\nreg 4 n\nreg 5 s 1.5\nreg 6 z 5\nreg 7 s ^\nreg 8 i 1\n"
+    "reg 9 i 0\nreg 10 s x\nreg 11 s x\nreg 12 s x\nreg 13 s x\nreg 14 s x\nstep\nregs 1 14\nend",
+    /* MakeRecord in a UTF-16 database, and of a record past the length limit */
+    "new\nenc 3\nop4 MakeRecord 1 2 3 0 BB\nop ResultRow 1 0 0\nop MakeRecord 1 2 4\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 4\nready\nreg 1 i 12\nreg 2 s ab\nreg 3 s x\nstep\nregs 1 3\nlimitlen 6\nstep\n"
+    "vst\ndbst\nend",
+    /* an interrupt stops the statement at its next step, and at the bottom of a loop */
+    "new\nop Integer 4 1 0\nop AddImm 2 1 0\nop ResultRow 1 0 0\nop DecrJumpZero 1 7 0\nop Goto 0 2 0\n"
+    "op Noop 0 0 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\ninterrupt 1\nstep\nregs 1 2\ninterrupt 1\n"
+    "step\nvst\ndbst\ninterrupt 1\nstep\nvst\ndbst\ncounter 4\nsreset\ndbst\nend",
+    /* an interrupt raised while the statement runs is seen at the next jump back */
+    "new\nop Integer 9 1 0\nop AddImm 2 1 0\nop DecrJumpZero 1 6 0\nop Goto 0 2 0\nop Halt 0 0 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\nprogress 1 2 1\nstep\nvst\ndbst\n"
+    "counter 4\nsreset\ndbst\nend",
+    /* the progress handler is called every N instructions, at a jump back or when the step returns */
+    "new\nop Integer 4 1 0\nop AddImm 2 1 0\nop ResultRow 1 0 0\nop DecrJumpZero 1 7 0\nop Goto 0 2 0\n"
+    "op Noop 0 0 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\nprogress 3 0\nstep\ncounter 4\nstep\n"
+    "counter 4\nstep\nstep\ncounter 4\nstep\nvst\ncounter 4\nprogress 0 0\nsreset\nstep\ncounter 4\nend",
+    /* the progress handler interrupts: at a jump back */
+    "new\nop Integer 9 1 0\nop AddImm 2 1 0\nop DecrJumpZero 1 5 0\nop Goto 0 2 0\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\nprogress 4 3\nstep\nvst\ndbst\ncounter 4\nsreset\ndbst\nend",
+    /* the progress handler interrupts as a step returns a row, and as it returns done */
+    "new\nop Integer 9 1 0\nop AddImm 2 1 0\nop ResultRow 1 0 0\nop Integer 9 1 0\nop Halt 0 0 0\n"
+    "set nMem 2\nready\nreg 2 i 0\nprogress 2 1\nstep\nvst\ndbst\ncounter 4\nsreset\nprogress 5 1\nstep\n"
+    "step\nvst\ndbst\ncounter 4\nsreset\ndbst\nend",
+    /* the progress handler with saved SQL, a period of 1, and steps counted from the statement's counter */
+    "new\nsetsql 129 8 select 1\nop Integer 4 1 0\nop AddImm 2 1 0\nop ResultRow 1 0 0\n"
+    "op DecrJumpZero 1 7 0\nop Goto 0 2 0\nop Noop 0 0 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\nstep\n"
+    "counter 4\nprogress 5 0\nstep\ncounter 4\nstep\ncounter 4\nprogress 1 4\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a failed allocation seen by ResultRow: the statement fails with SQLITE_NOMEM */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\noom\nstep\nvst\ndbst\n"
+    "sreset\nvst\ndbst\nstep\nregs 1 1\nend",
+    /* a failed allocation with saved SQL: sqlite3_step returns SQLITE_NOMEM */
+    "new\nsetsql 129 8 select 1\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "step\noom\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* a failed allocation while a statement halts with an error */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop4 Halt 19 2 0 0 a message\nset nMem 1\nready\nstep\noom\n"
+    "step\nvst\ndbst\nsreset\ndbst\nend",
+    /* a statement whose last result code is SQLITE_NOMEM fails at once */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop Integer 2 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nready\nstep\nvset rc 7\nstep\nvst\ndbst\nsreset\ndbst\nend",
+    /* Once in a loop of a sub-program runs once in each call of it */
+    "new\nsub\nop Integer 3 1 0\nop Integer 0 2 0\nop Once 0 5 0\nop AddImm 2 100 0\nop AddImm 2 1 0\n"
+    "op DecrJumpZero 1 8 0\nop Goto 0 3 0\nop MemMax 2 2 0\nop Halt 0 0 0\nset nMem 2\nendsub\n"
+    "op4prog Program 1 0 3 0\nop Copy 2 4 0\nop Integer 0 2 0\nop4prog Program 1 0 5 0\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 5\nready\nreg 2 i 0\nstep\nregs 1 5\nframes\nsreset\nreg 2 i 0\nstep\nregs 1 5\n"
+    "end",
+    /* a failed allocation in a zero-filled Blob */
+    "new\nop Blob 100 2 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nheaplimit 1\nstep\n"
+    "heaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in Move of a shared text */
+    "new\nop SCopy 1 2 0\nop Move 2 3 1\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 1 s some text to copy\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\n"
+    "reg 1 s some text to copy\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in Copy of a text */
+    "new\nop Copy 1 2 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 s some text to copy\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 s some text to copy\nstep\n"
+    "regs 1 3\ncounter 4\nend",
+    /* a failed allocation in Concat that makes its first operand text */
+    "new\nop Concat 1 2 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 i 12\nreg 2 s ab\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 i 12\nreg 2 s ab\nstep\n"
+    "regs 1 3\ncounter 4\nend",
+    /* a failed allocation in Concat that makes its second operand text */
+    "new\nop Concat 2 1 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 i 12\nreg 2 s ab\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 i 12\nreg 2 s ab\nstep\n"
+    "regs 1 3\ncounter 4\nend",
+    /* a failed allocation in Concat that expands its first operand */
+    "new\nop Concat 1 2 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 z 40\nreg 2 s ab\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 z 40\nreg 2 s ab\nstep\n"
+    "regs 1 3\ncounter 4\nend",
+    /* a failed allocation in Concat that expands its second operand */
+    "new\nop Concat 2 1 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 z 40\nreg 2 s ab\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 z 40\nreg 2 s ab\nstep\n"
+    "regs 1 3\ncounter 4\nend",
+    /* a failed allocation in Concat of two texts */
+    "new\nop Concat 1 2 3\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 1 s abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\nreg 2 s ab\nheaplimit 1\nstep\n"
+    "heaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\n"
+    "reg 1 s abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\nreg 2 s ab\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in Cast of a zero blob */
+    "new\nop Cast 1 66 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 z 40\nheaplimit 1\n"
+    "step\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 z 40\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in Cast of an integer to text */
+    "new\nop Cast 1 66 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 i 12\nheaplimit 1\n"
+    "step\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\nreg 1 i 12\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in MakeRecord */
+    "new\nop MakeRecord 1 1 2\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 1 s abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\nreg 2 s x\nheaplimit 1\nstep\n"
+    "heaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\n"
+    "reg 1 s abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\nreg 2 s x\nstep\nregs 1 3\ncounter 4\nend",
+    /* a failed allocation in Cast as it changes the encoding of a blob made text */
+    "new\nenc 2\nop Cast 1 66 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "reg 1 b abcdefghijklmnopqrstuvwxyz\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nsreset\ndbst\n"
+    "reg 1 b abcdefghijklmnopqrstuvwxyz\nstep\nregs 1 1\ncounter 4\nend",
+    /* a failed allocation as arithmetic expands a zero blob: the blob counts as the integer 0 */
+    "new\nop Add 1 2 3\nop IfNot 3 5 0\nop Noop 0 0 0\nop Noop 0 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nreg 1 i 77\nreg 1 z 40\nreg 2 i 0\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\n"
+    "counter 4\nend",
+    /* a bound text with a destructor: the register shares it and does not own it */
+    "new\nop Variable 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nset nVar 1\nready\n"
+    "bind 1 d some text\nstep\nregs 1 1\nbindst\nsreset\nbindst\nbind 1 i 5\nbindst\nstep\nregs 1 1\nend",
+    /* each result row moves the statement's cache counter on */
+    "new\nop Integer 1 1 0\nop ResultRow 1 0 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "cachectr\nstep\ncachectr\nstep\ncachectr\nstep\ncachectr\nsreset\ncachectr\nend",
+    /* a comparison with text affinity of a register that is both a number and its text */
+    "new\nop Lt 1 3 2\nchp5 66\nop Integer 1 10 0\nop Lt 2 5 1\nchp5 66\nop Integer 1 11 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 11\nready\nreg 1 i 5\nregtext 1\nreg 2 s 10\nreg 10 i 0\n"
+    "reg 11 i 0\nstep\nregs 1 2\nregs 10 2\nend",
+    /* Null over registers of which one holds a frame: the frame waits for the reset */
+    "new\nsub\nop Integer 1 1 0\nop Halt 0 0 0\nset nMem 1\nendsub\nop4prog Program 1 0 2 0\nop Null 0 1 3\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nstep\nframes\nregs 1 3\nstep\nframes\nend",
+    /* the return of a sub-program restores the connection's change count and last rowid, and the cursor count */
+    "new\nsub\nop Integer 1 1 0\nop Halt 0 0 0\nset nMem 1\nendsub\nop4prog Program 1 0 2 0\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nset nTab 2\nready\nreg 2 s a text the frame replaces\n"
+    "setchanges 5\nlastrowid 42\ndbst\nframes\nstep\ndbst\nvst\nframes\nlastrowid\nlastrowid 0\nend",
+    /* Program runs a sub-program in a frame: Param, MemMax in the main program, Once, and the return of Halt */
+    "new\nsub\nop Param 0 1 0\nop Param 1 2 0\nop Add 1 2 3\nop MemMax 2 3 0\nop Once 0 7 0\n"
+    "op AddImm 4 1 0\nop FkCounter 0 1 0\nop Halt 0 0 0\nset nMem 4\nendsub\nop Integer 0 2 0\n"
+    "op Integer 5 3 0\nop Integer 7 4 0\nop4prog Program 3 10 5 0\nop AddImm 3 1 0\nop IfPos 6 4 1\n"
+    "op ResultRow 1 0 0\nop Halt 0 0 0\nop Noop 0 0 0\nop Integer 99 7 0\nop Halt 0 0 0\nset nMem 7\nready\n"
+    "reg 6 i 2\nframes\nstep\nregs 1 7\nframes\nvst\ndbst\ncounter 4\nstep\nvst\ndbst\nframes\nsreset\n"
+    "frames\nstep\nregs 1 7\nend",
+    /* a row returned from inside a sub-program; the statement is reset while the frame is live */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop ResultRow 1 0 0\nop ResetCount 0 0 0\nop Halt 0 0 0\n"
+    "set nMem 2\nset nTab 2\nendsub\nop Integer 40 1 0\nop4prog Program 1 0 2 0\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 3\nready\nstart\nvset nChange 3\nstep\nframes\nregs 1 2\nvst\ndbst\nstep\n"
+    "frames\nregs 1 3\nvst\ndbst\nsreset\nframes\nstep\nframes\nvset nChange 5\nsreset\nframes\nvst\ndbst\n"
+    "step\nframes\nstep\nframes\nend",
+    /* Halt with OE_Ignore in a sub-program jumps to the P2 of its Program; an error halts the statement */
+    "new\nsub\nop Param 0 1 0\nop IfNot 1 4 0\nop Halt 0 4 0\nop4 Halt 19 2 0 0 raised\nchp5 3\nset nMem 1\n"
+    "endsub\nop Integer 1 1 0\nop4prog Program 1 5 2 0\nop Integer 1 3 0\nop Goto 0 6 0\nop Integer 2 3 0\n"
+    "op ResultRow 1 0 0\nop Integer 0 1 0\nop4prog Program 1 0 2 0\nop Halt 0 0 0\nset nMem 3\nready\nstep\n"
+    "regs 1 3\nframes\nstep\nvst\ndbst\nframes\nsreset\nframes\nend",
+    /* a sub-program that runs another: two frames, a row from the inner one, and a reset there */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop MemMax 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nendsub\nsub\nop Param 0 1 0\nop AddImm 1 10 0\nop4prog Program 1 0 2 0\nchp5 1\n"
+    "op Once 0 6 0\nop AddImm 3 1 0\nop Halt 0 0 0\nset nMem 3\nendsub\nsubtoken 0 3\nsubtoken 1 4\n"
+    "op Integer 5 1 0\nop4prog Program 1 0 2 1\nop4prog Program 1 0 3 1\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 3\nready\nstep\nframes\nregs 1 1\nstep\nframes\nstep\nframes\nregs 1 3\nsreset\nframes\nstep\n"
+    "frames\nsreset\nframes\nstep\nstep\nframes\nend",
+    /* a Program whose token is already running is skipped when P5 is set */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop MemMax 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nendsub\nsub\nop Param 0 1 0\nop AddImm 1 10 0\nop4prog Program 1 0 2 0\nchp5 1\n"
+    "op Once 0 6 0\nop AddImm 3 1 0\nop Halt 0 0 0\nset nMem 3\nendsub\nsubtoken 0 3\nsubtoken 1 4\n"
+    "subtoken 0 7\nsubtoken 1 7\nop Integer 5 1 0\nop4prog Program 1 0 2 1\nchp5 1\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 2\nready\nstep\nframes\nregs 1 2\nstep\nend",
+    /* too many levels of trigger recursion (limit 1) */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop MemMax 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nendsub\nsub\nop Param 0 1 0\nop AddImm 1 10 0\nop4prog Program 1 0 2 0\nchp5 1\n"
+    "op Once 0 6 0\nop AddImm 3 1 0\nop Halt 0 0 0\nset nMem 3\nendsub\nsubtoken 0 3\nsubtoken 1 4\n"
+    "op Integer 5 1 0\nop4prog Program 1 0 2 1\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "triggerdepth 1\nstep\nframes\nvst\ndbst\nsreset\nframes\ndbst\nend",
+    /* too many levels of trigger recursion (limit 0) */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop MemMax 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nendsub\nsub\nop Param 0 1 0\nop AddImm 1 10 0\nop4prog Program 1 0 2 0\nchp5 1\n"
+    "op Once 0 6 0\nop AddImm 3 1 0\nop Halt 0 0 0\nset nMem 3\nendsub\nsubtoken 0 3\nsubtoken 1 4\n"
+    "op Integer 5 1 0\nop4prog Program 1 0 2 1\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "triggerdepth 0\nstep\nframes\nvst\ndbst\nsreset\nframes\ndbst\nend",
+    /* too many levels of trigger recursion (limit 2) */
+    "new\nsub\nop Param 0 1 0\nop AddImm 1 1 0\nop MemMax 1 1 0\nop ResultRow 1 0 0\nop Halt 0 0 0\n"
+    "set nMem 1\nendsub\nsub\nop Param 0 1 0\nop AddImm 1 10 0\nop4prog Program 1 0 2 0\nchp5 1\n"
+    "op Once 0 6 0\nop AddImm 3 1 0\nop Halt 0 0 0\nset nMem 3\nendsub\nsubtoken 0 3\nsubtoken 1 4\n"
+    "op Integer 5 1 0\nop4prog Program 1 0 2 1\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "triggerdepth 2\nstep\nframes\nvst\ndbst\nsreset\nframes\ndbst\nend",
+    /* a failed allocation of a frame */
+    "new\nsub\nop Param 0 1 0\nop Param 1 2 0\nop Add 1 2 3\nop MemMax 2 3 0\nop Once 0 7 0\n"
+    "op AddImm 4 1 0\nop FkCounter 0 1 0\nop Halt 0 0 0\nset nMem 4\nendsub\nop Integer 5 3 0\n"
+    "op Integer 7 4 0\nop4prog Program 3 0 5 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 6\nready\n"
+    "heaplimit 100\nstep\nheaplimit 0\nvst\ndbst\nframes\nsreset\ndbst\nstep\nframes\nregs 3 3\nend",
+    /* the progress handler interrupts at a Gosub */
+    "new\nop Integer 0 2 0\nop Gosub 1 5 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nop AddImm 2 1 0\n"
+    "op Return 1 0 0\nset nMem 2\nready\nprogress 1 1\nstep\nvst\ndbst\ncounter 4\nsreset\nprogress 0 0\n"
+    "step\nregs 1 2\ncounter 4\nend",
+    /* the progress handler interrupts as a sub-program is entered; its frame is undone */
+    "new\nsub\nop Integer 1 1 0\nop Halt 0 0 0\nset nMem 1\nendsub\nop Integer 3 1 0\n"
+    "op4prog Program 1 0 2 0\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 2\nready\nprogress 1 1\nstep\nvst\n"
+    "dbst\ncounter 4\nframes\nsreset\nprogress 0 0\nstep\nregs 1 2\nframes\ncounter 4\nend",
+    /* a progress handler that interrupts at a jump back is not called again as the step returns */
+    "new\nop Integer 9 1 0\nop AddImm 2 1 0\nop DecrJumpZero 1 5 0\nop Goto 0 2 0\nop ResultRow 1 0 0\n"
+    "op Halt 0 0 0\nset nMem 2\nready\nreg 2 i 0\nprogress 1 1\nstep\nvst\ncounter 4\nend",
+    /* a register that holds a frame is overwritten: the frame waits for the reset, and a new one is made */
+    "new\nsub\nop Integer 1 1 0\nop Halt 0 0 0\nset nMem 1\nendsub\nop4prog Program 1 0 2 0\n"
+    "op Integer 7 2 0\nop IfPos 3 1 1\nop ResultRow 1 0 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 3 i 1\n"
+    "step\nframes\nregs 1 3\nstep\nframes\nsreset\nframes\nreg 3 i 0\nstep\nframes\nend",
+    /* resolving a label of a large program checks for an interrupt */
+    "new\nlabels 250\ninterrupt 1\nresolve -1\npst\nst\ninterrupt 0\nprogress 2 0\nlabels 100\nresolve -300\n"
+    "pst\nst\nend",
+    /* resolving a label of a large program calls the progress handler, which can interrupt the compilation */
+    "new\nprogress 2 2\nlabels 250\nresolve -1\npst\nlabels 100\nresolve -300\npst\nlabels 100\n"
+    "resolve -400\npst\nlabels 100\nresolve -500\npst\nlabels 5\nresolve -551\npst\nlabels 100\n"
+    "resolve -600\npst\nst\nend",
+    /* the label table is checked as it passes each hundred labels, not below a hundred */
+    "new\nprogress 1 0\nlabels 50\nresolve -1\npst\nlabels 30\nresolve -70\npst\nlabels 15\nresolve -91\n"
+    "pst\nlabels 20\nresolve -110\npst\nlabels 90\nresolve -200\npst\nst\nend",
+    /* ---- end of the interpreter cases ---- */
   };
   int i;
   if( sqlite3_open(":memory:", &kvDb)!=SQLITE_OK ){ printf("open failed\n"); exit(1); }
   sqlite3_db_config(kvDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
-  sqlite3_exec(kvDb, "create table t1(a,b); create table t2(c,d);", 0, 0, 0);
+  sqlite3_exec(kvDb, "create table t1(a,b); create table t2(c,d);"
+               "create table t3(i int, r real, t text, b blob, a any, n integer,"
+               " g int generated always as (i+1) stored, v int as (i+2) virtual) strict;", 0, 0, 0);
   printf("# the assembler of vdbeaux.c (oracle/kat): \"> command\", then its results as \"< ...\" lines\n");
   for(i=0; i<(int)(sizeof(azCase)/sizeof(azCase[0])); i++){
     static char zScript[8000];

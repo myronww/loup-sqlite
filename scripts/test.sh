@@ -24,6 +24,14 @@ if grep -rnE '^\s*\([A-Za-z_][A-Za-z0-9_]*\s*,[^)]*\)\s*=[^=]' "$ROOT/packages" 
     echo "destructuring assignment found: write let (a, b) = ...; x = a; y = b; instead"; fail=1
 else echo "ok"; fi
 
+step "generated code (packages/sqlite)"
+# The opcode table and the interpreter's dispatch are what scripts/gen-opcodes.py writes from the amalgamation.
+if [[ -f "$ROOT/oracle/vendor/sqlite3.c" ]]; then
+    if python3 "$ROOT/scripts/gen-opcodes.py" --check; then echo "ok"; else fail=1; fi
+else
+    echo "skipped: no amalgamation (run oracle/fetch.sh)"
+fi
+
 step "loup test (packages/sqlite)"
 (cd "$ROOT/packages/sqlite" && "$LOUP" test) || fail=1
 

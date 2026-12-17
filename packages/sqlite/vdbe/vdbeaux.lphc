@@ -30,17 +30,21 @@
 #   sqlite3ExpirePreparedStatements, which walks that list, is in sqlite.db.
 # - sqlite3VdbeDeleteAuxData takes the head of the list and returns the new head (C: AuxData**).
 # - sqlite3VdbeTransferError sets the connection's message as sqlite.compile.prepare does (C: the value pErr).
+#   The buffer that C copies the message to is charged (Sqlite3.errBufCharge): it is kept between messages
+#   and grows for a longer one, and when it cannot grow the message is lost and the code is kept, as in C. The
+#   value itself is not charged, and a message set by sqlite.compile.prepare does not go through the buffer.
+# - A statement's message (sqlite3VdbeError) is charged its length and terminator, so a message that cannot be
+#   allocated leaves the connection out of memory as in C. What C allocates while it formats a text of more
+#   than 70 bytes is not charged.
 # - No database has a b-tree before E08, so what sqlite3VdbeHalt does to the b-trees is not written yet:
 #   vdbeCommit and vdbeCloseStatement do what C does when no database has one, and stop the program if one has
 #   (the super-journal of vdbeCommit comes with the pager, E06). The virtual-table calls of the two
 #   (sqlite3VtabSync, sqlite3VtabCommit, sqlite3VtabSavepoint, sqlite3VtabInSync) come with E23.
 # Left out:
 # - sqlite3VdbeSwap (with sqlite3Reprepare, E24); the cursors of the b-tree, the sorter and virtual tables in
-#   sqlite3VdbeFreeCursor (E08, E10 s3, E23) and the cursor functions after sqlite3VdbeDelete; the frames
-#   (sqlite3VdbeFrameRestore, sqlite3VdbeFrameDelete, sqlite3VdbeFrameMemDel: with OP_Program, E10 s2);
+#   sqlite3VdbeFreeCursor (E08, E10 s3, E23) and the cursor functions after sqlite3VdbeDelete;
 #   sqlite3NotPureFunc (with the function API) and sqlite3VdbePreUpdateHook (with the hook, E24);
 # - sqlite3VdbeSetP4KeyInfo: with build.c's sqlite3KeyInfoOfIndex, which is above this module;
-# - the progress check of resizeResolveLabel (sqlite3ProgressCheck, with the progress handler, E10 s2);
 # - the comments (sqlite3VdbeComment, sqlite3VdbeNoopComment, sqlite3VdbeDisplayComment: no
 #   SQLITE_ENABLE_EXPLAIN_COMMENTS), sqlite3VdbeScanStatus* (no SQLITE_ENABLE_STMT_SCANSTATUS), displayP4Expr (no
 #   SQLITE_ENABLE_CURSOR_HINTS), sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and the SQLITE_DEBUG
@@ -59,12 +63,12 @@ from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll);
 from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree, oomFault);
 from sqlite.compile.objects import (FuncDef, Table, OE_Abort, OE_Fail, NC_SelfRef, OPFLAG_TYPEOFARG, OPFLAG_P2ISREG,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL);
-from sqlite.parse.context import (Parse);
+from sqlite.parse.context import (Parse, progressCheck);
 from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
 from sqlite.util.util import (strlen30);
 from sqlite.util.printf import (PrintfArg, StrAccum, mprintfInternal);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Undefined, MEM_Str, MEM_Int, MEM_IntReal, MEM_Real,
-                                 MEM_Agg, MEM_Dyn, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
+                                 MEM_Agg, MEM_Dyn, noBuf, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
                                  valueFree, valueNew, memCopy, valueApplyAffinity, xdelStatic, xdelTransient);
 from sqlite.vdbe.record import (KeyInfo, keyInfoUnref);
 from sqlite.vdbe.opcodes import (OP_Init, OP_Goto, OP_String8, OP_Null, OP_Integer, OP_ResultRow, OP_PureFunc,
@@ -77,7 +81,7 @@ from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, Sqlit
                                  P4_VTAB, P4_REAL, P4_INT64, P4_INTARRAY, P4_FUNCCTX, P4_TABLEREF, COLNAME_N,
                                  SQLITE_PREPARE_SAVESQL, SIZEOF_OP, SIZEOF_MEM, SIZEOF_PTR, ADDR, VDBE_INIT_STATE,
                                  VDBE_READY_STATE, VDBE_RUN_STATE,
-                                 VdbeCursor, AuxData, CURTYPE_SORTER, CURTYPE_BTREE, CURTYPE_VTAB, VDBE_HALT_STATE);
+                                 VdbeCursor, VdbeFrame, AuxData, CURTYPE_SORTER, CURTYPE_BTREE, CURTYPE_VTAB, VDBE_HALT_STATE);
 
 # C: sizeof(sqlite3_context) with one argument, on the oracle build
 const SIZEOF_CONTEXT: int = 56;
@@ -119,7 +123,33 @@ pub safe func vdbeCreate(pParse0: Parse): Option[Vdbe] {
 # C: sqlite3VdbeError
 pub safe func vdbeError(p0: Vdbe, zFormat: string, args: list[PrintfArg]): void {
     let p = p0;
-    p.zErrMsg = mprintfInternal(p.db.aLimit[SQLITE_LIMIT_LENGTH], zFormat, args);
+    let db = p.db;
+    freeErrMsg(p);
+    if (db.mallocFailed) {
+        # C: the text is formatted, and the allocation of its copy fails
+        oomFault(db);
+        return;
+    }
+    match (mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], zFormat, args)) {
+        Some(z) => {
+            # C: the copy that sqlite3VMPrintf returns (a text past 70 bytes is also allocated while it is
+            # formatted, which is not charged here)
+            let charge = dbMallocRaw(Some(db), z.len() + 1);
+            if (charge != 0) {
+                p.errCharge = charge;
+                p.zErrMsg = Some(z);
+            }
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3DbFree(db, p->zErrMsg); p->zErrMsg = 0
+safe func freeErrMsg(p0: Vdbe): void {
+    let p = p0;
+    dbFree(Some(p.db), p.errCharge);
+    p.errCharge = 0;
+    p.zErrMsg = None;
 }
 
 # Remember the SQL string for a prepared statement: the first n bytes of z.
@@ -504,7 +534,7 @@ pub safe func makeLabel(pParse: Parse): int {
 # Resolve label "x" to be the address of the next instruction to be inserted. The parameter "x" must have been
 # obtained from a prior call to sqlite3VdbeMakeLabel().
 # C: resizeResolveLabel
-safe func resizeResolveLabel(v0: Vdbe, j: int): void {
+safe func resizeResolveLabel(p: Parse, v0: Vdbe, j: int): void {
     let v = v0;
     let nNewSize = 10 - v.nLabel;
     let charge = dbReallocOrFree(Some(v.db), v.labelCharge, nNewSize * 4);
@@ -518,19 +548,22 @@ safe func resizeResolveLabel(v0: Vdbe, j: int): void {
             v.aLabel.push(-1);
             i += 1;
         }
+        if (nNewSize >= 100 && (nNewSize / 100) > (v.nLabelAlloc / 100)) {
+            progressCheck(p);
+        }
         v.nLabelAlloc = nNewSize;
         v.aLabel[j] = v.nOp;
     }
 }
 
-# C: sqlite3VdbeResolveLabel
-pub safe func resolveLabel(v0: Vdbe, x: int): void {
+# C: sqlite3VdbeResolveLabel (the Parse is v->pParse in C)
+pub safe func resolveLabel(pParse: Parse, v0: Vdbe, x: int): void {
     let v = v0;
     let j = ADDR(x);
     if (v.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: resolveLabel on a program that is not being built"); }
     if (j < 0 || j >= -v.nLabel) { panic("vdbeaux: resolveLabel: not a label of this program"); }
     if (v.nLabelAlloc + v.nLabel < 0) {
-        resizeResolveLabel(v, j);
+        resizeResolveLabel(pParse, v, j);
     } else {
         # Labels may only be resolved once
         if (v.aLabel[j] != -1) { panic("vdbeaux: resolveLabel: the label is already resolved"); }
@@ -770,6 +803,10 @@ safe func freeP4(db: Sqlite3, pOp0: VdbeOp): void {
         }
     } else if (p4type == P4_TABLEREF) {
         gDeleteTable(pOp.pTab);
+    } else if (p4type == P4_DYNAMIC) {
+        # The text OP_String8 converted to the encoding of the database
+        dbFree(Some(db), pOp.p4Charge);
+        pOp.p4Charge = 0;
     }
 }
 
@@ -780,6 +817,7 @@ safe func clearP4(pOp0: VdbeOp): void {
     pOp.p4i = 0;
     pOp.p4r = 0.0;
     pOp.p4z = None;
+    pOp.p4buf = noBuf();
     pOp.p4ai = [];
     pOp.pFunc = None;
     pOp.pCtx = None;
@@ -1245,7 +1283,7 @@ pub safe func usesBtree(p0: Vdbe, i: int): void {
 
 # Initialize an array of N Mem element: N new values of db with the given flags.
 # C: initMemArray
-safe func initMemArray(N: int, db: Sqlite3, flags: int): list[Mem] {
+pub safe func initMemArray(N: int, db: Sqlite3, flags: int): list[Mem] {
     var a: list[Mem] = [];
     var i = 0;
     while (i < N) {
@@ -1269,6 +1307,19 @@ pub safe func releaseMemArray(a: list[Mem], iFirst: int, N: int): void {
         }
         i += 1;
     }
+}
+
+# This is a destructor on a Mem object (which is really an sqlite3_value) that deletes the Frame object that is
+# attached to it as a blob.
+#
+# This routine does not delete the Frame right away. It merely adds the frame to a list of frames to be deleted
+# when the Vdbe halts.
+# C: sqlite3VdbeFrameMemDel
+pub safe func frameMemDel(pFrame0: VdbeFrame): void {
+    let pFrame = pFrame0;
+    let v = pFrame.v;
+    pFrame.pParent = v.pDelFrame;
+    v.pDelFrame = Some(pFrame);
 }
 
 # Locate the next opcode to be displayed in EXPLAIN or EXPLAIN QUERY PLAN mode.
@@ -1352,6 +1403,18 @@ pub safe func nextOpcode(p0: Vdbe, hasSub: bool, pSub0: SubProgramList, eMode: i
         }
     }
     return (rc, iPc, i, iSub);
+}
+
+# Delete a VdbeFrame object and its contents. VdbeFrame objects are allocated by the OP_Program opcode in
+# sqlite3VdbeExec(). The cursors of its sub-program are closed by then (closeAllCursors says how).
+# C: sqlite3VdbeFrameDelete
+pub safe func frameDelete(p0: VdbeFrame): void {
+    let p = p0;
+    let db = p.v.db;
+    releaseMemArray(p.aChildMem, 0, p.nChildMem);
+    p.pAuxData = deleteAuxData(db, p.pAuxData, -1, 0);
+    dbFree(Some(db), p.charge);
+    p.charge = 0;
 }
 
 # Give a listing of the program in the virtual machine.
@@ -1587,19 +1650,70 @@ safe func closeCursorsInFrame(p0: Vdbe): void {
     }
 }
 
+# Copy the values stored in the VdbeFrame structure to its Vdbe. This is used, for example, when a trigger
+# sub-program is halted to restore control to the main program. Returns the program counter the frame saved.
+# C: sqlite3VdbeFrameRestore
+pub safe func frameRestore(pFrame0: VdbeFrame): int {
+    let pFrame = pFrame0;
+    let v = pFrame.v;
+    closeCursorsInFrame(v);
+    v.aOp = pFrame.aOp;
+    v.nOp = pFrame.nOp;
+    v.aMem = pFrame.aMem;
+    v.nMem = pFrame.nMem;
+    v.apCsr = pFrame.apCsr;
+    v.nCursor = pFrame.nCursor;
+    let db = v.db;
+    db.lastRowid = pFrame.lastRowid;
+    v.nChange = pFrame.nChange;
+    db.nChange = pFrame.nDbChange;
+    v.pAuxData = deleteAuxData(db, v.pAuxData, -1, 0);
+    v.pAuxData = pFrame.pAuxData;
+    pFrame.pAuxData = None;
+    return pFrame.pc;
+}
+
 # Close all cursors.
 #
 # Also release any dynamic memory held by the VM in the Vdbe.aMem memory cell array. This is necessary as the
 # memory cell array may contain pointers to VdbeFrame objects, which may in turn contain pointers to open
 # cursors.
-# C: closeAllCursors (the frames of sub-programs come with OP_Program, E10 s2)
+#
+# C restores the outermost frame, which closes the cursors of the sub-program that is running, and closes
+# those of the sub-programs that called it when their frames are deleted, from each frame's own memory. Here a
+# frame does not hold the cursors of its sub-program while that one has called another: the frame of the one
+# it called does (apCsr), so they are closed from there, before the outermost frame is restored.
+# C: closeAllCursors
 safe func closeAllCursors(p0: Vdbe): void {
     let p = p0;
-    if (p.pFrame != None || p.pDelFrame != None) {
-        panic("sqlite.vdbe.vdbeaux: the frames of sub-programs come with OP_Program (E10 s2)");
+    if (p.pFrame != None) {
+        closeCursorsInFrame(p);
+        var pF = p.pFrame;
+        while (pF != None) {
+            let pFrame = pF.unwrap();
+            if (pFrame.pParent == None) {
+                frameRestore(pFrame);
+            } else {
+                var i = 0;
+                while (i < pFrame.nCursor) {
+                    freeCursor(p, pFrame.apCsr[i]);
+                    pFrame.apCsr[i] = None;
+                    i += 1;
+                }
+            }
+            pF = pFrame.pParent;
+        }
+        p.pFrame = None;
+        p.nFrame = 0;
     }
     closeCursorsInFrame(p);
     releaseMemArray(p.aMem, 0, p.nMem);
+    while (p.pDelFrame != None) {
+        let pDel = p.pDelFrame.unwrap();
+        p.pDelFrame = pDel.pParent;
+        frameDelete(pDel);
+    }
+    p.aFrame = [];
     # Delete any auxdata allocations made by the VM
     if (p.pAuxData != None) {
         p.pAuxData = deleteAuxData(p.db, p.pAuxData, -1, 0);
@@ -1857,7 +1971,7 @@ pub safe func vdbeHalt(p0: Vdbe): int {
             if (rc != 0) {
                 if (p.rc == SQLITE_OK || (p.rc & 0xff) == SQLITE_CONSTRAINT) {
                     p.rc = rc;
-                    p.zErrMsg = None;
+                    freeErrMsg(p);
                 }
                 rollbackAll(db, SQLITE_ABORT_ROLLBACK);
                 closeSavepoints(db);
@@ -1907,9 +2021,30 @@ pub safe func transferError(p: Vdbe): int {
     let rc = p.rc;
     match (p.zErrMsg) {
         Some(z) => {
-            var copy: list[uint8] = [];
-            for (c in z) { copy.push(c); }
-            db.zErrMsg = Some(copy);
+            if (z.len() > db.aLimit[SQLITE_LIMIT_LENGTH]) {
+                # C: sqlite3ValueSetStr refuses a text past the length limit, and the value is NULL
+                db.zErrMsg = None;
+            } else {
+                # C: sqlite3VdbeMemClearAndResize of the value, where a failed allocation is benign: the
+                # message is lost, and the connection is not out of memory
+                var nAlloc = z.len() + 1;
+                if (nAlloc < 32) { nAlloc = 32; }
+                var fits = true;
+                if (db.errBufCharge < nAlloc) {
+                    db.bBenignMalloc += 1;
+                    dbFree(Some(db), db.errBufCharge);
+                    db.errBufCharge = dbMallocRaw(Some(db), nAlloc);
+                    db.bBenignMalloc -= 1;
+                    fits = db.errBufCharge != 0;
+                }
+                if (fits) {
+                    var copy: list[uint8] = [];
+                    for (c in z) { copy.push(c); }
+                    db.zErrMsg = Some(copy);
+                } else {
+                    db.zErrMsg = None;
+                }
+            }
             db.hasErr = true;
         }
         None => {
@@ -1949,7 +2084,7 @@ pub safe func vdbeReset(p0: Vdbe): int {
     }
 
     # Reset register contents and reclaim error message memory.
-    p.zErrMsg = None;
+    freeErrMsg(p);
     p.iResultRow = -1;
     return p.rc & db.errMask;
 }

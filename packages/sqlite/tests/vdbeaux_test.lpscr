@@ -1,7 +1,11 @@
 @mode(host.scripted)
 
-# Tests of sqlite.vdbe.vdbeaux, the program assembler of vdbeaux.c, with sqlite.vdbe.opcodes, and of
-# sqlite.vdbe.vdbetrace (sqlite3VdbeExpandSql: a statement's text with the bound values). Known answers come
+# Tests of sqlite.vdbe.vdbeaux, the program assembler of vdbeaux.c, with sqlite.vdbe.opcodes, of
+# sqlite.vdbe.vdbetrace (sqlite3VdbeExpandSql: a statement's text with the bound values), and of
+# sqlite.vdbe.vdbe, the interpreter (sqlite3VdbeExec under sqlite3_step, sqlite3_reset and sqlite3_finalize):
+# programs of the opcodes that need no cursor are assembled, stepped, and their registers, result rows, error
+# messages and counters compared, with interrupts, the progress handler, failed allocations and sub-programs
+# in frames. Known answers come
 # from C SQLite 3.46.0 (tests/data/vdbe.kat, made by oracle/kat/kat.c vdbe): each case is a script of assembler
 # calls that C ran, a "> command" line for each, followed by what C answered as "< ..." lines: the address a
 # call returned, the program (every instruction with its P4 as EXPLAIN prints it), the assembler's state, what
@@ -10,12 +14,13 @@
 # hooks of the connection saying when they are called). The test runs the same calls and compares every
 # answer. After each case the statement is finalized, and what it charged must be given back.
 #
-# No database has a b-tree yet (E08): C's connection has two tables, and no transaction is open on them, so
+# No database has a b-tree yet (E08): C's connection has three tables, and no transaction is open on them, so
 # what sqlite3VdbeHalt does to the b-trees changes nothing there either.
 #
 # Not in the known answers, and tested here directly: P4_TABLEREF, which C prints as raw memory.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_LENGTH);
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_LENGTH,
+                           SQLITE_LIMIT_TRIGGER_DEPTH);
 from sqlite.db import (Sqlite3, Savepoint, newConnection, SQLITE_MAX_VDBE_OP, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP,
                        SQLITE_DeferFKs, SQLITE_CorruptRdOnly, DBFLAG_SchemaChange, expirePreparedStatements);
 from sqlite.api.main import (rollbackAll, closeSavepoints);
@@ -23,14 +28,20 @@ from sqlite.compile.prepare import (installCompiler);
 from sqlite.collseq import (CollSeq);
 from sqlite.funcs.core import (registerBuiltinFunctions);
 from sqlite.parse.context import (Parse);
-from sqlite.compile.objects import (FuncDef, Table);
+from sqlite.compile.objects import (FuncDef, Table, Column, COLTYPE_ANY, COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER,
+                                    COLTYPE_REAL, COLTYPE_TEXT, COLFLAG_STORED, COLFLAG_VIRTUAL);
+from sqlite.api.main import (progressHandler, interrupt);
+from sqlite.vdbe.vdbe import (step, reset, finalize);
 from sqlite.compile.callback import (findCollSeq, findFunction, setTextEncoding);
 from sqlite.compile.auth import (setAuthorizer);
-from sqlite.mem.malloc import (memoryUsed, oomFault);
+from sqlite.mem.malloc import (memoryUsed, oomFault, hardHeapLimit64);
 from sqlite.util.bytes import (fromList, getByte, textBytes);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
-from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Int, MEM_Str, MEM_Real, MEM_AffMask, memSetInt64, memSetDouble, memSetStr, valueNew,
-                                 valueFree, memCopy, memSetZeroBlob, changeEncoding, xdelStatic, xdelTransient);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Int, MEM_Str, MEM_Real, MEM_AffMask, MEM_Blob, MEM_IntReal, MEM_Zero,
+                                 MEM_Subtype, MEM_Dyn, SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_INTEGER,
+                                 SQLITE_AFF_REAL, memSetInt64, memSetDouble, memSetStr, valueNew,
+                                 valueFree, memCopy, memSetZeroBlob, changeEncoding, xdelStatic, xdelTransient,
+                                 xdelFunc, memStringify);
 from sqlite.vdbe.vdbetrace import (vdbeExpandSql);
 from sqlite.vdbe.record import (KeyInfo, keyInfoAlloc);
 from sqlite.vdbe.opcodes import (OP_COUNT, OP_Init, OP_Noop, OP_Halt, OP_OpenDup, OP_Eq, OP_Abortable,
@@ -169,6 +180,90 @@ func memOut(p: Mem): string {
     return "?";
 }
 
+# A column of a STRICT table.
+safe func column(zName: string, eCType: int, affinity: int, colFlags: int): Column {
+    let c = Column();
+    c.zCnName = textBytes(zName);
+    c.eCType = eCType;
+    c.affinity = affinity;
+    c.colFlags = colFlags;
+    return c;
+}
+
+@unsafe("float bits: IEEE 754 binary64 layout")
+func bitsOf(r: float): uint64 {
+    return reinterpret[float, uint64](r);
+}
+
+# The bits of a float, as 16 hexadecimal digits.
+func hex64(r: float): string {
+    var b = bitsOf(r);
+    var out = "";
+    for (k in 0..16) {
+        let d = ((b >> (60 as uint64)) & (15 as uint64)) as int;
+        out = out + HEX[d : d + 1];
+        b = b << (4 as uint64);
+    }
+    return out;
+}
+
+func hex4(v: int): string {
+    var out = "";
+    for (k in 0..4) {
+        let d = (v >> (12 - 4 * k)) & 15;
+        out = out + HEX[d : d + 1];
+    }
+    return out;
+}
+
+# A register as C's kvCell prints it: its flags and what they say it holds.
+func cellOut(p: Mem, nFrame: int): string {
+    var out = "f=" + hex4(p.flags);
+    if (p.flags == (MEM_Blob | MEM_Dyn) && p.i >= 1 && p.i <= nFrame) {
+        return out + " frame n=" + str(p.n);
+    }
+    if ((p.flags & (MEM_Int | MEM_IntReal)) != 0) { out = out + " i=" + str(p.i); }
+    if ((p.flags & MEM_Real) != 0) { out = out + " r=" + hex64(p.r); }
+    if ((p.flags & (MEM_Str | MEM_Blob)) != 0) {
+        var z: list[uint8] = [];
+        var i = 0;
+        while (i < p.n) {
+            z.push(getByte(p.z, p.zOff + i) as uint8);
+            i += 1;
+        }
+        out = out + " n=" + str(p.n) + " enc=" + str(p.enc) + " [" + escaped(z) + "]";
+        if ((p.flags & MEM_Zero) != 0) { out = out + " zero=" + str(p.i); }
+    }
+    if ((p.flags & MEM_Subtype) != 0) { out = out + " sub=" + str(p.eSubtype); }
+    return out;
+}
+
+# The destructor of "bind N d": it counts its calls.
+var gBindDel: int = 0;
+
+safe func bindDeleter(): fn(ByteBuf): void {
+    return func(b: ByteBuf): void {
+        global gBindDel;
+        gBindDel += 1;
+    };
+}
+
+# The progress handler: it says it was called, and interrupts at its gProgStop-th call.
+var gProgN: int = 0;
+var gProgStop: int = 0;
+var gProgMode: int = 0;
+var gProgDb: list[Sqlite3] = [];
+
+safe func logProgress(): int {
+    gProgN += 1;
+    gLog.push("progress " + str(gProgN));
+    if (gProgStop > 0 && gProgN >= gProgStop) {
+        if (gProgMode == 0) { return 1; }
+        interrupt(gProgDb[0]);
+    }
+    return 0;
+}
+
 # The state of the test: a connection, the statement being compiled, and at most one sub-program under it.
 class Rig {
     pub var db: Sqlite3;
@@ -177,10 +272,13 @@ class Rig {
     pub var inSub: bool = false;
     pub var topV: Vdbe;
     pub var subV: Vdbe;
+    pub var other: Parse;
+    pub var otherV: Vdbe;
     pub var aLabel: list[int] = [];
     pub var aProg: list[SubProgram] = [];
     pub var t1: Table = Table();
     pub var t2: Table = Table();
+    pub var t3: Table = Table();
     pub var base: int = 0;
 
     pub new() {
@@ -188,10 +286,21 @@ class Rig {
         this.top = Parse(this.db);
         this.sub = Parse(this.db);
         this.topV = Vdbe(this.db);
+        this.other = Parse(this.db);
+        this.otherV = Vdbe(this.db);
         this.subV = Vdbe(this.db);
         safe {
             this.t1.zName = textBytes("t1");
             this.t2.zName = textBytes("t2");
+            # C: create table t3(i int, r real, t text, b blob, a any, n integer,
+            #                    g int generated always as (i+1) stored, v int as (i+2) virtual) strict
+            this.t3.zName = textBytes("t3");
+            this.t3.aCol = [column("i", COLTYPE_INT, SQLITE_AFF_INTEGER, 0), column("r", COLTYPE_REAL, SQLITE_AFF_REAL, 0),
+                            column("t", COLTYPE_TEXT, SQLITE_AFF_TEXT, 0), column("b", COLTYPE_BLOB, SQLITE_AFF_BLOB, 0),
+                            column("a", COLTYPE_ANY, SQLITE_AFF_BLOB, 0),
+                            column("n", COLTYPE_INTEGER, SQLITE_AFF_INTEGER, 0),
+                            column("g", COLTYPE_INT, SQLITE_AFF_INTEGER, COLFLAG_STORED),
+                            column("v", COLTYPE_INT, SQLITE_AFF_INTEGER, COLFLAG_VIRTUAL)];
         }
     }
 
@@ -356,6 +465,7 @@ safe func value(g: Rig, f: list[string], i: int): Mem {
 }
 
 safe func table(g: Rig, s: string): Table {
+    if (s == "t3") { return g.t3; }
     return if (s == "t1") { g.t1 } else { g.t2 };
 }
 
@@ -407,12 +517,13 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
     var out: list[string] = [];
     let cmd = f[0];
     if (cmd == "new") {
-        g.base = memoryUsed();
+        g.base = memoryUsed() - g.db.errBufCharge;
         g.top = Parse(g.db);
         g.inSub = false;
         g.topV = vdbeCreate(g.top).unwrap();
         g.aLabel = [];
         g.aProg = [];
+        gBindDel = 0;
         return out;
     }
     if (cmd == "newfail") {
@@ -509,7 +620,12 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
         g.aLabel.push(x);
         out.push(str(x));
     } else if (cmd == "resolve") {
-        resolveLabel(v, num(g, f[1]));
+        resolveLabel(pParse, v, num(g, f[1]));
+    } else if (cmd == "labels") {
+        # labels N: N more labels, of which none is kept (they are the numbers below the last one)
+        for (k in 0..decimal(f[1])) { makeLabel(pParse); }
+    } else if (cmd == "pst") {
+        out.push("pst rc=" + str(pParse.rc) + " nErr=" + str(pParse.nErr) + " nProgressSteps=" + str(pParse.nProgressSteps));
     } else if (cmd == "chop") {
         changeOpcode(v, decimal(f[1]), opcodeByName(f[2]));
     } else if (cmd == "chp1") {
@@ -595,12 +711,28 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
         let pVar = v.aVar[decimal(f[1]) - 1];
         if (f[2] == "z") {
             memSetZeroBlob(edits: pVar, decimal(f[3]));
+        } else if (f[2] == "d") {
+            # As sqlite3_bind_text with a destructor: "bindst" prints how often it was called.
+            var z = textArg(f, 3).unwrap();
+            z.push(0 as uint8);
+            memSetStr(edits: pVar, Some(fromList(z)), 0, -1, SQLITE_UTF8, xdelFunc(bindDeleter()));
         } else {
             let pNew = value(g, f, 2);
             memCopy(edits: pVar, pNew);
             valueFree(edits: pNew);
             if ((pVar.flags & MEM_Str) != 0) { changeEncoding(edits: pVar, g.db.enc); }
         }
+    } else if (cmd == "bindst") {
+        out.push("bindst del=" + str(gBindDel));
+    } else if (cmd == "lastrowid") {
+        # lastrowid [N]: sets the connection's last insert rowid if N is given, and prints it
+        if (f.len() > 1) { g.db.lastRowid = decimal(f[1]); }
+        out.push("lastrowid " + str(g.db.lastRowid));
+    } else if (cmd == "cachectr") {
+        out.push("cachectr " + str(g.topV.cacheCtr));
+    } else if (cmd == "regtext") {
+        # regtext i: the register is given a text form and keeps its number, as sqlite3_value_text does
+        memStringify(edits: g.topV.aMem[decimal(f[1])], g.db.enc, false);
     } else if (cmd == "enc") {
         g.db.enc = decimal(f[1]);
     } else if (cmd == "nexec") {
@@ -798,6 +930,16 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
         }
     } else if (cmd == "setenc") {
         setTextEncoding(g.db, decimal(f[1]));
+    } else if (cmd == "other") {
+        # other: a second statement on the connection; "other st" prints its expired flag, "other end" deletes it
+        if (f.len() > 1 && f[1] == "st") {
+            out.push("other expired=" + str(g.otherV.link.expired) + " stmts=" + str(g.db.aStmt.len()));
+        } else if (f.len() > 1 && f[1] == "end") {
+            vdbeDelete(g.otherV);
+        } else {
+            g.other = Parse(g.db);
+            g.otherV = vdbeCreate(g.other).unwrap();
+        }
     } else if (cmd == "expired") {
         out.push("expired " + str(g.topV.link.expired) + " " + str(v.link.expired));
     } else if (cmd == "setchanges") {
@@ -846,6 +988,65 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
             pAux = x.pNextAux;
         }
         out.push(line);
+    } else if (cmd == "step") {
+        # sqlite3Step: the result code, then the row
+        let rc = step(v);
+        out.push("step " + str(rc) + " pc=" + str(v.pc));
+        var k = 0;
+        while (rc == SQLITE_ROW && k < v.nResColumn) {
+            out.push("col " + str(k) + " " + cellOut(v.aMem[v.iResultRow + k], v.aFrame.len()));
+            k += 1;
+        }
+    } else if (cmd == "sreset") {
+        out.push("sreset " + str(reset(Some(v))));
+    } else if (cmd == "regs") {
+        var k = 0;
+        while (k < decimal(f[2])) {
+            out.push("reg " + str(decimal(f[1]) + k) + " " + cellOut(v.aMem[decimal(f[1]) + k], v.aFrame.len()));
+            k += 1;
+        }
+    } else if (cmd == "reg") {
+        # reg i kind value: sets a register, text in the encoding of the database
+        let pReg = v.aMem[decimal(f[1])];
+        if (f[2] == "z") {
+            memSetZeroBlob(edits: pReg, decimal(f[3]));
+        } else {
+            let pNew = value(g, f, 2);
+            memCopy(edits: pReg, pNew);
+            valueFree(edits: pNew);
+            if ((pReg.flags & MEM_Str) != 0) { changeEncoding(edits: pReg, g.db.enc); }
+        }
+    } else if (cmd == "regsub") {
+        let pReg = v.aMem[decimal(f[1])];
+        pReg.flags = pReg.flags | MEM_Subtype;
+        pReg.eSubtype = decimal(f[2]);
+    } else if (cmd == "progress") {
+        # progress N stop [1]: every N instructions; its stop-th call interrupts, by its result or (1) by
+        # sqlite3_interrupt
+        gProgN = 0;
+        gProgStop = decimal(f[2]);
+        gProgMode = if (f.len() > 3) { decimal(f[3]) } else { 0 };
+        gProgDb = [g.db];
+        progressHandler(g.db, decimal(f[1]), logProgress, decimal(f[1]) > 0);
+    } else if (cmd == "heaplimit") {
+        # heaplimit N: no charge may take the memory in use more than N bytes further; 0 removes the limit
+        hardHeapLimit64(if (decimal(f[1]) > 0) { memoryUsed() + decimal(f[1]) } else { 0 });
+    } else if (cmd == "counter") {
+        out.push("counter " + str(v.aCounter[decimal(f[1])]));
+    } else if (cmd == "subtoken") {
+        let pProgram = g.aProg[decimal(f[1])];
+        pProgram.token = decimal(f[2]);
+    } else if (cmd == "triggerdepth") {
+        g.db.aLimit[SQLITE_LIMIT_TRIGGER_DEPTH] = decimal(f[1]);
+    } else if (cmd == "frames") {
+        var nDel = 0;
+        var pF = v.pDelFrame;
+        while (pF != None) {
+            nDel += 1;
+            pF = pF.unwrap().pParent;
+        }
+        out.push("frames nFrame=" + str(v.nFrame) + " hasFrame=" + str(b2i(v.pFrame != None)) + " del=" + str(nDel)
+                 + " nMem=" + str(v.nMem) + " nCursor=" + str(v.nCursor) + " nOp=" + str(v.nOp));
     } else if (cmd == "list1") {
         # One step of the listing: its row stays in the registers.
         start(v);
@@ -873,17 +1074,22 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
         g.db.nVdbeExec = 0;
         g.db.aLimit[SQLITE_LIMIT_LENGTH] = SQLITE_MAX_LENGTH;
         let db = g.db;
-        let rcEnd = vdbeFinalize(g.topV);
+        # "end 1" finalizes as the application does
+        let rcEnd = if (f.len() > 1) { finalize(Some(g.topV)) } else { vdbeFinalize(g.topV) };
+        let oomEnd = db.mallocFailed;
         db.mallocFailed = false;
         db.aLimit[SQLITE_LIMIT_VDBE_OP] = SQLITE_MAX_VDBE_OP;
         out.push("end " + str(rcEnd) + " active=" + str(db.nVdbeActive) + " read=" + str(db.nVdbeRead) + " write="
-                 + str(db.nVdbeWrite) + " stmts=" + str(db.aStmt.len()));
+                 + str(db.nVdbeWrite) + " stmts=" + str(db.aStmt.len()) + " oom=" + str(b2i(oomEnd)));
         # The connection as a new one for the next case, but for having had an error message (hasErr).
         db.xCommitCallback = noCommitHook;
         db.xRollbackCallback = noRollbackHook;
         db.hasCommitCallback = false;
         db.hasRollbackCallback = false;
         setAuthorizer(db, okAuthorizer, false);
+        progressHandler(db, 0, logProgress, false);
+        hardHeapLimit64(0);
+        db.aLimit[SQLITE_LIMIT_TRIGGER_DEPTH] = 1000;
         closeSavepoints(db);
         db.autoCommit = true;
         db.nDeferredCons = 0;
@@ -899,7 +1105,8 @@ safe func runCommand(g0: Rig, f: list[string]): list[string] {
         db.errCode = SQLITE_OK;
         db.zErrMsg = None;
         db.errByteOffset = -1;
-        expectEq(memoryUsed() - g.base, 0, "memory still charged after the statement is deleted");
+        # the connection keeps the buffer of its error message
+        expectEq(memoryUsed() - g.db.errBufCharge - g.base, 0, "memory still charged after the statement is deleted");
     } else {
         panic("vdbeaux_test: unknown command " + cmd);
     }
@@ -926,7 +1133,11 @@ func test_assembler_known_answers(): void {
         }
         expectEq(line.startsWith("> "), true, "a command at line " + str(pos) + ": " + line);
         var got: list[string] = [];
-        safe { got = run(g, line[2 : line.len()].split(" ")); }
+        try {
+            safe { got = run(g, line[2 : line.len()].split(" ")); }
+        } catch (Exception as e) {
+            expectEq(e.message, "", caseName + ", in \"" + line + "\"");
+        }
         nCmd += 1;
         var k = 0;
         while (pos < lines.len() && lines[pos].startsWith("< ")) {
@@ -939,9 +1150,9 @@ func test_assembler_known_answers(): void {
         }
         expectEq(got.len(), k, caseName + ": answers to \"" + line + "\"");
     }
-    expectEq(nCase, 108, "cases");
-    expectEq(nCmd, 1859, "commands run");
-    expectEq(nAnswer, 1764, "answers compared");
+    expectEq(nCase, 259, "cases");
+    expectEq(nCmd, 7123, "commands run");
+    expectEq(nAnswer, 7320, "answers compared");
 }
 
 # The opcode table is C's: the numbers that code relies on, every name, and the jump opcodes first.
