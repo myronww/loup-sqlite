@@ -3045,7 +3045,8 @@ static void katParser(void){
 ** and the result row if there is one), "reg i <value>" sets a register, "regs i n" prints n registers from i (the
 ** flags of each and what they say it holds), "sreset" is sqlite3_reset, "end 1" ends the case with
 ** sqlite3_finalize, "progress N stop" installs a progress handler, "heaplimit N" makes larger allocations fail,
-** "other" makes a second statement on the connection ("other st", "other end").
+** "other" makes a second statement on the connection ("other st", "other end"),
+** "csr i" prints a cursor.
 ** Every program has the OP_Init that sqlite3VdbeCreate puts at address 0, so the first instruction of a case is
 ** at address 1. A halted statement has no registers: a case prints them at an OP_ResultRow.
 */
@@ -3193,6 +3194,10 @@ static void kvCell(Mem *p){
   printf("f=%04x", p->flags);
   if( (p->flags & MEM_Dyn)!=0 && p->xDel==sqlite3VdbeFrameMemDel ){
     printf(" frame n=%d", p->n);
+    return;
+  }
+  if( (p->flags & MEM_Dyn)!=0 && p->xDel==sqlite3RowSetDelete ){
+    printf(" rowset");
     return;
   }
   if( p->flags & (MEM_Int|MEM_IntReal) ) printf(" i=%lld", (long long)p->u.i);
@@ -3789,6 +3794,22 @@ static void kvCommand(char *zLine){
     apKvProg[atoi(a[1])]->token = (void*)(sqlite3_int64)atoi(a[2]);
   }else if( strcmp(zCmd, "triggerdepth")==0 ){
     kvDb->aLimit[SQLITE_LIMIT_TRIGGER_DEPTH] = atoi(a[1]);
+  }else if( strcmp(zCmd, "csr")==0 ){
+    /* csr i: cursor i of the running program, with what OP_Column last parsed of its row (fields that are not
+    ** set before OP_Column has read a row of the cursor) */
+    VdbeCursor *pC = kvV->apCsr[atoi(a[1])];
+    if( pC==0 ){
+      printf("< csr %d ~\n", atoi(a[1]));
+    }else{
+      int cached = pC->cacheStatus==kvV->cacheCtr;
+      printf("< csr %d type=%d nField=%d nullRow=%d seekResult=%d isTable=%d noReuse=%d seq=%lld cached=%d",
+             atoi(a[1]), pC->eCurType, pC->nField, pC->nullRow, pC->seekResult, pC->isTable, pC->noReuse,
+             (long long)pC->seqCount, cached);
+      if( pC->cacheStatus!=CACHE_STALE ){
+        printf(" nHdrParsed=%d iHdrOffset=%d szRow=%d", pC->nHdrParsed, pC->iHdrOffset, pC->szRow);
+      }
+      printf("\n");
+    }
   }else if( strcmp(zCmd, "frames")==0 ){
     int nDel = 0; VdbeFrame *pF;
     for(pF=kvV->pDelFrame; pF; pF=pF->pParent) nDel++;
@@ -4205,7 +4226,7 @@ static void katVdbe(void){
     "new\nsetsql 0 9 select 1; select 2\nusesdq abc\ndblquote abc\ndblquote two words\nusesdq abc\nusesdq ab\n"
     "usesdq two words\nusesdq ABC\nend",
     "new\nsetsql 129 400 select \"a\" from t1\nend",
-    /* ---- the interpreter: sqlite3Step over programs of opcodes that need no cursor ----
+    /* ---- the interpreter: sqlite3Step over programs of opcodes that need no b-tree ----
     ** (written by oracle/kat/vdbe-cases.py: change the cases there) */
     /* constants: Integer, Int64, Real, Null over a range and with MEM_Cleared, SoftNull; then the halt */
     "new\nop Integer 7 1 0\nop4i64 Int64 0 2 0 -9223372036854775808\nop4real Real 0 3 0 400921fb54442d18\n"
@@ -5206,6 +5227,317 @@ static void katVdbe(void){
     /* the label table is checked as it passes each hundred labels, not below a hundred */
     "new\nprogress 1 0\nlabels 50\nresolve -1\npst\nlabels 30\nresolve -70\npst\nlabels 15\nresolve -91\n"
     "pst\nlabels 20\nresolve -110\npst\nlabels 90\nresolve -200\npst\nst\nend",
+    /* OpenPseudo and Column: a column of every serial type, read in order, then again after the row was returned */
+    "new\nset nTab 1\nop MakeRecord 1 17 18\nop OpenPseudo 0 18 17\nop Column 0 0 19\nop Column 0 1 20\n"
+    "op Column 0 2 21\nop Column 0 3 22\nop Column 0 4 23\nop Column 0 5 24\nop Column 0 6 25\n"
+    "op Column 0 7 26\nop Column 0 8 27\nop Column 0 9 28\nop Column 0 10 29\nop Column 0 11 30\n"
+    "op Column 0 12 31\nop Column 0 13 32\nop Column 0 14 33\nop Column 0 15 34\nop Column 0 16 35\n"
+    "op ResultRow 19 17 0\nop Column 0 16 36\nop Column 0 3 37\nop Column 0 12 38\nop Column 0 0 39\n"
+    "op ResultRow 36 4 0\nop Halt 0 0 0\nset nMem 39\nready\nreg 1 n\nreg 2 i 0\nreg 3 i 1\nreg 4 i -128\n"
+    "reg 5 i 32767\nreg 6 i -8388608\nreg 7 i 2147483647\nreg 8 i -140737488355328\n"
+    "reg 9 i 9223372036854775807\nreg 10 r 400921fb54442d18\nreg 11 s text\nreg 12 b blob\n"
+    "reg 13 s tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt\nreg 14 t ~\nreg 15 x ~\n"
+    "reg 16 z 5\nreg 17 i 300\nreg 18 x ~\nregs 1 17\nstep\nregs 18 18\ncsr 0\nstep\nregs 36 4\ncsr 0\nstep\n"
+    "vst\nend",
+    /* a record that ends with a zero blob is short by its zeros in the register: corrupt past its other columns */
+    "new\nset nTab 1\nop MakeRecord 1 2 3\nop OpenPseudo 0 3 2\nop Column 0 0 4\nop ResultRow 4 1 0\n"
+    "op Column 0 1 5\nop ResultRow 5 1 0\nop Halt 0 0 0\nset nMem 5\nready\nreg 1 i 500\nreg 2 z 5\n"
+    "reg 3 x ~\nstep\nregs 3 2\ncsr 0\nstep\nvst\ndbst\nend",
+    /* Column in a UTF-16 database: text keeps the bytes of the record */
+    "new\nenc 2\nset nTab 1\nop MakeRecord 1 2 3\nop OpenPseudo 0 3 2\nop Column 0 1 4\nop Column 0 0 5\n"
+    "op ResultRow 4 2 0\nop Halt 0 0 0\nset nMem 5\nready\nreg 1 s ab\nreg 2 b cd\nreg 3 x ~\nstep\n"
+    "regs 3 3\ncsr 0\nend",
+    /* Column parses the header as far as it needs: a later column, an earlier one from what is parsed, the rest */
+    "new\nset nTab 1\nop MakeRecord 1 5 6\nop OpenPseudo 0 6 5\nop Column 0 1 7\nop4int IsType 0 6 1 0\n"
+    "chp5 4\nop Integer 1 12 0\nop4int IsType 0 8 3 2\nchp5 2\nop Integer 1 13 0\nop Column 0 3 8\n"
+    "op4int IsType 0 11 3 2\nchp5 2\nop Integer 1 14 0\nop Column 0 0 9\nop Column 0 4 10\nop Column 0 2 11\n"
+    "op ResultRow 7 8 0\nop Halt 0 0 0\nset nMem 14\nready\nreg 1 i 300\nreg 2 s two\nreg 3 n\nreg 4 b four\n"
+    "reg 5 r 400921fb54442d18\nstep\nregs 7 8\ncsr 0\nend",
+    /* Column of a record with fewer columns than the cursor: NULL, or the P4 value, once the header is parsed */
+    "new\nset nTab 1\nop MakeRecord 1 3 4\nop OpenPseudo 0 4 6\nop RowSetAdd 9 1 0\nop Column 0 5 5\n"
+    "op4mem Column 0 4 6 s dflt\nop Column 0 1 7\nop4mem Column 0 3 8 i 42\nop Column 0 2 9\n"
+    "op4mem Column 0 5 10 r 4004000000000000\nop ResultRow 5 6 0\nop Halt 0 0 0\nset nMem 10\nready\n"
+    "reg 1 i 1\nreg 2 s two\nreg 3 i 3\nreg 5 s was5\nreg 6 s was6\nreg 8 s was8\nstep\nregs 5 6\ncsr 0\nend",
+    /* a record of more than 126 columns: its header size takes two bytes */
+    "new\nset nTab 1\nop Null 0 1 129\nop Integer 77 130 0\nop MakeRecord 1 130 131\n"
+    "op OpenPseudo 0 131 130\nop Column 0 129 132\nop Column 0 0 133\nop Column 0 128 134\n"
+    "op ResultRow 132 3 0\nop Halt 0 0 0\nset nMem 134\nready\nstep\nregs 132 3\ncsr 0\nend",
+    /* NullRow makes a cursor of NULLs, or empties an open one; IfNullRow; Close */
+    "new\nset nTab 3\nop NullRow 1 0 0\nop4mem Column 1 0 2 s dflt\nop IfNullRow 1 5 3\nop Integer 99 4 0\n"
+    "op IfNullRow 2 7 5\nop Integer 1 6 0\nop OpenPseudo 0 7 2\nop Column 0 0 8\nop ResultRow 2 7 0\n"
+    "op Column 0 1 9\nop Copy 11 7 0\nop Column 0 1 12\nop NullRow 0 0 0\nop Column 0 1 13\nop Close 1 0 0\n"
+    "op Close 2 0 0\nop IfNullRow 1 19 3\nop Integer 5 10 0\nop NullRow 1 0 0\nop NullRow 2 0 0\n"
+    "op ResultRow 9 5 0\nop Close 0 0 0\nop Close 1 0 0\nop ResultRow 9 1 0\nop Halt 0 0 0\nset nMem 13\n"
+    "ready\nreg 2 s was2\nreg 3 s was3\nreg 5 s was5\nreg 7 x \\03\\01\\09\\2c\nreg 11 x \\03\\08\\01\\37\n"
+    "step\nregs 2 7\ncsr 0\ncsr 1\ncsr 2\nstep\nregs 9 5\ncsr 0\ncsr 1\ncsr 2\nstep\ncsr 0\ncsr 1\ncsr 2\n"
+    "step\nvst\nend",
+    /* Sequence and SequenceTest count on their cursor; opening the cursor again starts from zero */
+    "new\nset nTab 2\nop OpenPseudo 0 1 1\nop Sequence 0 2 0\nop Sequence 0 3 0\nop Sequence 0 4 0\n"
+    "op SequenceTest 0 7 0\nop Integer 1 5 0\nop OpenPseudo 1 1 1\nop SequenceTest 1 10 0\nop Integer 1 6 0\n"
+    "op SequenceTest 1 12 0\nop Integer 1 7 0\nop Sequence 1 8 0\nop ResultRow 2 7 0\nop OpenPseudo 0 1 1\n"
+    "op Sequence 0 9 0\nop ResultRow 9 1 0\nop Halt 0 0 0\nset nMem 9\nready\nreg 1 x \\02\\09\n"
+    "reg 2 s was2\nstep\nregs 2 7\ncsr 0\ncsr 1\nstep\nregs 9 1\ncsr 0\nend",
+    /* a cursor's memory is kept when it is closed, and used again; a larger cursor frees it before it allocates */
+    "new\nset nTab 1\nop OpenPseudo 0 1 2\nop ResultRow 1 1 0\nop Close 0 0 0\nop OpenPseudo 0 1 2\n"
+    "op OpenPseudo 0 1 1\nop ResultRow 1 1 0\nop OpenPseudo 0 1 6\nop ResultRow 1 1 0\nop OpenPseudo 0 1 40\n"
+    "op ResultRow 1 1 0\nop Halt 0 0 0\nset nMem 1\nready\nreg 1 x \\02\\09\nstep\ncsr 0\nheaplimit 1\nstep\n"
+    "csr 0\nheaplimit 40\nstep\ncsr 0\nheaplimit 100\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* a cursor that is as large as it can be within the limit, then one byte more */
+    "new\nset nTab 1\nop OpenPseudo 0 1 2\nop ResultRow 1 1 0\nop OpenPseudo 0 1 6\nop ResultRow 1 1 0\n"
+    "op Halt 0 0 0\nset nMem 1\nready\nreg 1 x \\02\\09\nstep\nheaplimit 32\nstep\nheaplimit 0\nvst\ndbst\n"
+    "sreset\nreg 1 x \\02\\09\nstep\nheaplimit 33\nstep\ncsr 0\nheaplimit 0\nvst\nend",
+    /* OpenPseudo that cannot allocate its cursor */
+    "new\nset nTab 1\nop OpenPseudo 0 1 2\nop ResultRow 1 1 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "reg 1 x \\02\\09\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* NullRow that cannot allocate its cursor */
+    "new\nset nTab 2\nop Integer 1 1 0\nop NullRow 1 0 0\nop ResultRow 1 1 0\nop Halt 0 0 0\nset nMem 1\n"
+    "ready\nheaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* Column copies text into the register's own buffer if it is large enough, and else allocates one */
+    "new\nset nTab 1\nop MakeRecord 5 2 1\nop OpenPseudo 0 1 2\nop ResultRow 6 1 0\nop Column 0 0 2\n"
+    "op Column 0 1 3\nop ResultRow 2 2 0\nop Column 0 0 4\nop ResultRow 4 1 0\nop Halt 0 0 0\nset nMem 6\n"
+    "ready\nreg 5 s abcdefghijklmnopqrstuvwxyz0123456789ABCD\nreg 6 i 7\n"
+    "reg 2 s abcdefghijklmnopqrstuvwxyz0123456789ABCD-and-ten-more\nreg 1 x ~\nstep\nheaplimit 1\nstep\n"
+    "regs 2 2\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* Column of text longer than the limit: copied into a buffer that is large enough, too big for a new one */
+    "new\nset nTab 1\nop MakeRecord 5 2 1\nop OpenPseudo 0 1 2\nop ResultRow 6 1 0\nop Column 0 0 2\n"
+    "op Column 0 1 3\nop ResultRow 2 2 0\nop Column 0 0 4\nop ResultRow 4 1 0\nop Halt 0 0 0\nset nMem 6\n"
+    "ready\nreg 5 s abcdefghijklmnopqrstuvwxyz0123456789ABCD\nreg 6 i 7\n"
+    "reg 2 s abcdefghijklmnopqrstuvwxyz0123456789ABCD-and-ten-more\nreg 1 x ~\nstep\nlimitlen 39\nstep\n"
+    "regs 2 2\nstep\nvst\ndbst\ncounter 4\nsreset\nlimitlen 44\n"
+    "reg 5 s abcdefghijklmnopqrstuvwxyz0123456789ABCD\nreg 6 i 7\nstep\nregs 1 1\ncsr 0\nstep\nregs 1 3\n"
+    "csr 0\nstep\nregs 1 4\ncsr 0\nend",
+    /* a record whose header is longer than the record is corrupt */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 2 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\05\\01\nreg 2 s was2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a record whose columns end past the record is corrupt */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 2 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\02\\01\nreg 2 s was2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a record with bytes left after its last column is corrupt */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 2 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\02\\00\\ff\nreg 2 s was2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a record whose last type ends past its header is corrupt */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 2 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\02\\81\\00\nreg 2 s was2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a record with a column past the record after a good one is corrupt at that column */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 1 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\03\\09\\02\\01\nreg 2 s was2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* the good columns of a record are read before the corrupt one is reached */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 0 2\nop ResultRow 2 1 0\nop Column 0 0 3\n"
+    "op Column 0 2 4\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 1 x \\04\\09\\08\\02\\01\n"
+    "step\nregs 2 1\ncsr 0\nstep\nvst\ndbst\nend",
+    /* a record whose header size is zero has no column: NULL or the P4 value, the second time too */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 1 2\nop4mem Column 0 0 3 i 5\nop Column 0 2 4\n"
+    "op ResultRow 2 3 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 1 x \\00\\09\\09\nreg 2 s was2\nreg 4 s was4\n"
+    "step\nregs 2 3\ncsr 0\nend",
+    /* a corrupt record (header longer than the record) in a program whose Init has a P3: the program goes on from there */
+    "new\nset nTab 1\nchp3 0 4\nop OpenPseudo 0 1 3\nop Column 0 0 2\nop Halt 0 0 0\nop Integer 77 3 0\n"
+    "op ResultRow 2 2 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 x \\05\\01\nreg 2 s was2\nstep\nregs 2 2\n"
+    "csr 0\nvst\nstep\nvst\ndbst\nend",
+    /* a corrupt record (column past the record) in a program whose Init has a P3: the program goes on from there */
+    "new\nset nTab 1\nchp3 0 4\nop OpenPseudo 0 1 3\nop Column 0 0 2\nop Halt 0 0 0\nop Integer 77 3 0\n"
+    "op ResultRow 2 2 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 1 x \\02\\01\nreg 2 s was2\nstep\nregs 2 2\n"
+    "csr 0\nvst\nstep\nvst\ndbst\nend",
+    /* a corrupt record inside a transaction makes the connection read-only for corruption */
+    "new\nset nTab 1\nop OpenPseudo 0 1 3\nop Column 0 0 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\n"
+    "ready\nreg 1 x \\02\\01\ndbset autoCommit 0\nstep\nvst\ndbst\nsreset\ndbst\ndbset corruptRO 0\n"
+    "dbset autoCommit 1\nend",
+    /* a cursor of two columns takes 136 bytes: one byte short of that, it cannot be opened */
+    "new\nset nTab 1\nop OpenPseudo 0 1 2\nop ResultRow 1 1 0\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "reg 1 x \\02\\09\nheaplimit 136\nstep\nheaplimit 0\nvst\nsreset\nreg 1 x \\02\\09\nheaplimit 137\nstep\n"
+    "heaplimit 0\nvst\ncsr 0\nend",
+    /* a sub-program has its own cursors: they are closed when it returns, and its caller's are as they were */
+    "new\nset nTab 1\nsub\nop IfNullRow 0 8 2\nop Integer 7 1 0\nop MakeRecord 1 1 2\nop OpenPseudo 0 2 1\n"
+    "op Column 0 0 1\nop MemMax 5 1 0\nop Halt 0 0 0\nop Integer 100 1 0\nop MemMax 5 1 0\nop Halt 0 0 0\n"
+    "set nMem 2\nset nTab 1\nendsub\nop Integer 3 1 0\nop MakeRecord 1 1 2\nop OpenPseudo 0 2 1\n"
+    "op Integer 0 5 0\nop4prog Program 6 0 7 0\nop Column 0 0 3\nop ResultRow 3 3 0\nop IfPos 4 5 1\n"
+    "op Halt 0 0 0\nset nMem 8\nready\nreg 4 i 1\nstep\nregs 3 3\nframes\ncsr 0\nstep\nregs 3 3\nframes\n"
+    "step\nvst\nend",
+    /* a sub-program with two cursors that calls another: an error closes the cursors of every frame */
+    "new\nset nTab 2\nsub\nop NullRow 0 0 0\nop NullRow 1 0 0\nop OpenPseudo 2 1 4\nop4 Halt 1 2 0 0 stop\n"
+    "set nMem 1\nset nTab 3\nendsub\nsub\nop OpenPseudo 1 1 3\nop NullRow 0 0 0\nop4prog Program 1 0 2 0\n"
+    "op Halt 0 0 0\nset nMem 2\nset nTab 2\nendsub\nop NullRow 1 0 0\nop OpenPseudo 0 1 2\n"
+    "op ResultRow 1 1 0\nop4prog Program 1 0 2 1\nop ResultRow 1 1 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "reg 1 x \\02\\09\nstep\nframes\ncsr 0\ncsr 1\nstep\nvst\ndbst\nframes\nsreset\nframes\nend",
+    /* IsType of a register: every type against every mask (a register counts the masks that do not match) */
+    "new\nop4int IsType -1 3 1 0\nchp5 1\nop AddImm 8 1 0\nop4int IsType -1 5 1 0\nchp5 2\nop AddImm 8 2 0\n"
+    "op4int IsType -1 7 1 0\nchp5 4\nop AddImm 8 4 0\nop4int IsType -1 9 1 0\nchp5 8\nop AddImm 8 8 0\n"
+    "op4int IsType -1 11 1 0\nchp5 16\nop AddImm 8 16 0\nop4int IsType -1 13 1 0\nchp5 0\nop AddImm 8 32 0\n"
+    "op4int IsType -1 15 1 0\nchp5 31\nop AddImm 8 31 0\nop4int IsType -1 17 1 0\nchp5 6\nop AddImm 8 6 0\n"
+    "op4int IsType -1 19 2 0\nchp5 1\nop AddImm 9 1 0\nop4int IsType -1 21 2 0\nchp5 2\nop AddImm 9 2 0\n"
+    "op4int IsType -1 23 2 0\nchp5 4\nop AddImm 9 4 0\nop4int IsType -1 25 2 0\nchp5 8\nop AddImm 9 8 0\n"
+    "op4int IsType -1 27 2 0\nchp5 16\nop AddImm 9 16 0\nop4int IsType -1 29 2 0\nchp5 0\nop AddImm 9 32 0\n"
+    "op4int IsType -1 31 2 0\nchp5 31\nop AddImm 9 31 0\nop4int IsType -1 33 2 0\nchp5 6\nop AddImm 9 6 0\n"
+    "op4int IsType -1 35 3 0\nchp5 1\nop AddImm 10 1 0\nop4int IsType -1 37 3 0\nchp5 2\nop AddImm 10 2 0\n"
+    "op4int IsType -1 39 3 0\nchp5 4\nop AddImm 10 4 0\nop4int IsType -1 41 3 0\nchp5 8\nop AddImm 10 8 0\n"
+    "op4int IsType -1 43 3 0\nchp5 16\nop AddImm 10 16 0\nop4int IsType -1 45 3 0\nchp5 0\n"
+    "op AddImm 10 32 0\nop4int IsType -1 47 3 0\nchp5 31\nop AddImm 10 31 0\nop4int IsType -1 49 3 0\n"
+    "chp5 6\nop AddImm 10 6 0\nop4int IsType -1 51 4 0\nchp5 1\nop AddImm 11 1 0\nop4int IsType -1 53 4 0\n"
+    "chp5 2\nop AddImm 11 2 0\nop4int IsType -1 55 4 0\nchp5 4\nop AddImm 11 4 0\nop4int IsType -1 57 4 0\n"
+    "chp5 8\nop AddImm 11 8 0\nop4int IsType -1 59 4 0\nchp5 16\nop AddImm 11 16 0\nop4int IsType -1 61 4 0\n"
+    "chp5 0\nop AddImm 11 32 0\nop4int IsType -1 63 4 0\nchp5 31\nop AddImm 11 31 0\n"
+    "op4int IsType -1 65 4 0\nchp5 6\nop AddImm 11 6 0\nop4int IsType -1 67 5 0\nchp5 1\nop AddImm 12 1 0\n"
+    "op4int IsType -1 69 5 0\nchp5 2\nop AddImm 12 2 0\nop4int IsType -1 71 5 0\nchp5 4\nop AddImm 12 4 0\n"
+    "op4int IsType -1 73 5 0\nchp5 8\nop AddImm 12 8 0\nop4int IsType -1 75 5 0\nchp5 16\nop AddImm 12 16 0\n"
+    "op4int IsType -1 77 5 0\nchp5 0\nop AddImm 12 32 0\nop4int IsType -1 79 5 0\nchp5 31\n"
+    "op AddImm 12 31 0\nop4int IsType -1 81 5 0\nchp5 6\nop AddImm 12 6 0\nop4int IsType -1 83 6 0\nchp5 1\n"
+    "op AddImm 13 1 0\nop4int IsType -1 85 6 0\nchp5 2\nop AddImm 13 2 0\nop4int IsType -1 87 6 0\nchp5 4\n"
+    "op AddImm 13 4 0\nop4int IsType -1 89 6 0\nchp5 8\nop AddImm 13 8 0\nop4int IsType -1 91 6 0\nchp5 16\n"
+    "op AddImm 13 16 0\nop4int IsType -1 93 6 0\nchp5 0\nop AddImm 13 32 0\nop4int IsType -1 95 6 0\n"
+    "chp5 31\nop AddImm 13 31 0\nop4int IsType -1 97 6 0\nchp5 6\nop AddImm 13 6 0\nop4int IsType -1 99 7 0\n"
+    "chp5 1\nop AddImm 14 1 0\nop4int IsType -1 101 7 0\nchp5 2\nop AddImm 14 2 0\nop4int IsType -1 103 7 0\n"
+    "chp5 4\nop AddImm 14 4 0\nop4int IsType -1 105 7 0\nchp5 8\nop AddImm 14 8 0\nop4int IsType -1 107 7 0\n"
+    "chp5 16\nop AddImm 14 16 0\nop4int IsType -1 109 7 0\nchp5 0\nop AddImm 14 32 0\n"
+    "op4int IsType -1 111 7 0\nchp5 31\nop AddImm 14 31 0\nop4int IsType -1 113 7 0\nchp5 6\n"
+    "op AddImm 14 6 0\nop ResultRow 8 7 0\nop Halt 0 0 0\nset nMem 14\nready\nreg 1 i 5\n"
+    "reg 2 r 400921fb54442d18\nreg 3 s text\nreg 4 b blob\nreg 5 n\nreg 6 z 3\nreg 7 t ~\nreg 8 i 0\n"
+    "reg 9 i 0\nreg 10 i 0\nreg 11 i 0\nreg 12 i 0\nreg 13 i 0\nreg 14 i 0\nstep\nregs 8 7\nend",
+    /* IsType of a column whose type is parsed: every serial type against every mask */
+    "new\nset nTab 2\nop OpenPseudo 0 1 9\nop Column 0 8 2\nop OpenPseudo 1 20 7\nop Column 1 6 21\n"
+    "op4int IsType 0 7 0 3\nchp5 1\nop AddImm 3 1 0\nop4int IsType 0 9 0 3\nchp5 2\nop AddImm 3 2 0\n"
+    "op4int IsType 0 11 0 3\nchp5 4\nop AddImm 3 4 0\nop4int IsType 0 13 0 3\nchp5 8\nop AddImm 3 8 0\n"
+    "op4int IsType 0 15 0 3\nchp5 16\nop AddImm 3 16 0\nop4int IsType 0 17 1 3\nchp5 1\nop AddImm 4 1 0\n"
+    "op4int IsType 0 19 1 3\nchp5 2\nop AddImm 4 2 0\nop4int IsType 0 21 1 3\nchp5 4\nop AddImm 4 4 0\n"
+    "op4int IsType 0 23 1 3\nchp5 8\nop AddImm 4 8 0\nop4int IsType 0 25 1 3\nchp5 16\nop AddImm 4 16 0\n"
+    "op4int IsType 0 27 2 3\nchp5 1\nop AddImm 5 1 0\nop4int IsType 0 29 2 3\nchp5 2\nop AddImm 5 2 0\n"
+    "op4int IsType 0 31 2 3\nchp5 4\nop AddImm 5 4 0\nop4int IsType 0 33 2 3\nchp5 8\nop AddImm 5 8 0\n"
+    "op4int IsType 0 35 2 3\nchp5 16\nop AddImm 5 16 0\nop4int IsType 0 37 3 3\nchp5 1\nop AddImm 6 1 0\n"
+    "op4int IsType 0 39 3 3\nchp5 2\nop AddImm 6 2 0\nop4int IsType 0 41 3 3\nchp5 4\nop AddImm 6 4 0\n"
+    "op4int IsType 0 43 3 3\nchp5 8\nop AddImm 6 8 0\nop4int IsType 0 45 3 3\nchp5 16\nop AddImm 6 16 0\n"
+    "op4int IsType 0 47 4 3\nchp5 1\nop AddImm 7 1 0\nop4int IsType 0 49 4 3\nchp5 2\nop AddImm 7 2 0\n"
+    "op4int IsType 0 51 4 3\nchp5 4\nop AddImm 7 4 0\nop4int IsType 0 53 4 3\nchp5 8\nop AddImm 7 8 0\n"
+    "op4int IsType 0 55 4 3\nchp5 16\nop AddImm 7 16 0\nop4int IsType 0 57 5 3\nchp5 1\nop AddImm 8 1 0\n"
+    "op4int IsType 0 59 5 3\nchp5 2\nop AddImm 8 2 0\nop4int IsType 0 61 5 3\nchp5 4\nop AddImm 8 4 0\n"
+    "op4int IsType 0 63 5 3\nchp5 8\nop AddImm 8 8 0\nop4int IsType 0 65 5 3\nchp5 16\nop AddImm 8 16 0\n"
+    "op4int IsType 0 67 6 3\nchp5 1\nop AddImm 9 1 0\nop4int IsType 0 69 6 3\nchp5 2\nop AddImm 9 2 0\n"
+    "op4int IsType 0 71 6 3\nchp5 4\nop AddImm 9 4 0\nop4int IsType 0 73 6 3\nchp5 8\nop AddImm 9 8 0\n"
+    "op4int IsType 0 75 6 3\nchp5 16\nop AddImm 9 16 0\nop4int IsType 0 77 7 3\nchp5 1\nop AddImm 10 1 0\n"
+    "op4int IsType 0 79 7 3\nchp5 2\nop AddImm 10 2 0\nop4int IsType 0 81 7 3\nchp5 4\nop AddImm 10 4 0\n"
+    "op4int IsType 0 83 7 3\nchp5 8\nop AddImm 10 8 0\nop4int IsType 0 85 7 3\nchp5 16\nop AddImm 10 16 0\n"
+    "op4int IsType 0 87 8 3\nchp5 1\nop AddImm 11 1 0\nop4int IsType 0 89 8 3\nchp5 2\nop AddImm 11 2 0\n"
+    "op4int IsType 0 91 8 3\nchp5 4\nop AddImm 11 4 0\nop4int IsType 0 93 8 3\nchp5 8\nop AddImm 11 8 0\n"
+    "op4int IsType 0 95 8 3\nchp5 16\nop AddImm 11 16 0\nop4int IsType 1 97 0 3\nchp5 1\nop AddImm 22 1 0\n"
+    "op4int IsType 1 99 0 3\nchp5 12\nop AddImm 22 12 0\nop4int IsType 1 101 1 3\nchp5 1\nop AddImm 23 1 0\n"
+    "op4int IsType 1 103 1 3\nchp5 12\nop AddImm 23 12 0\nop4int IsType 1 105 2 3\nchp5 1\nop AddImm 24 1 0\n"
+    "op4int IsType 1 107 2 3\nchp5 12\nop AddImm 24 12 0\nop4int IsType 1 109 3 3\nchp5 1\nop AddImm 25 1 0\n"
+    "op4int IsType 1 111 3 3\nchp5 12\nop AddImm 25 12 0\nop4int IsType 1 113 4 3\nchp5 1\nop AddImm 26 1 0\n"
+    "op4int IsType 1 115 4 3\nchp5 12\nop AddImm 26 12 0\nop4int IsType 1 117 5 3\nchp5 1\nop AddImm 27 1 0\n"
+    "op4int IsType 1 119 5 3\nchp5 12\nop AddImm 27 12 0\nop4int IsType 1 121 6 3\nchp5 1\nop AddImm 28 1 0\n"
+    "op4int IsType 1 123 6 3\nchp5 12\nop AddImm 28 12 0\nop Column 0 8 12\nop Column 0 7 13\n"
+    "op ResultRow 2 12 0\nop ResultRow 21 8 0\nop Halt 0 0 0\nset nMem 28\nready\n"
+    "reg 1 x \\0a\\00\\01\\08\\09\\07\\0f\\0e\\0a\\0b\\05\\40\\09\\21\\fb\\54\\44\\2d\\18\\61\\62\n"
+    "reg 20 x \\08\\02\\03\\04\\05\\06\\0c\\0d\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\\00\n"
+    "reg 3 i 0\nreg 4 i 0\nreg 5 i 0\nreg 6 i 0\nreg 7 i 0\nreg 8 i 0\nreg 9 i 0\nreg 10 i 0\nreg 11 i 0\n"
+    "reg 22 i 0\nreg 23 i 0\nreg 24 i 0\nreg 25 i 0\nreg 26 i 0\nreg 27 i 0\nreg 28 i 0\nstep\nregs 2 12\n"
+    "csr 0\ncsr 1\nstep\nregs 21 8\nend",
+    /* IsType of a column that is not parsed yet takes the type from P4 */
+    "new\nset nTab 1\nop OpenPseudo 0 1 9\nop Column 0 1 2\nop4int IsType 0 5 5 1\nchp5 1\nop AddImm 3 1 0\n"
+    "op4int IsType 0 7 5 1\nchp5 2\nop AddImm 3 2 0\nop4int IsType 0 9 5 1\nchp5 4\nop AddImm 3 4 0\n"
+    "op4int IsType 0 11 5 1\nchp5 8\nop AddImm 3 8 0\nop4int IsType 0 13 5 1\nchp5 16\nop AddImm 3 16 0\n"
+    "op4int IsType 0 15 5 2\nchp5 1\nop AddImm 4 1 0\nop4int IsType 0 17 5 2\nchp5 2\nop AddImm 4 2 0\n"
+    "op4int IsType 0 19 5 2\nchp5 4\nop AddImm 4 4 0\nop4int IsType 0 21 5 2\nchp5 8\nop AddImm 4 8 0\n"
+    "op4int IsType 0 23 5 2\nchp5 16\nop AddImm 4 16 0\nop4int IsType 0 25 5 3\nchp5 1\nop AddImm 5 1 0\n"
+    "op4int IsType 0 27 5 3\nchp5 2\nop AddImm 5 2 0\nop4int IsType 0 29 5 3\nchp5 4\nop AddImm 5 4 0\n"
+    "op4int IsType 0 31 5 3\nchp5 8\nop AddImm 5 8 0\nop4int IsType 0 33 5 3\nchp5 16\nop AddImm 5 16 0\n"
+    "op4int IsType 0 35 5 4\nchp5 1\nop AddImm 6 1 0\nop4int IsType 0 37 5 4\nchp5 2\nop AddImm 6 2 0\n"
+    "op4int IsType 0 39 5 4\nchp5 4\nop AddImm 6 4 0\nop4int IsType 0 41 5 4\nchp5 8\nop AddImm 6 8 0\n"
+    "op4int IsType 0 43 5 4\nchp5 16\nop AddImm 6 16 0\nop4int IsType 0 45 5 5\nchp5 1\nop AddImm 7 1 0\n"
+    "op4int IsType 0 47 5 5\nchp5 2\nop AddImm 7 2 0\nop4int IsType 0 49 5 5\nchp5 4\nop AddImm 7 4 0\n"
+    "op4int IsType 0 51 5 5\nchp5 8\nop AddImm 7 8 0\nop4int IsType 0 53 5 5\nchp5 16\nop AddImm 7 16 0\n"
+    "op4int IsType 0 55 2 5\nchp5 16\nop AddImm 8 1 0\nop4int IsType 0 57 1 5\nchp5 16\nop AddImm 8 2 0\n"
+    "op ResultRow 2 7 0\nop Halt 0 0 0\nset nMem 8\nready\n"
+    "reg 1 x \\0a\\00\\01\\08\\09\\07\\0f\\0e\\0a\\0b\\05\\40\\09\\21\\fb\\54\\44\\2d\\18\\61\\62\n"
+    "reg 3 i 0\nreg 4 i 0\nreg 5 i 0\nreg 6 i 0\nreg 7 i 0\nreg 8 i 0\nstep\nregs 2 7\ncsr 0\nend",
+    /* RowSetAdd and RowSetRead: the values come out once each, smallest first, and the register is then NULL */
+    "new\nop RowSetAdd 1 10 0\nop RowSetAdd 1 11 0\nop RowSetAdd 1 12 0\nop RowSetAdd 1 13 0\n"
+    "op RowSetAdd 1 14 0\nop RowSetAdd 1 15 0\nop RowSetRead 1 10 2\nop ResultRow 2 1 0\nop Goto 0 7 0\n"
+    "op RowSetRead 1 12 2\nop Integer 1 3 0\nop ResultRow 1 3 0\nop RowSetAdd 1 10 0\nop Integer 8 1 0\n"
+    "op RowSetAdd 4 11 0\nop ResultRow 1 4 0\nop Halt 0 0 0\nset nMem 15\nready\nreg 10 i 5\nreg 11 i 3\n"
+    "reg 12 i 9\nreg 13 i 3\nreg 14 i -1\nreg 15 i 7\nreg 1 s was1\nreg 2 s was2\nreg 3 s was3\nstep\n"
+    "regs 1 2\nstep\nregs 2 1\nstep\nregs 2 1\nstep\nregs 2 1\nstep\nregs 2 1\nstep\nregs 1 3\nstep\n"
+    "regs 1 4\nstep\nvst\nend",
+    /* RowSetTest: a value is found if an earlier set put it in; the last set (-1) adds nothing */
+    "new\nop Integer 5 3 0\nop4int RowSetTest 1 4 3 0\nop AddImm 4 1 0\nop Integer 8 3 0\n"
+    "op4int RowSetTest 1 7 3 0\nop AddImm 4 2 0\nop Integer 5 3 0\nop4int RowSetTest 1 10 3 1\n"
+    "op AddImm 4 4 0\nop Integer 6 3 0\nop4int RowSetTest 1 13 3 1\nop AddImm 4 8 0\nop Integer 6 3 0\n"
+    "op4int RowSetTest 1 16 3 1\nop AddImm 4 16 0\nop Integer 6 3 0\nop4int RowSetTest 1 19 3 2\n"
+    "op AddImm 4 32 0\nop Integer 8 3 0\nop4int RowSetTest 1 22 3 2\nop AddImm 4 64 0\nop Integer 7 3 0\n"
+    "op4int RowSetTest 1 25 3 2\nop AddImm 4 128 0\nop Integer 9 3 0\nop4int RowSetTest 1 28 3 -1\n"
+    "op AddImm 4 256 0\nop Integer 9 3 0\nop4int RowSetTest 1 31 3 -1\nop AddImm 4 512 0\nop Integer 5 3 0\n"
+    "op4int RowSetTest 1 34 3 -1\nop AddImm 4 1024 0\nop Integer 7 3 0\nop4int RowSetTest 1 37 3 -1\n"
+    "op AddImm 4 2048 0\nop Integer 7 3 0\nop4int RowSetTest 1 40 3 3\nop AddImm 4 4096 0\nop Integer 9 3 0\n"
+    "op4int RowSetTest 1 43 3 3\nop AddImm 4 8192 0\nop Integer 9 3 0\nop4int RowSetTest 1 46 3 4\n"
+    "op AddImm 4 16384 0\nop ResultRow 1 4 0\nop Halt 0 0 0\nset nMem 4\nready\nreg 4 i 0\nreg 1 s was1\n"
+    "step\nregs 1 4\nend",
+    /* a RowSet of more entries than one chunk holds, added out of order: read back in order */
+    "new\nop RowSetAdd 1 3 0\nop AddImm 3 -7 0\nop DecrJumpZero 2 5 0\nop Goto 0 1 0\nop RowSetRead 1 9 4\n"
+    "op AddImm 5 1 0\nop Add 4 6 6\nop Goto 0 5 0\nop ResultRow 4 3 0\nop Halt 0 0 0\nset nMem 6\nready\n"
+    "reg 2 i 100\nreg 3 i 1000\nreg 5 i 0\nreg 6 i 0\nstep\nregs 1 6\ncounter 4\nend",
+    /* RowSetTest over three sets of more entries than one chunk holds */
+    "new\nop4int RowSetTest 1 2 3 0\nop AddImm 3 3 0\nop DecrJumpZero 2 5 0\nop Goto 0 1 0\n"
+    "op Integer 0 3 0\nop Integer 150 2 0\nop4int RowSetTest 1 9 3 1\nop Goto 0 10 0\nop AddImm 4 1 0\n"
+    "op AddImm 3 2 0\nop DecrJumpZero 2 13 0\nop Goto 0 7 0\nop Integer 0 3 0\nop Integer 310 2 0\n"
+    "op4int RowSetTest 1 17 3 -1\nop Goto 0 18 0\nop AddImm 5 1 0\nop AddImm 3 1 0\nop DecrJumpZero 2 21 0\n"
+    "op Goto 0 15 0\nop ResultRow 4 2 0\nop Halt 0 0 0\nset nMem 5\nready\nreg 2 i 100\nreg 3 i 0\n"
+    "reg 4 i 0\nreg 5 i 0\nstep\nregs 1 5\ncounter 4\nend",
+    /* a register that holds a RowSet is released when it is written, and when a Column is read into it */
+    "new\nset nTab 1\nop RowSetAdd 1 3 0\nop RowSetAdd 2 3 0\nop RowSetAdd 4 3 0\nop ResultRow 1 4 0\n"
+    "op Integer 6 1 0\nop OpenPseudo 0 5 1\nop Column 0 0 2\nop Null 0 4 0\nop ResultRow 1 4 0\n"
+    "op Halt 0 0 0\nset nMem 5\nready\nreg 3 i 12\nreg 5 x \\02\\09\nstep\nregs 1 4\nheaplimit 1\nstep\n"
+    "regs 1 4\nheaplimit 0\nend",
+    /* a register that holds a RowSet is moved with it */
+    "new\nop RowSetAdd 1 3 0\nop RowSetAdd 1 4 0\nop Move 1 6 1\nop RowSetRead 6 7 7\nop ResultRow 7 1 0\n"
+    "op Goto 0 4 0\nop RowSetRead 1 9 7\nop Integer 1 5 0\nop ResultRow 5 3 0\nop Halt 0 0 0\nset nMem 7\n"
+    "ready\nreg 3 i 12\nreg 4 i 4\nreg 5 i 0\nstep\nregs 1 1\nregs 6 2\nstep\nregs 6 2\nstep\nregs 5 3\n"
+    "regs 1 1\nend",
+    /* RowSetRead checks for an interrupt, with a value and without: the progress handler is called, and can stop it */
+    "new\nop RowSetAdd 1 3 0\nop RowSetAdd 1 4 0\nop RowSetRead 1 7 2\nop Integer 1 5 0\n"
+    "op RowSetRead 1 7 2\nop RowSetRead 1 7 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 5\nready\n"
+    "reg 3 i 5\nreg 4 i 9\nprogress 1 0\nstep\nregs 1 2\ncounter 4\nsreset\nreg 3 i 5\nreg 4 i 9\n"
+    "progress 1 2\nstep\nvst\ndbst\ncounter 4\nend",
+    /* RowSetRead of an empty set checks for an interrupt as it jumps: the handler stops it at its seventh step */
+    "new\nop RowSetAdd 1 3 0\nop RowSetAdd 1 4 0\nop RowSetRead 1 7 2\nop Integer 1 5 0\n"
+    "op RowSetRead 1 7 2\nop RowSetRead 1 7 2\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 5\nready\n"
+    "reg 3 i 5\nreg 4 i 9\nprogress 7 1\nstep\nvst\ndbst\ncounter 4\nend",
+    /* a register with a buffer of its own gives it back before it holds a RowSet */
+    "new\nop RowSetAdd 1 2 0\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\nready\n"
+    "reg 1 s rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr\n"
+    "reg 2 i 5\nheaplimit 200\nstep\nheaplimit 0\nvst\nregs 1 2\ncounter 4\nend",
+    /* RowSetAdd that cannot allocate its RowSet */
+    "new\nop RowSetAdd 1 2 0\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 5\nheaplimit 1\n"
+    "step\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* RowSetAdd that cannot allocate the chunk of its entries: the value is dropped, the next check stops */
+    "new\nop RowSetAdd 1 2 0\nop Integer 9 3 0\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 2 i 5\nheaplimit 100\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* RowSetTest that cannot allocate its RowSet */
+    "new\nop4int RowSetTest 1 3 2 0\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 2\nready\nreg 2 i 5\n"
+    "heaplimit 1\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* RowSetTest that cannot allocate the chunk of its entries: the value is dropped, the next check stops */
+    "new\nop4int RowSetTest 1 3 2 0\nop Integer 9 3 0\nop ResultRow 2 1 0\nop Halt 0 0 0\nset nMem 3\nready\n"
+    "reg 2 i 5\nheaplimit 100\nstep\nheaplimit 0\nvst\ndbst\ncounter 4\nend",
+    /* RowSetTest that cannot allocate the tree of an earlier set does not find its values */
+    "new\nop4int RowSetTest 1 2 3 0\nop AddImm 3 1 0\nop DecrJumpZero 2 5 0\nop Goto 0 1 0\n"
+    "op ResultRow 3 1 0\nop Integer 5 3 0\nop4int RowSetTest 1 10 3 1\nop ResultRow 3 1 0\nop Halt 0 0 0\n"
+    "op ResultRow 3 1 0\nop Halt 0 0 0\nset nMem 3\nready\nreg 2 i 42\nreg 3 i 0\nstep\nregs 2 2\n"
+    "heaplimit 100\nstep\nheaplimit 0\nvst\ndbst\nsreset\nreg 2 i 41\nreg 3 i 0\nstep\nheaplimit 100\nstep\n"
+    "heaplimit 0\nvst\nregs 3 1\nend",
+    /* FilterAdd and Filter: the hash of integers, reals, text, blobs, NULL and several registers; the counters */
+    "new\nop Blob 5 1 0\nop Blob 5 2 0\nop Blob 1 18 0\nop4int FilterAdd 1 0 3 1\nop4int FilterAdd 1 0 4 1\n"
+    "op4int FilterAdd 1 0 5 1\nop4int FilterAdd 1 0 6 1\nop4int FilterAdd 1 0 7 1\nop4int FilterAdd 1 0 8 1\n"
+    "op4int FilterAdd 1 0 9 3\nop4int FilterAdd 1 0 12 2\nop4int FilterAdd 18 0 3 1\n"
+    "op4int FilterAdd 18 0 6 1\nop ResultRow 1 2 0\nop4int Filter 1 17 3 1\nop AddImm 19 1 0\n"
+    "op4int Filter 1 19 4 1\nop AddImm 19 2 0\nop4int Filter 1 21 5 1\nop AddImm 19 4 0\n"
+    "op4int Filter 1 23 6 1\nop AddImm 19 8 0\nop4int Filter 1 25 7 1\nop AddImm 19 16 0\n"
+    "op4int Filter 1 27 8 1\nop AddImm 19 32 0\nop4int Filter 1 29 9 3\nop AddImm 19 64 0\n"
+    "op4int Filter 1 31 12 2\nop AddImm 19 128 0\nop4int Filter 1 33 14 0\nop AddImm 19 256 0\n"
+    "op4int Filter 1 35 13 1\nop AddImm 19 512 0\nop4int Filter 1 37 15 1\nop AddImm 19 1024 0\n"
+    "op4int Filter 1 39 16 1\nop AddImm 19 2048 0\nop4int Filter 1 41 17 1\nop AddImm 19 4096 0\n"
+    "op4int Filter 2 43 3 1\nop AddImm 20 1 0\nop4int Filter 18 45 6 1\nop AddImm 20 2 0\n"
+    "op4int Filter 18 47 4 1\nop AddImm 20 4 0\nop ResultRow 19 2 0\nop Halt 0 0 0\nset nMem 20\nready\n"
+    "reg 3 i 5\nreg 4 i -1\nreg 5 r 4034c00000000000\nreg 6 s text\nreg 7 b blob\nreg 8 n\n"
+    "reg 9 i 9223372036854775807\nreg 10 i 9223372036854775807\nreg 11 i 9\nreg 12 i 30\nreg 13 i 46\n"
+    "reg 14 i 99\nreg 15 i 45\nreg 16 i 6\nreg 17 r c000000000000000\nreg 19 i 0\nreg 20 i 0\nstep\n"
+    "regs 1 2\nregs 18 1\ncounter 7\ncounter 8\nstep\nregs 19 2\ncounter 7\ncounter 8\ncounter 4\nsreset\n"
+    "counter 7\ncounter 8\nend",
     /* ---- end of the interpreter cases ---- */
   };
   int i;

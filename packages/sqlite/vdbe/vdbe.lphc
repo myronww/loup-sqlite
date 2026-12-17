@@ -23,9 +23,9 @@
 # - sqlite3_log is not ported: an aborted statement is not logged.
 # Left out, each with what brings it:
 # - the opcodes that read or write a cursor, the b-tree or the schema, and OP_Savepoint, OP_Transaction and
-#   the cookies (E08, E10 s3, E13, E23); the RowSet, Bloom filter, function and aggregate opcodes, OP_IsType
-#   and OP_Column over a pseudo-table (later in E10 s2). An opcode that is not ported stops the program,
-#   saying which it is;
+#   the cookies (E08, E10 s3, E13, E23); the function and aggregate opcodes (later in E10 s2). OP_Column
+#   reads the row of a pseudo-table only, and OP_NullRow does not clear a b-tree cursor: both stop the program
+#   on a b-tree cursor (E08). An opcode that is not ported stops the program, saying which it is;
 # - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
 #   sqlite3ResetOneSchema after a failed schema change (with OP_SetCookie and OP_ParseSchema), sqlite3VdbeEnter
 #   and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
@@ -37,10 +37,11 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, S
                            SQLITE_DONE, SQLITE_SCHEMA, SQLITE_TOOBIG, SQLITE_MISMATCH, SQLITE_CORRUPT,
                            SQLITE_IOERR_NOMEM, SQLITE_IOERR_CORRUPTFS, SQLITE_ABORT_ROLLBACK,
                            SQLITE_CONSTRAINT_DATATYPE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH,
-                           SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_STMTSTATUS_VM_STEP, SQLITE_STMTSTATUS_RUN);
+                           SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_STMTSTATUS_VM_STEP, SQLITE_STMTSTATUS_RUN,
+                           SQLITE_STMTSTATUS_FILTER_MISS, SQLITE_STMTSTATUS_FILTER_HIT);
 from sqlite.db import (Sqlite3, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, expirePreparedStatements);
 from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit);
-from sqlite.mem.malloc import (dbMallocRaw, oomFault);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
 from sqlite.compile.objects import (OE_Ignore, OPFLAG_PERMUTE, SQLITE_JUMPIFNULL, SQLITE_NULLEQ,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL, COLFLAG_GENERATED,
                                     COLFLAG_VIRTUAL, COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL,
@@ -56,15 +57,17 @@ from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int,
                                  memMakeWriteable, expandBlob, memExpandBlob, memStringify, memRelease, intValue,
                                  realValue, booleanValue, memIntegerify, memRealify, memCast, memSetNull,
                                  memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove,
-                                 memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare);
-from sqlite.vdbe.record import (makeRecord);
+                                 memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet);
+from sqlite.vdbe.record import (makeRecord, recordColumn);
 from sqlite.vdbe.opcodes import (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_BitAnd, OP_BitOr, OP_ShiftLeft,
                                  OP_Ne, OP_Eq, OP_Gt, OP_Le, OP_Lt, OP_Ge, OP_And, OP_Once, OP_String,
                                  OP_Trace, opcodeName);
-from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, P4_DYNAMIC, SQLITE_PREPARE_SAVESQL,
-                                 SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE);
+from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, P4_DYNAMIC, P4_MEM, SQLITE_PREPARE_SAVESQL,
+                                 SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE,
+                                 CURTYPE_BTREE, CURTYPE_PSEUDO, CACHE_STALE);
 from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
-                                 transferError, setChanges, frameRestore, frameMemDel, initMemArray);
+                                 transferError, setChanges, frameRestore, frameMemDel, initMemArray, freeCursor,
+                                 freeCursorNN);
 
 const LARGEST_INT64: int = 9223372036854775807;
 const SMALLEST_INT64: int = -9223372036854775807 - 1;
@@ -72,6 +75,9 @@ const SMALLEST_INT64: int = -9223372036854775807 - 1;
 # C: ROUND8(sizeof(VdbeFrame)) on the oracle build: what a frame is charged before its registers, cursors and
 # OP_Once flags (decision 0005)
 const SIZEOF_FRAME: int = 112;
+# C: ROUND8P(sizeof(VdbeCursor)) and sqlite3BtreeCursorSize() on the oracle build
+const SIZEOF_CURSOR: int = 120;
+const SIZEOF_BTCURSOR: int = 296;
 
 # C: sqlite3GlobalConfig.iOnceResetThreshold (SQLITE_DEFAULT_..., 0x7ffffffe)
 const ONCE_RESET_THRESHOLD: int = 0x7ffffffe;
@@ -102,6 +108,39 @@ class Exec {
         this.p = p;
         this.db = p.db;
     }
+}
+
+# Allocate VdbeCursor number iCur. Return None if a memory allocation fails.
+#
+# The memory cell for cursor 0 is aMem[0]. The rest are allocated from the top of the register space: cursor 1
+# is at aMem[p.nMem-1], cursor 2 at aMem[p.nMem-2], and so forth. The cell is charged what C allocates in it for
+# the cursor, and keeps that charge when the cursor is closed, as C keeps the allocation.
+# C: allocateCursor
+safe func allocateCursor(p: Vdbe, iCur: int, nField: int, eCurType: int): Option[VdbeCursor] {
+    let pMem = if (iCur > 0) { p.aMem[p.nMem - iCur] } else { p.aMem[0] };
+    var nByte = SIZEOF_CURSOR + 2 * 4 * nField;
+    if (eCurType == CURTYPE_BTREE) { nByte += SIZEOF_BTCURSOR; }
+    let a = p;
+    match (a.apCsr[iCur]) {
+        Some(c) => {
+            freeCursorNN(p, c);
+            a.apCsr[iCur] = None;
+        }
+        None => {}
+    }
+    if (pMem.szMalloc < nByte) {
+        if (pMem.szMalloc > 0) {
+            dbFree(pMem.db, pMem.szMalloc);
+        }
+        pMem.szMalloc = dbMallocRaw(pMem.db, nByte);
+        if (pMem.szMalloc == 0) {
+            return None;
+        }
+    }
+    let pCx = VdbeCursor(nField);
+    pCx.eCurType = eCurType;
+    a.apCsr[iCur] = Some(pCx);
+    return Some(pCx);
 }
 
 # Try to convert the type of a function argument or a result column into a numeric representation. Use either
@@ -157,6 +196,28 @@ safe func out2Prerelease(p: Vdbe, pOp: VdbeOp): Mem {
     }
     pOut.flags = MEM_Int;
     return pOut;
+}
+
+# Compute a bloom filter hash using pOp.p4i registers from the register array starting with pOp.p3.
+# C: filterHash
+func filterHash(p: Vdbe, pOp: VdbeOp): wrapping uint64 {
+    var h: wrapping uint64 = 0;
+    var i = pOp.p3;
+    let mx = i + pOp.p4i;
+    while (i < mx) {
+        let pMem = p.aMem[i];
+        if ((pMem.flags & (MEM_Int | MEM_IntReal)) != 0) {
+            h += (pMem.i as wrapping int64) as wrapping uint64;
+        } else if ((pMem.flags & MEM_Real) != 0) {
+            h += (intValue(pMem) as wrapping int64) as wrapping uint64;
+        } else if ((pMem.flags & (MEM_Str | MEM_Blob)) != 0) {
+            # All strings have the same hash and all blobs have the same hash, though, at least, those hashes
+            # are different from each other and from NULL.
+            h += (4093 + (pMem.flags & (MEM_Str | MEM_Blob))) as wrapping uint64;
+        }
+        i += 1;
+    }
+    return h;
 }
 
 # Return the symbolic name for the data type of a pMem
@@ -1457,6 +1518,60 @@ safe func opIsNull(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: IsType P1 P2 P3 P4 P5
+#
+# Jump to P2 if the type of a column in a btree is one of the types specified by the P5 bitmask.
+#
+# P1 is normally a cursor on a btree for which the row decode cache is valid through at least column P3. In
+# other words, there should have been a prior OP_Column for column P3 or greater. If the cursor is not valid,
+# then this opcode might give spurious results. The the btree row has fewer than P3 columns, then use P4 as the
+# datatype.
+#
+# If P1 is -1, then P3 is a register number and the datatype is taken from the value in that register.
+#
+# P5 is a bitmask of data types. SQLITE_INTEGER is the least significant (0x01) bit. SQLITE_FLOAT is the 0x02
+# bit. SQLITE_TEXT is 0x04. SQLITE_BLOB is 0x08. SQLITE_NULL is 0x10.
+#
+# WARNING: This opcode does not reliably distinguish between NULL and REAL when P1>=0. If the database contains
+# a NaN value, this opcode will think that the datatype is REAL when it should be NULL. When P1<0 and the value
+# is already stored in register P3, then this opcode does reliably distinguish between NULL and REAL. The
+# problem only arises then P1>=0.
+#
+# Take the jump to address P2 if and only if the datatype of the value determined by P1 and P3 corresponds to
+# one of the bits in the P5 bitmask.
+# C: case OP_IsType
+safe func opIsType(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    var typeMask = 0;
+    if (pOp.p1 >= 0) {
+        let pC = p.apCsr[pOp.p1].unwrap();
+        if (pOp.p3 < pC.rec.nHdrParsed) {
+            let serialType = pC.rec.aType[pOp.p3];
+            if (serialType >= 12) {
+                if ((serialType & 1) != 0) {
+                    typeMask = 0x04;    # SQLITE_TEXT
+                } else {
+                    typeMask = 0x08;    # SQLITE_BLOB
+                }
+            } else if (serialType == 0 || serialType >= 10) {
+                typeMask = 0x10;
+            } else if (serialType == 7) {
+                typeMask = 0x02;
+            } else {
+                typeMask = 0x01;
+            }
+        } else {
+            typeMask = 1 << (pOp.p4i - 1);
+        }
+    } else {
+        typeMask = 1 << (valueType(p.aMem[pOp.p3]) - 1);
+    }
+    if ((typeMask & pOp.p5) != 0) {
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
 # Opcode: ZeroOrNull P1 P2 P3 * *
 #
 # If both registers P1 and P3 are NOT NULL, then store a zero in register P2. If either registers P1 or P3 are
@@ -1482,6 +1597,90 @@ safe func opNotNull(x: Exec, pOp: VdbeOp): int {
         return D_JUMP;
     }
     return D_NEXT;
+}
+
+# Opcode: IfNullRow P1 P2 P3 * *
+#
+# Check the cursor P1 to see if it is currently pointing at a NULL row. If it is, then set register P3 to NULL
+# and jump immediately to P2. If P1 is not on a NULL row, then fall through without making any changes.
+#
+# If P1 is not an open cursor, then this opcode is a no-op.
+# C: case OP_IfNullRow
+safe func opIfNullRow(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    match (p.apCsr[pOp.p1]) {
+        Some(pC) => {
+            if (pC.nullRow != 0) {
+                memSetNull(edits: p.aMem[pOp.p3]);
+                return D_JUMP;
+            }
+        }
+        None => {}
+    }
+    return D_NEXT;
+}
+
+# Opcode: Column P1 P2 P3 P4 P5
+#
+# Interpret the data that cursor P1 points to as a structure built using the MakeRecord instruction. (See the
+# MakeRecord opcode for additional information about the format of the data.) Extract the P2-th column from
+# this record. If there are less than (P2+1) values in the record, extract a NULL.
+#
+# The value extracted is stored in register P3.
+#
+# If the record contains fewer than P2 fields, then extract a NULL. Or, if the P4 argument is a P4_MEM use the
+# value of the P4 argument as the result.
+#
+# If the OPFLAG_LENGTHARG bit is set in P5 then the result is guaranteed to only be used by the length()
+# function or the equivalent. The content of large blobs is not loaded, thus saving CPU cycles. If the
+# OPFLAG_TYPEOFARG bit is set then the result will only be used by the typeof() function or the IS NULL or IS
+# NOT NULL operators or the equivalent. In this case, all content loading can be omitted.
+#
+# The record is read by sqlite.vdbe.record's recordColumn, which is the rest of this case in C. Only the row of
+# a pseudo-table is read so far: the row of a b-tree cursor comes with the b-tree (E08).
+# C: case OP_Column
+safe func opColumn(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pDest = p.aMem[pOp.p3];
+    if (pC.cacheStatus != p.cacheCtr) {
+        if (pC.nullRow != 0) {
+            if (pC.eCurType == CURTYPE_PSEUDO && pC.seekResult > 0) {
+                # For the special case of as pseudo-cursor, the seekResult field identifies the register that
+                # holds the record
+                let pReg = p.aMem[pC.seekResult];
+                pC.rec.payloadSize = pReg.n;
+                pC.rec.szRow = pReg.n;
+                pC.rec.aRow = pReg.z;
+                pC.rec.rowOff = pReg.zOff;
+            } else {
+                memSetNull(edits: pDest);
+                return D_NEXT;
+            }
+        } else {
+            panic("sqlite.vdbe.vdbe: OP_Column on a b-tree cursor comes with the b-tree (E08)");
+        }
+        pC.cacheStatus = p.cacheCtr;
+        pC.rec.cacheValid = false;
+    } else if (pC.eCurType == CURTYPE_BTREE) {
+        panic("sqlite.vdbe.vdbe: OP_Column on a b-tree cursor comes with the b-tree (E08)");
+    }
+    let pDefault = if (pOp.p4type == P4_MEM) { pOp.pMem } else { None };
+    let rc = recordColumn(pC.rec, pOp.p2, edits: pDest, pDefault, x.encoding, x.db);
+    if (rc == SQLITE_OK) { return D_NEXT; }
+    if (rc == SQLITE_NOMEM) { return D_NOMEM; }
+    if (rc == SQLITE_TOOBIG) { return D_TOOBIG; }
+    if (rc != SQLITE_CORRUPT) {
+        panic("sqlite.vdbe.vdbe: OP_Column on a record with overflow pages comes with the b-tree (E08)");
+    }
+    # op_column_corrupt:
+    if (p.aOp[0].p3 > 0) {
+        x.pc = p.aOp[0].p3 - 1;
+        return D_NEXT;
+    }
+    x.rc = SQLITE_CORRUPT;
+    return D_ERROR;
 }
 
 # True for an integer that a REAL column keeps as an integer (48 bits).
@@ -1700,6 +1899,71 @@ safe func opAutoCommit(x0: Exec, pOp: VdbeOp): int {
     return D_ERROR;
 }
 
+# Opcode: SequenceTest P1 P2 * * *
+#
+# P1 is a sorter cursor. If the sequence counter is currently zero, jump to P2. Regardless of whether or not
+# the jump is taken, increment the the sequence value.
+# C: case OP_SequenceTest
+safe func opSequenceTest(x: Exec, pOp: VdbeOp): int {
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    let was = pC.seqCount;
+    pC.seqCount += 1;
+    if (was == 0) {
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
+# Opcode: OpenPseudo P1 P2 P3 * *
+#
+# Open a new cursor that points to a fake table that contains a single row of data. The content of that one
+# row is the content of memory register P2. In other words, cursor P1 becomes an alias for the MEM_Blob content
+# contained in register P2.
+#
+# A pseudo-table created by this opcode is used to hold a single row output from the sorter so that the row
+# can be decomposed into individual columns using the OP_Column opcode. The OP_Column opcode is the only cursor
+# opcode that works with a pseudo-table.
+#
+# P3 is the number of fields in the records that will be stored by the pseudo-table. If P2 is 0 or negative
+# then the pseudo-cursor will return NULL for every column.
+# C: case OP_OpenPseudo
+safe func opOpenPseudo(x: Exec, pOp: VdbeOp): int {
+    match (allocateCursor(x.p, pOp.p1, pOp.p3, CURTYPE_PSEUDO)) {
+        Some(pCx) => {
+            pCx.nullRow = 1;
+            pCx.seekResult = pOp.p2;
+            pCx.isTable = 1;
+            return D_NEXT;
+        }
+        None => { return D_NOMEM; }
+    }
+}
+
+# Opcode: Close P1 * * * *
+#
+# Close a cursor previously opened as P1. If P1 is not currently open, this instruction is a no-op.
+# C: case OP_Close
+safe func opClose(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    freeCursor(p, p.apCsr[pOp.p1]);
+    p.apCsr[pOp.p1] = None;
+    return D_NEXT;
+}
+
+# Opcode: Sequence P1 P2 * * *
+#
+# Find the next available sequence number for cursor P1. Write the sequence number into register P2. The
+# sequence number on the cursor is incremented after this instruction.
+# C: case OP_Sequence
+safe func opSequence(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    let pC = p.apCsr[pOp.p1].unwrap();
+    pOut.i = pC.seqCount;
+    pC.seqCount += 1;
+    return D_NEXT;
+}
+
 # Opcode: ResetCount * * * * *
 #
 # The value of the change counter is copied to the database handle change counter (returned by subsequent calls
@@ -1709,6 +1973,121 @@ safe func opResetCount(x: Exec, pOp: VdbeOp): int {
     let p = x.p;
     setChanges(x.db, p.nChange);
     p.nChange = 0;
+    return D_NEXT;
+}
+
+# Opcode: NullRow P1 * * * *
+#
+# Move the cursor P1 to a null row. Any OP_Column operations that occur while the cursor is on the null row
+# will always write a NULL.
+#
+# If cursor P1 is not previously opened, open it now to a special pseudo-cursor that always returns NULL for
+# every column.
+# C: case OP_NullRow
+safe func opNullRow(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    var pCsr = p.apCsr[pOp.p1];
+    if (pCsr == None) {
+        # If the cursor is not already open, create a special kind of pseudo-cursor that always gives null
+        # rows.
+        pCsr = allocateCursor(p, pOp.p1, 1, CURTYPE_PSEUDO);
+        match (pCsr) {
+            Some(pNew) => {
+                pNew.seekResult = 0;
+                pNew.isTable = 1;
+                pNew.noReuse = true;
+            }
+            None => { return D_NOMEM; }
+        }
+    }
+    let pC = pCsr.unwrap();
+    pC.nullRow = 1;
+    pC.cacheStatus = CACHE_STALE;
+    if (pC.eCurType == CURTYPE_BTREE) {
+        panic("sqlite.vdbe.vdbe: OP_NullRow on a b-tree cursor comes with the b-tree (E08)");
+    }
+    return D_NEXT;
+}
+
+# Opcode: RowSetAdd P1 P2 * * *
+#
+# Insert the integer value held by register P2 into a RowSet object held in register P1.
+#
+# An assertion fails if P2 is not an integer.
+# C: case OP_RowSetAdd
+safe func opRowSetAdd(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn2 = p.aMem[pOp.p2];
+    if ((pIn1.flags & MEM_Blob) == 0) {
+        if (memSetRowSet(edits: pIn1) != SQLITE_OK) { return D_NOMEM; }
+    }
+    let pSet = pIn1.pRowSet.unwrap();
+    pSet.insert(pIn2.i);
+    return D_NEXT;
+}
+
+# Opcode: RowSetRead P1 P2 P3 * *
+#
+# Extract the smallest value from the RowSet object in P1 and put that value into register P3. Or, if RowSet
+# object P1 is initially empty, leave P3 unchanged and jump to instruction P2.
+# C: case OP_RowSetRead
+safe func opRowSetRead(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    var val: Option[int] = None;
+    if ((pIn1.flags & MEM_Blob) != 0) {
+        let pSet = pIn1.pRowSet.unwrap();
+        val = pSet.next();
+    }
+    match (val) {
+        Some(v) => {
+            # A value was pulled from the index
+            memSetInt64(edits: p.aMem[pOp.p3], v);
+            return D_CHECK;
+        }
+        None => {
+            # The boolean index is empty
+            memSetNull(edits: pIn1);
+            return D_JUMP_CHECK;
+        }
+    }
+}
+
+# Opcode: RowSetTest P1 P2 P3 P4
+#
+# Register P3 is assumed to hold a 64-bit integer value. If register P1 contains a RowSet object and that
+# RowSet object contains the value held in P3, jump to register P2. Otherwise, insert the integer in P3 into the
+# RowSet and continue on to the next opcode.
+#
+# The RowSet object is optimized for the case where sets of integers are inserted in distinct phases, which
+# each set contains no duplicates. Each set is identified by a unique P4 value. The first set must have P4==0,
+# the final set must have P4==-1, and for all other sets must have P4>0.
+#
+# This allows optimizations: (a) when P4==0 there is no need to test the RowSet object for P3, as it is
+# guaranteed not to contain it, (b) when P4==-1 there is no need to insert the value, as it will never be tested
+# for, and (c) when a value that is part of set X is inserted, there is no need to search to see if the same
+# value was previously inserted as part of set X (only if it was previously inserted as part of some other
+# set).
+# C: case OP_RowSetTest
+safe func opRowSetTest(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let pIn3 = p.aMem[pOp.p3];
+    let iSet = pOp.p4i;
+
+    # If there is anything other than a rowset object in memory cell P1, delete it now and initialize P1 with
+    # an empty rowset
+    if ((pIn1.flags & MEM_Blob) == 0) {
+        if (memSetRowSet(edits: pIn1) != SQLITE_OK) { return D_NOMEM; }
+    }
+    let pSet = pIn1.pRowSet.unwrap();
+    if (iSet != 0) {
+        if (pSet.test(iSet, pIn3.i)) { return D_JUMP; }
+    }
+    if (iSet >= 0) {
+        pSet.insert(pIn3.i);
+    }
     return D_NEXT;
 }
 
@@ -2035,6 +2414,42 @@ safe func opExpire(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: FilterAdd P1 * P3 P4 *
+#
+# Compute a hash on the P4 registers starting with r[P3] and add that hash to the bloom filter contained in
+# r[P1].
+# C: case OP_FilterAdd
+safe func opFilterAdd(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let h = (filterHash(p, pOp) % ((pIn1.n * 8) as wrapping uint64)) as int;
+    let at = pIn1.zOff + h / 8;
+    putByte(edits: pIn1.z, at, getByte(pIn1.z, at) | (1 << (h & 7)));
+    return D_NEXT;
+}
+
+# Opcode: Filter P1 P2 P3 P4 *
+#
+# Compute a hash on the key contained in the P4 registers starting with r[P3]. Check to see if that hash is
+# found in the bloom filter hosted by register P1. If it is not present then maybe jump to P2. Otherwise fall
+# through.
+#
+# False negatives are harmless. It is always safe to fall through, even if the value is in the bloom filter. A
+# false negative causes more CPU cycles to be used, but it should still yield the correct answer. However, an
+# incorrect answer may well arise from a false positive - if the jump is taken when it should fall through.
+# C: case OP_Filter
+safe func opFilter(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let pIn1 = p.aMem[pOp.p1];
+    let h = (filterHash(p, pOp) % ((pIn1.n * 8) as wrapping uint64)) as int;
+    if ((getByte(pIn1.z, pIn1.zOff + h / 8) & (1 << (h & 7))) == 0) {
+        p.aCounter[SQLITE_STMTSTATUS_FILTER_HIT] += 1;
+        return D_JUMP;
+    }
+    p.aCounter[SQLITE_STMTSTATUS_FILTER_MISS] += 1;
+    return D_NEXT;
+}
+
 # Opcode: Trace P1 P2 * P4 *
 #
 # Write P4 on the statement trace output if statement tracing is enabled.
@@ -2104,9 +2519,13 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         15 => { return opOnce(x, pOp); }                # OP_Once
         16 => { return opIf(x, pOp); }                  # OP_If
         17 => { return opIfNot(x, pOp); }               # OP_IfNot
+        18 => { return opIsType(x, pOp); }              # OP_IsType
         19 => { return opNot(x, pOp); }                 # OP_Not
+        20 => { return opIfNullRow(x, pOp); }           # OP_IfNullRow
         43 => { return opAnd(x, pOp); }                 # OP_Or
         44 => { return opAnd(x, pOp); }                 # OP_And
+        46 => { return opRowSetRead(x, pOp); }          # OP_RowSetRead
+        47 => { return opRowSetTest(x, pOp); }          # OP_RowSetTest
         48 => { return opProgram(x, pOp); }             # OP_Program
         49 => { return opFkIfZero(x, pOp); }            # OP_FkIfZero
         50 => { return opIsNull(x, pOp); }              # OP_IsNull
@@ -2121,6 +2540,7 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         59 => { return opIfPos(x, pOp); }               # OP_IfPos
         60 => { return opIfNotZero(x, pOp); }           # OP_IfNotZero
         61 => { return opDecrJumpZero(x, pOp); }        # OP_DecrJumpZero
+        64 => { return opFilter(x, pOp); }              # OP_Filter
         67 => { return opReturn(x, pOp); }              # OP_Return
         68 => { return opEndCoroutine(x, pOp); }        # OP_EndCoroutine
         69 => { return opHaltIfNull(x, pOp); }          # OP_HaltIfNull
@@ -2147,6 +2567,7 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         90 => { return opCompare(x, pOp); }             # OP_Compare
         91 => { return opIsTrue(x, pOp); }              # OP_IsTrue
         92 => { return opZeroOrNull(x, pOp); }          # OP_ZeroOrNull
+        94 => { return opColumn(x, pOp); }              # OP_Column
         95 => { return opTypeCheck(x, pOp); }           # OP_TypeCheck
         96 => { return opAffinity(x, pOp); }            # OP_Affinity
         97 => { return opMakeRecord(x, pOp); }          # OP_MakeRecord
@@ -2162,13 +2583,20 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         111 => { return opConcat(x, pOp); }             # OP_Concat
         114 => { return opBitNot(x, pOp); }             # OP_BitNot
         117 => { return opString8(x, pOp); }            # OP_String8
+        120 => { return opSequenceTest(x, pOp); }       # OP_SequenceTest
+        121 => { return opOpenPseudo(x, pOp); }         # OP_OpenPseudo
+        122 => { return opClose(x, pOp); }              # OP_Close
+        126 => { return opSequence(x, pOp); }           # OP_Sequence
         131 => { return opResetCount(x, pOp); }         # OP_ResetCount
+        136 => { return opNullRow(x, pOp); }            # OP_NullRow
         153 => { return opReal(x, pOp); }               # OP_Real
+        156 => { return opRowSetAdd(x, pOp); }          # OP_RowSetAdd
         157 => { return opParam(x, pOp); }              # OP_Param
         158 => { return opFkCounter(x, pOp); }          # OP_FkCounter
         159 => { return opMemMax(x, pOp); }             # OP_MemMax
         160 => { return opOffsetLimit(x, pOp); }        # OP_OffsetLimit
         166 => { return opExpire(x, pOp); }             # OP_Expire
+        183 => { return opFilterAdd(x, pOp); }          # OP_FilterAdd
         184 => { return opInit(x, pOp); }               # OP_Trace
         186 => { return opNoop(x, pOp); }               # OP_ReleaseReg
         187 => { return opNoop(x, pOp); }               # OP_Noop

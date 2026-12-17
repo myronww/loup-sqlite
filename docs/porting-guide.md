@@ -155,6 +155,11 @@ one mutex implementation (decision 0001).
   `oracle/kat/gen.sh`, and run `oracle/kat/gen.sh`: it writes `packages/sqlite/tests/data/<name>.kat`, which is
   committed. Tests read it with `readText("tests/data/<name>.kat")`.
 - **Check that a new test can fail:** break the code on purpose once and watch the test catch it.
+- **A known-answer driver prints only what C has set.** C leaves memory as it was where a Loup object starts at
+  zero: the fields of a cursor that `allocateCursor` does not clear, the `enc` of a register that only
+  `OP_MakeRecord` wrote, the registers of a statement after an error. Printed, they record whatever the memory
+  held, and the answer changes with the cases before it. Print a field once C has written it, set a register
+  before the case prints it, and after an error reset the statement and set its registers again before stepping.
 - **Once statements run end to end**, every module is covered by the oracle corpus (`oracle/run.py check --impl`).
   Add a corpus script when a feature lands, and record its golden with the reference build.
 - **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same

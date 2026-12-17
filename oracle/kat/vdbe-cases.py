@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Writes the interpreter cases of oracle/kat/kat.c (its vdbe subcommand) between their two markers.
 
-The cases step programs of the opcodes that need no cursor. Many are tables (every comparison operator over
+The cases step programs of the opcodes that need no b-tree. Many are tables (every comparison operator over
 every pair of values, every shift distance), so they are written here and kept in kat.c as the C strings it
 runs. After a change: python3 oracle/kat/vdbe-cases.py && oracle/kat/gen.sh
 """
 import pathlib
 KAT = pathlib.Path(__file__).resolve().parent / "kat.c"
-BEGIN = ("    /* ---- the interpreter: sqlite3Step over programs of opcodes that need no cursor ----\n"
+BEGIN = ("    /* ---- the interpreter: sqlite3Step over programs of opcodes that need no b-tree ----\n"
          "    ** (written by oracle/kat/vdbe-cases.py: change the cases there) */\n")
 END = "    /* ---- end of the interpreter cases ---- */\n"
 cases = []   # (comment, lines)
@@ -15,7 +15,8 @@ cases = []   # (comment, lines)
 # sqlite3VdbeCreate puts an OP_Init at address 0 of every program, so the instruction written as number N below
 # is at address N+1: the jump operands are written as instruction numbers and moved here. 0 is "no address".
 JUMP_P2 = set("Goto Gosub InitCoroutine Yield MustBeInt Once If IfNot IsNull NotNull Eq Ne Lt Le Gt Ge ElseEq IfPos "
-              "IfNotZero DecrJumpZero FkIfZero Trace Program".split())
+              "IfNotZero DecrJumpZero FkIfZero Trace Program IsType IfNullRow SequenceTest RowSetRead RowSetTest "
+              "Filter".split())
 def shift(line):
     t = line.split(" ")
     if not t[0].startswith("op") or len(t) < 5: return line
@@ -635,6 +636,281 @@ case("resolving a label of a large program calls the progress handler, which can
 case("the label table is checked as it passes each hundred labels, not below a hundred",
      ["new", "progress 1 0", "labels 50", "resolve -1", "pst", "labels 30", "resolve -70", "pst", "labels 15",
       "resolve -91", "pst", "labels 20", "resolve -110", "pst", "labels 90", "resolve -200", "pst", "st", "end"])
+
+# -- pseudo-table cursors and OP_Column
+# (C does not set the enc of a record, and that of a register never written is whatever its memory held: the
+# register a MakeRecord writes is set first where it is printed)
+def raw(*bs):
+    """A blob given byte by byte."""
+    return "x " + "".join("\\%02x" % b for b in bs)
+class Ops:
+    """A program under construction: op() gives the number of the instruction it adds."""
+    def __init__(self): self.lines = []; self.n = 0
+    def op(self, text): self.lines.append(text); self.n += 1; return self.n - 1
+    def aux(self, text): self.lines.append(text)
+
+T60 = "t" * 60
+ALLTYPES = ["reg 1 n", "reg 2 i 0", "reg 3 i 1", "reg 4 i -128", "reg 5 i 32767", "reg 6 i -8388608",
+            "reg 7 i 2147483647", "reg 8 i -140737488355328", "reg 9 i 9223372036854775807", f"reg 10 r {PI}",
+            "reg 11 s text", "reg 12 b blob", f"reg 13 s {T60}", "reg 14 t ~", "reg 15 x ~", "reg 16 z 5",
+            "reg 17 i 300"]
+case("OpenPseudo and Column: a column of every serial type, read in order, then again after the row was returned",
+     prog(["op MakeRecord 1 17 18", "op OpenPseudo 0 18 17"] + [f"op Column 0 {k} {19+k}" for k in range(17)] +
+          ["op ResultRow 19 17 0", "op Column 0 16 36", "op Column 0 3 37", "op Column 0 12 38", "op Column 0 0 39",
+           "op ResultRow 36 4 0", "op Halt 0 0 0"], 39, pre=["set nTab 1"], setup=ALLTYPES + ["reg 18 x ~"],
+          run=["regs 1 17", "step", "regs 18 18", "csr 0", "step", "regs 36 4", "csr 0", "step", "vst"]))
+case("a record that ends with a zero blob is short by its zeros in the register: corrupt past its other columns",
+     prog(["op MakeRecord 1 2 3", "op OpenPseudo 0 3 2", "op Column 0 0 4", "op ResultRow 4 1 0", "op Column 0 1 5",
+           "op ResultRow 5 1 0", "op Halt 0 0 0"], 5, pre=["set nTab 1"], setup=["reg 1 i 500", "reg 2 z 5", "reg 3 x ~"],
+          run=["step", "regs 3 2", "csr 0", "step", "vst", "dbst"]))
+case("Column in a UTF-16 database: text keeps the bytes of the record",
+     prog(["op MakeRecord 1 2 3", "op OpenPseudo 0 3 2", "op Column 0 1 4", "op Column 0 0 5", "op ResultRow 4 2 0",
+           "op Halt 0 0 0"], 5, pre=["enc 2", "set nTab 1"], setup=["reg 1 s ab", "reg 2 b cd", "reg 3 x ~"],
+          run=["step", "regs 3 3", "csr 0"]))
+case("Column parses the header as far as it needs: a later column, an earlier one from what is parsed, the rest",
+     prog(["op MakeRecord 1 5 6", "op OpenPseudo 0 6 5", "op Column 0 1 7", "op4int IsType 0 @5 1 0", "chp5 4",
+           "op Integer 1 12 0", "op4int IsType 0 @7 3 2", "chp5 2", "op Integer 1 13 0", "op Column 0 3 8",
+           "op4int IsType 0 @10 3 2", "chp5 2", "op Integer 1 14 0", "op Column 0 0 9", "op Column 0 4 10",
+           "op Column 0 2 11", "op ResultRow 7 8 0", "op Halt 0 0 0"], 14, pre=["set nTab 1"],
+          setup=["reg 1 i 300", "reg 2 s two", "reg 3 n", "reg 4 b four", f"reg 5 r {PI}"],
+          run=["step", "regs 7 8", "csr 0"]))
+case("Column of a record with fewer columns than the cursor: NULL, or the P4 value, once the header is parsed",
+     prog(["op MakeRecord 1 3 4", "op OpenPseudo 0 4 6", "op RowSetAdd 9 1 0", "op Column 0 5 5",
+           "op4mem Column 0 4 6 s dflt", "op Column 0 1 7", "op4mem Column 0 3 8 i 42", "op Column 0 2 9",
+           "op4mem Column 0 5 10 r 4004000000000000", "op ResultRow 5 6 0", "op Halt 0 0 0"], 10, pre=["set nTab 1"],
+          setup=["reg 1 i 1", "reg 2 s two", "reg 3 i 3", "reg 5 s was5", "reg 6 s was6", "reg 8 s was8"],
+          run=["step", "regs 5 6", "csr 0"]))
+case("a record of more than 126 columns: its header size takes two bytes",
+     prog(["op Null 0 1 129", "op Integer 77 130 0", "op MakeRecord 1 130 131", "op OpenPseudo 0 131 130",
+           "op Column 0 129 132", "op Column 0 0 133", "op Column 0 128 134", "op ResultRow 132 3 0",
+           "op Halt 0 0 0"], 134, pre=["set nTab 1"], run=["step", "regs 132 3", "csr 0"]))
+# -- NullRow, IfNullRow, Close
+case("NullRow makes a cursor of NULLs, or empties an open one; IfNullRow; Close",
+     prog(["op NullRow 1 0 0", "op4mem Column 1 0 2 s dflt", "op IfNullRow 1 @4 3", "op Integer 99 4 0",
+           "op IfNullRow 2 @6 5", "op Integer 1 6 0", "op OpenPseudo 0 7 2", "op Column 0 0 8",
+           "op ResultRow 2 7 0", "op Column 0 1 9", "op Copy 11 7 0", "op Column 0 1 12", "op NullRow 0 0 0",
+           "op Column 0 1 13", "op Close 1 0 0", "op Close 2 0 0", "op IfNullRow 1 @18 3", "op Integer 5 10 0",
+           "op NullRow 1 0 0", "op NullRow 2 0 0", "op ResultRow 9 5 0", "op Close 0 0 0", "op Close 1 0 0",
+           "op ResultRow 9 1 0", "op Halt 0 0 0"], 13, pre=["set nTab 3"],
+          setup=["reg 2 s was2", "reg 3 s was3", "reg 5 s was5", "reg 7 " + raw(3, 1, 9, 44),
+                 "reg 11 " + raw(3, 8, 1, 55)],
+          run=["step", "regs 2 7", "csr 0", "csr 1", "csr 2", "step", "regs 9 5", "csr 0", "csr 1", "csr 2", "step",
+               "csr 0", "csr 1", "csr 2", "step", "vst"]))
+case("Sequence and SequenceTest count on their cursor; opening the cursor again starts from zero",
+     prog(["op OpenPseudo 0 1 1", "op Sequence 0 2 0", "op Sequence 0 3 0", "op Sequence 0 4 0",
+           "op SequenceTest 0 @6 0", "op Integer 1 5 0", "op OpenPseudo 1 1 1", "op SequenceTest 1 @9 0",
+           "op Integer 1 6 0", "op SequenceTest 1 @11 0", "op Integer 1 7 0", "op Sequence 1 8 0",
+           "op ResultRow 2 7 0", "op OpenPseudo 0 1 1", "op Sequence 0 9 0", "op ResultRow 9 1 0",
+           "op Halt 0 0 0"], 9, pre=["set nTab 2"], setup=["reg 1 " + raw(2, 9), "reg 2 s was2"],
+          run=["step", "regs 2 7", "csr 0", "csr 1", "step", "regs 9 1", "csr 0"]))
+# -- the memory of a cursor
+case("a cursor's memory is kept when it is closed, and used again; a larger cursor frees it before it allocates",
+     prog(["op OpenPseudo 0 1 2", "op ResultRow 1 1 0", "op Close 0 0 0", "op OpenPseudo 0 1 2", "op OpenPseudo 0 1 1",
+           "op ResultRow 1 1 0", "op OpenPseudo 0 1 6", "op ResultRow 1 1 0", "op OpenPseudo 0 1 40",
+           "op ResultRow 1 1 0", "op Halt 0 0 0"], 1, pre=["set nTab 1"], setup=["reg 1 " + raw(2, 9)],
+          run=["step", "csr 0", "heaplimit 1", "step", "csr 0", "heaplimit 40", "step", "csr 0", "heaplimit 100",
+               "step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+case("a cursor that is as large as it can be within the limit, then one byte more",
+     prog(["op OpenPseudo 0 1 2", "op ResultRow 1 1 0", "op OpenPseudo 0 1 6", "op ResultRow 1 1 0",
+           "op Halt 0 0 0"], 1, pre=["set nTab 1"], setup=["reg 1 " + raw(2, 9)],
+          run=["step", "heaplimit 32", "step", "heaplimit 0", "vst", "dbst", "sreset", "reg 1 " + raw(2, 9), "step",
+               "heaplimit 33", "step", "csr 0", "heaplimit 0", "vst"]))
+case("OpenPseudo that cannot allocate its cursor",
+     prog(["op OpenPseudo 0 1 2", "op ResultRow 1 1 0", "op Halt 0 0 0"], 1, pre=["set nTab 1"],
+          setup=["reg 1 " + raw(2, 9), "heaplimit 1"], run=["step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+case("NullRow that cannot allocate its cursor",
+     prog(["op Integer 1 1 0", "op NullRow 1 0 0", "op ResultRow 1 1 0", "op Halt 0 0 0"], 1, pre=["set nTab 2"],
+          setup=["heaplimit 1"], run=["step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+T40 = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+case("Column copies text into the register's own buffer if it is large enough, and else allocates one",
+     prog(["op MakeRecord 5 2 1", "op OpenPseudo 0 1 2", "op ResultRow 6 1 0", "op Column 0 0 2", "op Column 0 1 3",
+           "op ResultRow 2 2 0", "op Column 0 0 4", "op ResultRow 4 1 0", "op Halt 0 0 0"], 6, pre=["set nTab 1"],
+          setup=[f"reg 5 s {T40}", "reg 6 i 7", f"reg 2 s {T40}-and-ten-more", "reg 1 x ~"],
+          run=["step", "heaplimit 1", "step", "regs 2 2", "step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+case("Column of text longer than the limit: copied into a buffer that is large enough, too big for a new one",
+     prog(["op MakeRecord 5 2 1", "op OpenPseudo 0 1 2", "op ResultRow 6 1 0", "op Column 0 0 2", "op Column 0 1 3",
+           "op ResultRow 2 2 0", "op Column 0 0 4", "op ResultRow 4 1 0", "op Halt 0 0 0"], 6, pre=["set nTab 1"],
+          setup=[f"reg 5 s {T40}", "reg 6 i 7", f"reg 2 s {T40}-and-ten-more", "reg 1 x ~"],
+          run=["step", "limitlen 39", "step", "regs 2 2", "step", "vst", "dbst", "counter 4", "sreset",
+               "limitlen 44", f"reg 5 s {T40}", "reg 6 i 7", "step", "regs 1 1", "csr 0", "step", "regs 1 3", "csr 0",
+               "step", "regs 1 4", "csr 0"]))
+# -- corrupt records
+def corrupt(comment, rec, col=2, more=()):
+    case(comment, prog(["op OpenPseudo 0 1 3", f"op Column 0 {col} 2", "op ResultRow 2 1 0", "op Halt 0 0 0"], 2,
+                       pre=["set nTab 1"], setup=["reg 1 " + rec, "reg 2 s was2"],
+                       run=["step", "vst", "dbst", "counter 4"] + list(more)))
+corrupt("a record whose header is longer than the record is corrupt", raw(5, 1))
+corrupt("a record whose columns end past the record is corrupt", raw(2, 1))
+corrupt("a record with bytes left after its last column is corrupt", raw(2, 0, 255))
+corrupt("a record whose last type ends past its header is corrupt", raw(2, 129, 0))
+corrupt("a record with a column past the record after a good one is corrupt at that column", raw(3, 9, 2, 1), col=1)
+case("the good columns of a record are read before the corrupt one is reached",
+     prog(["op OpenPseudo 0 1 3", "op Column 0 0 2", "op ResultRow 2 1 0", "op Column 0 0 3", "op Column 0 2 4",
+           "op ResultRow 2 1 0", "op Halt 0 0 0"], 4, pre=["set nTab 1"], setup=["reg 1 " + raw(4, 9, 8, 2, 1)],
+          run=["step", "regs 2 1", "csr 0", "step", "vst", "dbst"]))
+case("a record whose header size is zero has no column: NULL or the P4 value, the second time too",
+     prog(["op OpenPseudo 0 1 3", "op Column 0 1 2", "op4mem Column 0 0 3 i 5", "op Column 0 2 4",
+           "op ResultRow 2 3 0", "op Halt 0 0 0"], 4, pre=["set nTab 1"],
+          setup=["reg 1 " + raw(0, 9, 9), "reg 2 s was2", "reg 4 s was4"], run=["step", "regs 2 3", "csr 0"]))
+for rec, what in ((raw(5, 1), "header longer than the record"), (raw(2, 1), "column past the record")):
+    case(f"a corrupt record ({what}) in a program whose Init has a P3: the program goes on from there",
+         prog(["op OpenPseudo 0 1 3", "op Column 0 0 2", "op Halt 0 0 0", "op Integer 77 3 0", "op ResultRow 2 2 0",
+               "op Halt 0 0 0"], 3, pre=["set nTab 1", "chp3 0 4"], setup=["reg 1 " + rec, "reg 2 s was2"],
+              run=["step", "regs 2 2", "csr 0", "vst", "step", "vst", "dbst"]))
+case("a corrupt record inside a transaction makes the connection read-only for corruption",
+     prog(["op OpenPseudo 0 1 3", "op Column 0 0 2", "op ResultRow 2 1 0", "op Halt 0 0 0"], 2, pre=["set nTab 1"],
+          setup=["reg 1 " + raw(2, 1), "dbset autoCommit 0"],
+          run=["step", "vst", "dbst", "sreset", "dbst", "dbset corruptRO 0", "dbset autoCommit 1"]))
+case("a cursor of two columns takes 136 bytes: one byte short of that, it cannot be opened",
+     prog(["op OpenPseudo 0 1 2", "op ResultRow 1 1 0", "op Halt 0 0 0"], 1, pre=["set nTab 1"],
+          setup=["reg 1 " + raw(2, 9), "heaplimit 136"],
+          run=["step", "heaplimit 0", "vst", "sreset", "reg 1 " + raw(2, 9), "heaplimit 137", "step", "heaplimit 0",
+               "vst", "csr 0"]))
+# -- cursors of sub-programs
+case("a sub-program has its own cursors: they are closed when it returns, and its caller's are as they were",
+     ["new", "set nTab 1", "sub", "op IfNullRow 0 @7 2", "op Integer 7 1 0", "op MakeRecord 1 1 2",
+      "op OpenPseudo 0 2 1", "op Column 0 0 1", "op MemMax 5 1 0", "op Halt 0 0 0", "op Integer 100 1 0",
+      "op MemMax 5 1 0", "op Halt 0 0 0", "set nMem 2", "set nTab 1", "endsub", "op Integer 3 1 0",
+      "op MakeRecord 1 1 2", "op OpenPseudo 0 2 1", "op Integer 0 5 0", "op4prog Program 6 0 7 0",
+      "op Column 0 0 3", "op ResultRow 3 3 0", "op IfPos 4 @4 1", "op Halt 0 0 0", "set nMem 8", "ready",
+      "reg 4 i 1", "step", "regs 3 3", "frames", "csr 0", "step", "regs 3 3", "frames", "step", "vst", "end"])
+case("a sub-program with two cursors that calls another: an error closes the cursors of every frame",
+     ["new", "set nTab 2", "sub", "op NullRow 0 0 0", "op NullRow 1 0 0", "op OpenPseudo 2 1 4",
+      "op4 Halt 1 2 0 0 stop", "set nMem 1", "set nTab 3", "endsub", "sub", "op OpenPseudo 1 1 3",
+      "op NullRow 0 0 0", "op4prog Program 1 0 2 0", "op Halt 0 0 0", "set nMem 2", "set nTab 2", "endsub",
+      "op NullRow 1 0 0", "op OpenPseudo 0 1 2", "op ResultRow 1 1 0", "op4prog Program 1 0 2 1",
+      "op ResultRow 1 1 0", "op Halt 0 0 0", "set nMem 2", "ready", "reg 1 " + raw(2, 9), "step", "frames",
+      "csr 0", "csr 1", "step", "vst", "dbst", "frames", "sreset", "frames", "end"])
+# -- IsType
+ISVALS = ["reg 1 i 5", f"reg 2 r {PI}", "reg 3 s text", "reg 4 b blob", "reg 5 n", "reg 6 z 3", "reg 7 t ~"]
+o = Ops()
+for k in range(1, 8):
+    for m in (1, 2, 4, 8, 16, 0, 31, 6):
+        o.op(f"op4int IsType -1 @{o.n + 2} {k} 0"); o.aux(f"chp5 {m}")
+        o.op(f"op AddImm {7 + k} {m if m else 32} 0")
+case("IsType of a register: every type against every mask (a register counts the masks that do not match)",
+     prog(o.lines + ["op ResultRow 8 7 0", "op Halt 0 0 0"], 14,
+          setup=ISVALS + [f"reg {7 + k} i 0" for k in range(1, 8)], run=["step", "regs 8 7"]))
+# serial types 0, 1, 8, 9, 7, 15 (text), 14 (blob), 10 and 11; then 2 to 6, 12 and 13
+ISREC = raw(10, 0, 1, 8, 9, 7, 15, 14, 10, 11, 5, 64, 9, 33, 251, 84, 68, 45, 24, 97, 98)
+ISREC2 = raw(8, 2, 3, 4, 5, 6, 12, 13) + "\\00" * 23
+o = Ops()
+o.op("op OpenPseudo 0 1 9"); o.op("op Column 0 8 2"); o.op("op OpenPseudo 1 20 7"); o.op("op Column 1 6 21")
+for k in range(9):
+    for m in (1, 2, 4, 8, 16):
+        o.op(f"op4int IsType 0 @{o.n + 2} {k} 3"); o.aux(f"chp5 {m}")
+        o.op(f"op AddImm {3 + k} {m} 0")
+for k in range(7):
+    o.op(f"op4int IsType 1 @{o.n + 2} {k} 3"); o.aux("chp5 1")
+    o.op(f"op AddImm {22 + k} 1 0")
+    o.op(f"op4int IsType 1 @{o.n + 2} {k} 3"); o.aux("chp5 12")
+    o.op(f"op AddImm {22 + k} 12 0")
+case("IsType of a column whose type is parsed: every serial type against every mask",
+     prog(o.lines + ["op Column 0 8 12", "op Column 0 7 13", "op ResultRow 2 12 0", "op ResultRow 21 8 0",
+                     "op Halt 0 0 0"], 28, pre=["set nTab 2"],
+          setup=["reg 1 " + ISREC, "reg 20 " + ISREC2] + [f"reg {3 + k} i 0" for k in range(9)] +
+                [f"reg {22 + k} i 0" for k in range(7)],
+          run=["step", "regs 2 12", "csr 0", "csr 1", "step", "regs 21 8"]))
+o = Ops()
+o.op("op OpenPseudo 0 1 9"); o.op("op Column 0 1 2")
+for t in range(1, 6):
+    for m in (1, 2, 4, 8, 16):
+        o.op(f"op4int IsType 0 @{o.n + 2} 5 {t}"); o.aux(f"chp5 {m}")
+        o.op(f"op AddImm {2 + t} {m} 0")
+o.op("op4int IsType 0 @%d 2 5" % (o.n + 2)); o.aux("chp5 16"); o.op("op AddImm 8 1 0")
+o.op("op4int IsType 0 @%d 1 5" % (o.n + 2)); o.aux("chp5 16"); o.op("op AddImm 8 2 0")
+case("IsType of a column that is not parsed yet takes the type from P4",
+     prog(o.lines + ["op ResultRow 2 7 0", "op Halt 0 0 0"], 8, pre=["set nTab 1"],
+          setup=["reg 1 " + ISREC] + [f"reg {2 + t} i 0" for t in range(1, 7)], run=["step", "regs 2 7", "csr 0"]))
+# -- RowSet
+case("RowSetAdd and RowSetRead: the values come out once each, smallest first, and the register is then NULL",
+     prog([f"op RowSetAdd 1 {10 + k} 0" for k in range(6)] +
+          ["op RowSetRead 1 @9 2", "op ResultRow 2 1 0", "op Goto 0 @6 0", "op RowSetRead 1 @11 2",
+           "op Integer 1 3 0", "op ResultRow 1 3 0", "op RowSetAdd 1 10 0", "op Integer 8 1 0",
+           "op RowSetAdd 4 11 0", "op ResultRow 1 4 0", "op Halt 0 0 0"], 15,
+          setup=["reg 10 i 5", "reg 11 i 3", "reg 12 i 9", "reg 13 i 3", "reg 14 i -1", "reg 15 i 7", "reg 1 s was1",
+                 "reg 2 s was2", "reg 3 s was3"],
+          run=["step", "regs 1 2"] + ["step", "regs 2 1"] * 4 + ["step", "regs 1 3", "step", "regs 1 4", "step", "vst"]))
+o = Ops()
+for k, (v, iset) in enumerate([(5, 0), (8, 0), (5, 1), (6, 1), (6, 1), (6, 2), (8, 2), (7, 2), (9, -1), (9, -1), (5, -1),
+                               (7, -1), (7, 3), (9, 3), (9, 4)]):
+    o.op(f"op Integer {v} 3 0")
+    o.op(f"op4int RowSetTest 1 @{o.n + 2} 3 {iset}")
+    o.op(f"op AddImm 4 {1 << k} 0")
+case("RowSetTest: a value is found if an earlier set put it in; the last set (-1) adds nothing",
+     prog(o.lines + ["op ResultRow 1 4 0", "op Halt 0 0 0"], 4, setup=["reg 4 i 0", "reg 1 s was1"],
+          run=["step", "regs 1 4"]))
+case("a RowSet of more entries than one chunk holds, added out of order: read back in order",
+     prog(["op RowSetAdd 1 3 0", "op AddImm 3 -7 0", "op DecrJumpZero 2 @4 0", "op Goto 0 @0 0",
+           "op RowSetRead 1 @8 4", "op AddImm 5 1 0", "op Add 4 6 6", "op Goto 0 @4 0", "op ResultRow 4 3 0",
+           "op Halt 0 0 0"], 6, setup=["reg 2 i 100", "reg 3 i 1000", "reg 5 i 0", "reg 6 i 0"],
+          run=["step", "regs 1 6", "counter 4"]))
+case("RowSetTest over three sets of more entries than one chunk holds",
+     prog(["op4int RowSetTest 1 @1 3 0", "op AddImm 3 3 0", "op DecrJumpZero 2 @4 0", "op Goto 0 @0 0",
+           "op Integer 0 3 0", "op Integer 150 2 0", "op4int RowSetTest 1 @8 3 1", "op Goto 0 @9 0", "op AddImm 4 1 0",
+           "op AddImm 3 2 0", "op DecrJumpZero 2 @12 0", "op Goto 0 @6 0", "op Integer 0 3 0", "op Integer 310 2 0",
+           "op4int RowSetTest 1 @16 3 -1", "op Goto 0 @17 0", "op AddImm 5 1 0", "op AddImm 3 1 0",
+           "op DecrJumpZero 2 @20 0", "op Goto 0 @14 0", "op ResultRow 4 2 0", "op Halt 0 0 0"], 5,
+          setup=["reg 2 i 100", "reg 3 i 0", "reg 4 i 0", "reg 5 i 0"], run=["step", "regs 1 5", "counter 4"]))
+case("a register that holds a RowSet is released when it is written, and when a Column is read into it",
+     prog(["op RowSetAdd 1 3 0", "op RowSetAdd 2 3 0", "op RowSetAdd 4 3 0", "op ResultRow 1 4 0", "op Integer 6 1 0",
+           "op OpenPseudo 0 5 1", "op Column 0 0 2", "op Null 0 4 0", "op ResultRow 1 4 0", "op Halt 0 0 0"], 5,
+          pre=["set nTab 1"], setup=["reg 3 i 12", "reg 5 " + raw(2, 9)],
+          run=["step", "regs 1 4", "heaplimit 1", "step", "regs 1 4", "heaplimit 0"]))
+case("a register that holds a RowSet is moved with it",
+     prog(["op RowSetAdd 1 3 0", "op RowSetAdd 1 4 0", "op Move 1 6 1", "op RowSetRead 6 @6 7", "op ResultRow 7 1 0",
+           "op Goto 0 @3 0", "op RowSetRead 1 @8 7", "op Integer 1 5 0", "op ResultRow 5 3 0", "op Halt 0 0 0"], 7,
+          setup=["reg 3 i 12", "reg 4 i 4", "reg 5 i 0"],
+          run=["step", "regs 1 1", "regs 6 2", "step", "regs 6 2", "step", "regs 5 3", "regs 1 1"]))
+case("RowSetRead checks for an interrupt, with a value and without: the progress handler is called, and can stop it",
+     prog(["op RowSetAdd 1 3 0", "op RowSetAdd 1 4 0", "op RowSetRead 1 @6 2", "op Integer 1 5 0",
+           "op RowSetRead 1 @6 2", "op RowSetRead 1 @6 2", "op ResultRow 2 1 0", "op Halt 0 0 0"], 5,
+          setup=["reg 3 i 5", "reg 4 i 9", "progress 1 0"],
+          run=["step", "regs 1 2", "counter 4", "sreset", "reg 3 i 5", "reg 4 i 9", "progress 1 2", "step", "vst", "dbst",
+               "counter 4"]))
+case("RowSetRead of an empty set checks for an interrupt as it jumps: the handler stops it at its seventh step",
+     prog(["op RowSetAdd 1 3 0", "op RowSetAdd 1 4 0", "op RowSetRead 1 @6 2", "op Integer 1 5 0",
+           "op RowSetRead 1 @6 2", "op RowSetRead 1 @6 2", "op ResultRow 2 1 0", "op Halt 0 0 0"], 5,
+          setup=["reg 3 i 5", "reg 4 i 9", "progress 7 1"], run=["step", "vst", "dbst", "counter 4"]))
+case("a register with a buffer of its own gives it back before it holds a RowSet",
+     prog(["op RowSetAdd 1 2 0", "op ResultRow 2 1 0", "op Halt 0 0 0"], 2,
+          setup=["reg 1 s " + "r" * 900, "reg 2 i 5", "heaplimit 200"],
+          run=["step", "heaplimit 0", "vst", "regs 1 2", "counter 4"]))
+for op, what in (("op RowSetAdd 1 2 0", "RowSetAdd"), ("op4int RowSetTest 1 @2 2 0", "RowSetTest")):
+    case(f"{what} that cannot allocate its RowSet",
+         prog([op, "op ResultRow 2 1 0", "op Halt 0 0 0"], 2, setup=["reg 2 i 5", "heaplimit 1"],
+              run=["step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+    case(f"{what} that cannot allocate the chunk of its entries: the value is dropped, the next check stops",
+         prog([op, "op Integer 9 3 0", "op ResultRow 2 1 0", "op Halt 0 0 0"], 3, setup=["reg 2 i 5", "heaplimit 100"],
+              run=["step", "heaplimit 0", "vst", "dbst", "counter 4"]))
+case("RowSetTest that cannot allocate the tree of an earlier set does not find its values",
+     prog(["op4int RowSetTest 1 @1 3 0", "op AddImm 3 1 0", "op DecrJumpZero 2 @4 0", "op Goto 0 @0 0",
+           "op ResultRow 3 1 0", "op Integer 5 3 0", "op4int RowSetTest 1 @9 3 1", "op ResultRow 3 1 0",
+           "op Halt 0 0 0", "op ResultRow 3 1 0", "op Halt 0 0 0"], 3, setup=["reg 2 i 42", "reg 3 i 0"],
+          run=["step", "regs 2 2", "heaplimit 100", "step", "heaplimit 0", "vst", "dbst", "sreset", "reg 2 i 41",
+               "reg 3 i 0", "step", "heaplimit 100", "step", "heaplimit 0", "vst", "regs 3 1"]))
+# -- Bloom filters
+FKEYS = [(3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 3), (12, 2), (14, 0), (13, 1), (15, 1), (16, 1), (17, 1)]
+o = Ops()
+o.op("op Blob 5 1 0"); o.op("op Blob 5 2 0"); o.op("op Blob 1 18 0")
+for r, n in FKEYS[:8]:
+    o.op(f"op4int FilterAdd 1 0 {r} {n}")
+o.op("op4int FilterAdd 18 0 3 1"); o.op("op4int FilterAdd 18 0 6 1")
+o.op("op ResultRow 1 2 0")
+for k, (r, n) in enumerate(FKEYS):
+    o.op(f"op4int Filter 1 @{o.n + 2} {r} {n}")
+    o.op(f"op AddImm 19 {1 << k} 0")
+o.op(f"op4int Filter 2 @{o.n + 2} 3 1"); o.op("op AddImm 20 1 0")
+o.op(f"op4int Filter 18 @{o.n + 2} 6 1"); o.op("op AddImm 20 2 0")
+o.op(f"op4int Filter 18 @{o.n + 2} 4 1"); o.op("op AddImm 20 4 0")
+case("FilterAdd and Filter: the hash of integers, reals, text, blobs, NULL and several registers; the counters",
+     prog(o.lines + ["op ResultRow 19 2 0", "op Halt 0 0 0"], 20,
+          setup=["reg 3 i 5", "reg 4 i -1", "reg 5 r 4034c00000000000", "reg 6 s text", "reg 7 b blob", "reg 8 n",
+                 "reg 9 i 9223372036854775807", "reg 10 i 9223372036854775807", "reg 11 i 9", "reg 12 i 30",
+                 "reg 13 i 46", "reg 14 i 99", "reg 15 i 45", "reg 16 i 6", "reg 17 r c000000000000000", "reg 19 i 0",
+                 "reg 20 i 0"],
+          run=["step", "regs 1 2", "regs 18 1", "counter 7", "counter 8", "step", "regs 19 2", "counter 7",
+               "counter 8", "counter 4", "sreset", "counter 7", "counter 8"]))
 
 if __name__ == "__main__":
     def cstr(lines):
