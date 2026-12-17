@@ -150,6 +150,12 @@ The core calls the platform only through three interfaces: **VFS**, **mutex** an
 outside `os/` and `mutex/` never imports `io.*`, `system.*` or `sync.*`. That keeps the Helios port to one VFS and
 one mutex implementation (decision 0001).
 
+The VFS is two interfaces of `sqlite.os.os` (decision 0008): `VfsMethods`, the methods of an `Sqlite3Vfs`, and
+`OsFile`, what an open file can do, held by the caller's `Sqlite3File` (`pMethods` is `None` while it is not open).
+Code above the VFS calls only the `os*` wrappers (`osRead`, `osLock`, `osFileControl`, ...), and gets results
+that C returns through pointers in `IntOut`, `FloatOut`, `TextOut` and `BufOut`. Until loup's file handle arrives,
+the pager and the b-tree are tested on the memdb VFS (`sqlite.os.memdb`).
+
 ## 8. Tests
 
 - **Port behaviour, not structure, into tests.** For each module, write known-answer tests whose expected values

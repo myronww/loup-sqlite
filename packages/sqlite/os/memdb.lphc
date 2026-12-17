@@ -1,0 +1,696 @@
+@mode(host.native)
+# Port of memdb.c (SQLite 3.46.0 amalgamation)
+#
+# This file implements an in-memory VFS. A database is held as a contiguous block of memory.
+#
+# This file also implements interface sqlite3_serialize() and sqlite3_deserialize().
+#
+# The VFS is a Sqlite3Vfs whose methods are MemdbVfs, and its files are MemFile objects (decision 0008). A
+# MemStore's content is a ByteBuf of szAlloc bytes, charged as C allocates it (decision 0005).
+#
+# Left out until their layers are ported: sqlite3_serialize, sqlite3_deserialize and memdbFromDbSchema need the
+# b-tree and sqlite3_file_control (E08, E24); the mutexes of a shared store and of the store list come with E04
+# (the port is single-threaded until then); the methods memdb.c hands to the VFS below it (randomness, sleep,
+# the clock, the last error) need that VFS, which comes with E03 s2. Until then sqlite3MemdbInit registers memdb
+# with no VFS below it, and the size of a file is that of the oracle's unix VFS.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_FULL, SQLITE_IOERR_NOMEM, SQLITE_IOERR_WRITE,
+                           SQLITE_IOERR_SHORT_READ, SQLITE_CORRUPT, SQLITE_READONLY, SQLITE_BUSY, SQLITE_NOTFOUND,
+                           SQLITE_LOCK_NONE, SQLITE_LOCK_SHARED, SQLITE_LOCK_RESERVED, SQLITE_LOCK_PENDING,
+                           SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_SIZE_LIMIT, SQLITE_IOCAP_ATOMIC,
+                           SQLITE_IOCAP_POWERSAFE_OVERWRITE, SQLITE_IOCAP_SAFE_APPEND, SQLITE_IOCAP_SEQUENTIAL,
+                           SQLITE_OPEN_MEMORY, SQLITE_DESERIALIZE_RESIZEABLE, SQLITE_DESERIALIZE_FREEONCLOSE,
+                           SQLITE_DESERIALIZE_READONLY);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge);
+from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize);
+from sqlite.util.printf import (PrintfArg, mprintf, snprintf);
+from sqlite.util.util import (strlen30);
+from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, VfsMethods, IntOut, FloatOut, TextOut, BufOut,
+                          FcntlArg, SQLITE_DEFAULT_SECTOR_SIZE, vfsFind, vfsRegister);
+
+# C: SQLITE_MEMDB_DEFAULT_MAXSIZE
+pub const SQLITE_MEMDB_DEFAULT_MAXSIZE: int = 1073741824;
+
+# C: sizeof(MemStore) on the oracle build
+const SIZEOF_MEMSTORE: int = 72;
+
+# C: sizeof(sqlite3_mutex) on the oracle build: what the mutex of a shared store is charged
+const SIZEOF_MUTEX: int = 40;
+
+# C: sizeof(MemFile) on the oracle build
+const SIZEOF_MEMFILE: int = 24;
+
+# The szOsFile of the oracle's default VFS (unix), which sqlite3MemdbInit gives memdb, until the port has a VFS
+# below memdb (E03 s2).
+const SZOSFILE_UNIX: int = 120;
+
+# C: sqlite3GlobalConfig.mxMemdbSize (SQLITE_CONFIG_MEMDB_MAXSIZE)
+var gMxMemdbSize: int = SQLITE_MEMDB_DEFAULT_MAXSIZE;
+
+# Sets the default maximum size of a memdb database (SQLITE_CONFIG_MEMDB_MAXSIZE).
+pub safe func configMemdbMaxsize(n: int): void {
+    gMxMemdbSize = n;
+}
+
+# Storage for a memdb file.
+#
+# An memdb object can be shared or separate. Shared memdb objects can be used by more than one database
+# connection. Mutexes are used by shared memdb objects to coordinate access. Separate memdb objects are only
+# connected to a single database connection and do not require additional mutexes.
+#
+# Shared memdb objects have .zFName!=0 and .pMutex!=0. They are created using "file:/name?vfs=memdb". The first
+# character of the name must be "/" or "\".
+# C: MemStore
+pub class MemStore {
+    pub var sz: int = 0;           # Size of the file
+    pub var szAlloc: int = 0;      # Space allocated to aData
+    pub var szMax: int = 0;        # Maximum allowed size of the file
+    pub var aData: ByteBuf;        # content of the file
+    pub var dataCharge: int = 0;   # what aData is charged
+    pub var nMmap: int = 0;        # Number of memory mapped pages
+    pub var mFlags: int = 0;       # Flags
+    pub var nRdLock: int = 0;      # Number of readers
+    pub var nWrLock: int = 0;      # Number of writers.  (Always 0 or 1)
+    pub var nRef: int = 0;         # Number of users of this MemStore
+    pub var zFName: Option[list[uint8]] = None;  # The filename for shared stores
+    pub var charge: int = 0;       # what the MemStore is charged, its name included
+    pub var mutexCharge: int = 0;  # what its mutex is charged (C: pMutex, for shared stores)
+    pub var id: int = 0;           # stands for the address of aData in SQLITE_FCNTL_VFSNAME
+
+    pub new() {
+        this.aData = fromList([]);
+    }
+}
+
+# File-scope variables for holding the memdb files that are accessible to multiple database connections in
+# separate threads.
+#
+# Must hold SQLITE_MUTEX_STATIC_VFS1 to access any part of this object.
+# C: memdb_g (nMemStore and apMemStore), with what apMemStore is charged
+var gApMemStore: list[MemStore] = [];
+var gApCharge: int = 0;
+var gNextId: int = 1;
+
+# An open file.
+# C: MemFile
+pub class MemFile implements OsFile {
+    pub var pStore: MemStore;      # The storage
+    pub var eLock: int = 0;        # Most recent lock against this file
+
+    pub new(pStore: MemStore) {
+        this.pStore = pStore;
+    }
+
+    # C: memdb_io_methods.iVersion
+    pub modifier func version(): int {
+        return 3;
+    }
+
+    pub modifier func close(): int {
+        var r: int = 0;
+        safe { r = memdbClose(this); }
+        return r;
+    }
+
+    pub modifier func read(zBuf0: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = memdbRead(this, zBuf0, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func write(z: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = memdbWrite(this, z, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func truncate(size: int): int {
+        var r: int = 0;
+        safe { r = memdbTruncate(this, size); }
+        return r;
+    }
+
+    pub modifier func sync(flags: int): int {
+        var r: int = 0;
+        safe { r = memdbSync(this, flags); }
+        return r;
+    }
+
+    pub modifier func fileSize(pSize0: IntOut): int {
+        var r: int = 0;
+        safe { r = memdbFileSize(this, pSize0); }
+        return r;
+    }
+
+    pub modifier func lock(eLock: int): int {
+        var r: int = 0;
+        safe { r = memdbLock(this, eLock); }
+        return r;
+    }
+
+    pub modifier func unlock(eLock: int): int {
+        var r: int = 0;
+        safe { r = memdbUnlock(this, eLock); }
+        return r;
+    }
+
+    # C leaves xCheckReservedLock NULL for memdb: the pager calls it only for a file that has a hot journal,
+    # which a memdb database never has.
+    pub modifier func checkReservedLock(pResOut: IntOut): int {
+        panic("sqlite.os.memdb: memdb has no xCheckReservedLock");
+    }
+
+    pub modifier func fileControl(op: int, pArg0: FcntlArg): int {
+        var r: int = 0;
+        safe { r = memdbFileControl(this, op, pArg0); }
+        return r;
+    }
+
+    # C leaves xSectorSize NULL for memdb (SQLITE_IOCAP_POWERSAFE_OVERWRITE makes it unused), and
+    # sqlite3OsSectorSize then uses the default.
+    pub modifier func sectorSize(): int {
+        return SQLITE_DEFAULT_SECTOR_SIZE;
+    }
+
+    pub modifier func deviceCharacteristics(): int {
+        var r: int = 0;
+        safe { r = memdbDeviceCharacteristics(this); }
+        return r;
+    }
+
+    # memdb has no shared memory: it does not support WAL mode.
+    pub modifier func hasShm(): bool {
+        return false;
+    }
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: BufOut): int {
+        panic("sqlite.os.memdb: memdb has no xShmMap");
+    }
+    pub modifier func shmLock(offset: int, n: int, flags: int): int {
+        panic("sqlite.os.memdb: memdb has no xShmLock");
+    }
+    pub modifier func shmBarrier(): void {
+        panic("sqlite.os.memdb: memdb has no xShmBarrier");
+    }
+    pub modifier func shmUnmap(deleteFlag: int): int {
+        panic("sqlite.os.memdb: memdb has no xShmUnmap");
+    }
+
+    pub modifier func fetch(iOfst: int, iAmt: int, pp0: BufOut): int {
+        var r: int = 0;
+        safe { r = memdbFetch(this, iOfst, iAmt, pp0); }
+        return r;
+    }
+
+    pub modifier func unfetch(iOfst: int, pPage: Option[ByteBuf]): int {
+        var r: int = 0;
+        safe { r = memdbUnfetch(this, iOfst, pPage); }
+        return r;
+    }
+}
+
+# Close an memdb-file. Free the memory associated with it.
+#
+# The pData pointer is owned by the application, so there is nothing to free. Unless the
+# SQLITE_DESERIALIZE_FREEONCLOSE flag is set.
+# C: memdbClose
+safe func memdbClose(pFile: MemFile): int {
+    let p = pFile.pStore;
+    match (p.zFName) {
+        Some(_) => {
+            var i = 0;
+            while (i < gApMemStore.len()) {
+                if (gApMemStore[i] == p) {
+                    if (p.nRef == 1) {
+                        let nLast = gApMemStore.len() - 1;
+                        gApMemStore[i] = gApMemStore[nLast];
+                        gApMemStore.pop();
+                        if (gApMemStore.len() == 0) {
+                            memRelease(gApCharge);
+                            gApCharge = 0;
+                        }
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        }
+        None => {}
+    }
+    p.nRef -= 1;
+    if (p.nRef <= 0) {
+        if ((p.mFlags & SQLITE_DESERIALIZE_FREEONCLOSE) != 0) {
+            memRelease(p.dataCharge);
+            p.dataCharge = 0;
+            p.aData = fromList([]);
+        }
+        # C: sqlite3_mutex_free(p->pMutex)
+        memRelease(p.mutexCharge);
+        p.mutexCharge = 0;
+        memRelease(p.charge);
+        p.charge = 0;
+    }
+    return SQLITE_OK;
+}
+
+# Read data from an memdb-file.
+# C: memdbRead
+safe func memdbRead(pFile: MemFile, zBuf0: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let zBuf = zBuf0;
+    let p = pFile.pStore;
+    if (iOfst + iAmt > p.sz) {
+        fill(edits: zBuf, off, iAmt, 0);
+        if (iOfst < p.sz) { copy(edits: zBuf, off, p.aData, iOfst, p.sz - iOfst); }
+        return SQLITE_IOERR_SHORT_READ;
+    }
+    copy(edits: zBuf, off, p.aData, iOfst, iAmt);
+    return SQLITE_OK;
+}
+
+# Try to enlarge the memory allocation to hold at least sz bytes.
+# C: memdbEnlarge
+safe func memdbEnlarge(p0: MemStore, newSz0: int): int {
+    let p = p0;
+    var newSz = newSz0;
+    if ((p.mFlags & SQLITE_DESERIALIZE_RESIZEABLE) == 0 || p.nMmap > 0) {
+        return SQLITE_FULL;
+    }
+    if (newSz > p.szMax) {
+        return SQLITE_FULL;
+    }
+    newSz *= 2;
+    if (newSz > p.szMax) { newSz = p.szMax; }
+    match (memRecharge(p.dataCharge, newSz)) {
+        None => { return SQLITE_IOERR_NOMEM; }
+        Some(c) => {
+            p.dataCharge = c;
+            let d = p.aData;
+            resize(edits: d, newSz);
+        }
+    }
+    p.szAlloc = newSz;
+    return SQLITE_OK;
+}
+
+# Write data to an memdb-file.
+# C: memdbWrite
+safe func memdbWrite(pFile: MemFile, z: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let p = pFile.pStore;
+    if ((p.mFlags & SQLITE_DESERIALIZE_READONLY) != 0) {
+        # Can't happen: memdbLock() will return SQLITE_READONLY before reaching this point
+        return SQLITE_IOERR_WRITE;
+    }
+    if (iOfst + iAmt > p.sz) {
+        if (iOfst + iAmt > p.szAlloc) {
+            var rc = SQLITE_OK;
+            safe { rc = memdbEnlarge(p, iOfst + iAmt); }
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        if (iOfst > p.sz) {
+            let d = p.aData;
+            fill(edits: d, p.sz, iOfst - p.sz, 0);
+        }
+        p.sz = iOfst + iAmt;
+    }
+    let d = p.aData;
+    copy(edits: d, iOfst, z, off, iAmt);
+    return SQLITE_OK;
+}
+
+# Truncate an memdb-file.
+#
+# In rollback mode (which is always the case for memdb, as it does not support WAL mode) the truncate()
+# method is only used for transactions that make the database smaller, by VACUUM and incremental vacuum.
+# C: memdbTruncate
+safe func memdbTruncate(pFile: MemFile, size: int): int {
+    let p = pFile.pStore;
+    if (size > p.sz) {
+        # This can only happen with a corrupt wal mode db
+        return SQLITE_CORRUPT;
+    }
+    p.sz = size;
+    return SQLITE_OK;
+}
+
+# Sync an memdb-file.
+# C: memdbSync
+safe func memdbSync(pFile: MemFile, flags: int): int {
+    return SQLITE_OK;
+}
+
+# Return the current file-size of an memdb-file.
+# C: memdbFileSize
+safe func memdbFileSize(pFile: MemFile, pSize0: IntOut): int {
+    let pSize = pSize0;
+    pSize.v = pFile.pStore.sz;
+    return SQLITE_OK;
+}
+
+# Lock an memdb-file.
+# C: memdbLock
+safe func memdbLock(pFile0: MemFile, eLock: int): int {
+    let pFile = pFile0;
+    let p = pFile.pStore;
+    var rc = SQLITE_OK;
+    if (eLock <= pFile.eLock) { return SQLITE_OK; }
+    if (eLock > SQLITE_LOCK_SHARED && (p.mFlags & SQLITE_DESERIALIZE_READONLY) != 0) {
+        rc = SQLITE_READONLY;
+    } else if (eLock == SQLITE_LOCK_SHARED) {
+        if (p.nWrLock > 0) {
+            rc = SQLITE_BUSY;
+        } else {
+            p.nRdLock += 1;
+        }
+    } else if (eLock == SQLITE_LOCK_RESERVED || eLock == SQLITE_LOCK_PENDING) {
+        if (pFile.eLock == SQLITE_LOCK_SHARED) {
+            if (p.nWrLock > 0) {
+                rc = SQLITE_BUSY;
+            } else {
+                p.nWrLock = 1;
+            }
+        }
+    } else {
+        # SQLITE_LOCK_EXCLUSIVE
+        if (p.nRdLock > 1) {
+            rc = SQLITE_BUSY;
+        } else if (pFile.eLock == SQLITE_LOCK_SHARED) {
+            p.nWrLock = 1;
+        }
+    }
+    if (rc == SQLITE_OK) { pFile.eLock = eLock; }
+    return rc;
+}
+
+# Unlock an memdb-file.
+# C: memdbUnlock
+safe func memdbUnlock(pFile0: MemFile, eLock: int): int {
+    let pFile = pFile0;
+    let p = pFile.pStore;
+    if (eLock >= pFile.eLock) { return SQLITE_OK; }
+    if (eLock == SQLITE_LOCK_SHARED) {
+        if (pFile.eLock > SQLITE_LOCK_SHARED) {
+            p.nWrLock -= 1;
+        }
+    } else {
+        if (pFile.eLock > SQLITE_LOCK_SHARED) {
+            p.nWrLock -= 1;
+        }
+        p.nRdLock -= 1;
+    }
+    pFile.eLock = eLock;
+    return SQLITE_OK;
+}
+
+# File control method. For custom operations on an memdb-file.
+# C: memdbFileControl
+safe func memdbFileControl(pFile: MemFile, op: int, pArg0: FcntlArg): int {
+    let pArg = pArg0;
+    let p = pFile.pStore;
+    var rc = SQLITE_NOTFOUND;
+    if (op == SQLITE_FCNTL_VFSNAME) {
+        # C: "memdb(%p,%lld)" of aData: the port names the store by a number in place of the address
+        safe { pArg.z = mprintf("memdb(0x%x,%lld)", [PrintfArg.Int(p.id), PrintfArg.Int(p.sz)]); }
+        rc = SQLITE_OK;
+    }
+    if (op == SQLITE_FCNTL_SIZE_LIMIT) {
+        var iLimit = pArg.i;
+        if (iLimit < p.sz) {
+            if (iLimit < 0) {
+                iLimit = p.szMax;
+            } else {
+                iLimit = p.sz;
+            }
+        }
+        p.szMax = iLimit;
+        pArg.i = iLimit;
+        rc = SQLITE_OK;
+    }
+    return rc;
+}
+
+# Return the device characteristic flags supported by an memdb-file.
+# C: memdbDeviceCharacteristics
+safe func memdbDeviceCharacteristics(pFile: MemFile): int {
+    return SQLITE_IOCAP_ATOMIC | SQLITE_IOCAP_POWERSAFE_OVERWRITE | SQLITE_IOCAP_SAFE_APPEND |
+           SQLITE_IOCAP_SEQUENTIAL;
+}
+
+# Fetch a page of a memory-mapped file.
+# C: memdbFetch
+safe func memdbFetch(pFile: MemFile, iOfst: int, iAmt: int, pp0: BufOut): int {
+    let pp = pp0;
+    let p = pFile.pStore;
+    if (iOfst + iAmt > p.sz || (p.mFlags & SQLITE_DESERIALIZE_RESIZEABLE) != 0) {
+        pp.buf = None;
+        pp.off = 0;
+    } else {
+        p.nMmap += 1;
+        pp.buf = Some(p.aData);
+        pp.off = iOfst;
+    }
+    return SQLITE_OK;
+}
+
+# Release a memory-mapped page.
+# C: memdbUnfetch
+safe func memdbUnfetch(pFile: MemFile, iOfst: int, pPage: Option[ByteBuf]): int {
+    pFile.pStore.nMmap -= 1;
+    return SQLITE_OK;
+}
+
+# The methods of the memdb VFS.
+pub class MemdbVfs implements VfsMethods {
+    pub new() {}
+
+    pub modifier func open(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFd: Sqlite3File, flags: int,
+                           pOutFlags: IntOut): int {
+        var r: int = 0;
+        safe { r = memdbOpen(pVfs, zName, pFd, flags, pOutFlags); }
+        return r;
+    }
+
+    # C leaves xDelete NULL for memdb (memdbDelete is compiled out): it is only used to delete rollback
+    # journals, super-journals, and WAL files, none of which exist in memdb.
+    pub modifier func delete(pVfs: Sqlite3Vfs, zName: list[uint8], syncDir: int): int {
+        panic("sqlite.os.memdb: memdb has no xDelete");
+    }
+
+    pub modifier func access(pVfs: Sqlite3Vfs, zName: list[uint8], flags: int, pResOut0: IntOut): int {
+        var r: int = 0;
+        safe { r = memdbAccess(pVfs, zName, flags, pResOut0); }
+        return r;
+    }
+
+    pub modifier func fullPathname(pVfs: Sqlite3Vfs, zPath: list[uint8], nOut: int, zOut0: TextOut): int {
+        var r: int = 0;
+        safe { r = memdbFullPathname(pVfs, zPath, nOut, zOut0); }
+        return r;
+    }
+
+    pub modifier func randomness(pVfs: Sqlite3Vfs, nByte: int, zOut: ByteBuf): int {
+        var r: int = 0;
+        safe { r = memdbRandomness(pVfs, nByte, zOut); }
+        return r;
+    }
+
+    pub modifier func sleep(pVfs: Sqlite3Vfs, microseconds: int): int {
+        var r: int = 0;
+        safe { r = memdbSleep(pVfs, microseconds); }
+        return r;
+    }
+
+    # C leaves xCurrentTime NULL for memdb: modern cores only call xCurrentTimeInt64().
+    pub modifier func currentTime(pVfs: Sqlite3Vfs, pOut: FloatOut): int {
+        panic("sqlite.os.memdb: memdb has no xCurrentTime");
+    }
+
+    pub modifier func getLastError(pVfs: Sqlite3Vfs): int {
+        var r: int = 0;
+        safe { r = memdbGetLastError(pVfs); }
+        return r;
+    }
+
+    pub modifier func currentTimeInt64(pVfs: Sqlite3Vfs, pOut: IntOut): int {
+        var r: int = 0;
+        safe { r = memdbCurrentTimeInt64(pVfs, pOut); }
+        return r;
+    }
+}
+
+# A new store, charged charge bytes.
+safe func newStore(charge: int): MemStore {
+    let p = MemStore();
+    p.charge = charge;
+    p.mFlags = SQLITE_DESERIALIZE_RESIZEABLE | SQLITE_DESERIALIZE_FREEONCLOSE;
+    p.szMax = gMxMemdbSize;
+    p.id = gNextId;
+    gNextId += 1;
+    return p;
+}
+
+# Open an mem file handle: on the shared store of that name ("/name" or "\name"), made if there is none, or on
+# a new separate one.
+# C: memdbOpen
+safe func memdbOpen(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFd0: Sqlite3File, flags: int,
+                    pOutFlags0: IntOut): int {
+    let pFd = pFd0;
+    let pOutFlags = pOutFlags0;
+    var made: Option[MemStore] = None;
+    var name: list[uint8] = [];
+    match (zName) {
+        Some(z) => {
+            for (i in 0..strlen30(z)) { name.push(z[i]); }
+        }
+        None => {}
+    }
+    let szName = name.len();
+    if (szName > 1 && (name[0] == 47 as uint8 || name[0] == 92 as uint8)) {
+        for (q in gApMemStore) {
+            if (q.zFName.unwrap() == name) {
+                q.nRef += 1;
+                made = Some(q);
+                break;
+            }
+        }
+    }
+    if (made == None && szName > 1 && (name[0] == 47 as uint8 || name[0] == 92 as uint8)) {
+        let charge = memCharge(SIZEOF_MEMSTORE + szName + 3);
+        if (charge == 0) {
+            return SQLITE_NOMEM;
+        }
+        match (memRecharge(gApCharge, 8 * (gApMemStore.len() + 1))) {
+            None => {
+                memRelease(charge);
+                return SQLITE_NOMEM;
+            }
+            Some(c) => { gApCharge = c; }
+        }
+        let p = newStore(charge);
+        p.zFName = Some(name);
+        # C: sqlite3_mutex_alloc(SQLITE_MUTEX_FAST). The mutex comes with E04; its memory is charged now.
+        p.mutexCharge = memCharge(SIZEOF_MUTEX);
+        if (p.mutexCharge == 0) {
+            memRelease(charge);
+            return SQLITE_NOMEM;
+        }
+        p.nRef = 1;
+        gApMemStore.push(p);
+        made = Some(p);
+    } else if (made == None) {
+        let charge = memCharge(SIZEOF_MEMSTORE);
+        if (charge == 0) {
+            return SQLITE_NOMEM;
+        }
+        # C: a separate store's nRef stays 0; its close takes it below 0 and frees it
+        made = Some(newStore(charge));
+    }
+    pOutFlags.v = flags | SQLITE_OPEN_MEMORY;
+    pFd.pMethods = Some(MemFile(made.unwrap()));
+    return SQLITE_OK;
+}
+
+# Test for access permissions. Return true if the requested permission is available, or false otherwise.
+#
+# With memdb, no files ever exist on disk. So always return false.
+# C: memdbAccess
+safe func memdbAccess(pVfs: Sqlite3Vfs, zName: list[uint8], flags: int, pResOut0: IntOut): int {
+    let pResOut = pResOut0;
+    pResOut.v = 0;
+    return SQLITE_OK;
+}
+
+# Populate buffer zOut with the full canonical pathname corresponding to the pathname in zPath. zOut is
+# guaranteed to point to a buffer of at least (INST_MAX_PATHNAME+1) bytes.
+# C: memdbFullPathname
+safe func memdbFullPathname(pVfs: Sqlite3Vfs, zPath: list[uint8], nOut: int, zOut0: TextOut): int {
+    let zOut = zOut0;
+    var z: list[uint8] = [];
+    for (i in 0..strlen30(zPath)) { z.push(zPath[i]); }
+    safe { zOut.z = Some(snprintf(nOut, "%s", [PrintfArg.Text(z)])); }
+    return SQLITE_OK;
+}
+
+# Populate the buffer pointed to by zBufOut with nByte bytes of random data.
+# C: memdbRandomness
+safe func memdbRandomness(pVfs: Sqlite3Vfs, nByte: int, zOut: ByteBuf): int {
+    let o = origVfs(pVfs);
+    return o.methods.randomness(o, nByte, zOut);
+}
+
+# Sleep for nMicro microseconds. Return the number of microseconds actually slept.
+# C: memdbSleep
+safe func memdbSleep(pVfs: Sqlite3Vfs, microseconds: int): int {
+    let o = origVfs(pVfs);
+    return o.methods.sleep(o, microseconds);
+}
+
+# C: memdbGetLastError
+safe func memdbGetLastError(pVfs: Sqlite3Vfs): int {
+    let o = origVfs(pVfs);
+    return o.methods.getLastError(o);
+}
+
+# C: memdbCurrentTimeInt64
+safe func memdbCurrentTimeInt64(pVfs: Sqlite3Vfs, pOut: IntOut): int {
+    let o = origVfs(pVfs);
+    return o.methods.currentTimeInt64(o, pOut);
+}
+
+# Access to a lower-level VFS that (might) implement dynamic loading, access to randomness, etc.
+# C: ORIGVFS
+safe func origVfs(pVfs: Sqlite3Vfs): Sqlite3Vfs {
+    match (pVfs.pAppData) {
+        Some(o) => { return o; }
+        None => { panic("sqlite.os.memdb: memdb has no VFS below it until the default VFS is ported (E03 s2)"); }
+    }
+}
+
+# The memdb VFS.
+# C: memdb_vfs
+var gMemdbVfs: Option[Sqlite3Vfs] = None;
+
+safe func memdbVfs(): Sqlite3Vfs {
+    match (gMemdbVfs) {
+        Some(v) => { return v; }
+        None => {
+            let v = Sqlite3Vfs(MemdbVfs());
+            v.iVersion = 2;
+            v.mxPathname = 1024;
+            v.zName = [109 as uint8, 101 as uint8, 109 as uint8, 100 as uint8, 98 as uint8];
+            v.hasDelete = false;
+            v.hasCurrentTime = false;
+            v.hasGetLastError = true;
+            v.hasCurrentTimeInt64 = true;
+            gMemdbVfs = Some(v);
+            return v;
+        }
+    }
+}
+
+# Return true if the VFS is the memvfs.
+# C: sqlite3IsMemdb
+pub safe func isMemdb(pVfs: Sqlite3Vfs): bool {
+    return pVfs == memdbVfs();
+}
+
+# This routine is called when the extension is loaded. Register the new VFS.
+#
+# C needs a VFS below memdb; until the port has one (E03 s2), memdb is registered with none, and the size of
+# its files is that of the oracle's default VFS.
+# C: sqlite3MemdbInit
+pub safe func memdbInit(): int {
+    let v = memdbVfs();
+    let pLower = vfsFind(None);
+    var sz = SZOSFILE_UNIX;
+    match (pLower) {
+        Some(l) => {
+            if (l != v) {
+                sz = l.szOsFile;
+                v.pAppData = pLower;
+            }
+        }
+        None => {}
+    }
+    if (sz < SIZEOF_MEMFILE) { sz = SIZEOF_MEMFILE; }
+    v.szOsFile = sz;
+    return vfsRegister(v, false);
+}

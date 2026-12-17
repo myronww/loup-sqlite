@@ -1,0 +1,334 @@
+@mode(host.scripted)
+
+# Tests of sqlite.os.os and sqlite.os.memdb (os.c and memdb.c). Known answers come from C SQLite 3.46.0
+# (tests/data/vfs.kat; oracle/kat/gen.sh): the memdb VFS driven through the sqlite3Os* wrappers, one script of
+# commands per case, each command followed by its results. The port runs the same commands and must give the
+# same results, the memory in use included.
+
+from sqlite.os.os import (Sqlite3File, Sqlite3Vfs, IntOut, TextOut, BufOut, FcntlArg, FileOut, osOpen, osClose,
+                          osRead, osWrite, osTruncate, osSync, osFileSize, osLock, osUnlock, osDeviceCharacteristics,
+                          osSectorSize, osFileControl, osFetch, osUnfetch, osAccess, osFullPathname, osOpenMalloc,
+                          osCloseFree, osRandomness, osDelete, vfsFind, vfsRegister, vfsUnregister);
+from sqlite.util.random import (setPrngSeed);
+from sqlite.os.memdb import (MemdbVfs, memdbInit, isMemdb, configMemdbMaxsize);
+from sqlite.consts import (SQLITE_FCNTL_SIZE_LIMIT, SQLITE_FCNTL_VFSNAME);
+from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    let neg = s.startsWith("-");
+    var i = if (neg) { 1 } else { 0 };
+    while (i < s.len()) {
+        v = v * 10 - "0123456789".indexOf(s[i : i + 1]);
+        i += 1;
+    }
+    return if (neg) { v } else { -v };
+}
+
+func toHex(b: ByteBuf, off: int, n: int): string {
+    let digits = "0123456789abcdef";
+    var s = "";
+    var i = 0;
+    while (i < n) {
+        let x = getByte(b, off + i);
+        s = s + digits[x // 16 : x // 16 + 1] + digits[x % 16 : x % 16 + 1];
+        i += 1;
+    }
+    return s;
+}
+
+func textOf(z: list[uint8]): string {
+    let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v >= 32 && v < 127) {
+            s = s + ascii[v - 32 : v - 31];
+        } else {
+            s = s + "?";
+        }
+    }
+    return s;
+}
+
+# The files of the commands, and the page each last fetched.
+class Rig {
+    pub var files: list[Sqlite3File] = [];
+    pub var fetched: list[Option[ByteBuf]] = [];
+    pub var base: int = 0;
+    pub var vfs: Sqlite3Vfs;
+
+    pub new(vfs: Sqlite3Vfs) {
+        this.vfs = vfs;
+        var i = 0;
+        while (i < 8) {
+            this.files.push(Sqlite3File());
+            this.fetched.push(None);
+            i += 1;
+        }
+    }
+}
+
+# Runs one command; returns its results, without the "< ".
+safe func run(g0: Rig, f: list[string]): list[string] {
+    let g = g0;
+    var out: list[string] = [];
+    let cmd = f[0];
+    let v = g.vfs;
+    if (cmd == "vfs") {
+        out.push("vfs " + textOf(v.zName) + " " + str(v.iVersion) + " " + str(v.szOsFile) + " "
+                 + str(v.mxPathname) + " " + (if (isMemdb(v)) { "1" } else { "0" }));
+    } else if (cmd == "access") {
+        let res = IntOut();
+        res.v = 99;
+        let rc = osAccess(v, textBytes(f[1]), decimal(f[2]), res);
+        out.push("access " + str(rc) + " " + str(res.v));
+    } else if (cmd == "fullpath") {
+        let z = TextOut();
+        let rc = osFullPathname(v, textBytes(f[2]), decimal(f[1]), z);
+        out.push("fullpath " + str(rc) + " [" + textOf(z.z.unwrap()) + "]");
+    } else if (cmd == "open" || cmd == "openm") {
+        let k = decimal(f[1]);
+        let o = IntOut();
+        let zName: Option[list[uint8]] = if (f[2] == "-") { None } else { Some(textBytes(f[2])) };
+        var rc = 0;
+        if (cmd == "openm") {
+            let fo = FileOut();
+            rc = osOpenMalloc(v, zName, fo, decimal(f[3]), o);
+            match (fo.f) {
+                Some(x) => { g.files[k] = x; }
+                None => { g.files[k] = Sqlite3File(); }
+            }
+        } else {
+            g.files[k] = Sqlite3File();
+            rc = osOpen(v, zName, g.files[k], decimal(f[3]), o);
+        }
+        out.push("open " + str(rc) + " " + str(o.v) + " " + (if (g.files[k].pMethods != None) { "1" } else { "0" }));
+    } else if (cmd == "close") {
+        osClose(g.files[decimal(f[1])]);
+        out.push("close");
+    } else if (cmd == "closem") {
+        osCloseFree(g.files[decimal(f[1])]);
+        g.files[decimal(f[1])] = Sqlite3File();
+        out.push("closem");
+    } else if (cmd == "write") {
+        let nb = decimal(f[3]);
+        var b: list[uint8] = [];
+        var i = 0;
+        while (i < nb) {
+            b.push(((decimal(f[4]) + i) & 0xFF) as uint8);
+            i += 1;
+        }
+        let rc = osWrite(g.files[decimal(f[1])], fromList(b), 0, nb, decimal(f[2]));
+        out.push("write " + str(rc));
+    } else if (cmd == "read") {
+        let nb = decimal(f[3]);
+        var buf = fromList([]);
+        var b: list[uint8] = [];
+        var i = 0;
+        while (i < 512) {
+            b.push(0xee as uint8);
+            i += 1;
+        }
+        buf = fromList(b);
+        let rc = osRead(g.files[decimal(f[1])], buf, 0, nb, decimal(f[2]));
+        out.push("read " + str(rc) + " " + toHex(buf, 0, nb));
+    } else if (cmd == "trunc") {
+        out.push("trunc " + str(osTruncate(g.files[decimal(f[1])], decimal(f[2]))));
+    } else if (cmd == "sync") {
+        out.push("sync " + str(osSync(g.files[decimal(f[1])], decimal(f[2]))));
+    } else if (cmd == "size") {
+        let sz = IntOut();
+        sz.v = -1;
+        let rc = osFileSize(g.files[decimal(f[1])], sz);
+        out.push("size " + str(rc) + " " + str(sz.v));
+    } else if (cmd == "lock") {
+        out.push("lock " + str(osLock(g.files[decimal(f[1])], decimal(f[2]))));
+    } else if (cmd == "unlock") {
+        out.push("unlock " + str(osUnlock(g.files[decimal(f[1])], decimal(f[2]))));
+    } else if (cmd == "devchar") {
+        out.push("devchar " + str(osDeviceCharacteristics(g.files[decimal(f[1])])));
+    } else if (cmd == "sector") {
+        out.push("sector " + str(osSectorSize(g.files[decimal(f[1])])));
+    } else if (cmd == "fcntl") {
+        out.push("fcntl " + str(osFileControl(g.files[decimal(f[1])], decimal(f[2]), FcntlArg())));
+    } else if (cmd == "limit") {
+        let a = FcntlArg();
+        a.i = decimal(f[2]);
+        let rc = osFileControl(g.files[decimal(f[1])], SQLITE_FCNTL_SIZE_LIMIT, a);
+        out.push("limit " + str(rc) + " " + str(a.i));
+    } else if (cmd == "vfsname") {
+        let a = FcntlArg();
+        let rc = osFileControl(g.files[decimal(f[1])], SQLITE_FCNTL_VFSNAME, a);
+        match (a.z) {
+            Some(z) => {
+                # the text names the store by its address in C: only what follows the comma is compared
+                let t = textOf(z);
+                out.push("vfsname " + str(rc) + " " + t[t.lastIndexOf(",") : t.len()]);
+            }
+            None => { out.push("vfsname " + str(rc) + " ~"); }
+        }
+    } else if (cmd == "fetch") {
+        let k = decimal(f[1]);
+        let nb = decimal(f[3]);
+        let pp = BufOut();
+        let rc = osFetch(g.files[k], decimal(f[2]), nb, pp);
+        g.fetched[k] = pp.buf;
+        match (pp.buf) {
+            None => { out.push("fetch " + str(rc) + " null"); }
+            Some(b) => { out.push("fetch " + str(rc) + " " + toHex(b, pp.off, nb)); }
+        }
+    } else if (cmd == "unfetch") {
+        let k = decimal(f[1]);
+        out.push("unfetch " + str(osUnfetch(g.files[k], decimal(f[2]), g.fetched[k])));
+    } else if (cmd == "heaplimit") {
+        # heaplimit N: no charge may take the memory in use more than N bytes further; 0 removes the limit
+        hardHeapLimit64(if (decimal(f[1]) > 0) { memoryUsed() + decimal(f[1]) } else { 0 });
+    } else if (cmd == "maxsize") {
+        configMemdbMaxsize(decimal(f[1]));
+    } else if (cmd == "mem") {
+        out.push("mem " + str(memoryUsed() - g.base));
+    } else if (cmd == "delete") {
+        out.push("delete " + str(osDelete(v, textBytes(f[1]), decimal(f[2]))));
+    } else if (cmd == "rand") {
+        let nb = decimal(f[1]);
+        var b: list[uint8] = [];
+        var i = 0;
+        while (i < 16) {
+            b.push(0xee as uint8);
+            i += 1;
+        }
+        let buf = fromList(b);
+        # C: sqlite3Config.iPrngSeed is an unsigned int
+        setPrngSeed(decimal(f[2]) & 0xFFFFFFFF);
+        let rc = osRandomness(v, nb, buf);
+        setPrngSeed(0);
+        out.push("rand " + str(rc) + " " + toHex(buf, 0, 8));
+    } else {
+        out.push("unknown command " + cmd);
+    }
+    return out;
+}
+
+func test_vfs_known_answers(): void {
+    safe { memdbInit(); }
+    var vfs: Option[Sqlite3Vfs] = None;
+    safe { vfs = vfsFind(Some(textBytes("memdb"))); }
+    expectEq(vfs != None, true, "memdb is registered");
+    let g = Rig(vfs.unwrap());
+    let lines = katLines("vfs.kat");
+    var pos = 0;
+    var nCase = 0;
+    var nCmd = 0;
+    var nAnswer = 0;
+    var caseName = "";
+    while (pos < lines.len()) {
+        let line = lines[pos];
+        pos += 1;
+        if (line.startsWith("case ")) {
+            caseName = line;
+            nCase += 1;
+            safe { g.base = memoryUsed(); }
+            continue;
+        }
+        expectEq(line.startsWith("> "), true, "a command at line " + str(pos) + ": " + line);
+        var got: list[string] = [];
+        try {
+            safe { got = run(g, line[2 : line.len()].split(" ")); }
+        } catch (Exception as e) {
+            expectEq(e.message, "", caseName + ", in \"" + line + "\"");
+        }
+        nCmd += 1;
+        var k = 0;
+        while (pos < lines.len() && lines[pos].startsWith("< ")) {
+            let want = lines[pos];
+            let have = if (k < got.len()) { "< " + got[k] } else { "(nothing)" };
+            expectEq(have, want, caseName + ", after \"" + line + "\" (answer " + str(k) + ")");
+            pos += 1;
+            k += 1;
+            nAnswer += 1;
+        }
+        expectEq(got.len(), k, caseName + ": answers to \"" + line + "\"");
+    }
+    expectEq(nCase, 27, "cases");
+}
+
+# The names of the registered VFSes, in order.
+safe func vfsNames(): string {
+    var out = "";
+    var p = vfsFind(None);
+    while (p != None) {
+        let v = p.unwrap();
+        out = out + (if (out.len() > 0) { " " } else { "" }) + textOf(v.zName);
+        p = v.pNext;
+    }
+    return out;
+}
+
+safe func namedVfs(name: string): Sqlite3Vfs {
+    let v = Sqlite3Vfs(MemdbVfs());
+    v.zName = textBytes(name);
+    return v;
+}
+
+# The list of VFSes, as sqlite3_vfs_register and sqlite3_vfs_unregister keep it: a new VFS goes first when it
+# is to be the default or the list is empty, else second; registering again moves it; an unregistered VFS is
+# not found; a VFS that is not on the list unregisters harmlessly. (The oracle's list holds the unix VFSes,
+# which the port does not have yet, so these are written from C's code rather than compared with it.)
+func test_vfs_register(): void {
+    safe {
+        memdbInit();
+        let m = vfsFind(Some(textBytes("memdb"))).unwrap();
+        vfsUnregister(m);
+        expectEq(vfsNames(), "", "an empty list");
+        expectEq(vfsFind(None) == None, true, "no default VFS");
+        let a = namedVfs("a");
+        let b = namedVfs("b");
+        let c = namedVfs("c");
+        vfsRegister(a, false);
+        expectEq(vfsNames(), "a", "the first VFS is the default");
+        vfsRegister(b, false);
+        vfsRegister(c, false);
+        expectEq(vfsNames(), "a c b", "a VFS that is not the default goes second");
+        vfsRegister(b, true);
+        expectEq(vfsNames(), "b a c", "the default goes first, moved from where it was");
+        vfsRegister(b, true);
+        expectEq(vfsNames(), "b a c", "registering again is harmless");
+        vfsRegister(c, false);
+        expectEq(vfsNames(), "b c a", "registered again, a VFS moves to second");
+        expectEq(textOf(vfsFind(None).unwrap().zName), "b", "the default is the first");
+        expectEq(vfsFind(Some(textBytes("a"))).unwrap() == a, true, "found by name");
+        expectEq(vfsFind(Some(textBytes("d"))) == None, true, "a name not registered");
+        vfsUnregister(a);
+        expectEq(vfsNames(), "b c", "the last unregistered");
+        vfsUnregister(a);
+        expectEq(vfsNames(), "b c", "unregistering again is harmless");
+        vfsUnregister(b);
+        expectEq(vfsNames(), "c", "the head unregistered");
+        vfsUnregister(namedVfs("x"));
+        expectEq(vfsNames(), "c", "a VFS not on the list");
+        vfsUnregister(c);
+        expectEq(vfsNames(), "", "empty again");
+        # a still links to b from when it led the list; registered on an empty list, it must not
+        vfsRegister(a, false);
+        vfsRegister(b, false);
+        vfsUnregister(a);
+        vfsUnregister(b);
+        vfsRegister(a, false);
+        expectEq(vfsNames(), "a", "a VFS registered on an empty list ends it");
+        vfsUnregister(a);
+        vfsRegister(m, false);
+        expectEq(vfsNames(), "memdb", "memdb back");
+    }
+}

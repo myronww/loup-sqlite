@@ -14,7 +14,7 @@ if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$DIR/parse_corpus.h" -nt "$BIN"
 fi
 OUT="$ORACLE/../packages/sqlite/tests/data"
 mkdir -p "$OUT"
-for k in varint atof atoi fpdecode int64totext arith logest utf random hash keyword bitvec rowset complete printf malloc mem record token parser func vdbe; do
+for k in varint atof atoi fpdecode int64totext arith logest utf random hash keyword bitvec rowset complete printf malloc mem record token parser func vdbe vfs; do
     "$BIN" "$k" > "$OUT/$k.kat"
     echo "wrote tests/data/$k.kat ($(wc -l < "$OUT/$k.kat") lines)"
 done

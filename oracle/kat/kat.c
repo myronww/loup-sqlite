@@ -5859,6 +5859,208 @@ static void katVdbe(void){
   sqlite3_close(kvDb);
 }
 
+/* os.c and memdb.c known answers: the memdb VFS driven through the sqlite3Os* wrappers. Each case is a script of
+** commands, echoed as "> command" and followed by its results as "< ..." lines; the port's test (os_test.lpscr)
+** runs the same commands. Files are numbered 0 to 7; the memory in use is counted from the start of the case. */
+#define KF_N 8
+static sqlite3_file *apKf[KF_N];        /* the open files */
+static int aKfMalloc[KF_N];             /* opened by sqlite3OsOpenMalloc */
+static char aKfBuf[KF_N][256];          /* storage of the files opened by sqlite3OsOpen */
+static void *apKfFetch[KF_N];           /* the page each file last fetched */
+static sqlite3_int64 kfBase;
+static const char *azKfCase[] = {
+  /* ---- the VFS */
+  "vfs\naccess x 0\naccess /x 1\nfullpath 1024 abc\nfullpath 4 abcdef\nfullpath 1 abc",
+  /* ---- separate files */
+  "open 0 x 6\nsize 0\nread 0 0 8\nwrite 0 0 5 97\nsize 0\nread 0 0 5\nread 0 2 6\nread 0 9 3\nmem\nclose 0\nmem",
+  "open 0 - 6\nwrite 0 10 3 65\nsize 0\nread 0 0 13\nwrite 0 2 2 48\nread 0 0 13\ntrunc 0 4\nsize 0\nread 0 0 6\n"
+  "trunc 0 9\nsize 0\nclose 0",
+  "open 0 x 6\nwrite 0 0 100 1\nmem\nwrite 0 100 100 2\nmem\nwrite 0 300 1 3\nmem\nsize 0\nread 0 198 4\nread 0 296 6\n"
+  "close 0\nmem",
+  "open 0 x 6\nsync 0 0\nsync 0 2\nsync 0 3\ndevchar 0\nsector 0\nfcntl 0 99\nvfsname 0\nwrite 0 0 7 1\nvfsname 0\n"
+  "close 0\nfcntl 0 18\ndevchar 0",
+  /* the size limit */
+  "open 0 x 6\nlimit 0 -1\nlimit 0 100\nwrite 0 0 50 1\nmem\nwrite 0 50 50 1\nmem\nwrite 0 100 1 1\nsize 0\n"
+  "limit 0 10\nlimit 0 -1\nlimit 0 1000\nwrite 0 100 1 1\nsize 0\nmem\nclose 0",
+  "maxsize 64\nopen 0 x 6\nlimit 0 -1\nwrite 0 0 32 1\nmem\nwrite 0 32 33 1\nwrite 0 32 32 1\nsize 0\nmem\nclose 0\n"
+  "maxsize 1073741824",
+  /* fetch */
+  "open 0 x 6\nwrite 0 0 16 1\nfetch 0 0 8\nfetch 0 8 16\nclose 0",
+  /* locks */
+  "open 0 x 6\nlock 0 1\nlock 0 1\nlock 0 2\nlock 0 4\nunlock 0 1\nunlock 0 1\nunlock 0 0\nunlock 0 0\nlock 0 4\n"
+  "lock 0 3\nunlock 0 0\nclose 0",
+  /* ---- shared files */
+  "open 0 /a 6\nmem\nopen 1 /a 6\nmem\nwrite 0 0 4 9\nread 1 0 4\nsize 1\nopen 2 /b 6\nmem\nopen 3 \\a 6\nmem\n"
+  "close 0\nmem\nread 1 0 4\nclose 1\nmem\nclose 2\nmem\nclose 3\nmem\nopen 0 /a 6\nsize 0\nclose 0\nmem",
+  "open 0 /a 6\nopen 1 /a 6\nlock 0 1\nlock 1 1\nlock 0 2\nlock 1 2\nlock 0 4\nunlock 1 0\nlock 0 4\nlock 1 1\n"
+  "unlock 0 1\nlock 1 1\nlock 1 2\nunlock 0 0\nunlock 1 0\nclose 0\nclose 1",
+  "open 0 / 6\nopen 1 / 6\nwrite 0 0 2 7\nsize 1\nclose 0\nclose 1",
+  /* ---- memory */
+  "openm 0 x 6\nmem\nwrite 0 0 1 1\nmem\nclosem 0\nmem",
+  "heaplimit 1\nopenm 0 x 6\nheaplimit 0\nmem",
+  "heaplimit 100\nopenm 0 x 6\nheaplimit 0\nmem",
+  "heaplimit 200\nopenm 0 x 6\nheaplimit 0\nmem\nclosem 0\nmem",
+  "heaplimit 1\nopen 0 x 6\nheaplimit 0\nmem",
+  "heaplimit 1\nopen 0 /abc 6\nheaplimit 0\nmem",
+  "open 0 /a 6\nheaplimit 1\nopen 1 /b 6\nopen 2 /a 6\nheaplimit 0\nmem\nclose 2\nclose 0\nmem",
+  "open 0 /a 6\nopen 1 /b 6\nopen 2 /c 6\nmem\nclose 1\nmem\nopen 1 /d 6\nmem\nclose 0\nclose 1\nclose 2\nmem",
+  "open 0 x 6\nwrite 0 0 10 1\nheaplimit 1\nwrite 0 10 10 1\nwrite 0 10 5 1\nheaplimit 0\nsize 0\nmem\nclose 0",
+  /* ---- what the first cases left untested */
+  "open 0 x 6\nwrite 0 0 10 1\ntrunc 0 4\nwrite 0 8 2 50\nread 0 0 10\ndelete x 0\nclose 0",
+  "open 0 /a 6\nopen 1 /a 6\nlock 0 1\nlock 0 4\nlock 1 1\nunlock 0 0\nlock 1 1\nunlock 1 0\nlock 0 1\nlock 0 2\n"
+  "unlock 0 0\nlock 1 1\nlock 1 2\nunlock 1 1\nlock 0 1\nlock 0 2\nclose 0\nclose 1",
+  "heaplimit 85\nopen 0 /a 6\nheaplimit 0\nmem",
+  "heaplimit 100\nopen 0 /a 6\nheaplimit 0\nmem\nopen 0 /a 6\nmem\nclose 0\nmem",
+  "heaplimit 150\nopenm 0 x 6\nheaplimit 0\nmem",
+  /* ---- randomness with a seed (SQLITE_TESTCTRL_PRNG_SEED): the VFS is not asked */
+  "rand 8 305419896\nrand 3 305419896\nrand 1 -1\nrand 0 7",
+};
+static void katVfsCase(char *zLine){
+  char *a[16];
+  int n = 0, i, rc;
+  char *z = zLine;
+  sqlite3_vfs *pVfs = sqlite3_vfs_find("memdb");
+  printf("> %s\n", zLine);
+  while( *z && n<16 ){
+    a[n++] = z;
+    while( *z && *z!=' ' ) z++;
+    if( *z ){ *z = 0; z++; }
+  }
+#define KF(x) apKf[atoi(a[x])]
+  if( strcmp(a[0], "vfs")==0 ){
+    printf("< vfs %s %d %d %d %d\n", pVfs->zName, pVfs->iVersion, pVfs->szOsFile, pVfs->mxPathname,
+           sqlite3IsMemdb(pVfs));
+  }else if( strcmp(a[0], "access")==0 ){
+    int res = 99;
+    rc = sqlite3OsAccess(pVfs, a[1], atoi(a[2]), &res);
+    printf("< access %d %d\n", rc, res);
+  }else if( strcmp(a[0], "fullpath")==0 ){
+    char zOut[2048];
+    rc = sqlite3OsFullPathname(pVfs, a[2], atoi(a[1]), zOut);
+    printf("< fullpath %d [%s]\n", rc, zOut);
+  }else if( strcmp(a[0], "open")==0 || strcmp(a[0], "openm")==0 ){
+    int k = atoi(a[1]);
+    int out = 0;
+    const char *zName = strcmp(a[2], "-")==0 ? 0 : a[2];
+    if( a[0][4]=='m' ){
+      sqlite3_file *pF = 0;
+      rc = sqlite3OsOpenMalloc(pVfs, zName, &pF, atoi(a[3]), &out);
+      apKf[k] = pF;
+      aKfMalloc[k] = 1;
+    }else{
+      memset(aKfBuf[k], 0, sizeof(aKfBuf[k]));
+      apKf[k] = (sqlite3_file*)aKfBuf[k];
+      aKfMalloc[k] = 0;
+      rc = sqlite3OsOpen(pVfs, zName, apKf[k], atoi(a[3]), &out);
+    }
+    printf("< open %d %d %d\n", rc, out, apKf[k]!=0 && apKf[k]->pMethods!=0);
+  }else if( strcmp(a[0], "close")==0 ){
+    sqlite3OsClose(KF(1));
+    printf("< close\n");
+  }else if( strcmp(a[0], "closem")==0 ){
+    sqlite3OsCloseFree(KF(1));
+    apKf[atoi(a[1])] = 0;
+    printf("< closem\n");
+  }else if( strcmp(a[0], "write")==0 ){
+    unsigned char aBuf[512];
+    int nb = atoi(a[3]);
+    for(i=0; i<nb; i++) aBuf[i] = (unsigned char)(atoi(a[4])+i);
+    rc = sqlite3OsWrite(KF(1), aBuf, nb, atoll(a[2]));
+    printf("< write %d\n", rc);
+  }else if( strcmp(a[0], "read")==0 ){
+    unsigned char aBuf[512];
+    int nb = atoi(a[3]);
+    memset(aBuf, 0xee, sizeof(aBuf));
+    rc = sqlite3OsRead(KF(1), aBuf, nb, atoll(a[2]));
+    printf("< read %d ", rc);
+    for(i=0; i<nb; i++) printf("%02x", aBuf[i]);
+    printf("\n");
+  }else if( strcmp(a[0], "trunc")==0 ){
+    printf("< trunc %d\n", sqlite3OsTruncate(KF(1), atoll(a[2])));
+  }else if( strcmp(a[0], "sync")==0 ){
+    printf("< sync %d\n", sqlite3OsSync(KF(1), atoi(a[2])));
+  }else if( strcmp(a[0], "size")==0 ){
+    sqlite3_int64 sz = -1;
+    rc = sqlite3OsFileSize(KF(1), &sz);
+    printf("< size %d %lld\n", rc, sz);
+  }else if( strcmp(a[0], "lock")==0 ){
+    printf("< lock %d\n", sqlite3OsLock(KF(1), atoi(a[2])));
+  }else if( strcmp(a[0], "unlock")==0 ){
+    printf("< unlock %d\n", sqlite3OsUnlock(KF(1), atoi(a[2])));
+  }else if( strcmp(a[0], "devchar")==0 ){
+    printf("< devchar %d\n", sqlite3OsDeviceCharacteristics(KF(1)));
+  }else if( strcmp(a[0], "sector")==0 ){
+    printf("< sector %d\n", sqlite3OsSectorSize(KF(1)));
+  }else if( strcmp(a[0], "fcntl")==0 ){
+    int x = 0;
+    printf("< fcntl %d\n", sqlite3OsFileControl(KF(1), atoi(a[2]), &x));
+  }else if( strcmp(a[0], "limit")==0 ){
+    sqlite3_int64 x = atoll(a[2]);
+    rc = sqlite3OsFileControl(KF(1), SQLITE_FCNTL_SIZE_LIMIT, &x);
+    printf("< limit %d %lld\n", rc, x);
+  }else if( strcmp(a[0], "vfsname")==0 ){
+    char *zName = 0;
+    rc = sqlite3OsFileControl(KF(1), SQLITE_FCNTL_VFSNAME, &zName);
+    /* the text names the store by its address: only what follows the comma is printed */
+    printf("< vfsname %d %s\n", rc, zName ? strrchr(zName, ',') : "~");
+    sqlite3_free(zName);
+  }else if( strcmp(a[0], "fetch")==0 ){
+    void *pp = (void*)1;
+    int nb = atoi(a[3]);
+    rc = sqlite3OsFetch(KF(1), atoll(a[2]), nb, &pp);
+    apKfFetch[atoi(a[1])] = pp;
+    printf("< fetch %d", rc);
+    if( pp==0 ){
+      printf(" null\n");
+    }else{
+      printf(" ");
+      for(i=0; i<nb; i++) printf("%02x", ((unsigned char*)pp)[i]);
+      printf("\n");
+    }
+  }else if( strcmp(a[0], "unfetch")==0 ){
+    printf("< unfetch %d\n", sqlite3OsUnfetch(KF(1), atoll(a[2]), apKfFetch[atoi(a[1])]));
+  }else if( strcmp(a[0], "heaplimit")==0 ){
+    sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
+  }else if( strcmp(a[0], "maxsize")==0 ){
+    sqlite3GlobalConfig.mxMemdbSize = atoll(a[1]);
+  }else if( strcmp(a[0], "mem")==0 ){
+    printf("< mem %lld\n", sqlite3_memory_used() - kfBase);
+  }else if( strcmp(a[0], "delete")==0 ){
+    printf("< delete %d\n", sqlite3OsDelete(pVfs, a[1], atoi(a[2])));
+  }else if( strcmp(a[0], "rand")==0 ){
+    unsigned char aBuf[16];
+    int nb = atoi(a[1]);
+    memset(aBuf, 0xee, sizeof(aBuf));
+    sqlite3Config.iPrngSeed = (unsigned)atoll(a[2]);
+    rc = sqlite3OsRandomness(pVfs, nb, (char*)aBuf);
+    sqlite3Config.iPrngSeed = 0;
+    printf("< rand %d ", rc);
+    for(i=0; i<8; i++) printf("%02x", aBuf[i]);
+    printf("\n");
+  }else{
+    printf("< unknown command %s\n", a[0]);
+  }
+#undef KF
+}
+static void katVfs(void){
+  int i;
+  sqlite3_initialize();
+  printf("# the memdb VFS through os.c's wrappers (oracle/kat): \"> command\", then its results as \"< ...\" lines\n");
+  for(i=0; i<(int)(sizeof(azKfCase)/sizeof(azKfCase[0])); i++){
+    char *zCase = sqlite3_mprintf("%s", azKfCase[i]);
+    char *z = zCase;
+    printf("case %d\n", i);
+    kfBase = sqlite3_memory_used();
+    while( z && *z ){
+      char *zEnd = strchr(z, '\n');
+      if( zEnd ) *zEnd = 0;
+      katVfsCase(z);
+      z = zEnd ? zEnd+1 : 0;
+    }
+    kfBase = 0;
+    sqlite3_free(zCase);
+  }
+}
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -5887,6 +6089,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
   if( strcmp(argv[1], "vdbe")==0 ){ katVdbe(); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
+  if( strcmp(argv[1], "vfs")==0 ){ katVfs(); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }
