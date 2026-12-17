@@ -63,6 +63,16 @@ are one function for each kind (`changeP4KeyInfo`, `addOp4Func`, `appendP4Mem`);
 takes text. The opcode numbers, names and properties (`sqlite.vdbe.opcodes`) are generated from the
 amalgamation's opcodes.h and opcodes.c by `scripts/gen-opcodes.py`, as the token codes are.
 
+The connection and its statements are a cycle too (`sqlite3.pVdbe`, `Vdbe.db`), and `Sqlite3` (`sqlite.db`) is
+below `Vdbe`. The connection lists a small part of each statement, its `StmtLink`, which the `Vdbe` holds as
+`link`: what the connection sets on all its statements is there (`Vdbe.expired` is `link.expired`), so
+`sqlite3ExpirePreparedStatements` is in `sqlite.db` and needs no `Vdbe`.
+
+Code that calls the b-tree, the pager or the VFS before they are ported (E03 to E08) is written for a
+connection whose databases have no b-tree (`Db.hasBt` is false), and stops the program with a message naming
+the epic where a database has one: `vdbeCommit`, `vdbeCloseStatement` and main.c's `sqlite3RollbackAll` do. The
+epic that brings the b-tree replaces each of these stops with the calls C makes.
+
 Tests live in `packages/sqlite/tests/<module>_test.lpscr`. Each test function is `func test_<what>(): void`, and
 assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 

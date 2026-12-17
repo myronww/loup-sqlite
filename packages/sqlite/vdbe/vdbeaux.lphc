@@ -26,9 +26,19 @@
 #   of the Vdbe fails.
 # - After a failed allocation sqlite3VdbeGetOp answers a new empty instruction each time, where C answers one
 #   static dummy that keeps what callers write to it.
+# - The connection lists the statement's link (sqlite.db's StmtLink) where C links the Vdbe itself, and
+#   sqlite3ExpirePreparedStatements, which walks that list, is in sqlite.db.
+# - sqlite3VdbeDeleteAuxData takes the head of the list and returns the new head (C: AuxData**).
+# - sqlite3VdbeTransferError sets the connection's message as sqlite.compile.prepare does (C: the value pErr).
+# - No database has a b-tree before E08, so what sqlite3VdbeHalt does to the b-trees is not written yet:
+#   vdbeCommit and vdbeCloseStatement do what C does when no database has one, and stop the program if one has
+#   (the super-journal of vdbeCommit comes with the pager, E06). The virtual-table calls of the two
+#   (sqlite3VtabSync, sqlite3VtabCommit, sqlite3VtabSavepoint, sqlite3VtabInSync) come with E23.
 # Left out:
-# - the connection's list of statements (db->pVdbe) in sqlite3VdbeCreate and sqlite3VdbeDelete, sqlite3VdbeSwap,
-#   the cursors, the frames, and halt, reset and finalize: the statement lifecycle (the rest of this file);
+# - sqlite3VdbeSwap (with sqlite3Reprepare, E24); the cursors of the b-tree, the sorter and virtual tables in
+#   sqlite3VdbeFreeCursor (E08, E10 s3, E23) and the cursor functions after sqlite3VdbeDelete; the frames
+#   (sqlite3VdbeFrameRestore, sqlite3VdbeFrameDelete, sqlite3VdbeFrameMemDel: with OP_Program, E10 s2);
+#   sqlite3NotPureFunc (with the function API) and sqlite3VdbePreUpdateHook (with the hook, E24);
 # - sqlite3VdbeSetP4KeyInfo: with build.c's sqlite3KeyInfoOfIndex, which is above this module;
 # - the progress check of resizeResolveLabel (sqlite3ProgressCheck, with the progress handler, E10 s2);
 # - the comments (sqlite3VdbeComment, sqlite3VdbeNoopComment, sqlite3VdbeDisplayComment: no
@@ -39,12 +49,15 @@
 # C prints a P4_TABLEREF operand as the bytes of the Table object taken for text; displayP4 prints nothing.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
-                           SQLITE_DONE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_VDBE_OP);
-from sqlite.db import (Sqlite3, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP);
+                           SQLITE_DONE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_VDBE_OP, SQLITE_IOERR,
+                           SQLITE_FULL, SQLITE_CORRUPT, SQLITE_SCHEMA, SQLITE_CONSTRAINT,
+                           SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_ABORT_ROLLBACK);
+from sqlite.db import (Sqlite3, StmtLink, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP, SQLITE_DeferFKs,
+                       SQLITE_CorruptRdOnly, DBFLAG_SchemaChange, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK);
 from sqlite.collseq import (CollSeq);
-from sqlite.api.main import (errStr);
+from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll);
 from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree, oomFault);
-from sqlite.compile.objects import (FuncDef, Table, OE_Abort, NC_SelfRef, OPFLAG_TYPEOFARG, OPFLAG_P2ISREG,
+from sqlite.compile.objects import (FuncDef, Table, OE_Abort, OE_Fail, NC_SelfRef, OPFLAG_TYPEOFARG, OPFLAG_P2ISREG,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL);
 from sqlite.parse.context import (Parse);
 from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
@@ -52,7 +65,7 @@ from sqlite.util.util import (strlen30);
 from sqlite.util.printf import (PrintfArg, StrAccum, mprintfInternal);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Undefined, MEM_Str, MEM_Int, MEM_IntReal, MEM_Real,
                                  MEM_Agg, MEM_Dyn, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
-                                 valueFree, xdelStatic, xdelTransient);
+                                 valueFree, valueNew, memCopy, valueApplyAffinity, xdelStatic, xdelTransient);
 from sqlite.vdbe.record import (KeyInfo, keyInfoUnref);
 from sqlite.vdbe.opcodes import (OP_Init, OP_Goto, OP_String8, OP_Null, OP_Integer, OP_ResultRow, OP_PureFunc,
                                  OP_Function, OP_Explain, OP_ParseSchema, OP_EndCoroutine, OP_Expire, OP_Noop,
@@ -63,7 +76,8 @@ from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, Sqlit
                                  P4_INT32, P4_SUBPROGRAM, P4_TABLE, P4_DYNAMIC, P4_FUNCDEF, P4_KEYINFO, P4_MEM,
                                  P4_VTAB, P4_REAL, P4_INT64, P4_INTARRAY, P4_FUNCCTX, P4_TABLEREF, COLNAME_N,
                                  SQLITE_PREPARE_SAVESQL, SIZEOF_OP, SIZEOF_MEM, SIZEOF_PTR, ADDR, VDBE_INIT_STATE,
-                                 VDBE_READY_STATE, VDBE_RUN_STATE);
+                                 VDBE_READY_STATE, VDBE_RUN_STATE,
+                                 VdbeCursor, AuxData, CURTYPE_SORTER, CURTYPE_BTREE, CURTYPE_VTAB, VDBE_HALT_STATE);
 
 # C: sizeof(sqlite3_context) with one argument, on the oracle build
 const SIZEOF_CONTEXT: int = 56;
@@ -95,6 +109,7 @@ pub safe func vdbeCreate(pParse0: Parse): Option[Vdbe] {
     let db = pParse.db;
     let p = Vdbe(db);
     if (db.mallocFailed) { return None; }
+    db.aStmt.push(p.link);
     pParse.pVdbe = Some(p);
     addOp2(p, OP_Init, 0, 1);
     return Some(p);
@@ -1488,7 +1503,8 @@ pub safe func makeReady(p0: Vdbe, pParse0: Parse): void {
         p.explain = pParse.explain;
         p.nResColumn = 12 - 4 * p.explain;
     }
-    p.expired = 0;
+    let link = p.link;
+    link.expired = 0;
 
     # Memory for registers, parameters, cursor, etc, is allocated in one or two passes. On the first pass, we
     # try to reuse unused memory at the end of the opcode array. If we are unable to satisfy all memory
@@ -1532,6 +1548,64 @@ pub safe func makeReady(p0: Vdbe, pParse0: Parse): void {
     vdbeRewind(p);
 }
 
+# Close a VDBE cursor and release all the resources that cursor happens to hold.
+# C: sqlite3VdbeFreeCursor
+pub safe func freeCursor(p: Vdbe, pCx: Option[VdbeCursor]): void {
+    match (pCx) {
+        Some(c) => { freeCursorNN(p, c); }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeFreeCursorNN (freeCursorWithCache comes with the column cache of OP_Column, and the cursors of
+# the sorter, the b-tree and virtual tables with them: a pseudo-table cursor holds nothing)
+pub safe func freeCursorNN(p: Vdbe, pCx: VdbeCursor): void {
+    if (pCx.colCache) {
+        panic("sqlite.vdbe.vdbeaux: a cursor's column cache comes with OP_Column (E10 s2)");
+    }
+    if (pCx.eCurType == CURTYPE_SORTER) {
+        panic("sqlite.vdbe.vdbeaux: sorter cursors come with vdbesort.c (E10 s3)");
+    } else if (pCx.eCurType == CURTYPE_BTREE) {
+        panic("sqlite.vdbe.vdbeaux: b-tree cursors come with the b-tree (E08)");
+    } else if (pCx.eCurType == CURTYPE_VTAB) {
+        panic("sqlite.vdbe.vdbeaux: virtual-table cursors come with virtual tables (E23)");
+    }
+}
+
+# Close all cursors in the current frame.
+# C: closeCursorsInFrame
+safe func closeCursorsInFrame(p0: Vdbe): void {
+    let p = p0;
+    var i = 0;
+    while (i < p.nCursor) {
+        let pC = p.apCsr[i];
+        if (pC != None) {
+            freeCursorNN(p, pC.unwrap());
+            p.apCsr[i] = None;
+        }
+        i += 1;
+    }
+}
+
+# Close all cursors.
+#
+# Also release any dynamic memory held by the VM in the Vdbe.aMem memory cell array. This is necessary as the
+# memory cell array may contain pointers to VdbeFrame objects, which may in turn contain pointers to open
+# cursors.
+# C: closeAllCursors (the frames of sub-programs come with OP_Program, E10 s2)
+safe func closeAllCursors(p0: Vdbe): void {
+    let p = p0;
+    if (p.pFrame != None || p.pDelFrame != None) {
+        panic("sqlite.vdbe.vdbeaux: the frames of sub-programs come with OP_Program (E10 s2)");
+    }
+    closeCursorsInFrame(p);
+    releaseMemArray(p.aMem, 0, p.nMem);
+    # Delete any auxdata allocations made by the VM
+    if (p.pAuxData != None) {
+        p.pAuxData = deleteAuxData(p.db, p.pAuxData, -1, 0);
+    }
+}
+
 # Set the number of result columns that will be returned by this SQL statement. This is now set at compile
 # time, rather than during execution of the vdbe program so that sqlite3_column_count() can be called on an SQL
 # statement before sqlite3_step().
@@ -1573,6 +1647,369 @@ pub safe func setColName(p: Vdbe, idx: int, v: int, zName: Option[list[uint8]], 
     }
 }
 
+# A read or write transaction may or may not be active on database handle db. If a transaction is active,
+# commit it. If there is a write-transaction spanning more than one database file, this routine takes care of
+# the super-journal trickery.
+# C: vdbeCommit (what it does when no database has a b-tree: there is nothing to commit, and the commit hook,
+# which C calls when a b-tree has a write transaction, is not called)
+safe func vdbeCommit(db: Sqlite3, p: Vdbe): int {
+    var i = 0;
+    while (i < db.aDb.len()) {
+        if (db.aDb[i].hasBt) {
+            panic("sqlite.vdbe.vdbeaux: vdbeCommit does not commit a b-tree yet (E08)");
+        }
+        i += 1;
+    }
+    return SQLITE_OK;
+}
+
+# If the Vdbe passed as the first argument opened a statement-transaction, close it now. Argument eOp must be
+# either SAVEPOINT_ROLLBACK or SAVEPOINT_RELEASE. If it is SAVEPOINT_ROLLBACK, then the statement transaction
+# is rolled back. If eOp is SAVEPOINT_RELEASE, then the statement transaction is committed.
+#
+# If an IO error occurs, an SQLITE_IOERR_XXX error code is returned. Otherwise SQLITE_OK.
+# C: vdbeCloseStatement (the savepoint of each b-tree comes with E08)
+safe func vdbeCloseStatement(p0: Vdbe, eOp: int): int {
+    let p = p0;
+    let db = p.db;
+    let rc = SQLITE_OK;
+    var i = 0;
+    while (i < db.aDb.len()) {
+        if (db.aDb[i].hasBt) {
+            panic("sqlite.vdbe.vdbeaux: vdbeCloseStatement does not close a b-tree's savepoint yet (E08)");
+        }
+        i += 1;
+    }
+    db.nStatement -= 1;
+    p.iStatement = 0;
+    # If the statement transaction is being rolled back, also restore the database handles deferred constraint
+    # counter to the value it had when the statement transaction was opened.
+    if (eOp == SAVEPOINT_ROLLBACK) {
+        db.nDeferredCons = p.nStmtDefCons;
+        db.nDeferredImmCons = p.nStmtDefImmCons;
+    }
+    return rc;
+}
+
+# C: sqlite3VdbeCloseStatement
+pub safe func closeStatement(p: Vdbe, eOp: int): int {
+    if (p.db.nStatement != 0 && p.iStatement != 0) {
+        return vdbeCloseStatement(p, eOp);
+    }
+    return SQLITE_OK;
+}
+
+# This function is called when a transaction opened by the database handle associated with the VM passed as an
+# argument is about to be committed. If there are outstanding deferred foreign key constraint violations,
+# return SQLITE_ERROR. Otherwise, SQLITE_OK.
+#
+# If there are outstanding FK violations and this function returns SQLITE_ERROR, set the result of the VM to
+# SQLITE_CONSTRAINT_FOREIGNKEY and write an error message to it. Then return SQLITE_ERROR.
+# C: sqlite3VdbeCheckFk
+pub safe func checkFk(p0: Vdbe, deferred: bool): int {
+    let p = p0;
+    let db = p.db;
+    if ((deferred && (db.nDeferredCons + db.nDeferredImmCons) > 0) || (!deferred && p.nFkConstraint > 0)) {
+        p.rc = SQLITE_CONSTRAINT_FOREIGNKEY;
+        p.errorAction = OE_Abort;
+        vdbeError(p, "FOREIGN KEY constraint failed", []);
+        if ((p.prepFlags & SQLITE_PREPARE_SAVESQL) == 0) { return SQLITE_ERROR; }
+        return SQLITE_CONSTRAINT_FOREIGNKEY;
+    }
+    return SQLITE_OK;
+}
+
+# This routine is called the when a VDBE tries to halt. If the VDBE has made changes and is in autocommit
+# mode, then commit those changes. If a rollback is needed, then do the rollback.
+#
+# This routine is the only way to move the sqlite3eOpenState of a VM from SQLITE_STATE_RUN to
+# SQLITE_STATE_HALT. It is harmless to call this on a VM that is in the SQLITE_STATE_HALT state.
+#
+# Return an error code. If the commit could not complete because of lock contention, return SQLITE_BUSY. If
+# SQLITE_BUSY is returned, it means the close did not happen and needs to be repeated.
+# C: sqlite3VdbeHalt
+pub safe func vdbeHalt(p0: Vdbe): int {
+    let p = p0;
+    # Used to store transient return codes
+    var rc = SQLITE_OK;
+    let db = p.db;
+
+    # This function contains the logic that determines if a statement or transaction will be committed or
+    # rolled back as a result of the execution of this virtual machine.
+    #
+    # If any of the following errors occur:
+    #
+    #     SQLITE_NOMEM
+    #     SQLITE_IOERR
+    #     SQLITE_FULL
+    #     SQLITE_INTERRUPT
+    #
+    # Then the internal cache might have been left in an inconsistent state. We need to rollback the statement
+    # transaction, if there is one, or the complete transaction if there is no statement transaction.
+    if (db.mallocFailed) {
+        p.rc = SQLITE_NOMEM;
+    }
+    closeAllCursors(p);
+
+    # No commit or rollback needed if the program never started or if the SQL statement does not read or write
+    # a database file.
+    if (p.bIsReader) {
+        # Primary error code from p.rc
+        var mrc = 0;
+        var eStatementOp = 0;
+        # Set to true if a 'special' error
+        var isSpecialError = false;
+
+        # Check for one of the special errors
+        if (p.rc != 0) {
+            mrc = p.rc & 0xff;
+            isSpecialError = mrc == SQLITE_NOMEM || mrc == SQLITE_IOERR || mrc == SQLITE_INTERRUPT
+                             || mrc == SQLITE_FULL;
+        }
+        if (isSpecialError) {
+            # If the query was read-only and the error code is SQLITE_INTERRUPT, no rollback is necessary.
+            # Otherwise, at least a savepoint transaction must be rolled back to restore the database to a
+            # consistent state.
+            #
+            # Even if the statement is read-only, it is important to perform a statement or transaction
+            # rollback operation. If the error occurred while writing to the journal, sub-journal or database
+            # file as part of an effort to free up cache space (see function pagerStress() in pager.c), the
+            # rollback is required to restore the pager to a consistent state.
+            if (!p.readOnly || mrc != SQLITE_INTERRUPT) {
+                if ((mrc == SQLITE_NOMEM || mrc == SQLITE_FULL) && p.usesStmtJournal) {
+                    eStatementOp = SAVEPOINT_ROLLBACK;
+                } else {
+                    # We are forced to roll back the active transaction. Before doing so, abort any other
+                    # statements this handle currently has active.
+                    rollbackAll(db, SQLITE_ABORT_ROLLBACK);
+                    closeSavepoints(db);
+                    db.autoCommit = true;
+                    p.nChange = 0;
+                }
+            }
+        }
+
+        # Check for immediate foreign key violations.
+        if (p.rc == SQLITE_OK || (p.errorAction == OE_Fail && !isSpecialError)) {
+            checkFk(p, false);
+        }
+
+        # If the auto-commit flag is set and this is the only active writer VM, then we do either a commit or
+        # rollback of the current transaction.
+        #
+        # Note: This block also runs if one of the special errors handled above has occurred.
+        if (db.autoCommit && db.nVdbeWrite == (if (p.readOnly) { 0 } else { 1 })) {
+            if (p.rc == SQLITE_OK || (p.errorAction == OE_Fail && !isSpecialError)) {
+                rc = checkFk(p, true);
+                if (rc != SQLITE_OK) {
+                    if (p.readOnly) {
+                        return SQLITE_ERROR;
+                    }
+                    rc = SQLITE_CONSTRAINT_FOREIGNKEY;
+                } else if ((db.flags & SQLITE_CorruptRdOnly) != 0) {
+                    rc = SQLITE_CORRUPT;
+                    db.flags = db.flags & bnot SQLITE_CorruptRdOnly;
+                } else {
+                    # The auto-commit flag is true, the vdbe program was successful or hit an 'OR FAIL'
+                    # constraint and there are no deferred foreign key constraints to hold up the transaction.
+                    # This means a commit is required.
+                    rc = vdbeCommit(db, p);
+                }
+                if (rc == SQLITE_BUSY && p.readOnly) {
+                    return SQLITE_BUSY;
+                } else if (rc != SQLITE_OK) {
+                    systemError(db, rc);
+                    p.rc = rc;
+                    rollbackAll(db, SQLITE_OK);
+                    p.nChange = 0;
+                } else {
+                    db.nDeferredCons = 0;
+                    db.nDeferredImmCons = 0;
+                    db.flags = db.flags & bnot SQLITE_DeferFKs;
+                    # C: sqlite3CommitInternalChanges (build.c, which is above this module)
+                    db.mDbFlags = db.mDbFlags & bnot DBFLAG_SchemaChange;
+                }
+            } else if (p.rc == SQLITE_SCHEMA && db.nVdbeActive > 1) {
+                p.nChange = 0;
+            } else {
+                rollbackAll(db, SQLITE_OK);
+                p.nChange = 0;
+            }
+            db.nStatement = 0;
+        } else if (eStatementOp == 0) {
+            if (p.rc == SQLITE_OK || p.errorAction == OE_Fail) {
+                eStatementOp = SAVEPOINT_RELEASE;
+            } else if (p.errorAction == OE_Abort) {
+                eStatementOp = SAVEPOINT_ROLLBACK;
+            } else {
+                rollbackAll(db, SQLITE_ABORT_ROLLBACK);
+                closeSavepoints(db);
+                db.autoCommit = true;
+                p.nChange = 0;
+            }
+        }
+
+        # If eStatementOp is non-zero, then a statement transaction needs to be committed or rolled back. Call
+        # sqlite3VdbeCloseStatement() to do so. If this operation returns an error, and the current statement
+        # error code is SQLITE_OK or SQLITE_CONSTRAINT, then promote the current statement error code.
+        if (eStatementOp != 0) {
+            rc = closeStatement(p, eStatementOp);
+            if (rc != 0) {
+                if (p.rc == SQLITE_OK || (p.rc & 0xff) == SQLITE_CONSTRAINT) {
+                    p.rc = rc;
+                    p.zErrMsg = None;
+                }
+                rollbackAll(db, SQLITE_ABORT_ROLLBACK);
+                closeSavepoints(db);
+                db.autoCommit = true;
+                p.nChange = 0;
+            }
+        }
+
+        # If this was an INSERT, UPDATE or DELETE and no statement transaction has been rolled back, update the
+        # database connection change-counter.
+        if (p.changeCntOn) {
+            if (eStatementOp != SAVEPOINT_ROLLBACK) {
+                setChanges(db, p.nChange);
+            } else {
+                setChanges(db, 0);
+            }
+            p.nChange = 0;
+        }
+    }
+
+    # We have successfully halted and closed the VM. Record this fact.
+    db.nVdbeActive -= 1;
+    if (!p.readOnly) { db.nVdbeWrite -= 1; }
+    if (p.bIsReader) { db.nVdbeRead -= 1; }
+    p.eVdbeState = VDBE_HALT_STATE;
+    if (db.mallocFailed) {
+        p.rc = SQLITE_NOMEM;
+    }
+    return if (p.rc == SQLITE_BUSY) { SQLITE_BUSY } else { SQLITE_OK };
+}
+
+# Each VDBE holds the result of the most recent sqlite3_step() call in p.rc. This routine sets that result
+# back to SQLITE_OK.
+# C: sqlite3VdbeResetStepResult
+pub safe func resetStepResult(p0: Vdbe): void {
+    let p = p0;
+    p.rc = SQLITE_OK;
+}
+
+# Copy the error code and error message belonging to the VDBE passed as the first argument to its database
+# handle (so that they will be returned by calls to sqlite3_errcode() and sqlite3_errmsg()).
+#
+# This function does not clear the VDBE error code or message, just copies them to the database handle.
+# C: sqlite3VdbeTransferError
+pub safe func transferError(p: Vdbe): int {
+    let db = p.db;
+    let rc = p.rc;
+    match (p.zErrMsg) {
+        Some(z) => {
+            var copy: list[uint8] = [];
+            for (c in z) { copy.push(c); }
+            db.zErrMsg = Some(copy);
+            db.hasErr = true;
+        }
+        None => {
+            if (db.hasErr) { db.zErrMsg = None; }
+        }
+    }
+    db.errCode = rc;
+    db.errByteOffset = -1;
+    return rc;
+}
+
+# Clean up a VDBE after execution but do not delete the VDBE just yet. Write any error messages into the
+# connection. Return the error code.
+#
+# After this routine is run, the VDBE should be ready to be executed again.
+#
+# To look at it another way, this routine resets the state of the virtual machine from VDBE_RUN_STATE or
+# VDBE_HALT_STATE back to VDBE_READY_STATE.
+# C: sqlite3VdbeReset
+pub safe func vdbeReset(p0: Vdbe): int {
+    let p = p0;
+    let db = p.db;
+
+    # If the VM did not run to completion or if it encountered an error, then it might not have been halted
+    # properly. So halt it now.
+    if (p.eVdbeState == VDBE_RUN_STATE) { vdbeHalt(p); }
+
+    # If the VDBE has been run even partially, then transfer the error code and error message from the VDBE
+    # into the main database structure. But if the VDBE has just been set to run but has not actually executed
+    # any instructions yet, leave the main database error information unchanged.
+    if (p.pc >= 0) {
+        if (db.hasErr || p.zErrMsg != None) {
+            transferError(p);
+        } else {
+            db.errCode = p.rc;
+        }
+    }
+
+    # Reset register contents and reclaim error message memory.
+    p.zErrMsg = None;
+    p.iResultRow = -1;
+    return p.rc & db.errMask;
+}
+
+# Clean up and delete a VDBE after execution. Return an integer which is the result code. Write any error
+# message text into the connection.
+# C: sqlite3VdbeFinalize
+pub safe func vdbeFinalize(p: Vdbe): int {
+    var rc = SQLITE_OK;
+    if (p.eVdbeState >= VDBE_READY_STATE) {
+        rc = vdbeReset(p);
+    }
+    vdbeDelete(p);
+    return rc;
+}
+
+# If parameter iOp is less than zero, then invoke the destructor for all auxiliary data pointers currently
+# cached by the VM passed as the first argument.
+#
+# Or, if iOp is greater than or equal to zero, then the destructor is only invoked for those auxiliary data
+# pointers created by the user function invoked by the OP_Function opcode at instruction iOp of VM pVdbe, and
+# only then if:
+#
+#    * the associated function parameter is the 32nd or later (counting from left to right), or
+#
+#    * the corresponding bit in argument mask is clear (where the first function parameter corresponds to bit
+#      0 etc.).
+#
+# pHead is the first of the list; the answer is the first of what is left of it.
+# C: sqlite3VdbeDeleteAuxData
+pub safe func deleteAuxData(db: Sqlite3, pHead: Option[AuxData], iOp: int, mask: int): Option[AuxData] {
+    var kept: list[AuxData] = [];
+    var pCur = pHead;
+    while (pCur != None) {
+        let pAux = pCur.unwrap();
+        pCur = pAux.pNextAux;
+        if (iOp < 0 || (pAux.iAuxOp == iOp && pAux.iAuxArg >= 0
+                        && (pAux.iAuxArg > 31 || (mask & (1 << pAux.iAuxArg)) == 0))) {
+            if (pAux.hasDeleteAux) {
+                pAux.xDeleteAux();
+            }
+            pAux.pNextAux = None;
+        } else {
+            kept.push(pAux);
+        }
+    }
+    var i = 0;
+    while (i < kept.len()) {
+        let pAux = kept[i];
+        if (i + 1 < kept.len()) {
+            pAux.pNextAux = Some(kept[i + 1]);
+        } else {
+            pAux.pNextAux = None;
+        }
+        i += 1;
+    }
+    if (kept.len() == 0) { return None; }
+    return Some(kept[0]);
+}
+
 # Free all memory associated with the Vdbe passed as the second argument, except for object itself, which is
 # preserved.
 #
@@ -1609,14 +2046,65 @@ safe func vdbeClearObject(db: Sqlite3, p0: Vdbe): void {
 
 # Delete an entire VDBE.
 # C: sqlite3VdbeDelete (the label table goes with it, where C frees it with the Parse, in
-# sqlite3ParseObjectReset; the unlinking from the connection's list comes with the statement lifecycle)
+# sqlite3ParseObjectReset)
 pub safe func vdbeDelete(p0: Vdbe): void {
     let p = p0;
     let db = p.db;
     vdbeClearObject(db, p);
+    var aStmt: list[StmtLink] = [];
+    for (link in db.aStmt) {
+        if (link != p.link) { aStmt.push(link); }
+    }
+    db.aStmt = aStmt;
     if (p.labelCharge != 0) {
         dbFree(Some(db), p.labelCharge);
         p.labelCharge = 0;
         p.aLabel = [];
+    }
+}
+
+# Set the value returned by future calls to sqlite3_changes() on the database handle 'db'.
+# C: sqlite3VdbeSetChanges
+pub safe func setChanges(db0: Sqlite3, nChange: int): void {
+    let db = db0;
+    db.nChange = nChange;
+    db.nTotalChange += nChange;
+}
+
+# Set a flag in the vdbe to update the change counter when it is finalised or reset.
+# C: sqlite3VdbeCountChanges
+pub safe func countChanges(v0: Vdbe): void {
+    let v = v0;
+    v.changeCntOn = true;
+}
+
+# Return a new value holding a copy of the value bound to parameter iVar of VM v. Except, if the value is an
+# SQL NULL, return None instead. If the value is not None, the affinity aff is applied to it before returning
+# it.
+#
+# The returned value must be freed by the caller using valueFree().
+# C: sqlite3VdbeGetBoundValue
+pub safe func getBoundValue(v: Option[Vdbe], iVar: int, aff: int): Option[Mem] {
+    if (v == None) { return None; }
+    let p = v.unwrap();
+    let pMem = p.aVar[iVar - 1];
+    if ((pMem.flags & MEM_Null) != 0) { return None; }
+    let pRet = valueNew(Some(p.db));
+    if (pRet == None) { return None; }
+    let r = pRet.unwrap();
+    memCopy(edits: r, pMem);
+    valueApplyAffinity(edits: r, aff, SQLITE_UTF8);
+    return Some(r);
+}
+
+# Configure SQL variable iVar so that binding a new value to it signals to sqlite3_reoptimize() that
+# re-preparing the statement may result in a better query plan.
+# C: sqlite3VdbeSetVarmask
+pub safe func setVarmask(v0: Vdbe, iVar: int): void {
+    let v = v0;
+    if (iVar >= 32) {
+        v.expmask = v.expmask | 0x80000000;
+    } else {
+        v.expmask = v.expmask | (1 << (iVar - 1));
     }
 }

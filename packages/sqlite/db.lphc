@@ -50,6 +50,8 @@ pub const SQLITE_ForeignKeys: int = 0x00004000;
 pub const SQLITE_AutoIndex: int = 0x00008000;
 pub const SQLITE_EnableTrigger: int = 0x00040000;
 pub const SQLITE_TriggerEQP: int = 0x01000000;
+pub const SQLITE_DeferFKs: int = 0x00080000;         # Defer all FK constraints
+pub const SQLITE_CorruptRdOnly: int = 0x200000000;   # HI(0x00002): Prohibit writes due to error
 pub const SQLITE_ResetDatabase: int = 0x02000000;
 pub const SQLITE_LegacyAlter: int = 0x04000000;
 pub const SQLITE_NoSchemaError: int = 0x08000000;
@@ -73,6 +75,36 @@ pub const DBFLAG_EncodingFixed: int = 0x0040;
 pub const EXTRA_SCHEMA_CHECKS: bool = true;
 
 # One database of the connection: main, temp or an attached one.
+# The operations on a savepoint.
+# C: SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK
+pub const SAVEPOINT_BEGIN: int = 0;
+pub const SAVEPOINT_RELEASE: int = 1;
+pub const SAVEPOINT_ROLLBACK: int = 2;
+
+# All current savepoints are stored in a linked list starting at sqlite3.pSavepoint. The first element in the
+# list is the most recently opened savepoint. Savepoints are added to the list by the vdbe OP_Savepoint
+# instruction.
+# C: struct Savepoint
+pub class Savepoint {
+    pub var zName: list[uint8] = [];              # Savepoint name
+    pub var nDeferredCons: int = 0;               # Number of deferred fk violations
+    pub var nDeferredImmCons: int = 0;            # Number of deferred imm fk.
+    pub var pNext: Option[Savepoint] = None;      # Parent savepoint (if any)
+
+    pub new() {}
+}
+
+# What a connection keeps of each of its statements. C links the Vdbe objects themselves (sqlite3.pVdbe,
+# Vdbe.pVNext, Vdbe.ppVPrev); a Vdbe refers to its connection, and the connection is below the Vdbe in the
+# port's modules, so the connection lists this part of each statement instead, which the Vdbe holds as its
+# link (sqlite.vdbe.vdbeint).
+pub class StmtLink {
+    # 1: recompile VM immediately  2: when convenient (C: Vdbe.expired)
+    pub var expired: int = 0;
+
+    pub new() {}
+}
+
 # C: struct Db (pBt, the b-tree, comes with E08 and the connection with E24; until then a database has none)
 pub class Db {
     # The name: "main", "temp" or the ATTACH name (C: zDbSName)
@@ -113,6 +145,32 @@ pub class Sqlite3 {
     pub var nVdbeRead: int = 0;
     pub var nVdbeWrite: int = 0;
     pub var nVdbeExec: int = 0;
+    # The statements of the connection, the oldest first (C: pVdbe, a list with the newest first).
+    pub var aStmt: list[StmtLink] = [];
+    # False inside a transaction that BEGIN started (C: u8 autoCommit).
+    pub var autoCommit: bool = true;
+    # The savepoints, the newest first, how many are not statement savepoints, the number of statement
+    # savepoints that are open, and whether the outermost savepoint is a transaction (C: pSavepoint,
+    # nSavepoint, nStatement, isTransactionSavepoint).
+    pub var pSavepoint: Option[Savepoint] = None;
+    pub var nSavepoint: int = 0;
+    pub var nStatement: int = 0;
+    pub var isTransactionSavepoint: int = 0;
+    # The net deferred constraints of the transaction, and its net deferred immediate constraints (C:
+    # nDeferredCons, nDeferredImmCons).
+    pub var nDeferredCons: int = 0;
+    pub var nDeferredImmCons: int = 0;
+    # The rowid of the last insert, the number of rows the last statement changed, and the number changed
+    # since the connection was opened (C: lastRowid, nChange, nTotalChange).
+    pub var lastRowid: int = 0;
+    pub var nChange: int = 0;
+    pub var nTotalChange: int = 0;
+    # The commit hook, called when hasCommitCallback is set: a result other than 0 turns the commit into a
+    # rollback. And the rollback hook (C: xCommitCallback, xRollbackCallback; the closures hold their pArg).
+    pub var xCommitCallback: fn(): int = noCommitCallback;
+    pub var hasCommitCallback: bool = false;
+    pub var xRollbackCallback: fn(): void = noRollbackCallback;
+    pub var hasRollbackCallback: bool = false;
     # The run-time limits, indexed by SQLITE_LIMIT_* (C: aLimit[SQLITE_N_LIMIT]).
     pub var aLimit: list[int] = [];
     # The byte offset of the last error in the SQL text, -1 for none (C: errByteOffset).
@@ -132,9 +190,15 @@ pub class Sqlite3 {
     pub var initAzInit: list[Option[list[uint8]]] = [];
     pub var initOrphanTrigger: int = 0;
     pub var initImposterTable: int = 0;
-    # The last error: its code and message (C: errCode, pErr).
+    # The last error: its code and message (C: errCode, pErr). hasErr is true once the connection has had a
+    # message (C: pErr!=0, the value that holds it, which is then kept, perhaps NULL).
     pub var errCode: int = 0;
     pub var zErrMsg: Option[list[uint8]] = None;
+    pub var hasErr: bool = false;
+    # The bits of a result code that the API returns: 0xff unless extended result codes are on (C: errMask).
+    pub var errMask: int = 0xff;
+    # The errno of the last failed system call (C: iSysErrno).
+    pub var iSysErrno: int = 0;
     # Optimizations turned off, SQLITE_* bits such as SQLITE_WindowFunc (C: dbOptFlags).
     pub var dbOptFlags: int = 0;
     # SQLITE_* flags, from PRAGMAs and sqlite3_db_config (C: u64 flags).
@@ -153,6 +217,30 @@ pub class Sqlite3 {
     pub var xAuth: fn(int, Option[list[uint8]], Option[list[uint8]], Option[list[uint8]], Option[list[uint8]]): int
         = noAuth;
     pub var hasAuth: bool = false;
+}
+
+# The hooks of a connection that has none.
+safe func noCommitCallback(): int {
+    return 0;
+}
+safe func noRollbackCallback(): void {
+}
+
+# Mark every prepared statement associated with a database connection as expired.
+#
+# An expired statement means that recompilation of the statement is recommend. Statements expire when things
+# happen that make their programs obsolete. Removing user-defined functions or collating sequences, or changing
+# an authorization function are the types of things that make prepared statements obsolete.
+#
+# If iCode is 1, then expiration is advisory. The statement should be reprepared before being restarted, but
+# if it is already running it is allowed to run to completion.
+# C: sqlite3ExpirePreparedStatements (vdbeaux.c: here, with the list it walks, so that main.c's
+# sqlite3RollbackAll can call it)
+pub safe func expirePreparedStatements(db: Sqlite3, iCode: int): void {
+    for (p0 in db.aStmt) {
+        let p = p0;
+        p.expired = iCode + 1;
+    }
 }
 
 # The authorizer of a connection that has none.

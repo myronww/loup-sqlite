@@ -3174,10 +3174,57 @@ static void kvMemOut(Mem *p){
   else printf("?");
 }
 
+/* The state of the statement, and of its connection. */
+static void kvVst(void){
+  printf("< vst state=%d pc=%d rc=%d errorAction=%d nChange=%lld iStatement=%d expired=%d msg=%s\n",
+         kvV->eVdbeState, kvV->pc, kvV->rc, kvV->errorAction, (long long)kvV->nChange, kvV->iStatement,
+         kvV->expired, kvV->zErrMsg ? kvV->zErrMsg : "~");
+}
+static int kvStmtCount(void){
+  int n = 0; Vdbe *p;
+  for(p=kvDb->pVdbe; p; p=p->pVNext) n++;
+  return n;
+}
+static void kvDbst(void){
+  const char *zMsg = kvDb->pErr ? (const char*)sqlite3_value_text(kvDb->pErr) : 0;
+  Savepoint *pSp; int nSp = 0;
+  for(pSp=kvDb->pSavepoint; pSp; pSp=pSp->pNext) nSp++;
+  printf("< dbst active=%d read=%d write=%d autoCommit=%d nStatement=%d nSavepoint=%d savepoints=%d defCons=%lld "
+         "defImm=%lld nChange=%lld nTotal=%lld errCode=%d errOff=%d deferFKs=%d corruptRO=%d schemaChange=%d "
+         "hasErr=%d stmts=%d msg=%s\n",
+         kvDb->nVdbeActive, kvDb->nVdbeRead, kvDb->nVdbeWrite, kvDb->autoCommit, kvDb->nStatement,
+         kvDb->nSavepoint, nSp, (long long)kvDb->nDeferredCons, (long long)kvDb->nDeferredImmCons,
+         (long long)kvDb->nChange, (long long)kvDb->nTotalChange, kvDb->errCode, kvDb->errByteOffset,
+         (kvDb->flags & SQLITE_DeferFKs)!=0, (kvDb->flags & SQLITE_CorruptRdOnly)!=0,
+         (kvDb->mDbFlags & DBFLAG_SchemaChange)!=0, kvDb->pErr!=0, kvStmtCount(), zMsg ? zMsg : "~");
+}
+/* As sqlite3Step starts a statement that is ready. */
+static void kvStart(void){
+  if( kvV->eVdbeState==VDBE_READY_STATE ){
+    kvDb->nVdbeActive++;
+    if( kvV->readOnly==0 ) kvDb->nVdbeWrite++;
+    if( kvV->bIsReader ) kvDb->nVdbeRead++;
+    kvV->pc = 0;
+    kvV->eVdbeState = VDBE_RUN_STATE;
+  }
+}
+static int kvCommitHook(void *p){
+  printf("< hook commit\n");
+  return 0;
+}
+static void kvRollbackHook(void *p){
+  printf("< hook rollback\n");
+}
+static int kvAuthorizer(void *p, int op, const char *z1, const char *z2, const char *z3, const char *z4){
+  return SQLITE_OK;
+}
+static void kvAuxDel(void *p){
+  printf("< auxdel %d\n", (int)SQLITE_PTR_TO_INT(p));
+}
 static void kvCommand(char *zLine){
   char *a[KV_MAXTOK];
   char *z;
-  int n = 0, addr;
+  int n = 0, addr, rcEnd;
   const char *zCmd;
   static char zCopy[1000];
   printf("> %s\n", zLine);
@@ -3475,12 +3522,8 @@ static void kvCommand(char *zLine){
            kvParse->pVList!=0);
   }else if( strcmp(zCmd, "list")==0 ){
     int rc, k;
-    /* as sqlite3Step starts a statement */
-    kvDb->nVdbeActive++;
-    if( kvV->readOnly==0 ) kvDb->nVdbeWrite++;
-    if( kvV->bIsReader ) kvDb->nVdbeRead++;
+    kvStart();
     kvV->pc = 0;
-    kvV->eVdbeState = VDBE_RUN_STATE;
     while( (rc = sqlite3VdbeList(kvV))==SQLITE_ROW ){
       printf("< row ");
       for(k=0; k<kvV->nResColumn; k++){
@@ -3490,6 +3533,147 @@ static void kvCommand(char *zLine){
       printf("\n");
     }
     printf("< rc %d %d %d %s\n", rc, kvV->rc, kvV->pc, kvV->zErrMsg ? kvV->zErrMsg : "~");
+  }else if( strcmp(zCmd, "start")==0 ){
+    kvStart();
+  }else if( strcmp(zCmd, "vset")==0 ){
+    int v = atoi(a[2]);
+    if( strcmp(a[1], "rc")==0 ) kvV->rc = v;
+    else if( strcmp(a[1], "errorAction")==0 ) kvV->errorAction = (u8)v;
+    else if( strcmp(a[1], "readOnly")==0 ) kvV->readOnly = v;
+    else if( strcmp(a[1], "bIsReader")==0 ) kvV->bIsReader = v;
+    else if( strcmp(a[1], "usesStmtJournal")==0 ) kvV->usesStmtJournal = v;
+    else if( strcmp(a[1], "changeCntOn")==0 ) kvV->changeCntOn = v;
+    else if( strcmp(a[1], "nChange")==0 ) kvV->nChange = v;
+    else if( strcmp(a[1], "iStatement")==0 ) kvV->iStatement = v;
+    else if( strcmp(a[1], "nStmtDefCons")==0 ) kvV->nStmtDefCons = v;
+    else if( strcmp(a[1], "nStmtDefImmCons")==0 ) kvV->nStmtDefImmCons = v;
+    else if( strcmp(a[1], "nFkConstraint")==0 ) kvV->nFkConstraint = v;
+    else if( strcmp(a[1], "pc")==0 ) kvV->pc = v;
+    else if( strcmp(a[1], "prepFlags")==0 ) kvV->prepFlags = (u8)v;
+    else{ printf("kat: no vset %s\n", a[1]); exit(1); }
+  }else if( strcmp(zCmd, "dbset")==0 ){
+    int v = atoi(a[2]);
+    if( strcmp(a[1], "autoCommit")==0 ) kvDb->autoCommit = (u8)v;
+    else if( strcmp(a[1], "nStatement")==0 ) kvDb->nStatement = v;
+    else if( strcmp(a[1], "nDeferredCons")==0 ) kvDb->nDeferredCons = v;
+    else if( strcmp(a[1], "nDeferredImmCons")==0 ) kvDb->nDeferredImmCons = v;
+    else if( strcmp(a[1], "nVdbeActive")==0 ) kvDb->nVdbeActive = v;
+    else if( strcmp(a[1], "nVdbeWrite")==0 ) kvDb->nVdbeWrite = v;
+    else if( strcmp(a[1], "errByteOffset")==0 ) kvDb->errByteOffset = v;
+    else if( strcmp(a[1], "errMask")==0 ) kvDb->errMask = v;
+    else if( strcmp(a[1], "initBusy")==0 ) kvDb->init.busy = (u8)v;
+    else if( strcmp(a[1], "deferFKs")==0 ){
+      if( v ) kvDb->flags |= SQLITE_DeferFKs; else kvDb->flags &= ~(u64)SQLITE_DeferFKs;
+    }else if( strcmp(a[1], "corruptRO")==0 ){
+      if( v ) kvDb->flags |= SQLITE_CorruptRdOnly; else kvDb->flags &= ~(u64)SQLITE_CorruptRdOnly;
+    }else if( strcmp(a[1], "schemaChange")==0 ){
+      if( v ) kvDb->mDbFlags |= DBFLAG_SchemaChange; else kvDb->mDbFlags &= ~DBFLAG_SchemaChange;
+    }else{ printf("kat: no dbset %s\n", a[1]); exit(1); }
+  }else if( strcmp(zCmd, "seterr")==0 ){
+    const char *zT = kvText(1);
+    if( zT ){
+      sqlite3VdbeError(kvV, "%s", zT);
+    }else{
+      sqlite3DbFree(kvDb, kvV->zErrMsg);
+      kvV->zErrMsg = 0;
+    }
+  }else if( strcmp(zCmd, "oom")==0 ){
+    sqlite3OomFault(kvDb);
+  }else if( strcmp(zCmd, "halt")==0 ){
+    printf("< halt %d\n", sqlite3VdbeHalt(kvV));
+  }else if( strcmp(zCmd, "vst")==0 ){
+    kvVst();
+  }else if( strcmp(zCmd, "dbst")==0 ){
+    kvDbst();
+  }else if( strcmp(zCmd, "reset")==0 ){
+    printf("< reset %d\n", sqlite3VdbeReset(kvV));
+  }else if( strcmp(zCmd, "rewind")==0 ){
+    sqlite3VdbeRewind(kvV);
+  }else if( strcmp(zCmd, "resetstep")==0 ){
+    sqlite3VdbeResetStepResult(kvV);
+  }else if( strcmp(zCmd, "transfer")==0 ){
+    printf("< transfer %d\n", sqlite3VdbeTransferError(kvV));
+  }else if( strcmp(zCmd, "checkfk")==0 ){
+    printf("< checkfk %d\n", sqlite3VdbeCheckFk(kvV, atoi(a[1])));
+  }else if( strcmp(zCmd, "closestmt")==0 ){
+    printf("< closestmt %d\n", sqlite3VdbeCloseStatement(kvV, atoi(a[1])));
+  }else if( strcmp(zCmd, "hooks")==0 ){
+    sqlite3_commit_hook(kvDb, atoi(a[1]) ? kvCommitHook : 0, 0);
+    sqlite3_rollback_hook(kvDb, atoi(a[1]) ? kvRollbackHook : 0, 0);
+  }else if( strcmp(zCmd, "savepoint")==0 ){
+    /* as OP_Savepoint opens one */
+    int nName = (int)strlen(a[1]);
+    Savepoint *pNew = sqlite3DbMallocRawNN(kvDb, sizeof(Savepoint)+nName+1);
+    pNew->zName = (char*)&pNew[1];
+    memcpy(pNew->zName, a[1], nName+1);
+    kvDb->nSavepoint++;
+    pNew->pNext = kvDb->pSavepoint;
+    kvDb->pSavepoint = pNew;
+    pNew->nDeferredCons = kvDb->nDeferredCons;
+    pNew->nDeferredImmCons = kvDb->nDeferredImmCons;
+  }else if( strcmp(zCmd, "rollbackall")==0 ){
+    sqlite3RollbackAll(kvDb, atoi(a[1]));
+  }else if( strcmp(zCmd, "closesavepoints")==0 ){
+    sqlite3CloseSavepoints(kvDb);
+  }else if( strcmp(zCmd, "expire")==0 ){
+    sqlite3ExpirePreparedStatements(kvDb, atoi(a[1]));
+  }else if( strcmp(zCmd, "auth")==0 ){
+    sqlite3_set_authorizer(kvDb, atoi(a[1]) ? kvAuthorizer : 0, 0);
+  }else if( strcmp(zCmd, "setenc")==0 ){
+    sqlite3SetTextEncoding(kvDb, (u8)atoi(a[1]));
+  }else if( strcmp(zCmd, "expired")==0 ){
+    printf("< expired %d %d\n", kvTopV->expired, kvV->expired);
+  }else if( strcmp(zCmd, "setchanges")==0 ){
+    sqlite3VdbeSetChanges(kvDb, atoi(a[1]));
+  }else if( strcmp(zCmd, "countchanges")==0 ){
+    sqlite3VdbeCountChanges(kvV);
+    printf("< %d\n", kvV->changeCntOn);
+  }else if( strcmp(zCmd, "varmask")==0 ){
+    sqlite3VdbeSetVarmask(kvV, atoi(a[1]));
+    printf("< %u\n", kvV->expmask);
+  }else if( strcmp(zCmd, "boundvalue")==0 ){
+    sqlite3_value *pVal = sqlite3VdbeGetBoundValue(atoi(a[1]) ? kvV : 0, atoi(a[1]) ? atoi(a[1]) : 1, (u8)a[2][0]);
+    if( pVal==0 ){
+      printf("< bound none\n");
+    }else{
+      printf("< bound %d ", pVal->flags & MEM_AffMask);
+      if( pVal->flags & MEM_Real ){
+        char zNum[60];
+        sqlite3_snprintf(sizeof(zNum), zNum, "%!.15g", pVal->u.r);
+        printf("%s", zNum);
+      }else{
+        kvMemOut(pVal);
+      }
+      printf("\n");
+      sqlite3ValueFree(pVal);
+    }
+  }else if( strcmp(zCmd, "aux")==0 || strcmp(zCmd, "aux0")==0 ){
+    /* as sqlite3_set_auxdata adds one; aux0 has no destructor */
+    AuxData *pAux = sqlite3DbMallocZero(kvDb, sizeof(AuxData));
+    pAux->iAuxOp = atoi(a[1]);
+    pAux->iAuxArg = atoi(a[2]);
+    pAux->pAux = SQLITE_INT_TO_PTR(atoi(a[1])*1000 + atoi(a[2]));
+    pAux->xDeleteAux = zCmd[3] ? 0 : kvAuxDel;
+    pAux->pNextAux = kvV->pAuxData;
+    kvV->pAuxData = pAux;
+  }else if( strcmp(zCmd, "delaux")==0 ){
+    sqlite3VdbeDeleteAuxData(kvDb, &kvV->pAuxData, atoi(a[1]), atoi(a[2]));
+  }else if( strcmp(zCmd, "auxlist")==0 ){
+    AuxData *pAux;
+    printf("< aux");
+    for(pAux=kvV->pAuxData; pAux; pAux=pAux->pNextAux) printf(" %d:%d", pAux->iAuxOp, pAux->iAuxArg);
+    printf("\n");
+  }else if( strcmp(zCmd, "list1")==0 ){
+    /* one step of the listing: its row stays in the registers */
+    int rc, k;
+    kvStart();
+    rc = sqlite3VdbeList(kvV);
+    printf("< row1 %d ", rc);
+    for(k=0; rc==SQLITE_ROW && k<kvV->nResColumn; k++){
+      if( k ) printf("|");
+      kvMemOut(&kvV->pResultRow[k]);
+    }
+    printf("\n");
   }else if( strcmp(zCmd, "interrupt")==0 ){
     kvDb->u1.isInterrupted = atoi(a[1]);
   }else if( strcmp(zCmd, "triggereqp")==0 ){
@@ -3500,11 +3684,36 @@ static void kvCommand(char *zLine){
     kvDb->enc = SQLITE_UTF8;
     kvDb->nVdbeExec = 0;
     kvDb->aLimit[SQLITE_LIMIT_LENGTH] = SQLITE_MAX_LENGTH;
-    sqlite3VdbeFinalize(kvTopV);
+    rcEnd = sqlite3VdbeFinalize(kvTopV);
     sqlite3ParseObjectReset(&kvTop);
     sqlite3OomClear(kvDb);
     sqlite3_limit(kvDb, SQLITE_LIMIT_VDBE_OP, SQLITE_MAX_VDBE_OP);
-    printf("< end %d\n", kvDb->mallocFailed);
+    printf("< end %d active=%d read=%d write=%d stmts=%d\n", rcEnd, kvDb->nVdbeActive, kvDb->nVdbeRead,
+           kvDb->nVdbeWrite, kvStmtCount());
+    /* the connection as a new one for the next case, but for the value of its error message (pErr) */
+    sqlite3_commit_hook(kvDb, 0, 0);
+    sqlite3_rollback_hook(kvDb, 0, 0);
+    sqlite3_set_authorizer(kvDb, 0, 0);
+    sqlite3CloseSavepoints(kvDb);
+    kvDb->autoCommit = 1;
+    kvDb->nDeferredCons = 0;
+    kvDb->nDeferredImmCons = 0;
+    kvDb->flags &= ~(u64)(SQLITE_DeferFKs|SQLITE_CorruptRdOnly);
+    kvDb->mDbFlags &= ~DBFLAG_SchemaChange;
+    kvDb->errMask = 0xff;
+    kvDb->nChange = 0;
+    kvDb->nTotalChange = 0;
+    kvDb->nVdbeActive = kvDb->nVdbeRead = kvDb->nVdbeWrite = 0;
+    /* sqlite3RollbackAll after a schema change drops the schema: the tables t1 and t2 are read again */
+    if( !DbHasProperty(kvDb, 0, DB_SchemaLoaded) ){
+      char *zInitErr = 0;
+      kvDb->init.busy = 0;
+      sqlite3Init(kvDb, &zInitErr);
+      sqlite3DbFree(kvDb, zInitErr);
+    }
+    kvDb->errCode = SQLITE_OK;
+    if( kvDb->pErr ) sqlite3ValueSetNull(kvDb->pErr);
+    kvDb->errByteOffset = -1;
   }else{
     printf("kat: unknown command %s\n", zCmd); exit(1);
   }
@@ -3515,6 +3724,11 @@ static void katVdbe(void){
     /* the smallest program, and the plain operand setters */
     "new\nst\ndump\nop0 Halt\nop1 Integer 7\nop2 Integer 5 2\nop Add 1 2 3\ncur\nchp1 1 9\nchp2 2 4\nchp3 3 8\n"
     "chp5 513\nchop 1 Noop\ndump\nst\nset nMem 3\nready\ndump\nend",
+    /* the life of a statement that reads no database, before the connection has had an error message: started,
+    ** halted, reset, rewound and run again; a statement that never ran leaves the connection's error alone */
+    "new\nop Integer 1 1 0\nop Halt 0 0 0\nset nMem 1\ndbst\nready\nvst\ndbset errByteOffset 7\nreset\nvst\ndbst\n"
+    "start\nvst\ndbst\nhalt\nvst\ndbst\nreset\nvst\ndbst\nrewind\nvst\nstart\ndbst\nvset rc 1\nreset\nvst\n"
+    "dbst\nrewind\nvst\nend",
     /* labels: forward and backward jumps, a label resolved before its jump is coded, more than ten labels */
     "new\nlabel\nlabel\nop Goto 0 L0 0\nop Integer 1 1 0\nresolve L1\nop Integer 2 2 0\nop If 1 L1 0\n"
     "resolve L0\nop IfNot 1 L1 7\nop Halt 0 0 0\nst\ndump\nset nMem 2\nready\ndump\nend",
@@ -3665,6 +3879,119 @@ static void katVdbe(void){
     "nexec 2\nexpand select 12345678901234567890\nexpand select 123456789012345678901\nend",
     "new\nop Halt 0 0 0\nset nMem 1\nready\nlimitlen 30\nexpand select 1234567890123456789012\n"
     "expand select 12345678901234567890123\nend",
+    /* the statement lifecycle: an error and its message go to the connection at reset, with the error mask */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nstart\nvset rc 275\nseterr a CHECK failed\nhalt\nvst\ndbst\nreset\n"
+    "vst\ndbst\nrewind\nvst\nstart\nhalt\ndbset errByteOffset 5\nreset\ndbst\nrewind\ndbset errMask -1\nstart\n"
+    "vset rc 275\nseterr again\nreset\nvst\ndbst\nresetstep\nvst\ntransfer\ndbst\nseterr third\nvset rc 1\n"
+    "transfer\ndbst\nend",
+    /* ... an allocation that failed makes the result SQLITE_NOMEM, at halt and at reset */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nstart\noom\nhalt\nvst\ndbst\nreset\ndbst\nend",
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nstart\nhalt\noom\nreset\nvst\ndbst\nend",
+    /* ... the statements of a connection, and their expiry */
+    "new\nexpired\ndbst\nsub\ndbst\nexpire 0\nexpired\nexpire 1\nexpired\nop Halt 0 0 0\nendsub\ndbst\nexpired\n"
+    "op Halt 0 0 0\nset nMem 1\nready\nexpired\nexpire 1\nexpired\nexpire -1\nexpired\nauth 1\nexpired\nexpire -1\n"
+    "auth 0\nexpired\nexpire -1\nsetenc 2\nexpired\nexpire -1\nsetenc 1\nexpired\nend",
+    /* ... the change counters, the parameter mask, and a bound value with an affinity */
+    "new\nset nVar 40\nop Halt 0 0 0\nset nMem 1\nready\nsetchanges 5\ndbst\nsetchanges 7\ndbst\ncountchanges\n"
+    "varmask 1\nvarmask 3\nvarmask 31\nvarmask 32\nvarmask 40\nboundvalue 1 C\nbind 1 s 12\nbind 2 i 5\n"
+    "bind 3 r 3ff8000000000000\nbind 4 s abc\nboundvalue 1 C\nboundvalue 1 D\nboundvalue 1 B\nboundvalue 2 B\n"
+    "boundvalue 2 A\nboundvalue 3 D\nboundvalue 4 C\nboundvalue 0 C\nbind 1 n\nboundvalue 1 B\nend",
+    /* ... the auxiliary data of functions: all of it, or that of one instruction but for the arguments of a mask */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\naux 3 0\naux 3 1\naux0 3 2\naux 5 0\naux 3 40\naux 3 -1\naux 3 31\n"
+    "auxlist\ndelaux 4 0\nauxlist\ndelaux 3 3\nauxlist\ndelaux 3 -1\nauxlist\ndelaux 3 0\nauxlist\naux 9 1\n"
+    "delaux -1 0\nauxlist\naux 7 0\naux 7 1\nstart\nhalt\nauxlist\nend",
+    /* ... main.c's sqlite3RollbackAll and sqlite3CloseSavepoints */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\ndbset nDeferredCons 3\ndbset nDeferredImmCons 2\n"
+    "dbset deferFKs 1\ndbset corruptRO 1\nrollbackall 0\ndbst\ndbset autoCommit 0\ndbset nDeferredCons 3\n"
+    "rollbackall 516\ndbst\nsavepoint one\nsavepoint two\ndbset nStatement 2\ndbst\nclosesavepoints\ndbst\n"
+    "hooks 0\nrollbackall 0\ndbst\nexpire 1\ndbset schemaChange 1\ndbset initBusy 1\nrollbackall 0\nexpired\ndbst\n"
+    "dbset initBusy 0\nrollbackall 0\nexpired\ndbst\nend",
+    /* ... sqlite3VdbeCheckFk and sqlite3VdbeCloseStatement */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\ncheckfk 0\ncheckfk 1\nvset nFkConstraint 1\ncheckfk 1\nvset errorAction 3\n"
+    "checkfk 0\nvst\n"
+    "vset prepFlags 128\nvset rc 0\ncheckfk 0\nvset nFkConstraint 0\ndbset nDeferredImmCons 1\ncheckfk 0\ncheckfk 1\n"
+    "dbset nDeferredImmCons 0\ndbset nDeferredCons 1\ncheckfk 1\ndbset nDeferredCons 0\nseterr ~\nvset rc 0\n"
+    "closestmt 2\ndbset nStatement 1\nclosestmt 2\ndbst\ndbset nStatement 0\nvset iStatement 1\nclosestmt 1\nvst\n"
+    "dbst\ndbset nStatement 1\nvset nStmtDefCons 4\n"
+    "vset nStmtDefImmCons 6\nclosestmt 1\nvst\ndbst\ndbset nStatement 1\nvset iStatement 1\nclosestmt 2\nvst\ndbst\nend",
+    /* ... sqlite3VdbeHalt for a statement that reads a database: with autocommit and no error, it commits */
+    "new\nop Transaction 0 0 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\ndbset nDeferredCons 0\ndbset deferFKs 1\n"
+    "dbset schemaChange 1\ndbset nStatement 3\nstart\nvset nChange 4\ndbst\nhalt\nvst\ndbst\nend",
+    /* ... deferred foreign key violations stop the commit */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset nDeferredCons 2\n"
+    "vset nChange 9\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 0 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset nDeferredCons 2\nhalt\nvst\n"
+    "dbst\ndbset nDeferredCons 0\nend",
+    /* ... immediate violations, and a connection that may not write after corruption */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset nFkConstraint 1\nhalt\nvst\n"
+    "dbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset corruptRO 1\nvset nChange 4\n"
+    "halt\nvst\ndbst\nend",
+    /* ... an error with each error action, in autocommit mode */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 19\nseterr failed\n"
+    "vset errorAction 2\nvset nChange 3\ndbset deferFKs 1\nhalt\nvst\ndbst\nend",
+    /* ... an immediate violation is looked for after an error that only fails the statement */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 19\nseterr failed\n"
+    "vset errorAction 3\nvset nFkConstraint 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 19\nseterr failed\n"
+    "vset errorAction 3\nvset nChange 3\nvset changeCntOn 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 19\nseterr failed\n"
+    "vset errorAction 1\nvset nChange 3\nvset changeCntOn 1\nhalt\nvst\ndbst\nend",
+    /* ... SQLITE_SCHEMA while another statement runs leaves the transaction */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 17\ndbset nVdbeActive 2\n"
+    "vset nChange 3\ndbset deferFKs 1\nhalt\nvst\ndbst\ndbset nVdbeActive 0\nend",
+    /* ... inside a transaction: the statement is released or rolled back, or the transaction is (a case that
+    ** rolls a statement back sets nStmtDefCons and nStmtDefImmCons, which only OP_Transaction initializes) */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\n"
+    "vset changeCntOn 1\nvset nChange 6\ndbset nStatement 1\nvset iStatement 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\n"
+    "vset changeCntOn 1\nvset nChange 6\ndbset nStatement 1\nvset iStatement 1\nvset nStmtDefCons 8\n"
+    "vset nStmtDefImmCons 3\nvset rc 19\n"
+    "vset errorAction 2\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\n"
+    "vset changeCntOn 1\nvset nChange 6\nvset rc 19\nvset errorAction 3\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\n"
+    "savepoint sp\nvset changeCntOn 1\nvset nChange 6\nvset rc 19\nvset errorAction 1\nhalt\nvst\ndbst\nend",
+    /* ... another statement is writing: this one does not commit */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset nVdbeWrite 2\n"
+    "vset nChange 2\nvset changeCntOn 1\ndbset nStatement 1\ndbset deferFKs 1\nhalt\nvst\ndbst\nend",
+    /* ... the special errors: interrupted while reading or writing, out of memory and full with and without a
+    ** statement journal, an I/O error */
+    "new\nop Transaction 0 0 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 9\n"
+    "halt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 9\n"
+    "savepoint a\nvset nChange 2\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 13\n"
+    "vset usesStmtJournal 1\ndbset nStatement 1\nvset iStatement 1\nvset nStmtDefCons 5\nvset nStmtDefImmCons 2\n"
+    "vset nChange 2\nvset changeCntOn 1\nhalt\nvst\n"
+    "dbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 13\n"
+    "vset nChange 2\nvset changeCntOn 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 7\n"
+    "vset usesStmtJournal 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 266\nvset usesStmtJournal 1\n"
+    "vset errorAction 3\nvset nChange 5\nvset changeCntOn 1\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 266\n"
+    "halt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 7\n"
+    "halt\nvst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\noom\nhalt\n"
+    "vst\ndbst\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 13\n"
+    "vset usesStmtJournal 1\nvset errorAction 1\nhalt\nvst\ndbst\nend",
+    /* ... the changes of a statement whose transaction was rolled back are not counted, even when another
+    ** statement is writing and the error only fails this one; an interrupted reader commits nothing */
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\ndbset autoCommit 0\nvset rc 9\n"
+    "dbset nVdbeWrite 2\nvset errorAction 3\nvset changeCntOn 1\nvset nChange 4\nhalt\nvst\ndbst\nend",
+    "new\nop Transaction 0 0 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 9\nvset errorAction 3\n"
+    "vset nChange 5\nvset changeCntOn 1\nhalt\nvst\ndbst\nend",
+    /* ... a statement that never ran leaves the error of a connection that has had a message alone */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\ndbset errByteOffset 7\ndbst\nreset\ndbst\nend",
+    /* ... halting in the middle of a listing releases the row */
+    "new\nset explain 1\nop4 String8 0 1 0 0 a string that is long enough to be copied\nop Halt 0 0 0\nset nMem 1\n"
+    "ready\nlist1\nlist1\nend",
+    "new\nop Transaction 0 1 0\nop Halt 0 0 0\nset nMem 1\nready\nhooks 1\nstart\nvset rc 9\nvset errorAction 3\n"
+    "halt\nvst\ndbst\nend",
     /* sqlite3VdbeGetOp */
     "new\nop Integer 1 1 0\nop Halt 0 0 0\ngetop 0\ngetop 1\ngetop 2\nend",
     /* the mask of parameters whose binding forces a new prepare is kept only by SQLITE_PREPARE_SAVESQL */
