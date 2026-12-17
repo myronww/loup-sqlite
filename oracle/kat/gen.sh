@@ -24,6 +24,9 @@ for v in 0 1 2 3 4 5 6 7 8 9 10 11 12; do
     "$BIN" pcache "$v" >> "$OUT/pcache.kat"
 done
 echo "wrote tests/data/pcache.kat ($(wc -l < "$OUT/pcache.kat") lines)"
+# The pager's cases are a file of commands, written by pager-cases.py.
+"$BIN" pager "$DIR/pager.cases" > "$OUT/pager.kat"
+echo "wrote tests/data/pager.kat ($(wc -l < "$OUT/pager.kat") lines)"
 # The AST oracle (decision 0006): its own amalgamation, patched so that the grammar's actions call the hooks of
 # ast-hooks.h in place of the code generators, built with SQLITE_DEBUG for sqlite3TreeView.
 AST_SRC="$ORACLE/build/sqlite3-ast.c"

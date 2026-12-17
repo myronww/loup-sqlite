@@ -8,6 +8,8 @@
 #include "sqlite3.c"
 #include <stdio.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdlib.h>
 
 /* A fixed 64-bit LCG, so every run prints the same cases. */
 static u64 katState = 0x9E3779B97F4A7C15ULL;
@@ -6148,6 +6150,895 @@ static void katVfs(void){
     sqlite3_free(zCase);
   }
 }
+/* ---- pager.c (decision 0009): pagers on "kv", a VFS of named in-memory files that records every call made to
+** it, and that packages/sqlite/tests/kvfs.lphc implements identically. Each command prints its results, then
+** the calls the VFS received ("< io ..."), then the state of every open pager and the memory in use. */
+typedef struct KvFile KvFile;
+struct KvFile {
+  char zName[96];
+  unsigned char *a;         /* content */
+  sqlite3_int64 n;          /* size */
+  int nRef;                 /* open handles */
+  int nShared;              /* handles holding SHARED or more */
+  int iWriter;              /* id of the handle holding RESERVED or more, or 0 */
+  int eWriter;              /* its lock */
+  int bReadonly;            /* opens as read-only */
+  int eMoved;               /* SQLITE_FCNTL_HAS_MOVED: 0 not supported, 1 moved, 2 not moved */
+  KvFile *pNext;
+};
+typedef struct KvHandle KvHandle;
+struct KvHandle {
+  sqlite3_file base;
+  KvFile *p;
+  int eLock;
+  int flags;
+  int id;
+};
+static KvFile *kvFiles = 0;
+static int kvTempSeq = 0;
+static int kvHandleSeq = 0;
+static int kvSector = 512;
+static int kvDevChar = 0;
+static char kvFailOp[16] = "";
+static int kvFailN = 0;
+static int kvFailRc = 0;
+static int kvFailPersist = 0;
+static int kvFailFired = 0;      /* a call was made to fail since kvReset */
+static char kvLogBuf[1<<18];
+static int kvLogN = 0;
+static void kvLog(const char *zFmt, ...){
+  va_list ap;
+  va_start(ap, zFmt);
+  memcpy(&kvLogBuf[kvLogN], "< io ", 5); kvLogN += 5;
+  kvLogN += vsnprintf(&kvLogBuf[kvLogN], sizeof(kvLogBuf)-kvLogN-2, zFmt, ap);
+  kvLogBuf[kvLogN++] = '\n';
+  kvLogBuf[kvLogN] = 0;
+  va_end(ap);
+}
+static void kvLogFlush(void){
+  if( kvLogN ) fputs(kvLogBuf, stdout);
+  kvLogN = 0;
+  kvLogBuf[0] = 0;
+}
+/* The result a call is made to fail with, or 0: the kvFailN-th call of the kind kvFailOp ("*": any) from now. */
+static int kvFault(const char *zOp){
+  if( kvFailN>0 && (kvFailOp[0]=='*' || strcmp(kvFailOp, zOp)==0) ){
+    if( --kvFailN==0 ){
+      if( kvFailPersist ) kvFailN = 1;
+      kvFailFired = 1;
+      return kvFailRc;
+    }
+  }
+  return 0;
+}
+static unsigned kvHash(const unsigned char *a, sqlite3_int64 n){
+  unsigned h = 0;
+  sqlite3_int64 i;
+  for(i=0; i<n; i++) h = h*31 + a[i];
+  return h;
+}
+static KvFile *kvFind(const char *zName){
+  KvFile *p;
+  for(p=kvFiles; p; p=p->pNext){
+    if( strcmp(p->zName, zName)==0 ) return p;
+  }
+  return 0;
+}
+static KvFile *kvCreate(const char *zName){
+  KvFile *p = (KvFile*)calloc(1, sizeof(KvFile));
+  KvFile **pp = &kvFiles;
+  snprintf(p->zName, sizeof(p->zName), "%s", zName);
+  while( *pp ) pp = &(*pp)->pNext;
+  *pp = p;
+  return p;
+}
+/* Removes a file from the directory; its content lives on while handles are open on it. */
+static void kvUnlink(KvFile *p){
+  KvFile **pp = &kvFiles;
+  while( *pp && *pp!=p ) pp = &(*pp)->pNext;
+  if( *pp ) *pp = p->pNext;
+  p->pNext = 0;
+  if( p->nRef==0 ){ free(p->a); free(p); }
+}
+static void kvResize(KvFile *p, sqlite3_int64 n){
+  p->a = (unsigned char*)realloc(p->a, n>0 ? n : 1);
+  if( n>p->n ) memset(&p->a[p->n], 0, n-p->n);
+  p->n = n;
+}
+static void kvDropLock(KvHandle *h, int eLock){
+  KvFile *p = h->p;
+  if( h->eLock<=eLock ) return;
+  if( p->iWriter==h->id ){ p->iWriter = 0; p->eWriter = 0; }
+  if( eLock==0 && h->eLock>=1 ) p->nShared--;
+  h->eLock = eLock;
+}
+static int kvClose(sqlite3_file *pFile){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  kvLog("close %s", p->zName);
+  kvDropLock(h, 0);
+  p->nRef--;
+  if( (h->flags & SQLITE_OPEN_DELETEONCLOSE) && kvFind(p->zName)==p ){
+    kvUnlink(p);
+  }else if( p->nRef==0 && kvFind(p->zName)!=p ){
+    free(p->a); free(p);
+  }
+  return SQLITE_OK;
+}
+static int kvRead(sqlite3_file *pFile, void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int rc = kvFault("read");
+  if( rc==0 ){
+    if( iOfst+iAmt>p->n ){
+      memset(zBuf, 0, iAmt);
+      if( iOfst<p->n ) memcpy(zBuf, &p->a[iOfst], p->n-iOfst);
+      rc = SQLITE_IOERR_SHORT_READ;
+    }else{
+      memcpy(zBuf, &p->a[iOfst], iAmt);
+    }
+  }
+  kvLog("read %s %d %lld -> %d", p->zName, iAmt, iOfst, rc);
+  return rc;
+}
+static int kvWrite(sqlite3_file *pFile, const void *zBuf, int iAmt, sqlite3_int64 iOfst){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int rc = kvFault("write");
+  if( rc==0 && (h->flags & SQLITE_OPEN_READONLY) ) rc = SQLITE_READONLY;
+  if( rc==0 ){
+    if( iOfst+iAmt>p->n ) kvResize(p, iOfst+iAmt);
+    memcpy(&p->a[iOfst], zBuf, iAmt);
+  }
+  kvLog("write %s %d %lld %08x -> %d", p->zName, iAmt, iOfst, kvHash((const unsigned char*)zBuf, iAmt), rc);
+  return rc;
+}
+static int kvTruncate(sqlite3_file *pFile, sqlite3_int64 size){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int rc = kvFault("trunc");
+  if( rc==0 && size<p->n ) kvResize(p, size);
+  kvLog("trunc %s %lld -> %d", p->zName, size, rc);
+  return rc;
+}
+static int kvSync(sqlite3_file *pFile, int flags){
+  KvHandle *h = (KvHandle*)pFile;
+  int rc = kvFault("sync");
+  kvLog("sync %s %d -> %d", h->p->zName, flags, rc);
+  return rc;
+}
+static int kvFileSize(sqlite3_file *pFile, sqlite3_int64 *pSize){
+  KvHandle *h = (KvHandle*)pFile;
+  int rc = kvFault("size");
+  if( rc==0 ) *pSize = h->p->n;
+  kvLog("size %s -> %d %lld", h->p->zName, rc, rc==0 ? h->p->n : -1);
+  return rc;
+}
+static int kvLock(sqlite3_file *pFile, int eLock){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int rc = kvFault("lock");
+  if( rc==0 && h->eLock<eLock ){
+    if( eLock==1 ){
+      if( p->iWriter && p->eWriter>=3 ){
+        rc = SQLITE_BUSY;
+      }else{
+        p->nShared++;
+        h->eLock = 1;
+      }
+    }else if( eLock==2 ){
+      if( p->iWriter ){
+        rc = SQLITE_BUSY;
+      }else{
+        p->iWriter = h->id;
+        p->eWriter = 2;
+        h->eLock = 2;
+      }
+    }else if( eLock==4 ){
+      if( p->iWriter && p->iWriter!=h->id ){
+        rc = SQLITE_BUSY;
+      }else{
+        p->iWriter = h->id;
+        if( p->nShared>1 ){
+          /* other readers: the PENDING lock is taken and held, as the unix VFS does */
+          p->eWriter = 3;
+          h->eLock = 3;
+          rc = SQLITE_BUSY;
+        }else{
+          p->eWriter = 4;
+          h->eLock = 4;
+        }
+      }
+    }else{
+      rc = SQLITE_MISUSE;
+    }
+  }
+  kvLog("lock %s %d -> %d", p->zName, eLock, rc);
+  return rc;
+}
+static int kvUnlock(sqlite3_file *pFile, int eLock){
+  KvHandle *h = (KvHandle*)pFile;
+  int rc = kvFault("unlock");
+  if( rc==0 ) kvDropLock(h, eLock);
+  kvLog("unlock %s %d -> %d", h->p->zName, eLock, rc);
+  return rc;
+}
+static int kvCheckReservedLock(sqlite3_file *pFile, int *pResOut){
+  KvHandle *h = (KvHandle*)pFile;
+  int rc = kvFault("reserved");
+  if( rc==0 ) *pResOut = h->p->iWriter!=0;
+  kvLog("reserved %s -> %d %d", h->p->zName, rc, rc==0 ? (h->p->iWriter!=0) : -1);
+  return rc;
+}
+static int kvFileControl(sqlite3_file *pFile, int op, void *pArg){
+  KvHandle *h = (KvHandle*)pFile;
+  /* only a fault that names fcntl makes a file control fail: "*" leaves them alone */
+  if( strcmp(kvFailOp, "fcntl")==0 ){
+    int rc = kvFault("fcntl");
+    if( rc ){
+      kvLog("fcntl %s %d -> %d", h->p->zName, op, rc);
+      return rc;
+    }
+  }
+  if( op==SQLITE_FCNTL_HAS_MOVED && h->p->eMoved ){
+    *(int*)pArg = h->p->eMoved==1;
+    kvLog("fcntl %s %d -> %d", h->p->zName, op, h->p->eMoved==1);
+    return SQLITE_OK;
+  }
+  if( op==SQLITE_FCNTL_SIZE_HINT || op==SQLITE_FCNTL_MMAP_SIZE ){
+    kvLog("fcntl %s %d %lld", h->p->zName, op, *(sqlite3_int64*)pArg);
+  }else if( op==SQLITE_FCNTL_SYNC ){
+    /* the name of the super-journal, if there is one */
+    kvLog("fcntl %s %d %s", h->p->zName, op, pArg ? (const char*)pArg : "~");
+  }else{
+    kvLog("fcntl %s %d", h->p->zName, op);
+  }
+  return SQLITE_NOTFOUND;
+}
+static int kvSectorSize(sqlite3_file *pFile){ return kvSector; }
+static int kvDeviceCharacteristics(sqlite3_file *pFile){ return kvDevChar; }
+static int kvFetch(sqlite3_file *pFile, sqlite3_int64 iOfst, int iAmt, void **pp){ *pp = 0; return SQLITE_OK; }
+static int kvUnfetch(sqlite3_file *pFile, sqlite3_int64 iOfst, void *p){ return SQLITE_OK; }
+static const sqlite3_io_methods kvIoMethods = {
+  3, kvClose, kvRead, kvWrite, kvTruncate, kvSync, kvFileSize, kvLock, kvUnlock, kvCheckReservedLock,
+  kvFileControl, kvSectorSize, kvDeviceCharacteristics, 0, 0, 0, 0, kvFetch, kvUnfetch
+};
+static int kvOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile, int flags, int *pOutFlags){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = 0;
+  char zTmp[32];
+  int rc;
+  h->base.pMethods = 0;
+  if( zName==0 ){
+    snprintf(zTmp, sizeof(zTmp), "tmp%d", ++kvTempSeq);
+    zName = zTmp;
+  }
+  rc = kvFault("open");
+  if( rc==0 ){
+    p = kvFind(zName);
+    if( p==0 ){
+      if( (flags & SQLITE_OPEN_CREATE)==0 ){
+        rc = SQLITE_CANTOPEN;
+      }else{
+        p = kvCreate(zName);
+      }
+    }else if( (flags & SQLITE_OPEN_EXCLUSIVE) && (flags & SQLITE_OPEN_CREATE) ){
+      rc = SQLITE_CANTOPEN;
+    }
+  }
+  if( rc==0 ){
+    if( p->bReadonly && (flags & SQLITE_OPEN_READWRITE) ){
+      flags = (flags & ~(SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE)) | SQLITE_OPEN_READONLY;
+    }
+    p->nRef++;
+    h->p = p;
+    h->eLock = 0;
+    h->flags = flags;
+    h->id = ++kvHandleSeq;
+    h->base.pMethods = &kvIoMethods;
+    if( pOutFlags ) *pOutFlags = flags;
+  }
+  kvLog("open %s %x -> %d", zName, flags, rc);
+  return rc;
+}
+static int kvDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir){
+  int rc = kvFault("delete");
+  if( rc==0 ){
+    KvFile *p = kvFind(zName);
+    if( p==0 ){
+      rc = SQLITE_IOERR_DELETE_NOENT;
+    }else{
+      kvUnlink(p);
+    }
+  }
+  kvLog("delete %s %d -> %d", zName, syncDir, rc);
+  return rc;
+}
+static int kvAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut){
+  int rc = kvFault("access");
+  if( rc==-1 ){
+    /* the result -1: the file is gone by now, as when another connection deleted it */
+    KvFile *p = kvFind(zName);
+    if( p ) kvUnlink(p);
+    rc = 0;
+  }
+  if( rc==0 ) *pResOut = kvFind(zName)!=0;
+  kvLog("access %s %d -> %d %d", zName, flags, rc, rc==0 ? (kvFind(zName)!=0) : -1);
+  return rc;
+}
+static int kvFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *zOut){
+  int n = (int)strlen(zName) + (zName[0]=='/' ? 0 : 1);
+  if( n>=nOut ) return SQLITE_CANTOPEN;
+  snprintf(zOut, nOut, "%s%s", zName[0]=='/' ? "" : "/", zName);
+  /* a name that starts with "/sym" is a symbolic link */
+  return strncmp(zOut, "/sym", 4)==0 ? SQLITE_OK_SYMLINK : SQLITE_OK;
+}
+static int kvRandomness(sqlite3_vfs *pVfs, int nByte, char *zOut){ memset(zOut, 0, nByte); return nByte; }
+static int kvSleep(sqlite3_vfs *pVfs, int microseconds){ return 0; }
+static int kvCurrentTime(sqlite3_vfs *pVfs, double *pOut){ *pOut = 0.0; return 0; }
+static int kvGetLastError(sqlite3_vfs *pVfs, int n, char *z){ return 0; }
+static sqlite3_vfs kvVfs = {
+  1, sizeof(KvHandle), 64, 0, "kv", 0,
+  kvOpen, kvDelete, kvAccess, kvFullPathname, 0, 0, 0, 0, kvRandomness, kvSleep, kvCurrentTime, kvGetLastError
+};
+static void kvReset(void){
+  while( kvFiles ){
+    KvFile *p = kvFiles;
+    kvFiles = p->pNext;
+    free(p->a);
+    free(p);
+  }
+  kvTempSeq = 0;
+  kvHandleSeq = 0;
+  kvSector = 512;
+  kvDevChar = 0;
+  kvFailN = 0;
+  kvFailPersist = 0;
+  kvFailFired = 0;
+  kvLogN = 0;
+}
+
+#define KP_NPAGER 4
+#define KP_NPAGE 16
+static Pager *apKp[KP_NPAGER];
+static DbPage *apKpPg[KP_NPAGE];
+static int aKpBusy[KP_NPAGER];
+static int aKpBusyArg[KP_NPAGER] = {0, 1, 2, 3};
+static sqlite3_int64 kpBase = 0;
+/* A backup attached to each pager, to see when the pager restarts it (sqlite3BackupRestart sets iNext to 1). Its
+** iNext is 0 otherwise, so that sqlite3BackupUpdate, which only copies pages below iNext, does nothing: the
+** pages the pager hands to a backup are compared when backup.c is ported. */
+static sqlite3_backup aKpBackup[KP_NPAGER];
+static Btree kpBackupBtree;
+static BtShared kpBackupBt;
+static int kpBusy(void *pArg){
+  int k = *(int*)pArg;
+  if( aKpBusy[k]>0 ){
+    aKpBusy[k]--;
+    kvLog("busy %d 1", k);
+    return 1;
+  }
+  kvLog("busy %d 0", k);
+  return 0;
+}
+static void kpReinit(DbPage *pPg){
+  kvLog("reinit %u", pPg->pgno);
+}
+/* Prints a result, unless the harness is quiet. */
+static int kpQuiet = 0;
+static void kpPrint(const char *zFmt, ...){
+  va_list ap;
+  if( kpQuiet ) return;
+  va_start(ap, zFmt);
+  vprintf(zFmt, ap);
+  va_end(ap);
+}
+/* The state of each open pager and the memory in use, each printed when it differs from what was last printed:
+** all of a pager's state the first time, then the fields that changed. */
+static char azKpLast[KP_NPAGER][512];
+static sqlite3_int64 kpLastMem = -1;
+static void kpState(void){
+  int k;
+  for(k=0; k<KP_NPAGER; k++){
+    Pager *p = apKp[k];
+    char zSt[512];
+    if( p==0 ){ azKpLast[k][0] = 0; continue; }
+    snprintf(zSt, sizeof(zSt),
+           "e%d l%d sz%u o%u f%u h%u jo%lld jh%lld nr%d sr%u sp%d err%d jm%d cc%d su%d ns%d ps%lld"
+           " pc%d rf%lld ck%u dv%u mx%u ss%u x%d ro%d tf%d nl%d md%d mv%d sy%d%d%d%d%d uj%d sj%d rs%d lk%u"
+           " hs%d g%d jl%lld st%u.%u.%u.%u j%d s%d",
+      p->eState, p->eLock, p->dbSize, p->dbOrigSize, p->dbFileSize, p->dbHintSize,
+      (long long)p->journalOff, (long long)p->journalHdr, p->nRec, p->nSubRec, p->nSavepoint, p->errCode,
+      p->journalMode, p->changeCountDone, p->setSuper, p->doNotSpill, (long long)p->pageSize,
+      sqlite3PcachePagecount(p->pPCache), (long long)sqlite3PcacheRefCount(p->pPCache), p->cksumInit,
+      p->iDataVersion, p->mxPgno, p->sectorSize, p->exclusiveMode, p->readOnly, p->tempFile, p->noLock,
+      p->memDb, p->memVfs, p->noSync, p->fullSync, p->extraSync, p->syncFlags, p->walSyncFlags,
+      p->useJournal, p->subjInMemory, p->nReserve, p->lckPgno, p->hasHeldSharedLock,
+      p->xGet==getPageError, (long long)p->journalSizeLimit,
+      p->aStat[0], p->aStat[1], p->aStat[2], p->aStat[3],
+      p->jfd->pMethods!=0, p->sjfd->pMethods!=0);
+    if( strcmp(zSt, azKpLast[k])!=0 ){
+      if( azKpLast[k][0]==0 ){
+        kpPrint("< st %d %s\n", k, zSt);
+      }else{
+        /* the fields that changed */
+        const char *zNew = zSt;
+        const char *zOld = azKpLast[k];
+        kpPrint("< st %d", k);
+        while( *zNew ){
+          int nNew = (int)strcspn(zNew, " ");
+          int nOld = (int)strcspn(zOld, " ");
+          if( nNew!=nOld || memcmp(zNew, zOld, nNew)!=0 ) kpPrint(" %.*s", nNew, zNew);
+          zNew += nNew + (zNew[nNew]==' ');
+          zOld += nOld + (zOld[nOld]==' ');
+        }
+        kpPrint("\n");
+      }
+      memcpy(azKpLast[k], zSt, sizeof(zSt));
+    }
+  }
+  if( sqlite3_memory_used()-kpBase!=kpLastMem ){
+    kpLastMem = sqlite3_memory_used()-kpBase;
+    kpPrint("< mem %lld\n", (long long)kpLastMem);
+  }
+}
+/* The filename a command gives: "-" is NULL, "''" the empty string, and "name?k=v&k2=v2" a name with URI
+** parameters, laid out as the pager expects (name, 0, key, 0, value, 0, ..., 0). */
+static const char *kpName(const char *zArg, char *zBuf, int nBuf){
+  int i;
+  if( strcmp(zArg, "-")==0 ) return 0;
+  memset(zBuf, 0, nBuf);
+  if( strcmp(zArg, "''")==0 ) return zBuf;
+  for(i=0; zArg[i] && i<nBuf-4; i++){
+    char c = zArg[i];
+    zBuf[i] = (c=='?' || c=='&' || c=='=') ? 0 : c;
+  }
+  return zBuf;
+}
+static void kpPage(const char *zWhat, int rc, DbPage *pPg){
+  if( pPg ){
+    kpPrint("< %s %d pg%u ref%d fl%x %08x\n", zWhat, rc, pPg->pgno, (int)pPg->nRef, pPg->flags,
+           kvHash((unsigned char*)pPg->pData, pPg->pPager ? pPg->pPager->pageSize : 0));
+  }else{
+    kpPrint("< %s %d null\n", zWhat, rc);
+  }
+}
+/* Whether a command may run. The pager's functions rely on what the b-tree guarantees (a page to write is held
+** and the pager is in a write transaction, ...), and a case in which an earlier command failed may no longer
+** guarantee it: such a command prints "< skip" and does nothing. The port's test has the same rule. */
+static int kpAllowed(char **a){
+  static const char zPage[] = " page ref unref1 data fill write dontwrite rekey ";
+  static const char zPager[] = " close names pagesize maxpage cachesize spill mmap shrink flags busy header pagecount"
+      " shared get lookup begin commit1 commit2 commit rollback sync exlock savepoint sp truncimg move lockmode jmode"
+      " okjmode jlimit flush clearcache info openwal ckpt sectorsize backup ";
+  const char *c = a[0];
+  char zKey[40];
+  snprintf(zKey, sizeof(zKey), " %s ", c);
+  if( strcmp(c, "open")==0 ) return apKp[atoi(a[1])]==0;
+  if( strstr(zPage, zKey) ){
+    DbPage *pPg = apKpPg[atoi(a[1])];
+    int e;
+    if( pPg==0 ) return 0;
+    e = pPg->pPager->eState;
+    if( strcmp(c, "write")==0 ) return ((e>=2 && e<=4) || e==6) && !pPg->pPager->readOnly;
+    if( strcmp(c, "fill")==0 ) return (pPg->flags & PGHDR_WRITEABLE)!=0;
+    if( strcmp(c, "unref1")==0 ) return pPg->pgno==1;
+    return 1;
+  }
+  if( strstr(zPager, zKey) ){
+    Pager *p = apKp[atoi(a[1])];
+    int e;
+    if( p==0 ) return 0;
+    e = p->eState;
+    if( strcmp(c, "maxpage")==0 || strcmp(c, "get")==0 || strcmp(c, "begin")==0 ) return e>=1;
+    if( strcmp(c, "pagecount")==0 ) return e>=1 && e!=5;
+    if( strcmp(c, "commit1")==0 || strcmp(c, "commit")==0 || strcmp(c, "savepoint")==0 ) return e>=2 && e<=4;
+    if( strcmp(c, "commit2")==0 ) return p->errCode==0 && (e==2 || e==5);
+    if( strcmp(c, "exlock")==0 ) return p->errCode!=0 || (e>=2 && e<=4);
+    if( strcmp(c, "truncimg")==0 ) return e>=3 && e<=4 && p->dbSize>=(Pgno)atoll(a[2]);
+    if( strcmp(c, "move")==0 ) return (e==3 || e==4) && apKpPg[atoi(a[2])]!=0;
+    if( strcmp(c, "jmode")==0 ) return e<=2;
+    if( strcmp(c, "shared")==0 ) return e<=1 && p->errCode==0 && sqlite3PcacheRefCount(p->pPCache)==0;
+    if( strcmp(c, "openwal")==0 ) return atoi(a[2])!=0 || e==0;
+    return 1;
+  }
+  return 1;
+}
+static void katPagerCmd(char *zLine){
+  char *a[16];
+  char zNameBuf[256];
+  int n = 0, i, rc;
+  char *z = zLine;
+  printf("> %s\n", zLine);
+  while( *z && n<16 ){
+    a[n++] = z;
+    while( *z && *z!=' ' ) z++;
+    if( *z ){ *z = 0; z++; }
+  }
+  for(i=n; i<16; i++) a[i] = (char*)"0";
+#define KP(x) apKp[atoi(a[x])]
+#define KG(x) apKpPg[atoi(a[x])]
+  if( strcmp(a[0], "quiet")==0 ){
+    /* quiet 1: the commands that follow print no results, until quiet 0, after which every state is printed whole */
+    kpQuiet = atoi(a[1]);
+    kvLogN = 0;
+    kpLastMem = -1;
+    for(i=0; i<KP_NPAGER; i++) azKpLast[i][0] = 0;
+    return;
+  }
+  if( !kpAllowed(a) ){
+    kpPrint("< skip\n");
+  }else if( strcmp(a[0], "sector")==0 ){
+    kvSector = atoi(a[1]);
+  }else if( strcmp(a[0], "devchar")==0 ){
+    kvDevChar = atoi(a[1]);
+  }else if( strcmp(a[0], "fail")==0 ){
+    snprintf(kvFailOp, sizeof(kvFailOp), "%s", a[1]);
+    kvFailN = atoi(a[2]);
+    kvFailRc = atoi(a[3]);
+    kvFailPersist = atoi(a[4]);
+  }else if( strcmp(a[0], "chmod")==0 ){
+    KvFile *p = kvFind(a[1]);
+    if( p ) p->bReadonly = atoi(a[2]);
+  }else if( strcmp(a[0], "moved")==0 ){
+    /* moved name e: what the file answers to SQLITE_FCNTL_HAS_MOVED: 1 moved, 2 not moved, 0 no answer */
+    KvFile *p = kvFind(a[1]);
+    if( p ) p->eMoved = atoi(a[2]);
+  }else if( strcmp(a[0], "put")==0 ){
+    /* put name offset n seed: bytes seed, seed+1, ... written into the file, which is created if missing */
+    KvFile *p = kvFind(a[1]);
+    sqlite3_int64 off = atoll(a[2]);
+    int nb = atoi(a[3]);
+    if( p==0 ) p = kvCreate(a[1]);
+    if( off+nb>p->n ) kvResize(p, off+nb);
+    for(i=0; i<nb; i++) p->a[off+i] = (unsigned char)(atoi(a[4])+i);
+  }else if( strcmp(a[0], "puts")==0 ){
+    /* puts name text: the text and a zero byte appended to the file ("-": the zero byte alone) */
+    KvFile *p = kvFind(a[1]);
+    int nb = strcmp(a[2], "-")==0 ? 0 : (int)strlen(a[2]);
+    sqlite3_int64 off;
+    if( p==0 ) p = kvCreate(a[1]);
+    off = p->n;
+    kvResize(p, off+nb+1);
+    memcpy(&p->a[off], a[2], nb);
+  }else if( strcmp(a[0], "put4")==0 ){
+    /* put4 name offset value: a big-endian 32-bit value */
+    KvFile *p = kvFind(a[1]);
+    sqlite3_int64 off = atoll(a[2]);
+    unsigned v = (unsigned)atoll(a[3]);
+    if( p==0 ) p = kvCreate(a[1]);
+    if( off+4>p->n ) kvResize(p, off+4);
+    p->a[off] = v>>24; p->a[off+1] = v>>16; p->a[off+2] = v>>8; p->a[off+3] = v;
+  }else if( strcmp(a[0], "cp")==0 ){
+    KvFile *p = kvFind(a[1]);
+    KvFile *q = kvFind(a[2]);
+    if( p ){
+      if( q==0 ) q = kvCreate(a[2]);
+      kvResize(q, 0);
+      kvResize(q, p->n);
+      memcpy(q->a, p->a, p->n);
+    }
+  }else if( strcmp(a[0], "rm")==0 ){
+    KvFile *p = kvFind(a[1]);
+    if( p ) kvUnlink(p);
+  }else if( strcmp(a[0], "cut")==0 ){
+    KvFile *p = kvFind(a[1]);
+    if( p ) kvResize(p, atoll(a[2]));
+  }else if( strcmp(a[0], "files")==0 ){
+    KvFile *p;
+    for(p=kvFiles; p; p=p->pNext){
+      kpPrint("< file %s %lld %08x %d %d %d\n", p->zName, p->n, kvHash(p->a, p->n), p->nRef, p->nShared, p->eWriter);
+    }
+  }else if( strcmp(a[0], "cat")==0 ){
+    KvFile *p = kvFind(a[1]);
+    sqlite3_int64 off = atoll(a[2]);
+    int nb = atoi(a[3]);
+    kpPrint("< cat ");
+    for(i=0; p && i<nb && off+i<p->n; i++) kpPrint("%02x", p->a[off+i]);
+    kpPrint(".\n");
+  }else if( strcmp(a[0], "seed")==0 ){
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, atoi(a[1]), (sqlite3*)0);
+  }else if( strcmp(a[0], "heaplimit")==0 ){
+    sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
+  }else if( strcmp(a[0], "pending")==0 ){
+    sqlite3PendingByte = atoi(a[1]);
+  }else if( strcmp(a[0], "stmtspill")==0 ){
+    sqlite3Config.nStmtSpill = atoi(a[1]);
+  }else if( strcmp(a[0], "open")==0 ){
+    /* open k name nExtra flags vfsFlags [memdb] */
+    int k = atoi(a[1]);
+    sqlite3_vfs *pVfs = strcmp(a[6], "memdb")==0 ? sqlite3_vfs_find("memdb") : &kvVfs;
+    rc = sqlite3PagerOpen(pVfs, &apKp[k], kpName(a[2], zNameBuf, sizeof(zNameBuf)), atoi(a[3]), atoi(a[4]),
+                          atoi(a[5]), kpReinit);
+    kpPrint("< open %d %d\n", rc, apKp[k]!=0);
+  }else if( strcmp(a[0], "close")==0 ){
+    /* the pages of the pager go with it */
+    for(i=0; i<KP_NPAGE; i++){
+      if( apKpPg[i] && apKpPg[i]->pPager==KP(1) ) apKpPg[i] = 0;
+    }
+    /* close k [1|2]: 1 with a connection, 2 with one that has SQLITE_NoCkptOnClose */
+    if( atoi(a[2]) ){
+      static sqlite3 kpDb;
+      memset(&kpDb, 0, sizeof(kpDb));
+      if( atoi(a[2])==2 ) kpDb.flags = SQLITE_NoCkptOnClose;
+      rc = sqlite3PagerClose(KP(1), &kpDb);
+    }else{
+      rc = sqlite3PagerClose(KP(1), 0);
+    }
+    KP(1) = 0;
+    kpPrint("< close %d\n", rc);
+  }else if( strcmp(a[0], "names")==0 ){
+    Pager *p = KP(1);
+    const char *zF = sqlite3PagerFilename(p, 0);
+    const char *zJ = sqlite3PagerJournalname(p);
+    kpPrint("< names [%s] [%s] [%s] [%s] %s %d %d\n", zF, sqlite3PagerFilename(p, 1), zJ ? zJ : "~",
+           p->zWal ? p->zWal : "~", sqlite3PagerVfs(p)->zName, sqlite3PagerFile(p)->pMethods!=0,
+           sqlite3PagerJrnlFile(p)->pMethods!=0);
+    /* the URI parameters after the name */
+    kpPrint("< uri");
+    zF += strlen(zF)+1;
+    while( zF[0] ){
+      kpPrint(" %s", zF);
+      zF += strlen(zF)+1;
+    }
+    kpPrint(".\n");
+  }else if( strcmp(a[0], "pagesize")==0 ){
+    u32 sz = (u32)atoi(a[2]);
+    rc = sqlite3PagerSetPagesize(KP(1), &sz, atoi(a[3]));
+    kpPrint("< pagesize %d %u\n", rc, sz);
+  }else if( strcmp(a[0], "maxpage")==0 ){
+    kpPrint("< maxpage %u\n", sqlite3PagerMaxPageCount(KP(1), (Pgno)atoll(a[2])));
+  }else if( strcmp(a[0], "cachesize")==0 ){
+    sqlite3PagerSetCachesize(KP(1), atoi(a[2]));
+  }else if( strcmp(a[0], "spill")==0 ){
+    kpPrint("< spill %d\n", sqlite3PagerSetSpillsize(KP(1), atoi(a[2])));
+  }else if( strcmp(a[0], "mmap")==0 ){
+    sqlite3PagerSetMmapLimit(KP(1), 0);
+  }else if( strcmp(a[0], "shrink")==0 ){
+    sqlite3PagerShrink(KP(1));
+  }else if( strcmp(a[0], "flags")==0 ){
+    sqlite3PagerSetFlags(KP(1), (unsigned)atoi(a[2]));
+  }else if( strcmp(a[0], "busy")==0 ){
+    /* busy k n: the busy handler answers 1 the next n times it is called, then 0 */
+    int k = atoi(a[1]);
+    aKpBusy[k] = atoi(a[2]);
+    sqlite3PagerSetBusyHandler(apKp[k], kpBusy, &aKpBusyArg[k]);
+  }else if( strcmp(a[0], "header")==0 ){
+    unsigned char aBuf[128];
+    int nb = atoi(a[2]);
+    memset(aBuf, 0xee, sizeof(aBuf));
+    rc = sqlite3PagerReadFileheader(KP(1), nb, aBuf);
+    kpPrint("< header %d ", rc);
+    for(i=0; i<nb+2; i++) kpPrint("%02x", aBuf[i]);
+    kpPrint("\n");
+  }else if( strcmp(a[0], "pagecount")==0 ){
+    int np = -1;
+    sqlite3PagerPagecount(KP(1), &np);
+    kpPrint("< pagecount %d\n", np);
+  }else if( strcmp(a[0], "shared")==0 ){
+    kpPrint("< shared %d\n", sqlite3PagerSharedLock(KP(1)));
+  }else if( strcmp(a[0], "get")==0 ){
+    /* get k slot pgno flags */
+    DbPage *pPg = 0;
+    rc = sqlite3PagerGet(KP(1), (Pgno)atoll(a[3]), &pPg, atoi(a[4]));
+    KG(2) = pPg;
+    kpPage("get", rc, pPg);
+  }else if( strcmp(a[0], "lookup")==0 ){
+    DbPage *pPg = sqlite3PagerLookup(KP(1), (Pgno)atoll(a[3]));
+    KG(2) = pPg;
+    kpPage("lookup", 0, pPg);
+  }else if( strcmp(a[0], "page")==0 ){
+    kpPage("page", sqlite3PagerPageRefcount(KG(1)), KG(1));
+  }else if( strcmp(a[0], "ref")==0 ){
+    sqlite3PagerRef(KG(1));
+  }else if( strcmp(a[0], "unref")==0 ){
+    sqlite3PagerUnref(KG(1));
+    KG(1) = 0;
+  }else if( strcmp(a[0], "unref1")==0 ){
+    sqlite3PagerUnrefPageOne(KG(1));
+    KG(1) = 0;
+  }else if( strcmp(a[0], "data")==0 ){
+    /* data slot offset n */
+    unsigned char *aData = (unsigned char*)sqlite3PagerGetData(KG(1));
+    kpPrint("< data ");
+    for(i=0; i<atoi(a[3]); i++) kpPrint("%02x", aData[atoi(a[2])+i]);
+    kpPrint(".\n");
+  }else if( strcmp(a[0], "fill")==0 ){
+    /* fill slot offset n seed: changes the content of a page (after "write") */
+    unsigned char *aData = (unsigned char*)sqlite3PagerGetData(KG(1));
+    for(i=0; i<atoi(a[3]); i++) aData[atoi(a[2])+i] = (unsigned char)(atoi(a[4])+i);
+  }else if( strcmp(a[0], "write")==0 ){
+    kpPrint("< write %d\n", sqlite3PagerWrite(KG(1)));
+  }else if( strcmp(a[0], "dontwrite")==0 ){
+    sqlite3PagerDontWrite(KG(1));
+  }else if( strcmp(a[0], "begin")==0 ){
+    kpPrint("< begin %d\n", sqlite3PagerBegin(KP(1), atoi(a[2]), atoi(a[3])));
+  }else if( strcmp(a[0], "commit1")==0 ){
+    /* commit1 k super noSync */
+    kpPrint("< commit1 %d\n", sqlite3PagerCommitPhaseOne(KP(1), strcmp(a[2], "-")==0 ? 0 : a[2], atoi(a[3])));
+  }else if( strcmp(a[0], "commit2")==0 ){
+    kpPrint("< commit2 %d\n", sqlite3PagerCommitPhaseTwo(KP(1)));
+  }else if( strcmp(a[0], "commit")==0 ){
+    rc = sqlite3PagerCommitPhaseOne(KP(1), 0, 0);
+    if( rc==SQLITE_OK ) rc = sqlite3PagerCommitPhaseTwo(KP(1));
+    kpPrint("< commit %d\n", rc);
+  }else if( strcmp(a[0], "rollback")==0 ){
+    kpPrint("< rollback %d\n", sqlite3PagerRollback(KP(1)));
+  }else if( strcmp(a[0], "sync")==0 ){
+    kpPrint("< sync %d\n", sqlite3PagerSync(KP(1), strcmp(a[2], "-")==0 ? 0 : a[2]));
+  }else if( strcmp(a[0], "exlock")==0 ){
+    kpPrint("< exlock %d\n", sqlite3PagerExclusiveLock(KP(1)));
+  }else if( strcmp(a[0], "savepoint")==0 ){
+    kpPrint("< savepoint %d\n", sqlite3PagerOpenSavepoint(KP(1), atoi(a[2])));
+  }else if( strcmp(a[0], "sp")==0 ){
+    /* sp k op iSavepoint */
+    kpPrint("< sp %d\n", sqlite3PagerSavepoint(KP(1), atoi(a[2]), atoi(a[3])));
+  }else if( strcmp(a[0], "truncimg")==0 ){
+    sqlite3PagerTruncateImage(KP(1), (Pgno)atoll(a[2]));
+  }else if( strcmp(a[0], "move")==0 ){
+    /* move k slot pgno isCommit */
+    kpPrint("< move %d\n", sqlite3PagerMovepage(KP(1), KG(2), (Pgno)atoll(a[3]), atoi(a[4])));
+  }else if( strcmp(a[0], "rekey")==0 ){
+    sqlite3PagerRekey(KG(1), (Pgno)atoll(a[2]), (u16)atoi(a[3]));
+  }else if( strcmp(a[0], "lockmode")==0 ){
+    kpPrint("< lockmode %d\n", sqlite3PagerLockingMode(KP(1), atoi(a[2])));
+  }else if( strcmp(a[0], "jmode")==0 ){
+    rc = sqlite3PagerSetJournalMode(KP(1), atoi(a[2]));
+    kpPrint("< jmode %d %d\n", rc, sqlite3PagerGetJournalMode(KP(1)));
+  }else if( strcmp(a[0], "okjmode")==0 ){
+    kpPrint("< okjmode %d\n", sqlite3PagerOkToChangeJournalMode(KP(1)));
+  }else if( strcmp(a[0], "jlimit")==0 ){
+    kpPrint("< jlimit %lld\n", (long long)sqlite3PagerJournalSizeLimit(KP(1), atoll(a[2])));
+  }else if( strcmp(a[0], "flush")==0 ){
+    kpPrint("< flush %d\n", sqlite3PagerFlush(KP(1)));
+  }else if( strcmp(a[0], "clearcache")==0 ){
+    sqlite3PagerClearCache(KP(1));
+  }else if( strcmp(a[0], "info")==0 ){
+    Pager *p = KP(1);
+    u64 v = 100;
+    sqlite3PagerCacheStat(p, atoi(a[2]), atoi(a[3]), &v);
+    kpPrint("< info %d %d %d %d %llu %u %d %d\n", sqlite3PagerIsreadonly(p), sqlite3PagerIsMemdb(p),
+           sqlite3PagerMemUsed(p), sqlite3PagerWalSupported(p), (unsigned long long)v,
+           sqlite3PagerDataVersion(p), sqlite3PagerWalCallback(p), sqlite3PagerTempSpace(p)!=0);
+  }else if( strcmp(a[0], "openwal")==0 ){
+    int bOpen = 0;
+    rc = sqlite3PagerOpenWal(KP(1), atoi(a[2]) ? &bOpen : 0);
+    kpPrint("< openwal %d %d\n", rc, bOpen);
+  }else if( strcmp(a[0], "ckpt")==0 ){
+    int nLog = -1, nCkpt = -1;
+    rc = sqlite3PagerCheckpoint(KP(1), 0, atoi(a[2]), &nLog, &nCkpt);
+    kpPrint("< ckpt %d %d %d\n", rc, nLog, nCkpt);
+  }else if( strcmp(a[0], "backup")==0 ){
+    /* backup k on: attaches the backup of pager k, or detaches it */
+    int k = atoi(a[1]);
+    memset(&aKpBackup[k], 0, sizeof(aKpBackup[k]));
+    kpBackupBtree.pBt = &kpBackupBt;
+    aKpBackup[k].pSrc = &kpBackupBtree;
+    *sqlite3PagerBackupPtr(apKp[k]) = atoi(a[2]) ? &aKpBackup[k] : 0;
+  }else if( strcmp(a[0], "sectorsize")==0 ){
+    kpPrint("< sectorsize %d\n", sqlite3SectorSize(sqlite3PagerFile(KP(1))));
+  }else{
+    kpPrint("< unknown command %s\n", a[0]);
+  }
+#undef KP
+#undef KG
+  for(i=0; i<KP_NPAGER; i++){
+    if( aKpBackup[i].iNext ){
+      kvLog("backup %d restarted", i);
+      aKpBackup[i].iNext = 0;
+    }
+  }
+  if( kpQuiet ) kvLogN = 0;
+  kvLogFlush();
+  kpState();
+}
+static void katPagerEnd(void){
+  int k;
+  /* what a case left open is closed, and its settings undone */
+  for(k=0; k<KP_NPAGE; k++) apKpPg[k] = 0;
+  for(k=0; k<KP_NPAGER; k++){
+    if( apKp[k] ){ sqlite3PagerClose(apKp[k], 0); apKp[k] = 0; }
+    aKpBusy[k] = 0;
+    aKpBackup[k].iNext = 0;
+    azKpLast[k][0] = 0;
+  }
+  kvLogN = 0;
+  kpQuiet = 0;
+  /* a hard limit lowers the soft limit, which stays when the hard limit goes */
+  sqlite3_hard_heap_limit64(0);
+  sqlite3_soft_heap_limit64(0);
+  sqlite3PendingByte = 0x40000000;
+  sqlite3Config.nStmtSpill = 64*1024;
+  kpBase = 0;
+}
+/* Runs one case: its commands, with the line "---" replaced by a command that arms a fault (zArm), or left out. */
+static void katPagerCase(int iCase, char **azLine, int nLine, const char *zArm){
+  int i;
+  printf("case %d\n", iCase);
+  kvReset();
+  sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1000+iCase, (sqlite3*)0);
+  kpBase = sqlite3_memory_used();
+  kpLastMem = -1;
+  /* what comes before the fault is the same in every run of a sweep: its results are not printed */
+  if( zArm ){
+    char zQuiet[16] = "quiet 1";
+    katPagerCmd(zQuiet);
+  }
+  for(i=0; i<nLine; i++){
+    char zCmd[1024];
+    if( strcmp(azLine[i], "---")==0 ){
+      char zQuiet[16] = "quiet 0";
+      if( zArm==0 ) continue;
+      katPagerCmd(zQuiet);
+      snprintf(zCmd, sizeof(zCmd), "%s", zArm);
+    }else{
+      snprintf(zCmd, sizeof(zCmd), "%s", azLine[i]);
+    }
+    katPagerCmd(zCmd);
+  }
+  katPagerEnd();
+}
+/* The cases are read from a file (oracle/kat/pager.cases): one command per line, a blank line between cases,
+** "#" starting a comment. A case whose first line is a sweep is run many times, each a case of its own:
+**   sweep RC PERSIST   at its line "---" the N-th following call to the VFS is made to fail with RC, for N = 1,
+**                      2, ... until a run in which no call failed
+**   sweepmem STEP MAX  at its line "---" the heap limit is set STEP, 2*STEP, ... MAX bytes above the memory in
+**                      use */
+static void katPager(const char *zFile){
+  FILE *f = fopen(zFile, "r");
+  static char *azLine[4096];
+  char zLine[1024];
+  int nLine = 0;
+  int iCase = 0;
+  int bEof = 0;
+  int i;
+  if( f==0 ){ fprintf(stderr, "cannot read %s\n", zFile); exit(1); }
+  sqlite3_initialize();
+  printf("# pager.c on the kv and memdb VFSes (oracle/kat): \"> command\", then its results, the VFS calls it\n"
+         "# made (\"< io\"), the state of each open pager (\"< st\") and the memory in use (\"< mem\"), the last\n"
+         "# two when they changed\n");
+  while( !bEof ){
+    int n;
+    if( fgets(zLine, sizeof(zLine), f)==0 ){
+      bEof = 1;
+      n = 0;
+    }else{
+      n = (int)strlen(zLine);
+      while( n>0 && (zLine[n-1]=='\n' || zLine[n-1]=='\r' || zLine[n-1]==' ') ) zLine[--n] = 0;
+      if( zLine[0]=='#' ) continue;
+    }
+    if( n>0 ){
+      if( nLine<4096 ) azLine[nLine++] = sqlite3_mprintf("%s", zLine);
+      continue;
+    }
+    if( nLine==0 ) continue;
+    if( strncmp(azLine[0], "sweep ", 6)==0 ){
+      int rcFail = 0, bPersist = 0, nFail;
+      sscanf(azLine[0], "sweep %d %d", &rcFail, &bPersist);
+      for(nFail=1; nFail<1000; nFail++){
+        char zArm[64];
+        int bFired;
+        snprintf(zArm, sizeof(zArm), "fail * %d %d %d", nFail, rcFail, bPersist);
+        katPagerCase(iCase++, &azLine[1], nLine-1, zArm);
+        bFired = kvFailFired;
+        if( !bFired ) break;
+      }
+    }else if( strncmp(azLine[0], "sweepmem ", 9)==0 ){
+      int nStep = 0, nMax = 0, nHeap;
+      sscanf(azLine[0], "sweepmem %d %d", &nStep, &nMax);
+      for(nHeap=nStep; nStep>0 && nHeap<=nMax; nHeap+=nStep){
+        char zArm[64];
+        snprintf(zArm, sizeof(zArm), "heaplimit %d", nHeap);
+        katPagerCase(iCase++, &azLine[1], nLine-1, zArm);
+      }
+    }else{
+      katPagerCase(iCase++, azLine, nLine, 0);
+    }
+    for(i=0; i<nLine; i++) sqlite3_free(azLine[i]);
+    nLine = 0;
+  }
+  fclose(f);
+}
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -6177,6 +7068,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "vdbe")==0 ){ katVdbe(); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   if( strcmp(argv[1], "vfs")==0 ){ katVfs(); return 0; }
+  if( strcmp(argv[1], "pager")==0 && argc>2 ){ katPager(argv[2]); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

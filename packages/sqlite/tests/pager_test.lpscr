@@ -1,0 +1,723 @@
+@mode(host.scripted)
+
+# Tests of sqlite.pager.pager (pager.c). Known answers come from C SQLite 3.46.0 (tests/data/pager.kat, made by
+# oracle/kat/gen.sh from oracle/kat/pager.cases): pagers on "kv", a VFS of named in-memory files that logs every
+# call made to it (tests/kvfs.lphc, and its twin in oracle/kat/kat.c), and on memdb. Each command is followed
+# by its results, the calls the VFS received, the state of each open pager when it changed and the memory in
+# use when it changed. The port runs the same commands and must give the same lines.
+
+from sqlite.pager.pager import (Pager, PagerOut, DbPageOut, PagerBackup, GET_ERROR, pagerSetBackup, pagerOpen, pagerClose, pagerSharedLock,
+                                pagerGet, pagerLookup, pagerRef, pagerUnref, pagerUnrefPageOne, pagerBegin,
+                                pagerCommitPhaseOne, pagerCommitPhaseTwo, pagerRollback, pagerSync,
+                                pagerExclusiveLock, pagerOpenSavepoint, pagerSavepoint, pagerMovepage, pagerRekey,
+                                pagerSetPagesize, pagerSetFlags, pagerSetCachesize, pagerSetSpillsize,
+                                pagerSetMmapLimit, pagerShrink, pagerSetBusyHandler, pagerMaxPageCount,
+                                pagerReadFileheader, pagerPagecount, pagerTruncateImage, pagerFlush,
+                                pagerDataVersion, pagerIsreadonly, pagerMemUsed, pagerPageRefcount,
+                                pagerCacheStat, pagerIsMemdb, pagerFilename, pagerVfs, pagerFile, pagerJrnlFile,
+                                pagerJournalname, pagerGetData, pagerLockingMode, pagerSetJournalMode,
+                                pagerGetJournalMode, pagerOkToChangeJournalMode, pagerJournalSizeLimit,
+                                pagerClearCache, pagerCheckpoint, pagerWalCallback, pagerWalSupported,
+                                pagerOpenWal, pagerWrite, pagerDontWrite, sectorSize, setPendingByte,
+                                configStmtjrnlSpill);
+from sqlite.pager.pcache import (PgHdr, PGHDR_WRITEABLE);
+from sqlite.db import (Sqlite3, SQLITE_NoCkptOnClose);
+from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.os.os import (Sqlite3Vfs, IntOut, vfsFind);
+from sqlite.os.memdb import (memdbInit);
+from sqlite.tests.kvfs import (KvFile, kvVfs, kvReset, kvLog, kvTakeLog, kvSetQuiet, kvSetFail, kvSetSector, kvSetDevChar,
+                               kvHash, kvFind, kvCreate, kvUnlink, kvResize, kvFiles, hexOf, hex8, hexBytes,
+                               textOf);
+from sqlite.util.random import (setPrngSeed);
+from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64, softHeapLimit64, mallocEnd);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    let neg = s.startsWith("-");
+    var i = if (neg) { 1 } else { 0 };
+    while (i < s.len()) {
+        v = v * 10 - "0123456789".indexOf(s[i : i + 1]);
+        i += 1;
+    }
+    return if (neg) { v } else { -v };
+}
+
+func flag(b: bool): string {
+    return if (b) { "1" } else { "0" };
+}
+
+# How many more times a pager's busy handler answers 1.
+class BusyCount {
+    pub var n: int = 0;
+    pub new() {}
+}
+
+# A backup attached to a pager, to see when the pager restarts it. The pages the pager hands to a backup are
+# compared when backup.c is ported: C's oracle cannot show them without a b-tree.
+# C: aKpBackup
+class Backup implements PagerBackup {
+    pub var restarted: bool = false;
+    pub new() {}
+
+    pub modifier func update(iPage: int, aData: ByteBuf): void {
+    }
+
+    pub modifier func restart(): void {
+        this.restarted = true;
+    }
+}
+
+# The pagers and pages of the commands.
+class Rig {
+    pub var kv: Sqlite3Vfs;
+    pub var memdb: Sqlite3Vfs;
+    pub var pagers: list[Option[Pager]] = [None, None, None, None];
+    pub var pages: list[Option[PgHdr]] = [];
+    pub var pagerOf: list[int] = [];       # the pager of each page
+    pub var busy: list[BusyCount] = [];
+    pub var backups: list[Backup] = [];
+    pub var lastState: list[list[int]] = [[], [], [], []];
+    pub var quiet: bool = false;           # C prints nothing: results are not worked out
+    pub var lastMem: int = -1;
+    pub var base: int = 0;
+
+    pub new(kv: Sqlite3Vfs, memdb: Sqlite3Vfs) {
+        this.kv = kv;
+        this.memdb = memdb;
+        var i = 0;
+        while (i < 16) {
+            this.pages.push(None);
+            this.pagerOf.push(0);
+            i += 1;
+        }
+        i = 0;
+        while (i < 4) {
+            this.busy.push(BusyCount());
+            this.backups.push(Backup());
+            i += 1;
+        }
+    }
+}
+
+# C: kpBusy
+safe func busyOf(b0: BusyCount, k: int): fn(): int {
+    return func(): int {
+        let b = b0;
+        var r = 0;
+        safe {
+            if (b.n > 0) {
+                b.n -= 1;
+                kvLog("busy " + str(k) + " 1");
+                r = 1;
+            } else {
+                kvLog("busy " + str(k) + " 0");
+            }
+        }
+        return r;
+    };
+}
+
+# C: kpReinit
+func reinit(pPg: PgHdr): void {
+    safe { kvLog("reinit " + str(pPg.pgno)); }
+}
+
+# The filename a command gives: "-" is no name, "''" the empty name, and "name?k=v&k2=v2" a name with URI
+# parameters, laid out as the pager expects (name, 0, key, 0, value, 0, ..., 0).
+# C: kpName
+func nameOf(zArg: string): Option[list[uint8]] {
+    if (zArg == "-") { return None; }
+    var out: list[uint8] = [];
+    if (zArg != "''") {
+        for (c in textBytes(zArg)) {
+            let v = c as int;
+            if (v == 63 || v == 38 || v == 61) {
+                out.push(0 as uint8);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    out.push(0 as uint8);
+    out.push(0 as uint8);
+    return Some(out);
+}
+
+# C: kpPage
+func pageLine(zWhat: string, rc: int, pg: Option[PgHdr], pageSize: int): string {
+    match (pg) {
+        Some(p) => {
+            return zWhat + " " + str(rc) + " pg" + str(p.pgno) + " ref" + str(p.nRef) + " fl" + hexOf(p.flags) + " "
+                   + hex8(kvHash(p.data, 0, pageSize));
+        }
+        None => { return zWhat + " " + str(rc) + " null"; }
+    }
+}
+
+func bit(b: bool): int {
+    return if (b) { 1 } else { 0 };
+}
+
+# The state of a pager as kat.c prints it (kpState): fields separated by spaces, each a name and its values.
+# "sy" has five values written together and "st" four separated by dots; the others have one.
+const FIELDS: list[string] = ["e", "l", "sz", "o", "f", "h", "jo", "jh", "nr", "sr", "sp", "err", "jm", "cc", "su",
+                              "ns", "ps", "pc", "rf", "ck", "dv", "mx", "ss", "x", "ro", "tf", "nl", "md", "mv",
+                              "sy", "uj", "sj", "rs", "lk", "hs", "g", "jl", "st", "j", "s"];
+
+# The values of the fields, in order.
+safe func stateOf(p: Pager): list[int] {
+    return [p.eState, p.eLock, p.dbSize, p.dbOrigSize, p.dbFileSize, p.dbHintSize, p.journalOff, p.journalHdr,
+            p.nRec, p.nSubRec, p.nSavepoint, p.errCode, p.journalMode, bit(p.changeCountDone), bit(p.setSuper),
+            p.doNotSpill, p.pageSize, p.pPCache.pagecount(), p.pPCache.refCount(), p.cksumInit, p.iDataVersion,
+            p.mxPgno, p.sectorSize, bit(p.exclusiveMode), bit(p.readOnly), bit(p.tempFile), bit(p.noLock),
+            bit(p.memDb), bit(p.memVfs),
+            bit(p.noSync), bit(p.fullSync), bit(p.extraSync), p.syncFlags, p.walSyncFlags,
+            bit(p.useJournal), bit(p.subjInMemory), p.nReserve, p.lckPgno, bit(p.hasHeldSharedLock),
+            bit(p.eGet == GET_ERROR), p.journalSizeLimit,
+            p.aStat[0], p.aStat[1], p.aStat[2], p.aStat[3],
+            bit(p.jfd.pMethods != None), bit(p.sjfd.pMethods != None)];
+}
+
+# The fields of a state that differ from those of `was` (all of them when `was` is empty), as text.
+func stateText(now: list[int], was: list[int]): string {
+    var out = "";
+    var at = 0;
+    for (name in FIELDS) {
+        let n = if (name == "sy") { 5 } else if (name == "st") { 4 } else { 1 };
+        var changed = was.len() == 0;
+        var i = 0;
+        while (i < n && !changed) {
+            changed = now[at + i] != was[at + i];
+            i += 1;
+        }
+        if (changed) {
+            out = out + " " + name;
+            i = 0;
+            while (i < n) {
+                out = out + (if (i > 0 && name == "st") { "." } else { "" }) + str(now[at + i]);
+                i += 1;
+            }
+        }
+        at += n;
+    }
+    return out;
+}
+
+safe func fileOf(name: string): KvFile {
+    match (kvFind(name)) {
+        Some(p) => { return p; }
+        None => { return kvCreate(name); }
+    }
+}
+
+const PAGE_COMMANDS: string = " page ref unref1 data fill write dontwrite rekey ";
+const PAGER_COMMANDS: string = " close names pagesize maxpage cachesize spill mmap shrink flags busy header pagecount"
+    + " shared get lookup begin commit1 commit2 commit rollback sync exlock savepoint sp truncimg move lockmode jmode"
+    + " okjmode jlimit flush clearcache info openwal ckpt sectorsize backup ";
+
+# Whether a command may run. The pager's functions rely on what the b-tree guarantees (a page to write is held
+# and the pager is in a write transaction, ...), and a case in which an earlier command failed may no longer
+# guarantee it: such a command prints "< skip" and does nothing.
+# C: kpAllowed
+safe func allowed(g: Rig, f: list[string]): bool {
+    let c = f[0];
+    let key = " " + c + " ";
+    if (c == "open") { return g.pagers[decimal(f[1])] == None; }
+    if (PAGE_COMMANDS.indexOf(key) >= 0) {
+        let slot = decimal(f[1]);
+        match (g.pages[slot]) {
+            Some(pPg) => {
+                let pPager = g.pagers[g.pagerOf[slot]].unwrap();
+                let e = pPager.eState;
+                if (c == "write") { return ((e >= 2 && e <= 4) || e == 6) && !pPager.readOnly; }
+                if (c == "fill") { return (pPg.flags & PGHDR_WRITEABLE) != 0; }
+                if (c == "unref1") { return pPg.pgno == 1; }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    if (PAGER_COMMANDS.indexOf(key) >= 0) {
+        match (g.pagers[decimal(f[1])]) {
+            Some(p) => {
+                let e = p.eState;
+                if (c == "maxpage" || c == "get" || c == "begin") { return e >= 1; }
+                if (c == "pagecount") { return e >= 1 && e != 5; }
+                if (c == "commit1" || c == "commit" || c == "savepoint") { return e >= 2 && e <= 4; }
+                if (c == "commit2") { return p.errCode == 0 && (e == 2 || e == 5); }
+                if (c == "exlock") { return p.errCode != 0 || (e >= 2 && e <= 4); }
+                if (c == "truncimg") { return e >= 3 && e <= 4 && p.dbSize >= decimal(f[2]); }
+                if (c == "move") { return (e == 3 || e == 4) && g.pages[decimal(f[2])] != None; }
+                if (c == "jmode") { return e <= 2; }
+                if (c == "shared") { return e <= 1 && p.errCode == 0 && p.pPCache.refCount() == 0; }
+                if (c == "openwal") { return decimal(f[2]) != 0 || e == 0; }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    return true;
+}
+
+# Runs one command; returns its results, without the "< ".
+# C: katPagerCmd
+safe func run(g0: Rig, f0: list[string]): list[string] {
+    let g = g0;
+    var f = f0;
+    while (f.len() < 16) { f.push("0"); }
+    var out: list[string] = [];
+    let cmd = f[0];
+    let k = decimal(f[1]);
+    if (!allowed(g, f)) {
+        out.push("skip");
+    } else if (cmd == "sector") {
+        kvSetSector(k);
+    } else if (cmd == "devchar") {
+        kvSetDevChar(k);
+    } else if (cmd == "fail") {
+        kvSetFail(f[1], decimal(f[2]), decimal(f[3]), decimal(f[4]) != 0);
+    } else if (cmd == "chmod") {
+        match (kvFind(f[1])) {
+            Some(p0) => {
+                let p = p0;
+                p.bReadonly = decimal(f[2]) != 0;
+            }
+            None => {}
+        }
+    } else if (cmd == "moved") {
+        match (kvFind(f[1])) {
+            Some(p0) => {
+                let p = p0;
+                p.eMoved = decimal(f[2]);
+            }
+            None => {}
+        }
+    } else if (cmd == "put") {
+        let p = fileOf(f[1]);
+        let off = decimal(f[2]);
+        let nb = decimal(f[3]);
+        if (off + nb > p.a.len()) { kvResize(p, off + nb); }
+        let a = p.a;
+        let seed = decimal(f[4]);
+        var i = 0;
+        while (i < nb) {
+            putByte(edits: a, off + i, seed + i);
+            i += 1;
+        }
+    } else if (cmd == "puts") {
+        let p = fileOf(f[1]);
+        let text = if (f[2] == "-") { textBytes("") } else { textBytes(f[2]) };
+        let off = p.a.len();
+        kvResize(p, off + text.len() + 1);
+        let a = p.a;
+        var i = 0;
+        while (i < text.len()) {
+            putByte(edits: a, off + i, text[i] as int);
+            i += 1;
+        }
+    } else if (cmd == "put4") {
+        let p = fileOf(f[1]);
+        let off = decimal(f[2]);
+        let v = decimal(f[3]);
+        if (off + 4 > p.a.len()) { kvResize(p, off + 4); }
+        let a = p.a;
+        putByte(edits: a, off, (v >> 24) & 255);
+        putByte(edits: a, off + 1, (v >> 16) & 255);
+        putByte(edits: a, off + 2, (v >> 8) & 255);
+        putByte(edits: a, off + 3, v & 255);
+    } else if (cmd == "cp") {
+        match (kvFind(f[1])) {
+            Some(p) => {
+                let q = fileOf(f[2]);
+                kvResize(q, 0);
+                kvResize(q, p.a.len());
+                let a = q.a;
+                copy(edits: a, 0, p.a, 0, p.a.len());
+            }
+            None => {}
+        }
+    } else if (cmd == "rm") {
+        match (kvFind(f[1])) {
+            Some(p) => { kvUnlink(p); }
+            None => {}
+        }
+    } else if (cmd == "cut") {
+        match (kvFind(f[1])) {
+            Some(p) => { kvResize(p, decimal(f[2])); }
+            None => {}
+        }
+    } else if (cmd == "files" && !g.quiet) {
+        for (p in kvFiles()) {
+            out.push("file " + p.zName + " " + str(p.a.len()) + " " + hex8(kvHash(p.a, 0, p.a.len())) + " "
+                     + str(p.nRef) + " " + str(p.nShared) + " " + str(p.eWriter));
+        }
+    } else if (cmd == "cat") {
+        var s = "";
+        match (kvFind(f[1])) {
+            Some(p) => {
+                let off = decimal(f[2]);
+                var nb = decimal(f[3]);
+                if (off + nb > p.a.len()) { nb = p.a.len() - off; }
+                if (nb > 0) { s = hexBytes(p.a, off, nb); }
+            }
+            None => {}
+        }
+        out.push("cat " + s + ".");
+    } else if (cmd == "seed") {
+        setPrngSeed(k);
+    } else if (cmd == "heaplimit") {
+        hardHeapLimit64(if (k > 0) { memoryUsed() + k } else { 0 });
+    } else if (cmd == "pending") {
+        setPendingByte(k);
+    } else if (cmd == "stmtspill") {
+        configStmtjrnlSpill(k);
+    } else if (cmd == "open") {
+        let vfs = if (f[6] == "memdb") { g.memdb } else { g.kv };
+        let po = PagerOut();
+        let rc = pagerOpen(vfs, po, nameOf(f[2]), decimal(f[3]), decimal(f[4]), decimal(f[5]), reinit);
+        g.pagers[k] = po.p;
+        out.push("open " + str(rc) + " " + flag(g.pagers[k] != None));
+    } else if (cmd == "close") {
+        # the pages of the pager go with it
+        var i = 0;
+        while (i < 16) {
+            if (g.pagerOf[i] == k) { g.pages[i] = None; }
+            i += 1;
+        }
+        # close k [1|2]: 1 with a connection, 2 with one that has SQLITE_NoCkptOnClose
+        var db: Option[Sqlite3] = None;
+        if (f.len() > 2 && decimal(f[2]) != 0) {
+            let d = Sqlite3();
+            d.flags = if (decimal(f[2]) == 2) { SQLITE_NoCkptOnClose } else { 0 };
+            db = Some(d);
+        }
+        let rc = pagerClose(g.pagers[k].unwrap(), db);
+        g.pagers[k] = None;
+        out.push("close " + str(rc));
+    } else if (cmd == "names") {
+        let p = g.pagers[k].unwrap();
+        let zF = pagerFilename(p, false);
+        let zJ = pagerJournalname(p);
+        out.push("names [" + textOf(zF) + "] [" + textOf(pagerFilename(p, true)) + "] ["
+                 + (if (zJ.len() > 0) { textOf(zJ) } else { "~" }) + "] ["
+                 + (if (p.zWal.len() > 0) { textOf(p.zWal) } else { "~" }) + "] " + textOf(pagerVfs(p).zName) + " "
+                 + flag(pagerFile(p).pMethods != None) + " " + flag(pagerJrnlFile(p).pMethods != None));
+        # the URI parameters after the name
+        var s = "uri";
+        var i = 0;
+        while (i < zF.len() && zF[i] != 0 as uint8) { i += 1; }
+        i += 1;
+        while (i < zF.len() && zF[i] != 0 as uint8) {
+            s = s + " " + textOf(zF[i : zF.len()]);
+            while (i < zF.len() && zF[i] != 0 as uint8) { i += 1; }
+            i += 1;
+        }
+        out.push(s + ".");
+    } else if (cmd == "pagesize") {
+        let sz = IntOut();
+        sz.v = decimal(f[2]);
+        let rc = pagerSetPagesize(g.pagers[k].unwrap(), sz, decimal(f[3]));
+        out.push("pagesize " + str(rc) + " " + str(sz.v));
+    } else if (cmd == "maxpage") {
+        out.push("maxpage " + str(pagerMaxPageCount(g.pagers[k].unwrap(), decimal(f[2]))));
+    } else if (cmd == "cachesize") {
+        pagerSetCachesize(g.pagers[k].unwrap(), decimal(f[2]));
+    } else if (cmd == "spill") {
+        out.push("spill " + str(pagerSetSpillsize(g.pagers[k].unwrap(), decimal(f[2]))));
+    } else if (cmd == "mmap") {
+        pagerSetMmapLimit(g.pagers[k].unwrap(), 0);
+    } else if (cmd == "shrink") {
+        pagerShrink(g.pagers[k].unwrap());
+    } else if (cmd == "flags") {
+        pagerSetFlags(g.pagers[k].unwrap(), decimal(f[2]));
+    } else if (cmd == "busy") {
+        let b = g.busy[k];
+        b.n = decimal(f[2]);
+        pagerSetBusyHandler(g.pagers[k].unwrap(), busyOf(b, k));
+    } else if (cmd == "header") {
+        let nb = decimal(f[2]);
+        var init: list[uint8] = [];
+        var i = 0;
+        while (i < 128) {
+            init.push(0xee as uint8);
+            i += 1;
+        }
+        let buf = fromList(init);
+        let rc = pagerReadFileheader(g.pagers[k].unwrap(), nb, buf);
+        out.push("header " + str(rc) + " " + hexBytes(buf, 0, nb + 2));
+    } else if (cmd == "pagecount") {
+        out.push("pagecount " + str(pagerPagecount(g.pagers[k].unwrap())));
+    } else if (cmd == "shared") {
+        out.push("shared " + str(pagerSharedLock(g.pagers[k].unwrap())));
+    } else if (cmd == "get") {
+        let slot = decimal(f[2]);
+        let p = g.pagers[k].unwrap();
+        let po = DbPageOut();
+        let rc = pagerGet(p, decimal(f[3]), po, decimal(f[4]));
+        g.pages[slot] = po.p;
+        g.pagerOf[slot] = k;
+        if (!g.quiet) { out.push(pageLine("get", rc, g.pages[slot], p.pageSize)); }
+    } else if (cmd == "lookup") {
+        let slot = decimal(f[2]);
+        let p = g.pagers[k].unwrap();
+        g.pages[slot] = pagerLookup(p, decimal(f[3]));
+        g.pagerOf[slot] = k;
+        if (!g.quiet) { out.push(pageLine("lookup", 0, g.pages[slot], p.pageSize)); }
+    } else if (cmd == "page") {
+        out.push(pageLine("page", pagerPageRefcount(g.pages[k].unwrap()), g.pages[k],
+                          g.pagers[g.pagerOf[k]].unwrap().pageSize));
+    } else if (cmd == "ref") {
+        pagerRef(g.pages[k].unwrap());
+    } else if (cmd == "unref") {
+        pagerUnref(g.pages[k]);
+        g.pages[k] = None;
+    } else if (cmd == "unref1") {
+        pagerUnrefPageOne(g.pages[k].unwrap());
+        g.pages[k] = None;
+    } else if (cmd == "data") {
+        out.push("data " + hexBytes(pagerGetData(g.pages[k].unwrap()), decimal(f[2]), decimal(f[3])) + ".");
+    } else if (cmd == "fill") {
+        let a = pagerGetData(g.pages[k].unwrap());
+        let off = decimal(f[2]);
+        let nb = decimal(f[3]);
+        let seed = decimal(f[4]);
+        var i = 0;
+        while (i < nb) {
+            putByte(edits: a, off + i, seed + i);
+            i += 1;
+        }
+    } else if (cmd == "write") {
+        out.push("write " + str(pagerWrite(g.pages[k].unwrap())));
+    } else if (cmd == "dontwrite") {
+        pagerDontWrite(g.pages[k].unwrap());
+    } else if (cmd == "begin") {
+        out.push("begin " + str(pagerBegin(g.pagers[k].unwrap(), decimal(f[2]) != 0, decimal(f[3]) != 0)));
+    } else if (cmd == "commit1") {
+        let zSuper: Option[list[uint8]] = if (f[2] == "-") { None } else { Some(textBytes(f[2])) };
+        out.push("commit1 " + str(pagerCommitPhaseOne(g.pagers[k].unwrap(), zSuper, decimal(f[3]) != 0)));
+    } else if (cmd == "commit2") {
+        out.push("commit2 " + str(pagerCommitPhaseTwo(g.pagers[k].unwrap())));
+    } else if (cmd == "commit") {
+        var rc = pagerCommitPhaseOne(g.pagers[k].unwrap(), None, false);
+        if (rc == 0) { rc = pagerCommitPhaseTwo(g.pagers[k].unwrap()); }
+        out.push("commit " + str(rc));
+    } else if (cmd == "rollback") {
+        out.push("rollback " + str(pagerRollback(g.pagers[k].unwrap())));
+    } else if (cmd == "sync") {
+        let zSuper: Option[list[uint8]] = if (f[2] == "-") { None } else { Some(textBytes(f[2])) };
+        out.push("sync " + str(pagerSync(g.pagers[k].unwrap(), zSuper)));
+    } else if (cmd == "exlock") {
+        out.push("exlock " + str(pagerExclusiveLock(g.pagers[k].unwrap())));
+    } else if (cmd == "savepoint") {
+        out.push("savepoint " + str(pagerOpenSavepoint(g.pagers[k].unwrap(), decimal(f[2]))));
+    } else if (cmd == "sp") {
+        out.push("sp " + str(pagerSavepoint(g.pagers[k].unwrap(), decimal(f[2]), decimal(f[3]))));
+    } else if (cmd == "truncimg") {
+        pagerTruncateImage(g.pagers[k].unwrap(), decimal(f[2]));
+    } else if (cmd == "move") {
+        out.push("move " + str(pagerMovepage(g.pagers[k].unwrap(), g.pages[decimal(f[2])].unwrap(), decimal(f[3]),
+                                             decimal(f[4]) != 0)));
+    } else if (cmd == "rekey") {
+        pagerRekey(g.pages[k].unwrap(), decimal(f[2]), decimal(f[3]));
+    } else if (cmd == "lockmode") {
+        out.push("lockmode " + str(pagerLockingMode(g.pagers[k].unwrap(), decimal(f[2]))));
+    } else if (cmd == "jmode") {
+        let rc = pagerSetJournalMode(g.pagers[k].unwrap(), decimal(f[2]));
+        out.push("jmode " + str(rc) + " " + str(pagerGetJournalMode(g.pagers[k].unwrap())));
+    } else if (cmd == "okjmode") {
+        out.push("okjmode " + flag(pagerOkToChangeJournalMode(g.pagers[k].unwrap())));
+    } else if (cmd == "jlimit") {
+        out.push("jlimit " + str(pagerJournalSizeLimit(g.pagers[k].unwrap(), decimal(f[2]))));
+    } else if (cmd == "flush") {
+        out.push("flush " + str(pagerFlush(g.pagers[k].unwrap())));
+    } else if (cmd == "clearcache") {
+        pagerClearCache(g.pagers[k].unwrap());
+    } else if (cmd == "info") {
+        let p = g.pagers[k].unwrap();
+        let v = IntOut();
+        v.v = 100;
+        pagerCacheStat(p, decimal(f[2]), decimal(f[3]) != 0, v);
+        out.push("info " + flag(pagerIsreadonly(p)) + " " + flag(pagerIsMemdb(p)) + " " + str(pagerMemUsed(p)) + " "
+                 + flag(pagerWalSupported(p)) + " " + str(v.v) + " " + str(pagerDataVersion(p)) + " "
+                 + str(pagerWalCallback(p)) + " " + flag(p.pTmpSpace != None));
+    } else if (cmd == "openwal") {
+        let bOpen = IntOut();
+        let rc = pagerOpenWal(g.pagers[k].unwrap(), if (decimal(f[2]) != 0) { Some(bOpen) } else { None });
+        out.push("openwal " + str(rc) + " " + str(bOpen.v));
+    } else if (cmd == "ckpt") {
+        let nLog = IntOut();
+        let nCkpt = IntOut();
+        nLog.v = -1;
+        nCkpt.v = -1;
+        let rc = pagerCheckpoint(g.pagers[k].unwrap(), None, decimal(f[2]), Some(nLog), Some(nCkpt));
+        out.push("ckpt " + str(rc) + " " + str(nLog.v) + " " + str(nCkpt.v));
+    } else if (cmd == "backup") {
+        g.backups[k] = Backup();
+        let b: Option[PagerBackup] = if (decimal(f[2]) != 0) { Some(g.backups[k]) } else { None };
+        pagerSetBackup(g.pagers[k].unwrap(), b);
+    } else if (cmd == "sectorsize") {
+        out.push("sectorsize " + str(sectorSize(pagerFile(g.pagers[k].unwrap()))));
+    } else {
+        out.push("unknown command " + cmd);
+    }
+    var i = 0;
+    while (i < 4) {
+        let b = g.backups[i];
+        if (b.restarted) {
+            kvLog("backup " + str(i) + " restarted");
+            b.restarted = false;
+        }
+        i += 1;
+    }
+    if (g.quiet) { return out; }
+    for (line in kvTakeLog()) { out.push(line); }
+    i = 0;
+    while (i < 4) {
+        match (g.pagers[i]) {
+            Some(p) => {
+                # all of the state the first time, then the fields that changed
+                let st = stateOf(p);
+                let changed = stateText(st, g.lastState[i]);
+                if (changed != "") {
+                    out.push("st " + str(i) + changed);
+                    g.lastState[i] = st;
+                }
+            }
+            None => { g.lastState[i] = []; }
+        }
+        i += 1;
+    }
+    if (memoryUsed() - g.base != g.lastMem) {
+        g.lastMem = memoryUsed() - g.base;
+        out.push("mem " + str(g.lastMem));
+    }
+    return out;
+}
+
+# What a case left open is closed, and its settings undone.
+# C: katPagerEnd
+safe func endCase(g0: Rig): void {
+    let g = g0;
+    var i = 0;
+    while (i < 16) {
+        g.pages[i] = None;
+        i += 1;
+    }
+    i = 0;
+    while (i < 4) {
+        match (g.pagers[i]) {
+            Some(p) => { pagerClose(p, None); }
+            None => {}
+        }
+        g.pagers[i] = None;
+        g.busy[i].n = 0;
+        g.backups[i] = Backup();
+        g.lastState[i] = [];
+        i += 1;
+    }
+    g.quiet = false;
+    kvTakeLog();
+    hardHeapLimit64(0);
+    softHeapLimit64(0);
+    setPendingByte(0x40000000);
+    configStmtjrnlSpill(64 * 1024);
+}
+
+func test_pager_known_answers(): void {
+    # C: sqlite3_initialize() with the default configuration
+    safe {
+        pcacheShutdown();
+        mallocEnd();
+        configCoreMutex(true);
+        configPagecache(false, 0, 20);
+        pcacheInitialize();
+        memdbInit();
+    }
+    var memdb: Option[Sqlite3Vfs] = None;
+    var kv: Option[Sqlite3Vfs] = None;
+    safe {
+        memdb = vfsFind(Some(textBytes("memdb")));
+        kv = Some(kvVfs());
+    }
+    let g = Rig(kv.unwrap(), memdb.unwrap());
+    let lines = katLines("pager.kat");
+    var pos = 0;
+    var nCase = 0;
+    var nCmd = 0;
+    var nAnswer = 0;
+    # The lines that differ from C's, a few of them: one run shows more than the first.
+    var bad: list[string] = [];
+    var quiet = false;
+    var caseName = "";
+    while (pos < lines.len() && bad.len() < 8) {
+        let line = lines[pos];
+        pos += 1;
+        if (line.startsWith("case ")) {
+            safe {
+                if (nCase > 0) { endCase(g); }
+                kvReset();
+                setPrngSeed(1000 + nCase);
+                g.base = memoryUsed();
+                g.lastMem = -1;
+            }
+            caseName = line;
+            nCase += 1;
+            quiet = false;
+            continue;
+        }
+        expectEq(line.startsWith("> "), true, "a command at line " + str(pos) + ": " + line);
+        if (line.startsWith("> quiet ")) {
+            # quiet 1: C prints no results for the commands that follow, until quiet 0, after which every state
+            # is printed whole
+            quiet = line == "> quiet 1";
+            safe {
+                kvSetQuiet(quiet);
+                g.quiet = quiet;
+                g.lastMem = -1;
+                g.lastState = [[], [], [], []];
+            }
+            continue;
+        }
+        var got: list[string] = [];
+        try {
+            safe { got = run(g, line[2 : line.len()].split(" ")); }
+        } catch (Exception as e) {
+            bad.push(caseName + ", in \"" + line + "\": " + e.message);
+        }
+        nCmd += 1;
+        if (quiet) { continue; }
+        var k = 0;
+        while (pos < lines.len() && lines[pos].startsWith("< ")) {
+            let want = lines[pos];
+            let have = if (k < got.len()) { "< " + got[k] } else { "(nothing)" };
+            if (have != want) {
+                bad.push(caseName + ", line " + str(pos + 1) + ", after \"" + line + "\": expected " + want + ", got " + have);
+            }
+            pos += 1;
+            k += 1;
+            nAnswer += 1;
+        }
+        if (got.len() > k) {
+            bad.push(caseName + ", line " + str(pos) + ", after \"" + line + "\": more than C gives: < " + got[k]);
+        }
+    }
+    safe { endCase(g); }
+    var report = "";
+    for (b in bad) { report = report + " || " + b; }
+    expectEq(report, "", "lines that differ from C");
+    expectEq(nCase, NCASE, "cases");
+}
+
+const NCASE: int = 560;

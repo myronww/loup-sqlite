@@ -1,0 +1,691 @@
+@mode(host.native)
+# "kv", a VFS of named in-memory files for the tests of the pager (decision 0009, item 8).
+#
+# It is written twice: in C in oracle/kat/kat.c (kvOpen and the rest), where C SQLite's pager runs on it to give
+# the known answers, and here, where the port's pager runs on it. The two must behave identically, down to the
+# line each call adds to the log: the tests compare the logs, so they show that the port makes the same calls to
+# its VFS as C, in the same order and with the same bytes.
+#
+# A file is a name and its content. Locks are those of the unix VFS: any number of SHARED holders, one holder of
+# RESERVED, and EXCLUSIVE once the others have let go of SHARED (until then the request leaves a PENDING lock
+# and answers SQLITE_BUSY). The n-th call of a kind can be made to fail with a result code. Nothing here is
+# charged to SQLite's memory accounting, as the C twin uses malloc.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_NOTFOUND, SQLITE_READONLY,
+                           SQLITE_IOERR_SHORT_READ, SQLITE_IOERR_DELETE_NOENT, SQLITE_OPEN_READONLY,
+                           SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_DELETEONCLOSE,
+                           SQLITE_OPEN_EXCLUSIVE, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_MMAP_SIZE,
+                           SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_SYNC, SQLITE_OK_SYMLINK);
+from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize, getByte);
+from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, VfsMethods, IntOut, FloatOut, TextOut, BufOut, FcntlArg);
+
+# C: sizeof(KvHandle) in kat.c
+const SIZEOF_KVHANDLE: int = 32;
+
+# A file: its name and content, and the locks held on it.
+# C: KvFile
+pub class KvFile {
+    pub var zName: string;
+    pub var a: ByteBuf;            # content
+    pub var nRef: int = 0;         # open handles
+    pub var nShared: int = 0;      # handles holding SHARED or more
+    pub var iWriter: int = 0;      # id of the handle holding RESERVED or more, or 0
+    pub var eWriter: int = 0;      # its lock
+    pub var bReadonly: bool = false;   # opens as read-only
+    pub var eMoved: int = 0;       # SQLITE_FCNTL_HAS_MOVED: 0 not supported, 1 moved, 2 not moved
+    pub var id: int = 0;           # tells files of one name apart (C compares addresses)
+
+    pub new(zName: string, id: int) {
+        this.zName = zName;
+        this.id = id;
+        this.a = fromList([]);
+    }
+}
+
+var gFiles: list[KvFile] = [];
+var gFileSeq: int = 0;
+var gTempSeq: int = 0;
+var gHandleSeq: int = 0;
+var gSector: int = 512;
+var gDevChar: int = 0;
+var gFailOp: string = "";
+var gFailN: int = 0;
+var gFailRc: int = 0;
+var gFailPersist: bool = false;
+var gLog: list[string] = [];
+var gQuiet: bool = false;
+
+# ---- Text
+
+const HEX: string = "0123456789abcdef";
+const ASCII: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+# printf's %x
+pub func hexOf(v0: int): string {
+    var v = v0;
+    if (v == 0) { return "0"; }
+    var s = "";
+    while (v > 0) {
+        s = HEX[v % 16 : v % 16 + 1] + s;
+        v = v // 16;
+    }
+    return s;
+}
+
+# printf's %08x
+pub func hex8(v: int): string {
+    var s = hexOf(v);
+    while (s.len() < 8) { s = "0" + s; }
+    return s;
+}
+
+# printf's %02x of n bytes
+pub func hexBytes(b: ByteBuf, off: int, n: int): string {
+    var s = "";
+    var i = 0;
+    while (i < n) {
+        let x = getByte(b, off + i);
+        s = s + HEX[x // 16 : x // 16 + 1] + HEX[x % 16 : x % 16 + 1];
+        i += 1;
+    }
+    return s;
+}
+
+# The text of a name, up to its first zero byte.
+pub func textOf(z: list[uint8]): string {
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v == 0) { break; }
+        if (v >= 32 && v < 127) {
+            s = s + ASCII[v - 32 : v - 31];
+        } else {
+            s = s + "?";
+        }
+    }
+    return s;
+}
+
+# ---- The log, the faults and the directory
+
+# C: kvLog
+pub safe func kvLog(s: string): void {
+    if (!gQuiet) { gLog.push("io " + s); }
+}
+
+# While quiet, nothing is logged (C's harness prints nothing then: "quiet" in katPagerCmd).
+pub safe func kvSetQuiet(quiet: bool): void {
+    gQuiet = quiet;
+    gLog = [];
+}
+
+# The lines logged since the last call.
+pub safe func kvTakeLog(): list[string] {
+    let out = gLog;
+    gLog = [];
+    return out;
+}
+
+# The result a call is made to fail with, or 0: the gFailN-th call of the kind gFailOp ("*": any) from now.
+# C: kvFault
+safe func kvFault(zOp: string): int {
+    if (gFailN > 0 && (gFailOp == "*" || gFailOp == zOp)) {
+        gFailN -= 1;
+        if (gFailN == 0) {
+            if (gFailPersist) { gFailN = 1; }
+            return gFailRc;
+        }
+    }
+    return 0;
+}
+
+# C: the "fail" command of katPagerCmd
+pub safe func kvSetFail(zOp: string, n: int, rc: int, persist: bool): void {
+    gFailOp = zOp;
+    gFailN = n;
+    gFailRc = rc;
+    gFailPersist = persist;
+}
+
+pub safe func kvSetSector(n: int): void {
+    gSector = n;
+}
+
+pub safe func kvSetDevChar(n: int): void {
+    gDevChar = n;
+}
+
+# C: kvHash
+pub func kvHash(b: ByteBuf, off: int, n: int): int {
+    var h = 0;
+    let d = b.d;
+    var i = off;
+    let end = off + n;
+    while (i < end) {
+        h = (h * 31 + (d[i] as int)) & 0xFFFFFFFF;
+        i += 1;
+    }
+    return h;
+}
+
+# C: kvFind
+pub safe func kvFind(zName: string): Option[KvFile] {
+    for (p in gFiles) {
+        if (p.zName == zName) { return Some(p); }
+    }
+    return None;
+}
+
+# Whether p is the file its name leads to (not one deleted while open).
+safe func kvListed(p: KvFile): bool {
+    for (q in gFiles) {
+        if (q.id == p.id) { return true; }
+    }
+    return false;
+}
+
+# C: kvCreate
+pub safe func kvCreate(zName: string): KvFile {
+    gFileSeq += 1;
+    let p = KvFile(zName, gFileSeq);
+    gFiles.push(p);
+    return p;
+}
+
+# Removes a file from the directory; its content lives on while handles are open on it.
+# C: kvUnlink
+pub safe func kvUnlink(p: KvFile): void {
+    var rest: list[KvFile] = [];
+    for (q in gFiles) {
+        if (q.id != p.id) { rest.push(q); }
+    }
+    gFiles = rest;
+}
+
+# C: kvResize
+pub safe func kvResize(p: KvFile, n: int): void {
+    let a = p.a;
+    resize(edits: a, n);
+}
+
+# The files, in the order they were created.
+pub safe func kvFiles(): list[KvFile] {
+    return gFiles;
+}
+
+# C: kvReset
+pub safe func kvReset(): void {
+    gFiles = [];
+    gTempSeq = 0;
+    gHandleSeq = 0;
+    gSector = 512;
+    gDevChar = 0;
+    gFailN = 0;
+    gFailPersist = false;
+    gLog = [];
+    gQuiet = false;
+}
+
+# ---- An open file
+
+# C: kvDropLock
+safe func kvDropLock(h0: KvHandle, eLock: int): void {
+    let h = h0;
+    let p = h.p;
+    if (h.eLock <= eLock) { return; }
+    if (p.iWriter == h.id) {
+        p.iWriter = 0;
+        p.eWriter = 0;
+    }
+    if (eLock == 0 && h.eLock >= 1) { p.nShared -= 1; }
+    h.eLock = eLock;
+}
+
+# C: kvClose
+safe func kvClose(h: KvHandle): int {
+    let p = h.p;
+    kvLog("close " + p.zName);
+    kvDropLock(h, 0);
+    p.nRef -= 1;
+    if ((h.flags & SQLITE_OPEN_DELETEONCLOSE) != 0 && kvListed(p)) {
+        kvUnlink(p);
+    }
+    return SQLITE_OK;
+}
+
+# C: kvRead
+safe func kvRead(h: KvHandle, zBuf0: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let zBuf = zBuf0;
+    let p = h.p;
+    var rc = kvFault("read");
+    if (rc == 0) {
+        let n = p.a.len();
+        if (iOfst + iAmt > n) {
+            fill(edits: zBuf, off, iAmt, 0);
+            if (iOfst < n) { copy(edits: zBuf, off, p.a, iOfst, n - iOfst); }
+            rc = SQLITE_IOERR_SHORT_READ;
+        } else {
+            copy(edits: zBuf, off, p.a, iOfst, iAmt);
+        }
+    }
+    kvLog("read " + p.zName + " " + str(iAmt) + " " + str(iOfst) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvWrite
+safe func kvWrite(h: KvHandle, zBuf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let p = h.p;
+    var rc = kvFault("write");
+    if (rc == 0 && (h.flags & SQLITE_OPEN_READONLY) != 0) { rc = SQLITE_READONLY; }
+    if (rc == 0) {
+        if (iOfst + iAmt > p.a.len()) { kvResize(p, iOfst + iAmt); }
+        let a = p.a;
+        copy(edits: a, iOfst, zBuf, off, iAmt);
+    }
+    if (!gQuiet) {
+        kvLog("write " + p.zName + " " + str(iAmt) + " " + str(iOfst) + " " + hex8(kvHash(zBuf, off, iAmt)) + " -> "
+              + str(rc));
+    }
+    return rc;
+}
+
+# C: kvTruncate
+safe func kvTruncate(h: KvHandle, size: int): int {
+    let p = h.p;
+    let rc = kvFault("trunc");
+    if (rc == 0 && size < p.a.len()) { kvResize(p, size); }
+    kvLog("trunc " + p.zName + " " + str(size) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvSync
+safe func kvSync(h: KvHandle, flags: int): int {
+    let rc = kvFault("sync");
+    kvLog("sync " + h.p.zName + " " + str(flags) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvFileSize
+safe func kvFileSize(h: KvHandle, pSize0: IntOut): int {
+    let pSize = pSize0;
+    let rc = kvFault("size");
+    if (rc == 0) { pSize.v = h.p.a.len(); }
+    kvLog("size " + h.p.zName + " -> " + str(rc) + " " + str(if (rc == 0) { h.p.a.len() } else { -1 }));
+    return rc;
+}
+
+# C: kvLock
+safe func kvLock(h0: KvHandle, eLock: int): int {
+    let h = h0;
+    let p = h.p;
+    var rc = kvFault("lock");
+    if (rc == 0 && h.eLock < eLock) {
+        if (eLock == 1) {
+            if (p.iWriter != 0 && p.eWriter >= 3) {
+                rc = SQLITE_BUSY;
+            } else {
+                p.nShared += 1;
+                h.eLock = 1;
+            }
+        } else if (eLock == 2) {
+            if (p.iWriter != 0) {
+                rc = SQLITE_BUSY;
+            } else {
+                p.iWriter = h.id;
+                p.eWriter = 2;
+                h.eLock = 2;
+            }
+        } else if (eLock == 4) {
+            if (p.iWriter != 0 && p.iWriter != h.id) {
+                rc = SQLITE_BUSY;
+            } else {
+                p.iWriter = h.id;
+                if (p.nShared > 1) {
+                    # other readers: the PENDING lock is taken and held, as the unix VFS does
+                    p.eWriter = 3;
+                    h.eLock = 3;
+                    rc = SQLITE_BUSY;
+                } else {
+                    p.eWriter = 4;
+                    h.eLock = 4;
+                }
+            }
+        } else {
+            rc = SQLITE_MISUSE;
+        }
+    }
+    kvLog("lock " + p.zName + " " + str(eLock) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvUnlock
+safe func kvUnlock(h: KvHandle, eLock: int): int {
+    let rc = kvFault("unlock");
+    if (rc == 0) { kvDropLock(h, eLock); }
+    kvLog("unlock " + h.p.zName + " " + str(eLock) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvCheckReservedLock
+safe func kvCheckReservedLock(h: KvHandle, pResOut0: IntOut): int {
+    let pResOut = pResOut0;
+    let rc = kvFault("reserved");
+    let held = if (h.p.iWriter != 0) { 1 } else { 0 };
+    if (rc == 0) { pResOut.v = held; }
+    kvLog("reserved " + h.p.zName + " -> " + str(rc) + " " + str(if (rc == 0) { held } else { -1 }));
+    return rc;
+}
+
+# C: kvFileControl
+safe func kvFileControl(h: KvHandle, op: int, pArg0: FcntlArg): int {
+    let pArg = pArg0;
+    # only a fault that names fcntl makes a file control fail: "*" leaves them alone
+    if (gFailOp == "fcntl") {
+        let rc = kvFault("fcntl");
+        if (rc != 0) {
+            kvLog("fcntl " + h.p.zName + " " + str(op) + " -> " + str(rc));
+            return rc;
+        }
+    }
+    if (op == SQLITE_FCNTL_HAS_MOVED && h.p.eMoved != 0) {
+        let moved = if (h.p.eMoved == 1) { 1 } else { 0 };
+        pArg.i = moved;
+        kvLog("fcntl " + h.p.zName + " " + str(op) + " -> " + str(moved));
+        return SQLITE_OK;
+    }
+    if (op == SQLITE_FCNTL_SIZE_HINT || op == SQLITE_FCNTL_MMAP_SIZE) {
+        kvLog("fcntl " + h.p.zName + " " + str(op) + " " + str(pArg.i));
+    } else if (op == SQLITE_FCNTL_SYNC) {
+        # the name of the super-journal, if there is one
+        let zSuper = match (pArg.z) {
+            Some(z) => textOf(z),
+            None => "~",
+        };
+        kvLog("fcntl " + h.p.zName + " " + str(op) + " " + zSuper);
+    } else {
+        kvLog("fcntl " + h.p.zName + " " + str(op));
+    }
+    return SQLITE_NOTFOUND;
+}
+
+# C: KvHandle
+pub class KvHandle implements OsFile {
+    pub var p: KvFile;
+    pub var eLock: int = 0;
+    pub var flags: int = 0;
+    pub var id: int = 0;
+
+    pub new(p: KvFile, flags: int, id: int) {
+        this.p = p;
+        this.flags = flags;
+        this.id = id;
+    }
+
+    # C: kvIoMethods.iVersion
+    pub modifier func version(): int {
+        return 3;
+    }
+
+    pub modifier func close(): int {
+        var r: int = 0;
+        safe { r = kvClose(this); }
+        return r;
+    }
+
+    pub modifier func read(zBuf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = kvRead(this, zBuf, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func write(zBuf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = kvWrite(this, zBuf, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func truncate(size: int): int {
+        var r: int = 0;
+        safe { r = kvTruncate(this, size); }
+        return r;
+    }
+
+    pub modifier func sync(flags: int): int {
+        var r: int = 0;
+        safe { r = kvSync(this, flags); }
+        return r;
+    }
+
+    pub modifier func fileSize(pSize: IntOut): int {
+        var r: int = 0;
+        safe { r = kvFileSize(this, pSize); }
+        return r;
+    }
+
+    pub modifier func lock(eLock: int): int {
+        var r: int = 0;
+        safe { r = kvLock(this, eLock); }
+        return r;
+    }
+
+    pub modifier func unlock(eLock: int): int {
+        var r: int = 0;
+        safe { r = kvUnlock(this, eLock); }
+        return r;
+    }
+
+    pub modifier func checkReservedLock(pResOut: IntOut): int {
+        var r: int = 0;
+        safe { r = kvCheckReservedLock(this, pResOut); }
+        return r;
+    }
+
+    pub modifier func fileControl(op: int, pArg: FcntlArg): int {
+        var r: int = 0;
+        safe { r = kvFileControl(this, op, pArg); }
+        return r;
+    }
+
+    pub modifier func sectorSize(): int {
+        var r: int = 0;
+        safe { r = gSector; }
+        return r;
+    }
+
+    pub modifier func deviceCharacteristics(): int {
+        var r: int = 0;
+        safe { r = gDevChar; }
+        return r;
+    }
+
+    # C: xShmMap is NULL: no WAL on kv
+    pub modifier func hasShm(): bool {
+        return false;
+    }
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: BufOut): int {
+        panic("kvfs: no xShmMap");
+    }
+    pub modifier func shmLock(offset: int, n: int, flags: int): int {
+        panic("kvfs: no xShmLock");
+    }
+    pub modifier func shmBarrier(): void {
+        panic("kvfs: no xShmBarrier");
+    }
+    pub modifier func shmUnmap(deleteFlag: int): int {
+        panic("kvfs: no xShmUnmap");
+    }
+
+    # C: kvFetch: nothing is mapped
+    pub modifier func fetch(iOfst: int, iAmt: int, pp0: BufOut): int {
+        let pp = pp0;
+        safe { pp.buf = None; }
+        return SQLITE_OK;
+    }
+
+    pub modifier func unfetch(iOfst: int, p: Option[ByteBuf]): int {
+        return SQLITE_OK;
+    }
+
+    pub modifier func isMemJournal(): bool {
+        return false;
+    }
+}
+
+# ---- The VFS
+
+# C: kvOpen
+safe func kvOpen(zName0: Option[list[uint8]], pFile0: Sqlite3File, flags0: int, pOutFlags0: IntOut): int {
+    let pFile = pFile0;
+    let pOutFlags = pOutFlags0;
+    var flags = flags0;
+    var p: Option[KvFile] = None;
+    pFile.pMethods = None;
+    var zName = "";
+    match (zName0) {
+        Some(z) => { zName = textOf(z); }
+        None => {
+            gTempSeq += 1;
+            zName = "tmp" + str(gTempSeq);
+        }
+    }
+    var rc = kvFault("open");
+    if (rc == 0) {
+        p = kvFind(zName);
+        if (p == None) {
+            if ((flags & SQLITE_OPEN_CREATE) == 0) {
+                rc = SQLITE_CANTOPEN;
+            } else {
+                p = Some(kvCreate(zName));
+            }
+        } else if ((flags & SQLITE_OPEN_EXCLUSIVE) != 0 && (flags & SQLITE_OPEN_CREATE) != 0) {
+            rc = SQLITE_CANTOPEN;
+        }
+    }
+    if (rc == 0) {
+        let f = p.unwrap();
+        if (f.bReadonly && (flags & SQLITE_OPEN_READWRITE) != 0) {
+            flags = (flags & (bnot (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE))) | SQLITE_OPEN_READONLY;
+        }
+        f.nRef += 1;
+        gHandleSeq += 1;
+        pFile.pMethods = Some(KvHandle(f, flags, gHandleSeq));
+        pOutFlags.v = flags;
+    }
+    kvLog("open " + zName + " " + hexOf(flags) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvDelete
+safe func kvDelete(zName0: list[uint8], syncDir: int): int {
+    let zName = textOf(zName0);
+    var rc = kvFault("delete");
+    if (rc == 0) {
+        match (kvFind(zName)) {
+            Some(p) => { kvUnlink(p); }
+            None => { rc = SQLITE_IOERR_DELETE_NOENT; }
+        }
+    }
+    kvLog("delete " + zName + " " + str(syncDir) + " -> " + str(rc));
+    return rc;
+}
+
+# C: kvAccess
+safe func kvAccess(zName0: list[uint8], flags: int, pResOut0: IntOut): int {
+    let pResOut = pResOut0;
+    let zName = textOf(zName0);
+    var rc = kvFault("access");
+    if (rc == -1) {
+        # the result -1: the file is gone by now, as when another connection deleted it
+        match (kvFind(zName)) {
+            Some(p) => { kvUnlink(p); }
+            None => {}
+        }
+        rc = 0;
+    }
+    let found = if (kvFind(zName) != None) { 1 } else { 0 };
+    if (rc == 0) { pResOut.v = found; }
+    kvLog("access " + zName + " " + str(flags) + " -> " + str(rc) + " " + str(if (rc == 0) { found } else { -1 }));
+    return rc;
+}
+
+# The name itself if it starts with "/", else "/" and the name.
+# C: kvFullPathname
+safe func kvFullPathname(zName: list[uint8], nOut: int, zOut0: TextOut): int {
+    let zOut = zOut0;
+    var z: list[uint8] = [];
+    if (zName.len() == 0 || (zName[0] as int) != 47) { z.push(47 as uint8); }
+    for (c in zName) {
+        if ((c as int) == 0) { break; }
+        z.push(c);
+    }
+    if (z.len() >= nOut) { return SQLITE_CANTOPEN; }
+    zOut.z = Some(z);
+    # a name that starts with "/sym" is a symbolic link
+    if (textOf(z).startsWith("/sym")) { return SQLITE_OK_SYMLINK; }
+    return SQLITE_OK;
+}
+
+# The methods of the kv VFS.
+pub class KvVfs implements VfsMethods {
+    pub new() {}
+
+    pub modifier func open(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFd: Sqlite3File, flags: int,
+                           pOutFlags: IntOut): int {
+        var r: int = 0;
+        safe { r = kvOpen(zName, pFd, flags, pOutFlags); }
+        return r;
+    }
+
+    pub modifier func delete(pVfs: Sqlite3Vfs, zName: list[uint8], syncDir: int): int {
+        var r: int = 0;
+        safe { r = kvDelete(zName, syncDir); }
+        return r;
+    }
+
+    pub modifier func access(pVfs: Sqlite3Vfs, zName: list[uint8], flags: int, pResOut: IntOut): int {
+        var r: int = 0;
+        safe { r = kvAccess(zName, flags, pResOut); }
+        return r;
+    }
+
+    pub modifier func fullPathname(pVfs: Sqlite3Vfs, zPath: list[uint8], nOut: int, zOut: TextOut): int {
+        var r: int = 0;
+        safe { r = kvFullPathname(zPath, nOut, zOut); }
+        return r;
+    }
+
+    # C: kvRandomness: zeros
+    pub modifier func randomness(pVfs: Sqlite3Vfs, nByte: int, zOut0: ByteBuf): int {
+        let zOut = zOut0;
+        fill(edits: zOut, 0, nByte, 0);
+        return nByte;
+    }
+
+    pub modifier func sleep(pVfs: Sqlite3Vfs, microseconds: int): int {
+        return 0;
+    }
+
+    pub modifier func currentTime(pVfs: Sqlite3Vfs, pOut: FloatOut): int {
+        return 0;
+    }
+
+    pub modifier func getLastError(pVfs: Sqlite3Vfs): int {
+        return 0;
+    }
+
+    pub modifier func currentTimeInt64(pVfs: Sqlite3Vfs, pOut: IntOut): int {
+        return 0;
+    }
+}
+
+# The kv VFS. It is not registered: the tests hand it to the pager.
+# C: kvVfs
+pub safe func kvVfs(): Sqlite3Vfs {
+    let v = Sqlite3Vfs(KvVfs());
+    v.iVersion = 1;
+    v.szOsFile = SIZEOF_KVHANDLE;
+    v.mxPathname = 64;
+    v.zName = [107 as uint8, 118 as uint8];
+    v.hasCurrentTimeInt64 = false;
+    return v;
+}
