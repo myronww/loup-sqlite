@@ -22,7 +22,9 @@ table of function pointers to an `interface` with one class per C implementation
 
 1. **`OsFile`** (in `sqlite.os.os`) is `sqlite3_io_methods`: an interface whose methods are C's without the `x`
    and without the file argument, implemented by the VFS's file class (`MemFile`), which holds the fields C
-   adds to `sqlite3_file`. `version()` is the methods' `iVersion`; `hasShm()` says whether `xShmMap` is set.
+   adds to `sqlite3_file`. `version()` is the methods' `iVersion`; `hasShm()` says whether `xShmMap` is set;
+   `isMemJournal()` says whether they are memjournal.c's, which C tells by comparing the methods pointer
+   (`sqlite3JournalIsInMemory`), since an interface value cannot be tested for its class.
    A method C may leave NULL has the result C uses for NULL (`sectorSize()` returns
    `SQLITE_DEFAULT_SECTOR_SIZE`), or stops the program if the core never calls it for that VFS.
 2. **`Sqlite3File`** is `sqlite3_file`: the object the caller owns, whose `pMethods` is `Option[OsFile]`. An
@@ -46,8 +48,10 @@ table of function pointers to an `interface` with one class per C implementation
 
 ## Consequences
 
-- memdb.c, memjournal.c, os_unix.c and the Helios VFS each become one class implementing `OsFile` and one
-  `Sqlite3Vfs`. The pager and the WAL call only the `sqlite3Os*` wrappers of `sqlite.os.os`.
+- memdb.c, os_unix.c and the Helios VFS each become one class implementing `OsFile` and one `Sqlite3Vfs`;
+  memjournal.c's `MemJournal` implements `OsFile` only. A journal spills to disk by opening the real file into
+  the `Sqlite3File` that holds it (C opens it over the same memory), so a `MemJournal` keeps a link to that
+  holder until it closes or spills. The pager and the WAL call only the `sqlite3Os*` wrappers of `sqlite.os.os`.
 - The pager and the b-tree are ported and tested against the memdb VFS before a file-backed VFS exists. The
   default VFS (`unix`) comes with E03 s2, when loup's file handle is available; until then nothing is
   registered under that name.

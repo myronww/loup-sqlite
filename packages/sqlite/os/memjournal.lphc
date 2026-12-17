@@ -1,0 +1,464 @@
+@mode(host.native)
+# Port of memjournal.c (SQLite 3.46.0 amalgamation)
+#
+# This file contains code used to implement an in-memory rollback journal. The in-memory rollback journal is
+# used to journal transactions on ":memory:" databases and when the journal_mode=MEMORY pragma is used.
+#
+# The in-memory journal is also used to implement "atomic write" optimization for VFSes that support atomic
+# writes, and to buffer the statement journal, which is written to the real file only once it grows past a
+# threshold (the spill size).
+#
+# In C, a MemJournal is the sqlite3_file the caller allocated, and spilling it to disk opens the real file over
+# the same memory. In the port the caller's Sqlite3File holds the MemJournal as its pMethods (decision 0008), so
+# the MemJournal keeps a link back to that holder: spilling opens the real file into the holder, which drops the
+# MemJournal. The link is cleared when the journal closes or spills, so the two do not keep each other alive.
+#
+# Left out: sqlite3JournalCreate, which only SQLITE_ENABLE_ATOMIC_WRITE and SQLITE_ENABLE_BATCH_ATOMIC_WRITE
+# builds compile (the oracle's build has neither).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_IOERR_SHORT_READ, SQLITE_IOERR_NOMEM);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.util.bytes import (ByteBuf, copy);
+from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, IntOut, FcntlArg, BufOut, SQLITE_DEFAULT_SECTOR_SIZE,
+                          osOpen, osWrite, osClose);
+
+# Space to hold the rollback journal is allocated in increments of this many bytes.
+# C: MEMJOURNAL_DFLT_FILECHUNKSIZE
+const MEMJOURNAL_DFLT_FILECHUNKSIZE: int = 1024;
+
+# C: sizeof(FileChunk): the link to the next chunk and the first 8 bytes of content
+const SIZEOF_FILECHUNK: int = 16;
+
+# C: sizeof(MemJournal)
+pub const SIZEOF_MEMJOURNAL: int = 80;
+
+# The size of a FileChunk object for a journal whose chunks hold nChunkSize bytes.
+# C: fileChunkSize
+func fileChunkSize(nChunkSize: int): int {
+    return SIZEOF_FILECHUNK + (nChunkSize - 8);
+}
+
+# The rollback journal is composed of a linked list of these structures.
+#
+# The zChunk array is always at least 8 bytes in size - usually much more. Its actual size is stored in the
+# MemJournal.nChunkSize variable.
+# C: struct FileChunk
+class FileChunk {
+    pub var pNext: Option[FileChunk] = None;   # Next chunk in the journal
+    pub var zChunk: ByteBuf;                   # Content of this chunk
+    pub var charge: int = 0;                   # What its allocation is charged (decision 0005)
+
+    pub new(n: int, charge: int) {
+        this.zChunk = ByteBuf(n);
+        this.charge = charge;
+    }
+}
+
+# An instance of this object serves as a cursor into the rollback journal. The cursor can be either for reading
+# or writing.
+# C: struct FilePoint
+class FilePoint {
+    pub var iOffset: int = 0;                  # Offset from the beginning of the file
+    pub var pChunk: Option[FileChunk] = None;  # Specific chunk into which cursor points
+
+    pub new() {}
+}
+
+# This structure is a subclass of sqlite3_file. Each open memory-journal is an instance of this class.
+# C: struct MemJournal
+pub class MemJournal implements OsFile {
+    pub var nChunkSize: int = 0;               # In-memory chunk-size
+    pub var nSpill: int = 0;                   # Bytes of data before flushing
+    pub var pFirst: Option[FileChunk] = None;  # Head of in-memory chunk-list
+    pub var endpoint: FilePoint;               # Pointer to the end of the file
+    pub var readpoint: FilePoint;              # Pointer to the end of the last xRead()
+    pub var flags: int = 0;                    # xOpen flags
+    pub var pVfs: Option[Sqlite3Vfs] = None;   # The "real" underlying VFS
+    pub var zJournal: Option[list[uint8]] = None;   # Name of the journal file
+    # The Sqlite3File that holds this journal, into which spilling opens the real file (None once closed or
+    # spilled)
+    pub var pJfd: Option[Sqlite3File] = None;
+
+    pub new() {
+        this.endpoint = FilePoint();
+        this.readpoint = FilePoint();
+    }
+
+    # C: MemJournalMethods.iVersion
+    pub modifier func version(): int {
+        return 1;
+    }
+
+    pub modifier func close(): int {
+        var r: int = 0;
+        safe { r = memjrnlClose(this); }
+        return r;
+    }
+
+    pub modifier func read(zBuf0: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = memjrnlRead(this, zBuf0, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func write(zBuf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        var r: int = 0;
+        safe { r = memjrnlWrite(this, zBuf, off, iAmt, iOfst); }
+        return r;
+    }
+
+    pub modifier func truncate(size: int): int {
+        var r: int = 0;
+        safe { r = memjrnlTruncate(this, size); }
+        return r;
+    }
+
+    pub modifier func sync(flags: int): int {
+        return memjrnlSync(flags);
+    }
+
+    pub modifier func fileSize(pSize0: IntOut): int {
+        var r: int = 0;
+        safe { r = memjrnlFileSize(this, pSize0); }
+        return r;
+    }
+
+    # C leaves the rest of MemJournalMethods NULL: the pager never calls them on a journal.
+    pub modifier func lock(eLock: int): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xLock");
+    }
+
+    pub modifier func unlock(eLock: int): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xUnlock");
+    }
+
+    pub modifier func checkReservedLock(pResOut: IntOut): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xCheckReservedLock");
+    }
+
+    pub modifier func fileControl(op: int, pArg: FcntlArg): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xFileControl");
+    }
+
+    # C: sqlite3OsSectorSize's default for a NULL xSectorSize
+    pub modifier func sectorSize(): int {
+        return SQLITE_DEFAULT_SECTOR_SIZE;
+    }
+
+    pub modifier func deviceCharacteristics(): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xDeviceCharacteristics");
+    }
+
+    pub modifier func hasShm(): bool {
+        return false;
+    }
+
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: BufOut): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xShmMap");
+    }
+
+    pub modifier func shmLock(offset: int, n: int, flags: int): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xShmLock");
+    }
+
+    pub modifier func shmBarrier(): void {
+        panic("sqlite.os.memjournal: an in-memory journal has no xShmBarrier");
+    }
+
+    pub modifier func shmUnmap(deleteFlag: int): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xShmUnmap");
+    }
+
+    pub modifier func fetch(iOfst: int, iAmt: int, pp: BufOut): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xFetch");
+    }
+
+    pub modifier func unfetch(iOfst: int, p: Option[ByteBuf]): int {
+        panic("sqlite.os.memjournal: an in-memory journal has no xUnfetch");
+    }
+
+    # C: pMethods==&MemJournalMethods
+    pub modifier func isMemJournal(): bool {
+        return true;
+    }
+}
+
+# Read data from the in-memory journal file. This is the implementation of the sqlite3_vfs.xRead method.
+# C: memjrnlRead
+safe func memjrnlRead(p0: MemJournal, zBuf0: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let p = p0;
+    let zBuf = zBuf0;
+    var zOut = off;
+    var nRead = iAmt;
+    var iChunkOffset = 0;
+    var pChunk: Option[FileChunk] = None;
+
+    if ((iAmt + iOfst) > p.endpoint.iOffset) {
+        return SQLITE_IOERR_SHORT_READ;
+    }
+    if (p.readpoint.iOffset != iOfst || iOfst == 0) {
+        var iOff = 0;
+        pChunk = p.pFirst;
+        while (pChunk != None && (iOff + p.nChunkSize) <= iOfst) {
+            iOff += p.nChunkSize;
+            pChunk = pChunk.unwrap().pNext;
+        }
+    } else {
+        pChunk = p.readpoint.pChunk;
+    }
+
+    iChunkOffset = iOfst % p.nChunkSize;
+    while (true) {
+        let c = pChunk.unwrap();
+        let iSpace = p.nChunkSize - iChunkOffset;
+        let nCopy = if (nRead < iSpace) { nRead } else { iSpace };
+        copy(edits: zBuf, zOut, c.zChunk, iChunkOffset, nCopy);
+        zOut += nCopy;
+        nRead -= iSpace;
+        iChunkOffset = 0;
+        # C: while( nRead>=0 && (pChunk=pChunk->pNext)!=0 && nRead>0 )
+        if (nRead < 0) { break; }
+        pChunk = c.pNext;
+        if (pChunk == None || nRead <= 0) { break; }
+    }
+    p.readpoint.iOffset = if (pChunk != None) { iOfst + iAmt } else { 0 };
+    p.readpoint.pChunk = pChunk;
+
+    return SQLITE_OK;
+}
+
+# Free the list of FileChunk structures headed at MemJournal.pFirst. Each link is cut as its chunk goes, so a
+# long list is not released recursively.
+# C: memjrnlFreeChunks
+safe func memjrnlFreeChunks(pFirst: Option[FileChunk]): void {
+    var pIter = pFirst;
+    while (pIter != None) {
+        let c = pIter.unwrap();
+        pIter = c.pNext;
+        c.pNext = None;
+        memRelease(c.charge);
+        c.charge = 0;
+    }
+}
+
+# Flush the contents of memory to a real file on disk.
+#
+# C keeps a copy of the MemJournal and opens the real file over it; the port opens the real file into the
+# holder, which no longer points at the journal, and points it at the journal again if that fails.
+# C: memjrnlCreateFile
+safe func memjrnlCreateFile(p0: MemJournal): int {
+    let p = p0;
+    var rc = SQLITE_OK;
+    let pReal = p.pJfd.unwrap();
+    pReal.pMethods = None;
+    rc = osOpen(p.pVfs.unwrap(), p.zJournal, pReal, p.flags, IntOut());
+    if (rc == SQLITE_OK) {
+        var nChunk = p.nChunkSize;
+        var iOff = 0;
+        var pIter = p.pFirst;
+        while (pIter != None) {
+            let c = pIter.unwrap();
+            if (iOff + nChunk > p.endpoint.iOffset) {
+                nChunk = p.endpoint.iOffset - iOff;
+            }
+            rc = osWrite(pReal, c.zChunk, 0, nChunk, iOff);
+            if (rc != SQLITE_OK) { break; }
+            iOff += nChunk;
+            pIter = c.pNext;
+        }
+        if (rc == SQLITE_OK) {
+            # No error has occurred. Free the in-memory buffers.
+            memjrnlFreeChunks(p.pFirst);
+            # The port's journal is left behind: drop what it holds.
+            p.pFirst = None;
+            p.endpoint.pChunk = None;
+            p.readpoint.pChunk = None;
+            p.pJfd = None;
+        }
+    }
+    if (rc != SQLITE_OK) {
+        # If an error occurred while creating or writing to the file, restore the original before returning.
+        # This way, SQLite uses the in-memory journal data to roll back changes made to the internal page-cache
+        # before this function was called.
+        osClose(pReal);
+        pReal.pMethods = Some(p);
+    }
+    return rc;
+}
+
+# Write data to the file.
+# C: memjrnlWrite
+safe func memjrnlWrite(p0: MemJournal, zBuf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+    let p = p0;
+    var nWrite = iAmt;
+    var zWrite = off;
+
+    # If the file should be created now, create it and write the new data into the file on disk.
+    if (p.nSpill > 0 && (iAmt + iOfst) > p.nSpill) {
+        let pJfd = p.pJfd.unwrap();
+        var rc = memjrnlCreateFile(p);
+        if (rc == SQLITE_OK) {
+            rc = osWrite(pJfd, zBuf, off, iAmt, iOfst);
+        }
+        return rc;
+    } else {
+        # If the contents of this write should be stored in memory
+
+        # An in-memory journal file should only ever be appended to. Random access writes are not required. The
+        # only exception to this is when the in-memory journal is being used by a connection using the
+        # atomic-write optimization. In this case the first 28 bytes of the journal file may be written as part
+        # of committing the transaction.
+        if (iOfst > 0 && iOfst != p.endpoint.iOffset) {
+            memjrnlTruncate(p, iOfst);
+        }
+        if (iOfst == 0 && p.pFirst != None) {
+            let d = p.pFirst.unwrap().zChunk;
+            copy(edits: d, 0, zBuf, off, iAmt);
+        } else {
+            while (nWrite > 0) {
+                var pChunk = p.endpoint.pChunk;
+                let iChunkOffset = p.endpoint.iOffset % p.nChunkSize;
+                let iRoom = p.nChunkSize - iChunkOffset;
+                let iSpace = if (nWrite < iRoom) { nWrite } else { iRoom };
+                if (iChunkOffset == 0) {
+                    # New chunk is required to extend the file.
+                    let charge = memCharge(fileChunkSize(p.nChunkSize));
+                    if (charge == 0) {
+                        return SQLITE_IOERR_NOMEM;
+                    }
+                    let pNew = FileChunk(p.nChunkSize, charge);
+                    match (pChunk) {
+                        Some(c) => { c.pNext = Some(pNew); }
+                        None => { p.pFirst = Some(pNew); }
+                    }
+                    p.endpoint.pChunk = Some(pNew);
+                    pChunk = Some(pNew);
+                }
+                let d = pChunk.unwrap().zChunk;
+                copy(edits: d, iChunkOffset, zBuf, zWrite, iSpace);
+                zWrite += iSpace;
+                nWrite -= iSpace;
+                p.endpoint.iOffset += iSpace;
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Truncate the in-memory file.
+# C: memjrnlTruncate
+safe func memjrnlTruncate(p0: MemJournal, size: int): int {
+    let p = p0;
+    if (size < p.endpoint.iOffset) {
+        var pIter: Option[FileChunk] = None;
+        if (size == 0) {
+            memjrnlFreeChunks(p.pFirst);
+            p.pFirst = None;
+        } else {
+            var iOff = p.nChunkSize;
+            pIter = p.pFirst;
+            while (pIter != None && iOff < size) {
+                iOff += p.nChunkSize;
+                pIter = pIter.unwrap().pNext;
+            }
+            if (pIter != None) {
+                let c = pIter.unwrap();
+                memjrnlFreeChunks(c.pNext);
+                c.pNext = None;
+            }
+        }
+
+        p.endpoint.pChunk = pIter;
+        p.endpoint.iOffset = size;
+        p.readpoint.pChunk = None;
+        p.readpoint.iOffset = 0;
+    }
+    return SQLITE_OK;
+}
+
+# Close the file.
+# C: memjrnlClose
+safe func memjrnlClose(p0: MemJournal): int {
+    let p = p0;
+    memjrnlFreeChunks(p.pFirst);
+    # The port also lets go of the chunks and of the holder.
+    p.pFirst = None;
+    p.endpoint.pChunk = None;
+    p.readpoint.pChunk = None;
+    p.pJfd = None;
+    return SQLITE_OK;
+}
+
+# Sync the file.
+#
+# If the real file has been created, call its xSync method. Otherwise, syncing an in-memory journal is a no-op.
+# C: memjrnlSync
+func memjrnlSync(flags: int): int {
+    return SQLITE_OK;
+}
+
+# Query the size of the file in bytes.
+# C: memjrnlFileSize
+safe func memjrnlFileSize(p: MemJournal, pSize0: IntOut): int {
+    let pSize = pSize0;
+    pSize.v = p.endpoint.iOffset;
+    return SQLITE_OK;
+}
+
+# Open a journal file.
+#
+# The behaviour of the journal file depends on the value of parameter nSpill. If nSpill is 0, then the journal
+# file is always create and accessed using the underlying VFS. If nSpill is less than zero, then all content is
+# always stored in main-memory. Finally, if nSpill is a positive value, then the journal file is initially
+# created in-memory but may be flushed to disk later on. In this case the journal file is flushed to disk either
+# when it grows larger than nSpill bytes in size, or when sqlite3JournalCreate() is called.
+# C: sqlite3JournalOpen
+pub safe func journalOpen(pVfs: Option[Sqlite3Vfs], zName: Option[list[uint8]], pJfd0: Sqlite3File, flags: int,
+                          nSpill: int): int {
+    let pJfd = pJfd0;
+    # Zero the file-handle object. If nSpill was passed zero, initialize it using the sqlite3OsOpen() function
+    # of the underlying VFS. In this case none of the code in this module is executed as a result of calls made
+    # on the journal file-handle.
+    pJfd.pMethods = None;
+    if (nSpill == 0) {
+        return osOpen(pVfs.unwrap(), zName, pJfd, flags, IntOut());
+    }
+
+    let p = MemJournal();
+    if (nSpill > 0) {
+        p.nChunkSize = nSpill;
+    } else {
+        p.nChunkSize = 8 + MEMJOURNAL_DFLT_FILECHUNKSIZE - SIZEOF_FILECHUNK;
+    }
+
+    pJfd.pMethods = Some(p);
+    p.nSpill = nSpill;
+    p.flags = flags;
+    p.zJournal = zName;
+    p.pVfs = pVfs;
+    p.pJfd = Some(pJfd);
+    return SQLITE_OK;
+}
+
+# Open an in-memory journal file.
+# C: sqlite3MemJournalOpen
+pub safe func memJournalOpen(pJfd: Sqlite3File): void {
+    journalOpen(None, None, pJfd, 0, -1);
+}
+
+# The file-handle passed as the only argument is open on a journal file. Return true if this "journal file" is
+# currently stored in heap memory, or false otherwise.
+# C: sqlite3JournalIsInMemory
+pub safe func journalIsInMemory(p: Sqlite3File): bool {
+    match (p.pMethods) {
+        Some(m) => { return m.isMemJournal(); }
+        None => { return false; }
+    }
+}
+
+# Return the number of bytes required to store a JournalFile that uses vfs pVfs to create the underlying
+# on-disk files.
+# C: sqlite3JournalSize
+pub func journalSize(pVfs: Sqlite3Vfs): int {
+    return if (pVfs.szOsFile > SIZEOF_MEMJOURNAL) { pVfs.szOsFile } else { SIZEOF_MEMJOURNAL };
+}

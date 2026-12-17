@@ -5914,6 +5914,29 @@ static const char *azKfCase[] = {
   "heaplimit 150\nopenm 0 x 6\nheaplimit 0\nmem",
   /* ---- randomness with a seed (SQLITE_TESTCTRL_PRNG_SEED): the VFS is not asked */
   "rand 8 305419896\nrand 3 305419896\nrand 1 -1\nrand 0 7",
+  /* ---- memjournal.c: journals in memory (chunks of 1016 bytes), read in order and out of it */
+  "jsize\njmem 0\ninmem 0\nsize 0\nwrite 0 0 500 1\nwrite 0 500 500 2\nwrite 0 1000 500 3\nmem\nsize 0\n"
+  "read 0 0 16\nread 0 1010 12\nread 0 1022 6\nread 0 1028 4\nread 0 1012 4\nread 0 1016 8\nread 0 1490 10\n"
+  "read 0 1495 10\nread 0 0 4\nread 0 1010 12\ntrunc 0 1400\nread 0 1022 6\nsync 0 2\nsector 0\nclose 0\nmem",
+  "jmem 0\nwrite 0 0 508 1\nwrite 0 508 508 2\nread 0 1000 16\nread 0 1008 8\nread 0 1008 8\n"
+  "write 0 1016 4 9\nread 0 1016 4\nread 0 1012 8\nclose 0",
+  /* truncating, and writing anywhere but the end */
+  "jmem 0\nwrite 0 0 300 1\nwrite 0 300 300 1\nwrite 0 600 300 1\nwrite 0 900 300 1\nmem\ntrunc 0 1100\nmem\n"
+  "size 0\nread 0 1090 10\nwrite 0 1100 2 3\nread 0 1098 4\ntrunc 0 1016\nmem\nread 0 1008 8\nwrite 0 1016 4 7\n"
+  "read 0 1016 4\nmem\nread 0 1010 10\ntrunc 0 2000\nsize 0\n"
+  "write 0 500 4 9\nsize 0\nmem\nread 0 496 8\nwrite 0 0 4 200\nsize 0\nread 0 0 6\ntrunc 0 0\nmem\nsize 0\n"
+  "write 0 0 3 5\nread 0 0 3\nclose 0\nmem",
+  /* spilling to the VFS */
+  "jopen 0 64 /j 6\ninmem 0\nwrite 0 0 40 1\nwrite 0 40 24 41\ninmem 0\nmem\nwrite 0 64 6 65\ninmem 0\nsize 0\n"
+  "mem\nread 0 0 70\nopen 1 /j 6\nsize 1\nread 1 60 10\nclose 0\nclose 1\nmem",
+  "jopen 0 0 x 6\ninmem 0\nwrite 0 0 4 1\nsize 0\nclose 0\nmem\njopen 0 16 - 22\nwrite 0 0 16 1\ninmem 0\n"
+  "write 0 16 1 2\ninmem 0\nread 0 0 17\nclose 0\nmem",
+  "jopen 0 8 - 22\nwrite 0 0 8 1\nwrite 0 0 4 50\nwrite 0 8 1 9\ninmem 0\nread 0 0 9\nclose 0",
+  /* allocations that fail: a chunk, and the spill (left in memory) */
+  "jmem 0\nheaplimit 1\nwrite 0 0 4 1\nheaplimit 0\nsize 0\nmem\nwrite 0 0 4 1\nmem\nclose 0\nmem",
+  "jopen 0 8 /j 6\nwrite 0 0 8 1\nmem\nheaplimit 1\nwrite 0 8 4 9\nheaplimit 0\ninmem 0\nsize 0\nread 0 0 8\n"
+  "mem\nwrite 0 8 4 9\ninmem 0\nsize 0\nread 0 0 12\nclose 0\nmem",
+  "jopen 0 8 /j 6\nwrite 0 0 8 1\nheaplimit 129\nwrite 0 8 4 9\nheaplimit 0\ninmem 0\nmem\nread 0 0 8\nclose 0\nmem",
 };
 static void katVfsCase(char *zLine){
   char *a[16];
@@ -5972,8 +5995,10 @@ static void katVfsCase(char *zLine){
     int nb = atoi(a[3]);
     memset(aBuf, 0xee, sizeof(aBuf));
     rc = sqlite3OsRead(KF(1), aBuf, nb, atoll(a[2]));
+    /* two bytes past what was asked for show that nothing more was written */
     printf("< read %d ", rc);
     for(i=0; i<nb; i++) printf("%02x", aBuf[i]);
+    printf(" %02x%02x", aBuf[nb], aBuf[nb+1]);
     printf("\n");
   }else if( strcmp(a[0], "trunc")==0 ){
     printf("< trunc %d\n", sqlite3OsTruncate(KF(1), atoll(a[2])));
@@ -6025,6 +6050,25 @@ static void katVfsCase(char *zLine){
     sqlite3GlobalConfig.mxMemdbSize = atoll(a[1]);
   }else if( strcmp(a[0], "mem")==0 ){
     printf("< mem %lld\n", sqlite3_memory_used() - kfBase);
+  }else if( strcmp(a[0], "jopen")==0 ){
+    int k = atoi(a[1]);
+    const char *zName = strcmp(a[3], "-")==0 ? 0 : a[3];
+    memset(aKfBuf[k], 0, sizeof(aKfBuf[k]));
+    apKf[k] = (sqlite3_file*)aKfBuf[k];
+    aKfMalloc[k] = 0;
+    rc = sqlite3JournalOpen(pVfs, zName, apKf[k], atoi(a[4]), atoi(a[2]));
+    printf("< jopen %d %d\n", rc, sqlite3JournalIsInMemory(apKf[k]));
+  }else if( strcmp(a[0], "jmem")==0 ){
+    int k = atoi(a[1]);
+    memset(aKfBuf[k], 0xa5, sizeof(aKfBuf[k]));
+    apKf[k] = (sqlite3_file*)aKfBuf[k];
+    aKfMalloc[k] = 0;
+    sqlite3MemJournalOpen(apKf[k]);
+    printf("< jmem %d\n", sqlite3JournalIsInMemory(apKf[k]));
+  }else if( strcmp(a[0], "inmem")==0 ){
+    printf("< inmem %d\n", sqlite3JournalIsInMemory(KF(1)));
+  }else if( strcmp(a[0], "jsize")==0 ){
+    printf("< jsize %d\n", sqlite3JournalSize(pVfs));
   }else if( strcmp(a[0], "delete")==0 ){
     printf("< delete %d\n", sqlite3OsDelete(pVfs, a[1], atoi(a[2])));
   }else if( strcmp(a[0], "rand")==0 ){
