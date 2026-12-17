@@ -1,0 +1,173 @@
+@mode(host.native)
+
+# Port of vdbetrace.c (SQLite 3.46.0 amalgamation): the text of a statement with its host parameters replaced
+# by the values bound to them, as sqlite3_expanded_sql and the trace callbacks give it.
+#
+# Differences from C:
+# - sqlite3VdbeExpandSql answers None where C answers NULL: when the text passes the connection's
+#   SQLITE_LIMIT_LENGTH, and for an empty statement.
+# - The UTF-16 text of a parameter is converted and appended by a function of its own (appendText), so that
+#   the converted copy is made at the top level of a function (porting guide, section 3).
+# - sqlite3VdbeParameterIndex is vdbeapi.c's, which calls this module (sqlite3_expanded_sql): its two lines
+#   are copied here.
+# Left out: SQLITE_TRACE_SIZE_LIMIT, which the build does not define.
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_NOMEM, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3);
+from sqlite.parse.tokens import (TK_VARIABLE);
+from sqlite.parse.tokenize import (getToken);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
+from sqlite.util.util import (getInt32, strlen30);
+from sqlite.util.vlist import (vlistNameToNum);
+from sqlite.util.printf import (PrintfArg, StrAccum);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Int, MEM_IntReal, MEM_Real, MEM_Str, MEM_Zero,
+                                 memInit, memSetStr, changeEncoding, memRelease, xdelStatic);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# zSql[off, nSql) is a string of SQL text. Return the number of bytes of that text up to the next host
+# parameter, and the number of bytes in the parameter's token, or 0 if there are no more host parameters.
+# C: findNextHostParameter
+func findNextHostParameter(zSql: ByteBuf, off0: int, nSql: int): (int, int) {
+    var nTotal = 0;
+    var off = off0;
+    while (off < nSql) {
+        let t = getToken(zSql, off);
+        let n = t.0;
+        if (t.1 == TK_VARIABLE) {
+            return (nTotal, n);
+        }
+        nTotal += n;
+        off += n;
+    }
+    return (nTotal, 0);
+}
+
+# The index of the parameter named z[off, off+nName), or 0 if there is none.
+# C: sqlite3VdbeParameterIndex (vdbeapi.c)
+func parameterIndex(p: Vdbe, z: list[uint8], off: int, nName: int): int {
+    var zName: list[uint8] = [];
+    var i = 0;
+    while (i < nName) {
+        zName.push(z[off + i]);
+        i += 1;
+    }
+    return vlistNameToNum(p.pVList, zName, nName);
+}
+
+# Appends the UTF-8 text of pVar as an SQL string literal.
+safe func appendQuoted(out0: StrAccum, pVar: Mem): void {
+    let out = out0;
+    var z: list[uint8] = [];
+    # Number of bytes of the string text to include in output
+    let nOut = pVar.n;
+    var i = 0;
+    while (i < nOut) {
+        z.push(getByte(pVar.z, pVar.zOff + i) as uint8);
+        i += 1;
+    }
+    out.appendf("'%.*q'", [PrintfArg.Int(nOut), PrintfArg.Text(z)]);
+}
+
+# Appends the text of the string value pVar, which is in the encoding of the database, as an SQL string
+# literal in UTF-8.
+# C: the MEM_Str branch of sqlite3VdbeExpandSql
+safe func appendText(out0: StrAccum, db: Sqlite3, pVar: Mem): void {
+    let out = out0;
+    let enc = db.enc;
+    if (enc == SQLITE_UTF8) {
+        appendQuoted(out, pVar);
+        return;
+    }
+    # Used to convert UTF16 into UTF8 for display
+    let utf8 = memInit(Some(db), MEM_Undefined);
+    memSetStr(edits: utf8, Some(pVar.z), pVar.zOff, pVar.n, enc, xdelStatic());
+    if (SQLITE_NOMEM == changeEncoding(edits: utf8, SQLITE_UTF8)) {
+        out.accError = SQLITE_NOMEM;
+        out.nAlloc = 0;
+    }
+    appendQuoted(out, utf8);
+    memRelease(edits: utf8);
+}
+
+# This function returns a string with a copy of zRawSql but with host parameters expanded to their current
+# bindings. Or, if sqlite3.nVdbeExec is greater than 1, then the returned string holds a copy of zRawSql with
+# "-- " prepended to each line of text.
+#
+# The calling function is responsible for the result (it is not charged to the connection).
+#
+# The parameters are filled in as follows:
+#   - NULL values print as the keyword NULL, integers and reals as their numbers;
+#   - text as an SQL string literal, in UTF-8 whatever the encoding of the database;
+#   - a zeroblob of N bytes as zeroblob(N), and any other BLOB as an x'...' literal.
+# C: sqlite3VdbeExpandSql
+pub safe func vdbeExpandSql(p: Vdbe, zRawSql: list[uint8]): Option[list[uint8]] {
+    let db = p.db;
+    # Index of a host parameter, and of the next ? host parameter
+    var idx = 0;
+    var nextIndex = 1;
+    # Accumulate the output here
+    let out = StrAccum(0, db.aLimit[SQLITE_LIMIT_LENGTH]);
+    let nRaw = strlen30(zRawSql);
+    var off = 0;
+    if (db.nVdbeExec > 1) {
+        while (off < nRaw) {
+            let zStart = off;
+            while (true) {
+                let c = zRawSql[off];
+                off += 1;
+                if (c == 0x0A || off >= nRaw) { break; }
+            }
+            out.append(textBytes("-- "), 0, 3);
+            out.append(zRawSql, zStart, off - zStart);
+        }
+    } else if (p.nVar == 0) {
+        out.append(zRawSql, 0, nRaw);
+    } else {
+        let zSql = fromList(zRawSql);
+        while (off < nRaw) {
+            let t = findNextHostParameter(zSql, off, nRaw);
+            let n = t.0;
+            let nToken = t.1;
+            out.append(zRawSql, off, n);
+            off += n;
+            if (nToken == 0) { break; }
+            if (zRawSql[off] == 0x3F) {
+                if (nToken > 1) {
+                    let r = getInt32(zSql, off + 1, nRaw - off - 1);
+                    if (r.0) { idx = r.1; }
+                } else {
+                    idx = nextIndex;
+                }
+            } else {
+                idx = parameterIndex(p, zRawSql, off, nToken);
+            }
+            off += nToken;
+            if (idx + 1 > nextIndex) { nextIndex = idx + 1; }
+            # Value of a host parameter
+            let pVar = p.aVar[idx - 1];
+            if ((pVar.flags & MEM_Null) != 0) {
+                out.append(textBytes("NULL"), 0, 4);
+            } else if ((pVar.flags & (MEM_Int | MEM_IntReal)) != 0) {
+                out.appendf("%lld", [PrintfArg.Int(pVar.i)]);
+            } else if ((pVar.flags & MEM_Real) != 0) {
+                out.appendf("%!.15g", [PrintfArg.Float(pVar.r)]);
+            } else if ((pVar.flags & MEM_Str) != 0) {
+                appendText(out, db, pVar);
+            } else if ((pVar.flags & MEM_Zero) != 0) {
+                out.appendf("zeroblob(%d)", [PrintfArg.Int(pVar.i)]);
+            } else {
+                out.append(textBytes("x'"), 0, 2);
+                # Number of bytes of the blob to include in output
+                let nOut = pVar.n;
+                var i = 0;
+                while (i < nOut) {
+                    out.appendf("%02x", [PrintfArg.Int(getByte(pVar.z, pVar.zOff + i) & 0xff)]);
+                    i += 1;
+                }
+                out.append(textBytes("'"), 0, 1);
+            }
+        }
+    }
+    if (out.accError != 0) { out.reset(); }
+    return out.finish();
+}

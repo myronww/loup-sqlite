@@ -3076,6 +3076,28 @@ static const char *kvText(int i){
   if( strcmp(zKvRest, "^")==0 ) zKvRest[0] = 0;
   return zKvRest;
 }
+/* Decodes the \HH escapes of z in place; returns its length. */
+static int kvUnescape(char *z){
+  int i, j = 0;
+  for(i=0; z[i]; i++){
+    if( z[i]=='\\' ){
+      z[j++] = (char)((sqlite3HexToInt(z[i+1])<<4) | sqlite3HexToInt(z[i+2]));
+      i += 2;
+    }else{
+      z[j++] = z[i];
+    }
+  }
+  z[j] = 0;
+  return j;
+}
+/* Prints n bytes of z, those that are not printable ASCII, and the backslash, as \HH. */
+static void kvPrintEscaped(const char *z, int n){
+  int i;
+  for(i=0; i<n; i++){
+    unsigned char c = (unsigned char)z[i];
+    if( c<32 || c>126 || c=='\\' ) printf("\\%02x", c); else putchar(c);
+  }
+}
 static CollSeq *kvColl(const char *z){
   if( strcmp(z, "~")==0 || strcmp(z, "-")==0 ) return 0;
   return sqlite3FindCollSeq(kvDb, ENC(kvDb), z, 1);   /* a name that is not defined yet gets an entry */
@@ -3101,7 +3123,8 @@ static FuncDef *kvFunc(const char *z, int nArg){
   if( p==0 ){ printf("kat: no function %s\n", z); exit(1); }
   return p;
 }
-/* A value from tokens i..: "i <int>", "r <hex bits>", "s <text>", "n", "b <text>". */
+/* A value from tokens i..: "i <int>", "r <hex bits>", "s <text>", "n", "b <text>", and with \HH escapes
+** "t <text>" and "x <blob>". */
 static sqlite3_value *kvValue(int i){
   u8 failed = kvDb->mallocFailed;     /* the operand is made even after a failed allocation */
   sqlite3_value *p;
@@ -3119,6 +3142,10 @@ static sqlite3_value *kvValue(int i){
   }else if( c=='b' ){
     const char *z = kvText(i+1);
     sqlite3VdbeMemSetStr(p, z, strlen(z), 0, SQLITE_TRANSIENT);
+  }else if( c=='t' || c=='x' ){
+    char *z = (char*)kvText(i+1);
+    int n = z ? kvUnescape(z) : 0;
+    sqlite3VdbeMemSetStr(p, z ? z : "", n, c=='t' ? SQLITE_UTF8 : 0, SQLITE_TRANSIENT);
   }
   kvDb->mallocFailed = failed;
   return p;
@@ -3358,6 +3385,38 @@ static void kvCommand(char *zLine){
     const char *zT = kvText(3);
     sqlite3VdbeSetSql(kvV, zT, atoi(a[2]), (u8)atoi(a[1]));
     printf("< %s %d %u\n", kvV->zSql, kvV->prepFlags, kvV->expmask);
+  }else if( strcmp(zCmd, "bind")==0 ){
+    /* as sqlite3_bind_*: text is stored in the encoding of the database */
+    Mem *pVar = &kvV->aVar[atoi(a[1])-1];
+    if( a[2][0]=='z' ){
+      sqlite3VdbeMemSetZeroBlob(pVar, atoi(a[3]));
+    }else{
+      sqlite3_value *pNew = kvValue(2);
+      sqlite3VdbeMemCopy(pVar, pNew);
+      sqlite3ValueFree(pNew);
+      if( pVar->flags & MEM_Str ) sqlite3VdbeChangeEncoding(pVar, ENC(kvDb));
+    }
+  }else if( strcmp(zCmd, "enc")==0 ){
+    kvDb->enc = (u8)atoi(a[1]);
+  }else if( strcmp(zCmd, "nexec")==0 ){
+    kvDb->nVdbeExec = atoi(a[1]);
+  }else if( strcmp(zCmd, "limitlen")==0 ){
+    kvDb->aLimit[SQLITE_LIMIT_LENGTH] = atoi(a[1]);
+  }else if( strcmp(zCmd, "expand")==0 ){
+    /* sqlite3VdbeExpandSql of a text with \HH escapes */
+    char *zIn = (char*)kvText(1);
+    char *zOut;
+    if( zIn==0 ) zIn = "";
+    kvUnescape(zIn);
+    zOut = sqlite3VdbeExpandSql(kvV, zIn);
+    if( zOut==0 ){
+      printf("< xnull\n");
+    }else{
+      printf("< x ");
+      kvPrintEscaped(zOut, (int)strlen(zOut));
+      printf("\n");
+      sqlite3_free(zOut);
+    }
   }else if( strcmp(zCmd, "expmask")==0 ){
     kvV->expmask = (u32)atoi(a[1]);
   }else if( strcmp(zCmd, "getop")==0 ){
@@ -3438,6 +3497,9 @@ static void kvCommand(char *zLine){
   }else if( strcmp(zCmd, "end")==0 ){
     kvDb->u1.isInterrupted = 0;
     kvDb->flags &= ~(u64)SQLITE_TriggerEQP;
+    kvDb->enc = SQLITE_UTF8;
+    kvDb->nVdbeExec = 0;
+    kvDb->aLimit[SQLITE_LIMIT_LENGTH] = SQLITE_MAX_LENGTH;
     sqlite3VdbeFinalize(kvTopV);
     sqlite3ParseObjectReset(&kvTop);
     sqlite3OomClear(kvDb);
@@ -3576,6 +3638,33 @@ static void katVdbe(void){
     /* a program given up before it is made ready: its labels and its column names go with it */
     "new\nlabel\nlabel\nop Goto 0 L0 0\nresolve L1\nresolve L0\nnumcols 2\ncolname 0 0 static abc\n"
     "colname 1 0 transient a name that is copied\nst\ndump\nend",
+    /* vdbetrace.c, sqlite3VdbeExpandSql: a statement without parameters is copied; in a nested run each line
+    ** becomes a comment */
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nexpand select 1 from t1 where a='?'\nexpand ^\nnexec 2\n"
+    "expand select 1;\\0a\\20\\20select 2\\0alast\nexpand one line\nexpand \\0a\\0a\nexpand a\\0a\nexpand ^\nend",
+    /* ... the parameters by number, in order and by name, with every kind of value */
+    "new\nset nVar 5\nvlist :abc 3\nvlist $x 4\nvlist @y 5\nop Halt 0 0 0\nset nMem 1\nready\n"
+    "expand select ?, ?, :abc, ?2, $x, @y\n"
+    "bind 1 i 42\nbind 2 r 3ff8000000000000\nbind 3 s it's a 'quoted' text\nbind 4 x blob\\00\\ff\\5c\nbind 5 z 10\n"
+    "expand select ?, ?, :abc, ?2, $x, @y -- ? and :abc in a comment\n"
+    "expand select ?3, ? from t1 where a='?' and b=\"?\" /* ?1 */ or c=?1\n"
+    "bind 1 i -9223372036854775808\nbind 2 r 3fb999999999999a\nbind 3 t a\\00b\nbind 4 x ^\nbind 5 n\n"
+    "expand ?5?4?3?2?1\nexpand ?\nexpand ?4 ?\n"
+    "bind 1 r 54b249ad2594c37d\nbind 2 r 7ff0000000000000\nbind 3 s ^\nbind 4 r c00c000000000000\n"
+    "bind 5 t caf\\c3\\a9 \\e2\\82\\ac\nexpand select ?1, ?2, ?3, ?4, ?5\n"
+    "nexec 2\nexpand select ?\\0a:abc\nnexec 1\nexpand select @y, $x, ?000000001\nexpand ^\n"
+    "expand select ?3, ?2, ?\nexpand select ?2, ?, ?1, ?\nbind 1 r 3fd5555555555555\nbind 2 r 4202a05f20000000\n"
+    "expand ?1 ?2\nend",
+    /* ... text of a UTF-16 database is shown in UTF-8 */
+    "new\nset nVar 2\nop Halt 0 0 0\nset nMem 1\nready\nenc 2\nbind 1 s it's text\n"
+    "bind 2 t h\\c3\\a9llo \\e2\\82\\ac \\f0\\9f\\98\\80\nexpand select ?, ?\nenc 3\nbind 1 s big endian\n"
+    "bind 2 i 7\nexpand select ?, ?\nbind 2 t ^\nexpand ?2\nend",
+    /* ... there is no text when it passes SQLITE_LIMIT_LENGTH */
+    "new\nset nVar 1\nop Halt 0 0 0\nset nMem 1\nready\nbind 1 s a text of some length\nlimitlen 30\n"
+    "expand select ?\nbind 1 i 1\nexpand select 1234567890123456789, ?\nexpand select 12345678901234567890, ?\n"
+    "nexec 2\nexpand select 12345678901234567890\nexpand select 123456789012345678901\nend",
+    "new\nop Halt 0 0 0\nset nMem 1\nready\nlimitlen 30\nexpand select 1234567890123456789012\n"
+    "expand select 12345678901234567890123\nend",
     /* sqlite3VdbeGetOp */
     "new\nop Integer 1 1 0\nop Halt 0 0 0\ngetop 0\ngetop 1\ngetop 2\nend",
     /* the mask of parameters whose binding forces a new prepare is kept only by SQLITE_PREPARE_SAVESQL */

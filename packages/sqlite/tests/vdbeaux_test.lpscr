@@ -1,6 +1,7 @@
 @mode(host.scripted)
 
-# Tests of sqlite.vdbe.vdbeaux, the program assembler of vdbeaux.c, with sqlite.vdbe.opcodes. Known answers come
+# Tests of sqlite.vdbe.vdbeaux, the program assembler of vdbeaux.c, with sqlite.vdbe.opcodes, and of
+# sqlite.vdbe.vdbetrace (sqlite3VdbeExpandSql: a statement's text with the bound values). Known answers come
 # from C SQLite 3.46.0 (tests/data/vdbe.kat, made by oracle/kat/kat.c vdbe): each case is a script of assembler
 # calls that C ran, a "> command" line for each, followed by what C answered as "< ..." lines: the address a
 # call returned, the program (every instruction with its P4 as EXPLAIN prints it), the assembler's state, what
@@ -9,8 +10,8 @@
 #
 # Not in the known answers, and tested here directly: P4_TABLEREF, which C prints as raw memory.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8, SQLITE_LIMIT_VDBE_OP);
-from sqlite.db import (Sqlite3, newConnection, SQLITE_MAX_VDBE_OP, SQLITE_TriggerEQP);
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8, SQLITE_LIMIT_VDBE_OP, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3, newConnection, SQLITE_MAX_VDBE_OP, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP);
 from sqlite.collseq import (CollSeq);
 from sqlite.funcs.core import (registerBuiltinFunctions);
 from sqlite.parse.context import (Parse);
@@ -20,7 +21,8 @@ from sqlite.mem.malloc import (memoryUsed);
 from sqlite.util.bytes import (fromList, getByte, textBytes);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Int, MEM_Str, memSetInt64, memSetDouble, memSetStr, valueNew,
-                                 xdelStatic, xdelTransient);
+                                 valueFree, memCopy, memSetZeroBlob, changeEncoding, xdelStatic, xdelTransient);
+from sqlite.vdbe.vdbetrace import (vdbeExpandSql);
 from sqlite.vdbe.record import (KeyInfo, keyInfoAlloc);
 from sqlite.vdbe.opcodes import (OP_COUNT, OP_Init, OP_Noop, OP_Halt, OP_OpenDup, OP_Eq, OP_Abortable,
                                  OPFLG_JUMP, OPFLG_JUMP0, SQLITE_MX_JUMP_OPCODE, opcodeName, opcodeByName,
@@ -90,6 +92,38 @@ func textOf(z: list[uint8]): string {
             s = s + ascii[v - 32 : v - 31];
         } else {
             s = s + "?";
+        }
+    }
+    return s;
+}
+
+# The bytes of z with its \HH escapes decoded.
+func unescape(z: list[uint8]): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i < z.len()) {
+        if (z[i] == 0x5C) {
+            let hi = HEX.indexOf(textOf([z[i + 1]]));
+            let lo = HEX.indexOf(textOf([z[i + 2]]));
+            out.push((hi * 16 + lo) as uint8);
+            i += 3;
+        } else {
+            out.push(z[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+# The text of z, the bytes that are not printable ASCII, and the backslash, as \HH.
+func escaped(z: list[uint8]): string {
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v < 32 || v > 126 || v == 0x5C) {
+            s = s + "\\" + HEX[v / 16 : v / 16 + 1] + HEX[v % 16 : v % 16 + 1];
+        } else {
+            s = s + textOf([c]);
         }
     }
     return s;
@@ -208,7 +242,8 @@ safe func function(g: Rig, s: string, nArg: int): FuncDef {
     return findFunction(g.db, textBytes(s), nArg, g.db.enc, false).unwrap();
 }
 
-# A value from tokens i..: "i <int>", "r <hex bits>", "s <text>", "n", "b <text>".
+# A value from tokens i..: "i <int>", "r <hex bits>", "s <text>", "n", "b <text>", and with \HH escapes
+# "t <text>" and "x <blob>".
 safe func value(g: Rig, f: list[string], i: int): Mem {
     # The operand is made even after a failed allocation.
     let db = g.db;
@@ -227,6 +262,13 @@ safe func value(g: Rig, f: list[string], i: int): Mem {
     } else if (c == "b") {
         let z = textArg(f, i + 1).unwrap();
         memSetStr(edits: p, Some(fromList(z)), 0, z.len(), 0, xdelTransient());
+    } else if (c == "t" || c == "x") {
+        var z: list[uint8] = [];
+        match (textArg(f, i + 1)) {
+            Some(t) => { z = unescape(t); }
+            None => {}
+        }
+        memSetStr(edits: p, Some(fromList(z)), 0, z.len(), if (c == "t") { SQLITE_UTF8 } else { 0 }, xdelTransient());
     }
     db.mallocFailed = failed;
     return p;
@@ -458,6 +500,34 @@ safe func run(g0: Rig, f: list[string]): list[string] {
     } else if (cmd == "setsql") {
         vdbeSetSql(Some(v), textArg(f, 3).unwrap(), decimal(f[2]), decimal(f[1]));
         out.push(optText(v.zSql) + " " + str(v.prepFlags) + " " + str(v.expmask));
+    } else if (cmd == "bind") {
+        # As sqlite3_bind_*: text is stored in the encoding of the database.
+        let pVar = v.aVar[decimal(f[1]) - 1];
+        if (f[2] == "z") {
+            memSetZeroBlob(edits: pVar, decimal(f[3]));
+        } else {
+            let pNew = value(g, f, 2);
+            memCopy(edits: pVar, pNew);
+            valueFree(edits: pNew);
+            if ((pVar.flags & MEM_Str) != 0) { changeEncoding(edits: pVar, g.db.enc); }
+        }
+    } else if (cmd == "enc") {
+        g.db.enc = decimal(f[1]);
+    } else if (cmd == "nexec") {
+        g.db.nVdbeExec = decimal(f[1]);
+    } else if (cmd == "limitlen") {
+        g.db.aLimit[SQLITE_LIMIT_LENGTH] = decimal(f[1]);
+    } else if (cmd == "expand") {
+        # sqlite3VdbeExpandSql of a text with \HH escapes.
+        var zIn: list[uint8] = [];
+        match (textArg(f, 1)) {
+            Some(t) => { zIn = unescape(t); }
+            None => {}
+        }
+        match (vdbeExpandSql(v, zIn)) {
+            Some(z) => { out.push("x " + escaped(z)); }
+            None => { out.push("xnull"); }
+        }
     } else if (cmd == "expmask") {
         v.expmask = decimal(f[1]);
     } else if (cmd == "getop") {
@@ -555,6 +625,9 @@ safe func run(g0: Rig, f: list[string]): list[string] {
     } else if (cmd == "end") {
         g.db.isInterrupted = false;
         g.db.flags = g.db.flags & bnot SQLITE_TriggerEQP;
+        g.db.enc = SQLITE_UTF8;
+        g.db.nVdbeExec = 0;
+        g.db.aLimit[SQLITE_LIMIT_LENGTH] = SQLITE_MAX_LENGTH;
         releaseMemArray(g.topV.aMem, 0, g.topV.nMem);
         vdbeDelete(g.topV);
         g.db.mallocFailed = false;
@@ -599,9 +672,9 @@ func test_assembler_known_answers(): void {
         }
         expectEq(got.len(), k, caseName + ": answers to \"" + line + "\"");
     }
-    expectEq(nCase, 64, "cases");
-    expectEq(nCmd, 1060, "commands run");
-    expectEq(nAnswer, 1345, "answers compared");
+    expectEq(nCase, 69, "cases");
+    expectEq(nCmd, 1153, "commands run");
+    expectEq(nAnswer, 1390, "answers compared");
 }
 
 # The opcode table is C's: the numbers that code relies on, every name, and the jump opcodes first.
