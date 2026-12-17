@@ -53,6 +53,16 @@ its default panics. `sqlite.compile.prepare.installCompiler()` fills them all in
 is compiled, as `sqlite3_initialize` must run before a connection is used: a test that compiles statements
 calls it next to `registerBuiltinFunctions()`.
 
+The statement being compiled is a cycle in C as well: `Parse.pVdbe` and `Vdbe.pParse`. The port keeps only the
+first: `Vdbe` (`sqlite.vdbe.vdbeint`) is below `Parse` (`sqlite.parse.context`) and has no reference back, which
+would also be a cycle of ownership. So the label table that C keeps in the Parse (`aLabel`, `nLabel`) is in the
+`Vdbe`, and a vdbeaux.c function that reaches the Parse through `v->pParse` takes it as its first parameter:
+`addParseSchemaOp(pParse, v, ...)`, `endCoroutine(pParse, v, regYield)`. The P4 operand, a union in C, is one
+typed field for each kind on `VdbeOp`, and `sqlite3VdbeChangeP4`, `sqlite3VdbeAddOp4` and `sqlite3VdbeAppendP4`
+are one function for each kind (`changeP4KeyInfo`, `addOp4Func`, `appendP4Mem`); the function without a suffix
+takes text. The opcode numbers, names and properties (`sqlite.vdbe.opcodes`) are generated from the
+amalgamation's opcodes.h and opcodes.c by `scripts/gen-opcodes.py`, as the token codes are.
+
 Tests live in `packages/sqlite/tests/<module>_test.lpscr`. Each test function is `func test_<what>(): void`, and
 assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 

@@ -3032,6 +3032,647 @@ static void katParser(void){
   }
 }
 
+/* ---- vdbe: the program assembler of vdbeaux.c ----
+**
+** Each case is a script of commands; "> command" echoes one, and each "< ..." line after it is a result. The port's
+** test (tests/vdbeaux_test.lpscr) runs the same commands through sqlite.vdbe.vdbeaux and compares the results.
+** Operands: a number, or L<k> for the k-th label made by "label". Text runs to the end of the line; "~" is NULL
+** and "^" the empty string.
+*/
+#define KV_MAXTOK 64
+static sqlite3 *kvDb;
+static Parse kvTop, kvSub;
+static Parse *kvParse;            /* the Parse being coded into: &kvTop or &kvSub */
+static Vdbe *kvV;                 /* its program */
+static Vdbe *kvTopV;
+static int kvInSub;
+static int aKvLabel[64], nKvLabel;
+static SubProgram *apKvProg[8];
+static int nKvProg;
+static char *azKvTok[KV_MAXTOK];
+static int nKvTok;
+static char zKvRest[1000];
+
+static int kvOpcode(const char *z){
+  int i;
+  for(i=0; i<=OP_Abortable; i++){
+    if( strcmp(sqlite3OpcodeName(i), z)==0 ) return i;
+  }
+  printf("kat: no opcode %s\n", z); exit(1);
+}
+static int kvNum(const char *z){
+  if( z[0]=='L' ) return aKvLabel[atoi(z+1)];
+  return atoi(z);
+}
+/* The text operand starting at token i: the rest of the line. Returns 0 for "~". */
+static const char *kvText(int i){
+  int k;
+  zKvRest[0] = 0;
+  for(k=i; k<nKvTok; k++){
+    if( k>i ) strcat(zKvRest, " ");
+    strcat(zKvRest, azKvTok[k]);
+  }
+  if( strcmp(zKvRest, "~")==0 ) return 0;
+  if( strcmp(zKvRest, "^")==0 ) zKvRest[0] = 0;
+  return zKvRest;
+}
+static CollSeq *kvColl(const char *z){
+  if( strcmp(z, "~")==0 || strcmp(z, "-")==0 ) return 0;
+  return sqlite3FindCollSeq(kvDb, ENC(kvDb), z, 1);   /* a name that is not defined yet gets an entry */
+}
+/* A KeyInfo from tokens i..: N X then N+X "flags:coll". */
+static KeyInfo *kvKeyInfo(int i){
+  int N = atoi(azKvTok[i]), X = atoi(azKvTok[i+1]), j;
+  u8 failed = kvDb->mallocFailed;     /* the operand is made even after a failed allocation */
+  KeyInfo *p;
+  kvDb->mallocFailed = 0;
+  p = sqlite3KeyInfoAlloc(kvDb, N, X);
+  kvDb->mallocFailed = failed;
+  for(j=0; j<N+X; j++){
+    char *z = azKvTok[i+2+j];
+    char *zColon = strchr(z, ':');
+    p->aSortFlags[j] = (u8)atoi(z);
+    p->aColl[j] = kvColl(zColon+1);
+  }
+  return p;
+}
+static FuncDef *kvFunc(const char *z, int nArg){
+  FuncDef *p = sqlite3FindFunction(kvDb, z, nArg, ENC(kvDb), 0);
+  if( p==0 ){ printf("kat: no function %s\n", z); exit(1); }
+  return p;
+}
+/* A value from tokens i..: "i <int>", "r <hex bits>", "s <text>", "n", "b <text>". */
+static sqlite3_value *kvValue(int i){
+  u8 failed = kvDb->mallocFailed;     /* the operand is made even after a failed allocation */
+  sqlite3_value *p;
+  char c = azKvTok[i][0];
+  kvDb->mallocFailed = 0;
+  p = sqlite3ValueNew(kvDb);
+  if( c=='i' ){
+    sqlite3VdbeMemSetInt64(p, strtoll(azKvTok[i+1], 0, 10));
+  }else if( c=='r' ){
+    u64 b = strtoull(azKvTok[i+1], 0, 16); double r;
+    memcpy(&r, &b, 8);
+    sqlite3VdbeMemSetDouble(p, r);
+  }else if( c=='s' ){
+    sqlite3ValueSetStr(p, -1, kvText(i+1), SQLITE_UTF8, SQLITE_TRANSIENT);
+  }else if( c=='b' ){
+    const char *z = kvText(i+1);
+    sqlite3VdbeMemSetStr(p, z, strlen(z), 0, SQLITE_TRANSIENT);
+  }
+  kvDb->mallocFailed = failed;
+  return p;
+}
+static void kvDumpOps(Op *aOp, int nOp){
+  int i;
+  for(i=0; i<nOp; i++){
+    Op *pOp = &aOp[i];
+    char *zP4 = sqlite3VdbeDisplayP4(kvDb, pOp);
+    printf("< o %d %s %d %d %d %d %d ", i, sqlite3OpcodeName(pOp->opcode), pOp->p1, pOp->p2, pOp->p3, pOp->p5,
+           pOp->p4type);
+    if( zP4 ) printf("=%s\n", zP4); else printf("~\n");
+    sqlite3_free(zP4);
+  }
+}
+static void kvState(void){
+  printf("< st nOp=%d nOpAlloc=%d szOpAlloc=%d nLabel=%d mallocFailed=%d mayAbort=%d nTempReg=%d nRangeReg=%d "
+         "addrExplain=%d btreeMask=%d\n",
+         kvV->nOp, kvV->nOpAlloc, kvParse->szOpAlloc, kvParse->nLabel, kvDb->mallocFailed, kvTop.mayAbort,
+         kvParse->nTempReg, kvParse->nRangeReg, kvParse->addrExplain, (int)kvV->btreeMask);
+}
+static void kvMemOut(Mem *p){
+  if( p->flags & MEM_Null ) printf("~");
+  else if( p->flags & MEM_Int ) printf("%lld", p->u.i);
+  else if( p->flags & MEM_Str ) printf("%.*s", p->n, p->z);
+  else printf("?");
+}
+
+static void kvCommand(char *zLine){
+  char *a[KV_MAXTOK];
+  char *z;
+  int n = 0, addr;
+  const char *zCmd;
+  static char zCopy[1000];
+  printf("> %s\n", zLine);
+  strcpy(zCopy, zLine);
+  for(z=strtok(zCopy, " "); z && n<KV_MAXTOK; z=strtok(0, " ")) a[n++] = z;
+  memcpy(azKvTok, a, sizeof(a));
+  nKvTok = n;
+  zCmd = a[0];
+  if( strcmp(zCmd, "new")==0 ){
+    sqlite3ParseObjectInit(&kvTop, kvDb);
+    kvParse = &kvTop;
+    kvV = kvTopV = sqlite3VdbeCreate(&kvTop);
+    kvInSub = 0; nKvLabel = 0; nKvProg = 0;
+  }else if( strcmp(zCmd, "newfail")==0 ){
+    Vdbe *pNew;
+    sqlite3ParseObjectInit(&kvTop, kvDb);
+    sqlite3OomFault(kvDb);
+    pNew = sqlite3VdbeCreate(&kvTop);
+    printf("< %d %d\n", pNew!=0, kvTop.pVdbe!=0);
+    sqlite3ParseObjectReset(&kvTop);
+    sqlite3OomClear(kvDb);
+  }else if( strcmp(zCmd, "set")==0 ){
+    int v = atoi(a[2]);
+    if( strcmp(a[1], "explain")==0 ) kvParse->explain = (u8)v;
+    else if( strcmp(a[1], "nMem")==0 ) kvParse->nMem = v;
+    else if( strcmp(a[1], "nTab")==0 ) kvParse->nTab = v;
+    else if( strcmp(a[1], "nVar")==0 ) kvParse->nVar = (ynVar)v;
+    else if( strcmp(a[1], "nMaxArg")==0 ) kvParse->nMaxArg = v;
+    else if( strcmp(a[1], "isMultiWrite")==0 ) kvParse->isMultiWrite = (u8)v;
+    else if( strcmp(a[1], "mayAbort")==0 ) kvParse->mayAbort = (u8)v;
+    else if( strcmp(a[1], "nTempReg")==0 ) kvParse->nTempReg = (u8)v;
+    else if( strcmp(a[1], "nRangeReg")==0 ) kvParse->nRangeReg = v;
+    else{ printf("kat: no field %s\n", a[1]); exit(1); }
+  }else if( strcmp(zCmd, "op0")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp0(kvV, kvOpcode(a[1])));
+  }else if( strcmp(zCmd, "op1")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp1(kvV, kvOpcode(a[1]), kvNum(a[2])));
+  }else if( strcmp(zCmd, "op2")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp2(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3])));
+  }else if( strcmp(zCmd, "op")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp3(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4])));
+  }else if( strcmp(zCmd, "op4int")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4Int(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]), atoi(a[5])));
+  }else if( strcmp(zCmd, "op4")==0 || strcmp(zCmd, "chp4")==0 || strcmp(zCmd, "app4")==0 ){
+    /* op4 Name p1 p2 p3 <n|static|dynamic> text;  chp4 addr <n|static|dynamic> text;  app4 <static|dynamic> text */
+    int iN = zCmd[0]=='o' ? 5 : (zCmd[0]=='c' ? 2 : 1);
+    const char *zT = kvText(iN+1);
+    int nT;
+    if( strcmp(a[iN], "static")==0 ){
+      static char aStatic[8][200]; static int iStatic = 0;
+      nT = P4_STATIC;
+      if( zT ){ strcpy(aStatic[iStatic&7], zT); zT = aStatic[iStatic&7]; iStatic++; }
+    }else if( strcmp(a[iN], "dynamic")==0 ){
+      nT = P4_DYNAMIC;
+      if( zT ) zT = sqlite3DbStrDup(kvDb, zT);
+    }else{
+      nT = atoi(a[iN]);
+    }
+    if( zCmd[0]=='o' ){
+      printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]), zT, nT));
+    }else if( zCmd[0]=='c' ){
+      sqlite3VdbeChangeP4(kvV, atoi(a[1]), zT, nT);
+    }else{
+      sqlite3VdbeAppendP4(kvV, (void*)zT, nT);
+    }
+  }else if( strcmp(zCmd, "op4coll")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)kvColl(a[5]), P4_COLLSEQ));
+  }else if( strcmp(zCmd, "op4key")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)kvKeyInfo(5), P4_KEYINFO));
+  }else if( strcmp(zCmd, "op4func")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)kvFunc(a[5], atoi(a[6])), P4_FUNCDEF));
+  }else if( strcmp(zCmd, "op4mem")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)kvValue(5), P4_MEM));
+  }else if( strcmp(zCmd, "op4tab")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)sqlite3FindTable(kvDb, a[5], 0), P4_TABLE));
+  }else if( strcmp(zCmd, "op4prog")==0 ){
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)apKvProg[atoi(a[5])], P4_SUBPROGRAM));
+  }else if( strcmp(zCmd, "op4i64")==0 ){
+    i64 v = strtoll(a[5], 0, 10);
+    printf("< %d\n", sqlite3VdbeAddOp4Dup8(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                           (const u8*)&v, P4_INT64));
+  }else if( strcmp(zCmd, "op4real")==0 ){
+    u64 b = strtoull(a[5], 0, 16);
+    printf("< %d\n", sqlite3VdbeAddOp4Dup8(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                           (const u8*)&b, P4_REAL));
+  }else if( strcmp(zCmd, "op4arr")==0 ){
+    int nA = n-5, k;
+    u32 *ai = sqlite3DbMallocRawNN(kvDb, sizeof(u32)*nA);
+    for(k=0; k<nA; k++) ai[k] = (u32)strtoul(a[5+k], 0, 10);
+    printf("< %d\n", sqlite3VdbeAddOp4(kvV, kvOpcode(a[1]), kvNum(a[2]), kvNum(a[3]), kvNum(a[4]),
+                                       (char*)ai, P4_INTARRAY));
+  }else if( strcmp(zCmd, "funccall")==0 ){
+    printf("< %d\n", sqlite3VdbeAddFunctionCall(kvParse, atoi(a[1]), atoi(a[2]), atoi(a[3]), atoi(a[4]),
+                                                kvFunc(a[5], atoi(a[4])), atoi(a[6])));
+  }else if( strcmp(zCmd, "goto")==0 ){
+    printf("< %d\n", sqlite3VdbeGoto(kvV, kvNum(a[1])));
+  }else if( strcmp(zCmd, "loadstr")==0 ){
+    static char aLoad[8][200]; static int iLoad = 0;
+    strcpy(aLoad[iLoad&7], kvText(2));
+    printf("< %d\n", sqlite3VdbeLoadString(kvV, atoi(a[1]), aLoad[(iLoad++)&7]));
+  }else if( strcmp(zCmd, "multiload")==0 ){
+    /* the argument lists used by the cases */
+    static char aMl[4][100];
+    int k;
+    for(k=3; k<n && k<7; k++) strcpy(aMl[k-3], a[k]);
+    if( strcmp(a[2], "sis")==0 ){
+      sqlite3VdbeMultiLoad(kvV, atoi(a[1]), "sis", strcmp(a[3],"~")==0 ? (char*)0 : aMl[0], atoi(a[4]),
+                           strcmp(a[5],"~")==0 ? (char*)0 : aMl[2]);
+    }else if( strcmp(a[2], "ii")==0 ){
+      sqlite3VdbeMultiLoad(kvV, atoi(a[1]), "ii", atoi(a[3]), atoi(a[4]));
+    }else if( strcmp(a[2], "sX")==0 ){
+      sqlite3VdbeMultiLoad(kvV, atoi(a[1]), "sX", aMl[0]);
+    }else{ printf("kat: multiload %s\n", a[2]); exit(1); }
+  }else if( strcmp(zCmd, "label")==0 ){
+    aKvLabel[nKvLabel] = sqlite3VdbeMakeLabel(kvParse);
+    printf("< %d\n", aKvLabel[nKvLabel++]);
+  }else if( strcmp(zCmd, "resolve")==0 ){
+    sqlite3VdbeResolveLabel(kvV, kvNum(a[1]));
+  }else if( strcmp(zCmd, "chop")==0 ){
+    sqlite3VdbeChangeOpcode(kvV, atoi(a[1]), (u8)kvOpcode(a[2]));
+  }else if( strcmp(zCmd, "chp1")==0 ){
+    sqlite3VdbeChangeP1(kvV, atoi(a[1]), kvNum(a[2]));
+  }else if( strcmp(zCmd, "chp2")==0 ){
+    sqlite3VdbeChangeP2(kvV, atoi(a[1]), kvNum(a[2]));
+  }else if( strcmp(zCmd, "chp3")==0 ){
+    sqlite3VdbeChangeP3(kvV, atoi(a[1]), kvNum(a[2]));
+  }else if( strcmp(zCmd, "chp5")==0 ){
+    sqlite3VdbeChangeP5(kvV, (u16)atoi(a[1]));
+  }else if( strcmp(zCmd, "chp4int")==0 ){
+    sqlite3VdbeChangeP4(kvV, atoi(a[1]), SQLITE_INT_TO_PTR(atoi(a[2])), P4_INT32);
+  }else if( strcmp(zCmd, "chp4coll")==0 ){
+    sqlite3VdbeChangeP4(kvV, atoi(a[1]), (char*)kvColl(a[2]), P4_COLLSEQ);
+  }else if( strcmp(zCmd, "chp4key")==0 ){
+    sqlite3VdbeChangeP4(kvV, atoi(a[1]), (char*)kvKeyInfo(2), P4_KEYINFO);
+  }else if( strcmp(zCmd, "app4key")==0 ){
+    sqlite3VdbeAppendP4(kvV, kvKeyInfo(1), P4_KEYINFO);
+  }else if( strcmp(zCmd, "app4coll")==0 ){
+    sqlite3VdbeAppendP4(kvV, kvColl(a[1]), P4_COLLSEQ);
+  }else if( strcmp(zCmd, "app4func")==0 ){
+    sqlite3VdbeAppendP4(kvV, kvFunc(a[1], atoi(a[2])), P4_FUNCDEF);
+  }else if( strcmp(zCmd, "app4tab")==0 ){
+    sqlite3VdbeAppendP4(kvV, sqlite3FindTable(kvDb, a[1], 0), P4_TABLE);
+  }else if( strcmp(zCmd, "app4mem")==0 ){
+    sqlite3VdbeAppendP4(kvV, kvValue(1), P4_MEM);
+  }else if( strcmp(zCmd, "jumphere")==0 ){
+    sqlite3VdbeJumpHere(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "jumppop")==0 ){
+    sqlite3VdbeJumpHereOrPopInst(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "typeof")==0 ){
+    sqlite3VdbeTypeofColumn(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "noop")==0 ){
+    printf("< %d\n", sqlite3VdbeChangeToNoop(kvV, atoi(a[1])));
+  }else if( strcmp(zCmd, "delprior")==0 ){
+    printf("< %d\n", sqlite3VdbeDeletePriorOpcode(kvV, (u8)kvOpcode(a[1])));
+  }else if( strcmp(zCmd, "runonce")==0 ){
+    sqlite3VdbeRunOnlyOnce(kvV);
+  }else if( strcmp(zCmd, "reusable")==0 ){
+    sqlite3VdbeReusable(kvV);
+  }else if( strcmp(zCmd, "oplist")==0 ){
+    VdbeOpList aList[8];
+    VdbeOp *pFirst;
+    int nL = atoi(a[1]), k;
+    for(k=0; k<nL; k++){
+      aList[k].opcode = (u8)kvOpcode(a[2+4*k]);
+      aList[k].p1 = (signed char)atoi(a[3+4*k]);
+      aList[k].p2 = (signed char)atoi(a[4+4*k]);
+      aList[k].p3 = (signed char)atoi(a[5+4*k]);
+    }
+    pFirst = sqlite3VdbeAddOpList(kvV, nL, aList, 0);
+    printf("< %d\n", pFirst ? (int)(pFirst - kvV->aOp) : -1);
+  }else if( strcmp(zCmd, "explain")==0 ){
+    printf("< %d\n", sqlite3VdbeExplain(kvParse, (u8)atoi(a[1]), "%s #%d", kvText(3), atoi(a[2])));
+  }else if( strcmp(zCmd, "explainpop")==0 ){
+    sqlite3VdbeExplainPop(kvParse);
+  }else if( strcmp(zCmd, "explainparent")==0 ){
+    printf("< %d\n", sqlite3VdbeExplainParent(kvParse));
+  }else if( strcmp(zCmd, "parseschema")==0 ){
+    const char *zW = kvText(3);
+    sqlite3VdbeAddParseSchemaOp(kvV, atoi(a[1]), zW ? sqlite3DbStrDup(kvDb, zW) : 0, (u16)atoi(a[2]));
+  }else if( strcmp(zCmd, "endco")==0 ){
+    sqlite3VdbeEndCoroutine(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "usesbtree")==0 ){
+    sqlite3VdbeUsesBtree(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "numcols")==0 ){
+    sqlite3VdbeSetNumCols(kvV, atoi(a[1]));
+  }else if( strcmp(zCmd, "colname")==0 ){
+    static char aCol[16][100]; static int iCol = 0;
+    const char *zT = kvText(4);
+    if( zT ){ strcpy(aCol[iCol&15], zT); zT = aCol[(iCol++)&15]; }
+    printf("< %d\n", sqlite3VdbeSetColName(kvV, atoi(a[1]), atoi(a[2]), zT,
+                                           strcmp(a[3], "static")==0 ? SQLITE_STATIC : SQLITE_TRANSIENT));
+  }else if( strcmp(zCmd, "colnames")==0 ){
+    int k;
+    printf("< n %d %d\n", kvV->nResColumn, kvV->nResAlloc);
+    for(k=0; k<kvV->nResAlloc*COLNAME_N; k++){
+      printf("< c %d ", k); kvMemOut(&kvV->aColName[k]); printf("\n");
+    }
+  }else if( strcmp(zCmd, "setsql")==0 ){
+    const char *zT = kvText(3);
+    sqlite3VdbeSetSql(kvV, zT, atoi(a[2]), (u8)atoi(a[1]));
+    printf("< %s %d %u\n", kvV->zSql, kvV->prepFlags, kvV->expmask);
+  }else if( strcmp(zCmd, "expmask")==0 ){
+    kvV->expmask = (u32)atoi(a[1]);
+  }else if( strcmp(zCmd, "getop")==0 ){
+    /* after a failed allocation the answer is a static dummy, whose contents are whatever was last written */
+    Op *pOp = sqlite3VdbeGetOp(kvV, atoi(a[1]));
+    if( pOp==&kvV->aOp[atoi(a[1])] ) printf("< real %d\n", pOp->opcode); else printf("< dummy\n");
+  }else if( strcmp(zCmd, "vlist")==0 ){
+    kvParse->pVList = sqlite3VListAdd(kvDb, kvParse->pVList, a[1], (int)strlen(a[1]), atoi(a[2]));
+  }else if( strcmp(zCmd, "nextop")==0 ){
+    /* sqlite3VdbeNextOpcode from the first row to the last: the rows of the bytecode virtual tables */
+    Mem sub; int iPc = 0, iAddr = 0, rc; Op *aOp = 0;
+    sqlite3VdbeMemInit(&sub, kvDb, MEM_Null);
+    while( (rc = sqlite3VdbeNextOpcode(kvV, atoi(a[2]) ? &sub : 0, atoi(a[1]), &iPc, &iAddr, &aOp))==SQLITE_OK ){
+      printf("< n %d %d %s %s %d\n", iPc, iAddr, aOp==kvV->aOp ? "m" : "s", sqlite3OpcodeName(aOp[iAddr].opcode),
+             aOp[iAddr].p1);
+    }
+    printf("< nrc %d %d\n", rc, iPc);
+    sqlite3VdbeMemRelease(&sub);
+  }else if( strcmp(zCmd, "dblquote")==0 ){
+    sqlite3VdbeAddDblquoteStr(kvDb, kvV, kvText(1));
+  }else if( strcmp(zCmd, "usesdq")==0 ){
+    printf("< %d\n", sqlite3VdbeUsesDoubleQuotedString(kvV, kvText(1)));
+  }else if( strcmp(zCmd, "cur")==0 ){
+    printf("< %d\n", sqlite3VdbeCurrentAddr(kvV));
+  }else if( strcmp(zCmd, "sub")==0 ){
+    sqlite3ParseObjectInit(&kvSub, kvDb);
+    kvSub.pToplevel = &kvTop;
+    kvParse = &kvSub;
+    kvV = sqlite3VdbeCreate(&kvSub);
+    kvInSub = 1;
+  }else if( strcmp(zCmd, "endsub")==0 ){
+    SubProgram *pProgram = sqlite3DbMallocZero(kvDb, sizeof(SubProgram));
+    sqlite3VdbeLinkSubProgram(kvTopV, pProgram);
+    pProgram->aOp = sqlite3VdbeTakeOpArray(kvV, &pProgram->nOp, &kvTop.nMaxArg);
+    pProgram->nMem = kvSub.nMem;
+    pProgram->nCsr = kvSub.nTab;
+    printf("< %d %d %d %d\n", nKvProg, pProgram->nOp, kvTop.nMaxArg, kvSub.nLabel);
+    kvDumpOps(pProgram->aOp, pProgram->nOp);
+    apKvProg[nKvProg++] = pProgram;
+    sqlite3VdbeDelete(kvV);
+    sqlite3ParseObjectReset(&kvSub);
+    kvParse = &kvTop; kvV = kvTopV; kvInSub = 0;
+  }else if( strcmp(zCmd, "limit")==0 ){
+    sqlite3_limit(kvDb, SQLITE_LIMIT_VDBE_OP, atoi(a[1]));
+  }else if( strcmp(zCmd, "st")==0 ){
+    kvState();
+  }else if( strcmp(zCmd, "dump")==0 ){
+    kvDumpOps(kvV->aOp, kvV->nOp);
+  }else if( strcmp(zCmd, "ready")==0 ){
+    sqlite3VdbeMakeReady(kvV, kvParse);
+    printf("< ready nMem=%d nVar=%d nCursor=%d readOnly=%d bIsReader=%d stmtJournal=%d explain=%d nResColumn=%d "
+           "state=%d pc=%d errorAction=%d cacheCtr=%d minWriteFileFormat=%d pFree=%d nLabel=%d hasVList=%d parseVList=%d\n",
+           kvV->nMem, kvV->nVar, kvV->nCursor, kvV->readOnly, kvV->bIsReader, kvV->usesStmtJournal, kvV->explain,
+           kvV->nResColumn, kvV->eVdbeState, kvV->pc, kvV->errorAction, kvV->cacheCtr, kvV->minWriteFileFormat,
+           kvV->pFree ? sqlite3DbMallocSize(kvDb, kvV->pFree) : 0, kvParse->nLabel, kvV->pVList!=0,
+           kvParse->pVList!=0);
+  }else if( strcmp(zCmd, "list")==0 ){
+    int rc, k;
+    /* as sqlite3Step starts a statement */
+    kvDb->nVdbeActive++;
+    if( kvV->readOnly==0 ) kvDb->nVdbeWrite++;
+    if( kvV->bIsReader ) kvDb->nVdbeRead++;
+    kvV->pc = 0;
+    kvV->eVdbeState = VDBE_RUN_STATE;
+    while( (rc = sqlite3VdbeList(kvV))==SQLITE_ROW ){
+      printf("< row ");
+      for(k=0; k<kvV->nResColumn; k++){
+        if( k ) printf("|");
+        kvMemOut(&kvV->pResultRow[k]);
+      }
+      printf("\n");
+    }
+    printf("< rc %d %d %d %s\n", rc, kvV->rc, kvV->pc, kvV->zErrMsg ? kvV->zErrMsg : "~");
+  }else if( strcmp(zCmd, "interrupt")==0 ){
+    kvDb->u1.isInterrupted = atoi(a[1]);
+  }else if( strcmp(zCmd, "triggereqp")==0 ){
+    if( atoi(a[1]) ) kvDb->flags |= SQLITE_TriggerEQP; else kvDb->flags &= ~(u64)SQLITE_TriggerEQP;
+  }else if( strcmp(zCmd, "end")==0 ){
+    kvDb->u1.isInterrupted = 0;
+    kvDb->flags &= ~(u64)SQLITE_TriggerEQP;
+    sqlite3VdbeFinalize(kvTopV);
+    sqlite3ParseObjectReset(&kvTop);
+    sqlite3OomClear(kvDb);
+    sqlite3_limit(kvDb, SQLITE_LIMIT_VDBE_OP, SQLITE_MAX_VDBE_OP);
+    printf("< end %d\n", kvDb->mallocFailed);
+  }else{
+    printf("kat: unknown command %s\n", zCmd); exit(1);
+  }
+}
+
+static void katVdbe(void){
+  static const char *azCase[] = {
+    /* the smallest program, and the plain operand setters */
+    "new\nst\ndump\nop0 Halt\nop1 Integer 7\nop2 Integer 5 2\nop Add 1 2 3\ncur\nchp1 1 9\nchp2 2 4\nchp3 3 8\n"
+    "chp5 513\nchop 1 Noop\ndump\nst\nset nMem 3\nready\ndump\nend",
+    /* labels: forward and backward jumps, a label resolved before its jump is coded, more than ten labels */
+    "new\nlabel\nlabel\nop Goto 0 L0 0\nop Integer 1 1 0\nresolve L1\nop Integer 2 2 0\nop If 1 L1 0\n"
+    "resolve L0\nop IfNot 1 L1 7\nop Halt 0 0 0\nst\ndump\nset nMem 2\nready\ndump\nend",
+    "new\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nlabel\nop Goto 0 L11 0\n"
+    "resolve L0\nop Goto 0 L0 0\nresolve L5\nop Eq 1 L5 2\nop Ne 1 L11 2\nresolve L11\nst\nop Goto 0 L5 0\n"
+    "label\nop Lt 3 L12 4\nresolve L12\nop Halt 0 0 0\nst\nset nMem 4\nready\ndump\nend",
+    /* jumpHere and jumpHereOrPopInst */
+    "new\nop Once 0 0 0\nop Integer 1 1 0\njumphere 1\nop If 1 0 0\njumppop 3\nst\nop If 1 0 0\n"
+    "op Integer 2 2 0\njumppop 3\nop Halt 0 0 0\ngoto 2\ndump\nset nMem 2\nready\ndump\nend",
+    /* P4 text: transient with a length, with zero (the whole), static, dynamic, NULL, and replaced */
+    "new\nop4 String8 0 1 0 0 hello world\nop4 String8 0 2 0 3 hello world\nop4 String8 0 3 0 static a static one\n"
+    "op4 String8 0 4 0 dynamic a dynamic one\nop4 String8 0 5 0 0 ~\nop4 String8 0 6 0 static ~\n"
+    "op4 String8 0 7 0 dynamic ~\nop4 String8 0 8 0 0 ^\nop4 String8 0 9 0 2 ^\ndump\nchp4 1 0 replaced\n"
+    "chp4 2 static again\nchp4 -1 4 lastone\nchp4 3 0 ~\nchp4 5 static ~\nchp4int 6 77\nchp4int 4 -5\n"
+    "chp4 4 0 over an int\ndump\nloadstr 3 loaded text\nmultiload 4 sis one 2 three\nmultiload 7 sis ~ -9 ~\n"
+    "multiload 10 ii 3 4\nmultiload 12 sX skipped\ndump\nset nMem 14\nready\ndump\nend",
+    /* P4 integers, 64-bit integers, reals, integer arrays */
+    "new\nop4int OpenRead 0 2 0 3\nop4int Integer 0 1 0 -2147483648\nop4i64 Int64 0 1 0 9223372036854775807\n"
+    "op4i64 Int64 0 2 0 -9223372036854775808\nop4i64 Int64 0 3 0 0\nop4real Real 0 1 0 3ff8000000000000\n"
+    "op4real Real 0 2 0 3fb999999999999a\nop4real Real 0 3 0 c1e0000000000000\nop4real Real 0 4 0 7fefffffffffffff\n"
+    "op4real Real 0 5 0 0000000000000001\nop4real Real 0 6 0 7ff0000000000000\nop4real Real 0 7 0 8000000000000000\n"
+    "op4arr Permutation 0 0 0 3 2 0 1\nop4arr Permutation 0 0 0 1 4294967295\nop4arr Permutation 0 0 0 0\n"
+    "dump\nset nMem 7\nset nTab 1\nready\ndump\nend",
+    /* P4 collations and KeyInfo */
+    "new\nop4coll CollSeq 0 0 0 BINARY\nop4coll CollSeq 0 0 0 NOCASE\nop4coll CollSeq 0 0 0 RTRIM\n"
+    "op4coll CollSeq 0 0 0 ~\nop4coll CollSeq 0 0 0 a_collation_with_a_long_name\n"
+    "op4coll CollSeq 0 0 0 exactly18characters\nop4key OpenRead 0 2 0 2 1 0:BINARY 1:NOCASE 0:-\n"
+    "op4key OpenWrite 1 3 0 4 0 3:RTRIM 2:BINARY 0:- 1:-\nop4key SorterOpen 2 0 0 0 1 0:-\n"
+    "op Compare 1 2 3\napp4key 3 0 1:NOCASE 2:- 3:BINARY\nop Eq 1 0 2\napp4coll NOCASE\nop Ne 1 0 2\n"
+    "chp4coll -1 RTRIM\nop Lt 1 0 2\nchp4coll -1 ~\nop OpenRead 3 4 0\nchp4key 11 1 1 1:BINARY 0:NOCASE\n"
+    "dump\nset nMem 3\nset nTab 4\nready\ndump\nend",
+    /* P4 functions, function calls, values and tables */
+    "new\nop4func AggStep 0 1 2 count 1\nop4func AggFinal 2 1 0 count 1\nop AggStep 0 1 2\napp4func sum 1\n"
+    "funccall 0 1 3 2 substr 0\nfunccall 3 4 5 1 abs 46\nfunccall 0 0 6 0 random 4\nfunccall 0 0 6 0 random 65\nst\n"
+    "op4mem String8 0 1 0 i 42\nop4mem String8 0 2 0 i -9223372036854775808\nop4mem String8 0 3 0 r 3ff8000000000000\n"
+    "op4mem String8 0 4 0 s some text\nop4mem String8 0 5 0 n\nop4mem String8 0 6 0 b blobby\n"
+    "op Noop 0 0 0\napp4mem s appended\nop4tab OpenRead 0 2 0 t1\nop OpenRead 1 3 0\napp4tab t2\n"
+    "dump\nnoop 1\nnoop 4\nnoop 8\nnoop 14\ndelprior OpenRead\ndelprior OpenRead\ndump\n"
+    "set nMem 6\nset nTab 2\nready\ndump\nend",
+    /* resolveP2Values: what makes a statement a reader or a writer; the statement journal */
+    "new\nop Transaction 0 0 1\nop Halt 0 0 0\nset isMultiWrite 1\nready\nend",
+    "new\nop Transaction 0 1 1\nop Halt 0 0 0\nset isMultiWrite 1\nset mayAbort 1\nready\nend",
+    "new\nop AutoCommit 1 0 0\nready\nend",
+    "new\nop Savepoint 0 0 0\nset mayAbort 1\nready\nend",
+    "new\nop Checkpoint 0 0 0\nready\nend",
+    "new\nop Vacuum 0 0 0\nready\nend",
+    "new\nop JournalMode 0 1 0\nready\nend",
+    "new\nop Integer 1 1 0\nop ResultRow 1 1 0\nset nMem 1\nready\nend",
+    /* resolveP2Values: the argument count of virtual-table opcodes */
+    "new\nop VUpdate 0 5 1\nop Integer 3 2 0\nop Integer 2 3 0\nop Integer 9 4 0\nop VFilter 0 1 3\n"
+    "op VUpdate 0 7 1\nset nMaxArg 2\nset nMem 8\nset nTab 1\nready\ndump\nend",
+    "new\nop VUpdate 0 5 1\nset nMaxArg 6\nset nMem 60\nready\nend",
+    /* ... seen in what is allocated beyond the op array, once the array has only 24 bytes left */
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n""op Integer 9 4 0\nop VFilter 0 1 3\nst\nready\nend",
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n""op Integer 1 4 0\nop VUpdate 0 5 3\nst\nready\nend",
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n""op Integer 1 4 0\nop Halt 0 0 0\nset nMaxArg 4\nst\nready\nend",
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n""op Integer 1 4 0\nop Halt 0 0 0\nset nMaxArg 3\nst\nready\nend",
+    /* makeReady: registers, parameters and cursors, in the unused end of the op array or beyond it */
+    "new\nready\nend",
+    "new\nset nMem 1\nready\nend",
+    "new\nset nTab 1\nready\nend",
+    "new\nset nMem 17\nset nTab 3\nset nVar 5\nset nMaxArg 4\nready\nend",
+    "new\nset nMem 16\nready\nend",
+    "new\nset nMem 17\nready\nend",
+    "new\nset nMem 18\nset nVar 1\nready\nend",
+    "new\nset nMem 5\nset nVar 12\nset nTab 2\nset nMaxArg 3\nready\nend",
+    "new\nset nMem 2\nset nVar 20\nset nMaxArg 150\nset nTab 9\nready\nend",
+    "new\nset explain 1\nready\nend",
+    "new\nset explain 2\nset nMem 30\nready\nend",
+    /* the op array grows: 42 slots, then doubling */
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nst\nop Noop 0 0 0\nst\n"
+    "op4int Integer 1 1 0 5\nst\nset nMem 3\nready\nend",
+    /* addOpList: jumps are relocated, and the array grows for the whole list */
+    "new\noplist 3 Integer 1 1 0 Goto 0 2 0 Halt 0 0 0\noplist 4 If 1 3 0 IfNot 1 0 0 Integer 5 2 9 Goto 0 1 0\n"
+    "dump\nst\nset nMem 2\nready\ndump\nend",
+    "new\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nst\n"
+    "oplist 3 Integer 1 1 0 Goto 0 2 0 Halt 0 0 0\nst\nset nMem 1\nready\nend",
+    /* SQLITE_LIMIT_VDBE_OP: the program cannot grow, and what the assembler does after the failure */
+    "new\nlimit 50\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\n"
+    "op Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Integer 3 1 0\n"
+    "st\nop Integer 4 2 0\nst\nop4int Integer 5 3 0 9\nop4 String8 0 1 0 0 lost\nop4 String8 0 1 0 dynamic lost\n"
+    "op4coll CollSeq 0 0 0 NOCASE\n"
+    "funccall 0 1 3 2 substr 0\nchp1 3 9\nchp2 3 9\nchp3 3 9\nchp5 9\nchop 3 Halt\njumphere 3\n"
+    "chp4 3 0 lost\nchp4int 3 9\nnoop 3\ndelprior Integer\ncur\noplist 2 Integer 1 1 0 Halt 0 0 0\nst\ndump\n"
+    "op4key OpenRead 0 2 0 1 0 0:NOCASE\nop4mem Variable 0 1 0 s a lost value\napp4mem i 5\napp4key 1 0 0:-\n"
+    "chp4key 3 1 0 0:-\nop4func Function 0 1 2 abs 1\ngetop 3\ngetop 0\nst\ndump\nend",
+    /* a program given up before it is made ready: its labels and its column names go with it */
+    "new\nlabel\nlabel\nop Goto 0 L0 0\nresolve L1\nresolve L0\nnumcols 2\ncolname 0 0 static abc\n"
+    "colname 1 0 transient a name that is copied\nst\ndump\nend",
+    /* sqlite3VdbeGetOp */
+    "new\nop Integer 1 1 0\nop Halt 0 0 0\ngetop 0\ngetop 1\ngetop 2\nend",
+    /* the mask of parameters whose binding forces a new prepare is kept only by SQLITE_PREPARE_SAVESQL */
+    "new\nexpmask 5\nsetsql 128 8 select 1\nexpmask 6\nsetsql 0 8 select 2\nend",
+    /* the names of the parameters move from the Parse to the statement */
+    "new\nset nVar 2\nvlist :abc 1\nvlist :d 2\nop Variable 1 1 0\nop Halt 0 0 0\nset nMem 1\nready\nend",
+    /* sqlite3VdbeNextOpcode in its three modes, with and without the sub-programs */
+    "new\nsub\nop OpenRead 5 2 0\nexplain 0 1 in the trigger\nop OpenWrite 6 3 0\nop Halt 0 0 0\nendsub\n"
+    "op OpenRead 0 2 0\nop OpenWrite 1 3 0\nop OpenWrite 2 3 0\nchp5 16\nop ReopenIdx 3 4 0\n"
+    "op4 Explain 7 0 0 0 a plan\nop4prog Program 1 0 2 0\nop Init 4 0 0\nop4prog Program 1 0 3 0\nop Halt 0 0 0\n"
+    "nextop 0 0\nnextop 0 1\nnextop 1 0\nnextop 1 1\nnextop 2 0\nnextop 2 1\nend",
+    /* no program is made for a connection that has failed an allocation */
+    "newfail",
+    "new\nlimit 41\nst\nop Noop 0 0 0\nst\nend",
+    /* the limit is on the slots, not on the opcodes: 84 slots are allowed by a limit of 84, not by 83 */
+    "new\nlimit 84\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop "
+    "Noop 0 0 0\nop Noop 0 0 0\n""op Noop 0 0 0\nst\nop Noop 0 0 0\nst\nend",
+    "new\nlimit 83\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop "
+    "0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\no"
+    "p Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0"
+    " 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop"
+    " Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 "
+    "0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop Noop 0 0 0\nop "
+    "Noop 0 0 0\nop Noop 0 0 0\n""op Noop 0 0 0\nst\nop Noop 0 0 0\nst\nend",
+    /* EXPLAIN: the listing, with every kind of P4 */
+    "new\nset explain 1\nlabel\nop Goto 0 L0 0\nop4 String8 0 1 0 0 text\nop4int Integer 1 2 0 -3\n"
+    "op4i64 Int64 0 3 0 12345678901234\nop4real Real 0 4 0 400921fb54442d18\nop4coll CollSeq 0 0 0 NOCASE\n"
+    "op4key OpenRead 0 2 0 2 1 0:BINARY 3:NOCASE 0:-\nop4func AggStep 0 1 2 count 1\nfunccall 0 1 3 2 substr 0\n"
+    "op4mem String8 0 4 0 s mem text\nop4mem String8 0 5 0 n\nop4tab OpenRead 1 2 0 t1\n"
+    "op4arr Permutation 0 0 0 2 1 0\nop Halt 0 0 0\nchp5 3\nresolve L0\nop Transaction 0 1 7\n"
+    "op4 Halt 1 2 0 static constraint failed\ngoto 1\nset nMem 5\nset nTab 2\nready\nlist\nend",
+    "new\nset explain 1\nready\nlist\nlist\nend",
+    "new\nset explain 1\nop Noop 0 0 0\nop Halt 0 0 0\nready\ninterrupt 1\nlist\ninterrupt 0\nlist\nend",
+    /* EXPLAIN QUERY PLAN: OP_Explain opcodes are made only then, and only they are listed */
+    "new\nexplain 0 1 not coded\nexplainparent\nst\ndump\nend",
+    "new\nset explain 2\nexplain 1 1 SCAN t1\nexplainparent\nop Rewind 0 0 0\nexplain 1 2 SEARCH t2 USING INDEX i2 (b=?)\n"
+    "explainparent\nexplain 0 3 USE TEMP B-TREE FOR ORDER BY\nexplainparent\nexplainpop\nexplainparent\nst\n"
+    "explain 0 4 SCALAR SUBQUERY\nexplainpop\nexplainparent\nexplainpop\nexplainparent\nexplain 0 5 at the top\n"
+    "op Halt 0 0 0\ndump\nset nTab 1\nready\nlist\nend",
+    /* sub-programs: the op array is taken, labels resolved, and EXPLAIN lists each sub-program once */
+    "new\nset explain 1\nset nMaxArg 1\nsub\nlabel\nop Integer 1 1 0\nop IfNot 1 L0 0\nop VUpdate 0 4 1\nresolve L0\n"
+    "op Halt 0 0 0\nset nMem 3\nset nTab 1\nst\nendsub\nst\nsub\nop Integer 2 1 0\nop Halt 0 0 0\nendsub\n"
+    "op4prog Program 1 0 2 0\nop4prog Program 1 0 3 1\nop4prog Program 1 0 4 0\nop Halt 0 0 0\ndump\n"
+    "set nMem 4\nready\nlist\nend",
+    "new\nset explain 2\nsub\nexplain 0 1 inside the trigger\nop Halt 0 0 0\nendsub\nexplain 0 2 outside\n"
+    "op4prog Program 1 0 2 0\nop Halt 0 0 0\nset nMem 4\nready\nlist\nend",
+    /* with SQLITE_TriggerEQP, EXPLAIN QUERY PLAN lists the sub-programs too, each after its OP_Init */
+    "new\nset explain 2\ntriggereqp 1\nsub\nset explain 2\nexplain 0 1 inside the trigger\nop Halt 0 0 0\nendsub\n"
+    "sub\nset explain 2\nop Integer 1 1 0\nexplain 1 2 second trigger\nexplain 0 3 its child\nop Halt 0 0 0\nendsub\n"
+    "explain 0 4 outside\nop4prog Program 1 0 2 1\nop4prog Program 1 0 3 0\nop4prog Program 1 0 4 1\n"
+    "op Halt 0 0 0\nset nMem 4\nready\nlist\nlist\nend",
+    /* appendP4 with text */
+    "new\nop Halt 0 0 0\napp4 static some static text\nop Halt 1 0 0\napp4 dynamic some dynamic text\n"
+    "op Halt 2 0 0\napp4 dynamic ~\nop Halt 3 0 0\napp4 static ^\ndump\nready\ndump\nend",
+    /* co-routines and schema parsing reach the statement being compiled */
+    "new\nset nTempReg 3\nset nRangeReg 5\nendco 4\nst\nparseschema 0 0 tbl_name='t1' AND type!='trigger'\nst\n"
+    "parseschema 1 1 ~\nusesbtree 3\nst\ndump\nend",
+    "new\nsub\nst\nfunccall 0 1 3 1 abs 0\nst\nendsub\nst\nend",
+    /* the last opcode: typeofColumn, changeP5, runOnlyOnce and reusable */
+    "new\nop Column 0 1 2\ntypeof 2\nop Column 0 1 3\ntypeof 2\nop Column 0 1 4\nchp5 64\ntypeof 4\n"
+    "op Integer 0 4 4\ntypeof 4\ndump\nend",
+    "new\nrunonce\nop Halt 0 0 0\ndump\nreusable\ndump\nend",
+    "new\nop Halt 0 0 0\nop Integer 1 1 0\nrunonce\ndump\nreusable\ndump\nend",
+    "new\nop Halt 0 0 0\nreusable\ndump\nend",
+    /* result column names */
+    "new\nnumcols 2\ncolnames\ncolname 0 0 static first\ncolname 1 0 transient second\ncolname 0 1 static INT\n"
+    "colname 1 3 transient t1\ncolname 1 4 static ~\ncolname 0 4 transient ^\ncolnames\nnumcols 3\ncolnames\n"
+    "colname 2 2 static main\ncolnames\nend",
+    /* the SQL text and double-quoted strings */
+    "new\nsetsql 0 9 select 1; select 2\nusesdq abc\ndblquote abc\ndblquote two words\nusesdq abc\nusesdq ab\n"
+    "usesdq two words\nusesdq ABC\nend",
+    "new\nsetsql 129 400 select \"a\" from t1\nend",
+  };
+  int i;
+  if( sqlite3_open(":memory:", &kvDb)!=SQLITE_OK ){ printf("open failed\n"); exit(1); }
+  sqlite3_db_config(kvDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
+  sqlite3_exec(kvDb, "create table t1(a,b); create table t2(c,d);", 0, 0, 0);
+  printf("# the assembler of vdbeaux.c (oracle/kat): \"> command\", then its results as \"< ...\" lines\n");
+  for(i=0; i<(int)(sizeof(azCase)/sizeof(azCase[0])); i++){
+    static char zScript[8000];
+    char *zLine, *zNext;
+    printf("case %d\n", i);
+    strcpy(zScript, azCase[i]);
+    for(zLine=zScript; zLine; zLine=zNext){
+      zNext = strchr(zLine, '\n');
+      if( zNext ){ *zNext = 0; zNext++; }
+      kvCommand(zLine);
+    }
+  }
+  sqlite3_close(kvDb);
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -3058,6 +3699,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "parser")==0 ){ katParser(); return 0; }
   if( strcmp(argv[1], "func")==0 ){ katFunc(); return 0; }
   if( strcmp(argv[1], "mem")==0 ){ kmMem(0); kmMem(1); return 0; }
+  if( strcmp(argv[1], "vdbe")==0 ){ katVdbe(); return 0; }
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;

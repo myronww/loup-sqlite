@@ -1,0 +1,1622 @@
+@mode(host.native)
+
+# Port of vdbeaux.c (SQLite 3.46.0 amalgamation), the part that builds a program: creating a Vdbe, adding
+# instructions, labels and their resolution, the P4 operand, the EXPLAIN listing, and making the program ready
+# to run. The record half of vdbeaux.c is in sqlite.vdbe.record.
+#
+# Differences from C (see also sqlite.vdbe.vdbeint):
+# - A Vdbe has no pParse, so the functions that C sends through v->pParse take the Parse first:
+#   addParseSchemaOp and endCoroutine. sqlite3VdbeParser has no counterpart.
+# - C passes every kind of P4 operand as a char* with its type. Here changeP4 and addOp4 take text, and each
+#   other kind has its own function (changeP4Int, changeP4Coll, changeP4KeyInfo, ...; addOp4Coll, ...;
+#   appendP4KeyInfo, ...), all following sqlite3VdbeChangeP4 and sqlite3VdbeAppendP4. sqlite3VdbeAddOp4Dup8
+#   is addOp4Int64 and addOp4Real.
+# - A P4 text is a list of bytes without a terminator. P4_STATIC and P4_DYNAMIC text is stored as a copy.
+# - sqlite3VdbeTakeOpArray writes into the SubProgram it is given, and returns the argument count.
+# - sqlite3VdbeAddOpList takes the opcodes as a flat list (opcode, p1, p2, p3 for each) and returns the address
+#   of the first, -1 where C returns NULL.
+# - sqlite3VdbeNextOpcode keeps the sub-programs it has seen in the list it is given (C: a BLOB of pointers in
+#   a register), and returns the result code, the next rowid, the address, and which program the address is
+#   in: -1 for the main program, else an index into the list. sqlite3VdbeList keeps that list in the Vdbe
+#   (C: register 9).
+# - The op array is charged as C allocates it (decision 0005), so the SQLITE_LIMIT_VDBE_OP and out-of-memory
+#   paths behave as in C; the registers, parameters and cursors are charged what C allocates for them beyond
+#   the unused end of the op array. P4 text and the small objects are not charged.
+# - sqlite3VdbeCreate returns None when the connection has already failed an allocation, where C's allocation
+#   of the Vdbe fails.
+# - After a failed allocation sqlite3VdbeGetOp answers a new empty instruction each time, where C answers one
+#   static dummy that keeps what callers write to it.
+# Left out:
+# - the connection's list of statements (db->pVdbe) in sqlite3VdbeCreate and sqlite3VdbeDelete, sqlite3VdbeSwap,
+#   the cursors, the frames, and halt, reset and finalize: the statement lifecycle (the rest of this file);
+# - sqlite3VdbeSetP4KeyInfo: with build.c's sqlite3KeyInfoOfIndex, which is above this module;
+# - the progress check of resizeResolveLabel (sqlite3ProgressCheck, with the progress handler, E10 s2);
+# - the comments (sqlite3VdbeComment, sqlite3VdbeNoopComment, sqlite3VdbeDisplayComment: no
+#   SQLITE_ENABLE_EXPLAIN_COMMENTS), sqlite3VdbeScanStatus* (no SQLITE_ENABLE_STMT_SCANSTATUS), displayP4Expr (no
+#   SQLITE_ENABLE_CURSOR_HINTS), sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and the SQLITE_DEBUG
+#   functions (sqlite3VdbeAssertMayAbort, sqlite3VdbeReleaseRegisters, sqlite3VdbePrintOp, ...);
+# - P4_VTAB (E23): sqlite3VtabLock in changeP4, and "vtab:%p" in displayP4.
+# C prints a P4_TABLEREF operand as the bytes of the Table object taken for text; displayP4 prints nothing.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
+                           SQLITE_DONE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_VDBE_OP);
+from sqlite.db import (Sqlite3, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP);
+from sqlite.collseq import (CollSeq);
+from sqlite.api.main import (errStr);
+from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree, oomFault);
+from sqlite.compile.objects import (FuncDef, Table, OE_Abort, NC_SelfRef, OPFLAG_TYPEOFARG, OPFLAG_P2ISREG,
+                                    KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL);
+from sqlite.parse.context import (Parse);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
+from sqlite.util.util import (strlen30);
+from sqlite.util.printf import (PrintfArg, StrAccum, mprintfInternal);
+from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Undefined, MEM_Str, MEM_Int, MEM_IntReal, MEM_Real,
+                                 MEM_Agg, MEM_Dyn, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
+                                 valueFree, xdelStatic, xdelTransient);
+from sqlite.vdbe.record import (KeyInfo, keyInfoUnref);
+from sqlite.vdbe.opcodes import (OP_Init, OP_Goto, OP_String8, OP_Null, OP_Integer, OP_ResultRow, OP_PureFunc,
+                                 OP_Function, OP_Explain, OP_ParseSchema, OP_EndCoroutine, OP_Expire, OP_Noop,
+                                 OP_Transaction, OP_AutoCommit, OP_Savepoint, OP_Checkpoint, OP_Vacuum,
+                                 OP_JournalMode, OP_VUpdate, OP_VFilter, OP_Column, OP_OpenRead, OP_OpenWrite,
+                                 OP_ReopenIdx, OPFLG_JUMP, SQLITE_MX_JUMP_OPCODE, opcodeProperty, opcodeName);
+from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, Sqlite3Context, P4_NOTUSED, P4_STATIC, P4_COLLSEQ,
+                                 P4_INT32, P4_SUBPROGRAM, P4_TABLE, P4_DYNAMIC, P4_FUNCDEF, P4_KEYINFO, P4_MEM,
+                                 P4_VTAB, P4_REAL, P4_INT64, P4_INTARRAY, P4_FUNCCTX, P4_TABLEREF, COLNAME_N,
+                                 SQLITE_PREPARE_SAVESQL, SIZEOF_OP, SIZEOF_MEM, SIZEOF_PTR, ADDR, VDBE_INIT_STATE,
+                                 VDBE_READY_STATE, VDBE_RUN_STATE);
+
+# C: sizeof(sqlite3_context) with one argument, on the oracle build
+const SIZEOF_CONTEXT: int = 56;
+
+# The table reference of a P4_TABLEREF operand is given back with build.c's sqlite3DeleteTable, which is above
+# this module: sqlite.compile.prepare's installCompiler installs it.
+safe func noDeleteTable(pTab: Option[Table]): void {
+    panic("sqlite.vdbe.vdbeaux: sqlite3DeleteTable is not installed (run sqlite.compile.prepare.installCompiler)");
+}
+var gDeleteTable: fn(Option[Table]): void = noDeleteTable;
+
+# Installs build.c's sqlite3DeleteTable (sqlite.compile.prepare.installCompiler).
+pub safe func installDeleteTable(xDeleteTable: fn(Option[Table]): void): void {
+    gDeleteTable = xDeleteTable;
+}
+
+# C: ROUND8, ROUNDDOWN8
+func round8(n: int): int {
+    return (n + 7) & bnot 7;
+}
+func roundDown8(n: int): int {
+    return n & bnot 7;
+}
+
+# Create a new virtual database engine.
+# C: sqlite3VdbeCreate
+pub safe func vdbeCreate(pParse0: Parse): Option[Vdbe] {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let p = Vdbe(db);
+    if (db.mallocFailed) { return None; }
+    pParse.pVdbe = Some(p);
+    addOp2(p, OP_Init, 0, 1);
+    return Some(p);
+}
+
+# Change the error string stored in Vdbe.zErrMsg
+# C: sqlite3VdbeError
+pub safe func vdbeError(p0: Vdbe, zFormat: string, args: list[PrintfArg]): void {
+    let p = p0;
+    p.zErrMsg = mprintfInternal(p.db.aLimit[SQLITE_LIMIT_LENGTH], zFormat, args);
+}
+
+# Remember the SQL string for a prepared statement: the first n bytes of z.
+# C: sqlite3VdbeSetSql
+pub safe func vdbeSetSql(p0: Option[Vdbe], z: list[uint8], n: int, prepFlags: int): void {
+    match (p0) {
+        Some(p) => {
+            let q = p;
+            q.prepFlags = prepFlags;
+            if ((prepFlags & SQLITE_PREPARE_SAVESQL) == 0) {
+                q.expmask = 0;
+            }
+            q.zSql = Some(textPrefix(z, n));
+        }
+        None => {}
+    }
+}
+
+# A copy of z up to its first n bytes, or its first zero byte (C: sqlite3DbStrNDup).
+func textPrefix(z: list[uint8], n: int): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i < n && i < z.len() && z[i] != 0) {
+        out.push(z[i]);
+        i += 1;
+    }
+    return out;
+}
+
+# Add a new element to the Vdbe.pDblStr list.
+# C: sqlite3VdbeAddDblquoteStr
+pub safe func addDblquoteStr(db: Sqlite3, p0: Option[Vdbe], z: list[uint8]): void {
+    match (p0) {
+        Some(p) => {
+            let q = p;
+            q.pDblStr.push(textPrefix(z, z.len()));
+        }
+        None => {}
+    }
+}
+
+# Return true if the given SQL string is a double-quoted string literal of the statement: zId is the
+# identifier, already dequoted.
+# C: sqlite3VdbeUsesDoubleQuotedString
+pub func usesDoubleQuotedString(pVdbe: Vdbe, zId: list[uint8]): bool {
+    var i = 0;
+    while (i < pVdbe.pDblStr.len()) {
+        if (pVdbe.pDblStr[i] == zId) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+# Resize the Vdbe.aOp array so that it is at least nOp elements larger than its current size. nOp is guaranteed
+# to be less than or equal to 1024/sizeof(Op).
+#
+# If an out-of-memory error occurs while resizing the array, return SQLITE_NOMEM. In this case Vdbe.aOp and
+# Vdbe.szOpAlloc remain unchanged (this is so that any opcodes already allocated can be correctly deallocated
+# along with the rest of the Vdbe).
+# C: growOpArray
+safe func growOpArray(v0: Vdbe, nOp: int): int {
+    let v = v0;
+    let db = v.db;
+    let nNew = if (v.nOpAlloc != 0) { 2 * v.nOpAlloc } else { 1024 / SIZEOF_OP };
+    # Ensure that the size of a VDBE does not grow too large
+    if (nNew > db.aLimit[SQLITE_LIMIT_VDBE_OP]) {
+        oomFault(db);
+        return SQLITE_NOMEM;
+    }
+    if (db.mallocFailed) { return SQLITE_NOMEM; }
+    let size = dbReallocOrFree(Some(db), v.szOpAlloc, nNew * SIZEOF_OP);
+    if (size == 0) {
+        # C keeps the old allocation, to free it with the Vdbe; here the failed charge is already given back.
+        v.szOpAlloc = 0;
+        return SQLITE_NOMEM;
+    }
+    v.szOpAlloc = size;
+    v.nOpAlloc = size / SIZEOF_OP;
+    return SQLITE_OK;
+}
+
+# Add a new instruction to the list of instructions current in the VDBE. Return the address of the new
+# instruction.
+#
+# Parameters:
+#
+#    p               The VDBE
+#
+#    op              The opcode for this instruction
+#
+#    p1, p2, p3, p4  Operands
+# C: sqlite3VdbeAddOp0
+pub safe func addOp0(p: Vdbe, op: int): int {
+    return addOp3(p, op, 0, 0, 0);
+}
+
+# C: sqlite3VdbeAddOp1
+pub safe func addOp1(p: Vdbe, op: int, p1: int): int {
+    return addOp3(p, op, p1, 0, 0);
+}
+
+# C: sqlite3VdbeAddOp2
+pub safe func addOp2(p: Vdbe, op: int, p1: int, p2: int): int {
+    return addOp3(p, op, p1, p2, 0);
+}
+
+# C: sqlite3VdbeAddOp3, growOp3
+pub safe func addOp3(p0: Vdbe, op: int, p1: int, p2: int, p3: int): int {
+    let p = p0;
+    let i = p.nOp;
+    if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: addOp3 on a program that is not being built"); }
+    if (op < 0 || op >= 0xff) { panic("vdbeaux: addOp3: bad opcode"); }
+    if (p.nOpAlloc <= i) {
+        if (growOpArray(p, 1) != SQLITE_OK) { return 1; }
+    }
+    let pOp = VdbeOp();
+    pOp.opcode = op;
+    pOp.p1 = p1;
+    pOp.p2 = p2;
+    pOp.p3 = p3;
+    p.aOp.push(pOp);
+    p.nOp += 1;
+    return i;
+}
+
+# Add an opcode that includes the p4 value as an integer.
+# C: sqlite3VdbeAddOp4Int, addOp4IntSlow
+pub safe func addOp4Int(p0: Vdbe, op: int, p1: int, p2: int, p3: int, p4: int): int {
+    let p = p0;
+    let addr = addOp3(p, op, p1, p2, p3);
+    if (!p.db.mallocFailed) {
+        let pOp = p.aOp[addr];
+        pOp.p4type = P4_INT32;
+        pOp.p4i = p4;
+    }
+    return addr;
+}
+
+# Generate code for an unconditional jump to instruction iDest
+# C: sqlite3VdbeGoto
+pub safe func vdbeGoto(p: Vdbe, iDest: int): int {
+    return addOp3(p, OP_Goto, 0, iDest, 0);
+}
+
+# Generate code to cause the string zStr to be loaded into register iDest
+# C: sqlite3VdbeLoadString
+pub safe func loadString(p: Vdbe, iDest: int, zStr: list[uint8]): int {
+    return addOp4(p, OP_String8, 0, iDest, 0, Some(zStr), 0);
+}
+
+# Generate code that initializes multiple registers to string or integer constants. The registers begin with
+# iDest and increase consecutively. One register is initialized for each character in zTypes[]. For each "s"
+# character in zTypes[], the register is a string if the argument is text, or OP_Null if the value is Null.
+# For each "i" character in zTypes[], the register is initialized to an integer.
+#
+# If the input string does not end with "X" then an OP_ResultRow instruction is generated for the values
+# inserted.
+# C: sqlite3VdbeMultiLoad
+pub safe func multiLoad(p: Vdbe, iDest: int, zTypes: string, args: list[PrintfArg]): void {
+    let t = textBytes(zTypes);
+    var i = 0;
+    while (i < t.len()) {
+        let c = t[i] as int;
+        if (c == 115) {          # 's'
+            match (args[i]) {
+                PrintfArg.Text(z) => { addOp4(p, OP_String8, 0, iDest + i, 0, Some(z), 0); }
+                _ => { addOp4(p, OP_Null, 0, iDest + i, 0, None, 0); }
+            }
+        } else if (c == 105) {   # 'i'
+            match (args[i]) {
+                PrintfArg.Int(v) => { addOp2(p, OP_Integer, v, iDest + i); }
+                _ => { panic("vdbeaux: multiLoad: an 'i' needs an Int"); }
+            }
+        } else {
+            return;
+        }
+        i += 1;
+    }
+    addOp2(p, OP_ResultRow, iDest, i);
+}
+
+# Add an opcode that includes the p4 value as text: n bytes of zP4 copied (all of it when n is 0), or zP4 as
+# P4_STATIC or P4_DYNAMIC text.
+# C: sqlite3VdbeAddOp4
+pub safe func addOp4(p: Vdbe, op: int, p1: int, p2: int, p3: int, zP4: Option[list[uint8]], p4type: int): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4(p, addr, zP4, p4type);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_COLLSEQ
+pub safe func addOp4Coll(p: Vdbe, op: int, p1: int, p2: int, p3: int, pColl: Option[CollSeq]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Coll(p, addr, pColl);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_KEYINFO
+pub safe func addOp4KeyInfo(p: Vdbe, op: int, p1: int, p2: int, p3: int, pKeyInfo: Option[KeyInfo]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4KeyInfo(p, addr, pKeyInfo);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_FUNCDEF
+pub safe func addOp4Func(p: Vdbe, op: int, p1: int, p2: int, p3: int, pFunc: Option[FuncDef]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Func(p, addr, pFunc);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_MEM
+pub safe func addOp4Mem(p: Vdbe, op: int, p1: int, p2: int, p3: int, pMem: Option[Mem]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Mem(p, addr, pMem);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_TABLE or P4_TABLEREF
+pub safe func addOp4Table(p: Vdbe, op: int, p1: int, p2: int, p3: int, pTab: Option[Table], p4type: int): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Table(p, addr, pTab, p4type);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_SUBPROGRAM
+pub safe func addOp4Program(p: Vdbe, op: int, p1: int, p2: int, p3: int, pProgram: Option[SubProgram]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Program(p, addr, pProgram);
+    return addr;
+}
+
+# C: sqlite3VdbeAddOp4 with P4_INTARRAY: ai holds the count, then the values
+pub safe func addOp4IntArray(p: Vdbe, op: int, p1: int, p2: int, p3: int, ai: list[int]): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4IntArray(p, addr, ai);
+    return addr;
+}
+
+# Add an OP_Function or OP_PureFunc opcode.
+#
+# The eCallCtx argument is information (typically taken from Expr.op2) that describes the calling context of
+# the function. 0 means a general function call. NC_IsCheck means called by a check constraint, NC_IdxExpr
+# means called as part of an index expression. NC_PartIdx means in the WHERE clause of a partial index.
+# NC_GenCol means called while computing a generated column value. 0 is the usual case.
+# C: sqlite3VdbeAddFunctionCall
+pub safe func addFunctionCall(pParse0: Parse, p1: int, p2: int, p3: int, nArg: int, pFunc: FuncDef,
+                              eCallCtx: int): int {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let nByte = SIZEOF_CONTEXT + (nArg - 1) * SIZEOF_PTR;
+    let pCtx = Sqlite3Context();
+    let charge = dbMallocRaw(Some(pParse.db), nByte);
+    if (charge == 0) {
+        # C: freeEphemeralFunction(pParse->db, pFunc)
+        return 0;
+    }
+    pCtx.charge = charge;
+    pCtx.pFunc = Some(pFunc);
+    pCtx.argc = nArg;
+    pCtx.iOp = currentAddr(v);
+    let addr = addOp3(v, if (eCallCtx != 0) { OP_PureFunc } else { OP_Function }, p1, p2, p3);
+    changeP4Ctx(v, addr, pCtx);
+    changeP5(v, eCallCtx & NC_SelfRef);
+    mayAbort(pParse);
+    return addr;
+}
+
+# The code generator calls this routine if it ever generates code that might abort and thus require a
+# statement journal (C: sqlite3MayAbort, of build.c, which is above this module).
+safe func mayAbort(pParse0: Parse): void {
+    match (pParse0.pToplevel) {
+        Some(t) => { let top = t; top.mayAbort = 1; }
+        None => { let top = pParse0; top.mayAbort = 1; }
+    }
+}
+
+# Add an opcode that includes the p4 value with a P4_INT64 type.
+# C: sqlite3VdbeAddOp4Dup8 with P4_INT64
+pub safe func addOp4Int64(p: Vdbe, op: int, p1: int, p2: int, p3: int, v: int): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Int64(p, addr, v);
+    return addr;
+}
+
+# Add an opcode that includes the p4 value with a P4_REAL type.
+# C: sqlite3VdbeAddOp4Dup8 with P4_REAL
+pub safe func addOp4Real(p: Vdbe, op: int, p1: int, p2: int, p3: int, r: float): int {
+    let addr = addOp3(p, op, p1, p2, p3);
+    changeP4Real(p, addr, r);
+    return addr;
+}
+
+# Return the address of the current EXPLAIN QUERY PLAN baseline. 0 means "none".
+# C: sqlite3VdbeExplainParent
+pub safe func explainParent(pParse: Parse): int {
+    if (pParse.addrExplain == 0) { return 0; }
+    let pOp = getOp(pParse.pVdbe.unwrap(), pParse.addrExplain);
+    return pOp.p2;
+}
+
+# Add a new OP_Explain opcode.
+#
+# If the bPush flag is true, then make this opcode the parent for subsequent Explains until
+# sqlite3VdbeExplainPop() is called.
+# C: sqlite3VdbeExplain (without SQLITE_DEBUG, which adds the opcodes to every program)
+pub safe func vdbeExplain(pParse0: Parse, bPush: bool, zFmt: string, args: list[PrintfArg]): int {
+    let pParse = pParse0;
+    var addr = 0;
+    if (pParse.explain == 2) {
+        let zMsg = mprintfInternal(pParse.db.aLimit[SQLITE_LIMIT_LENGTH], zFmt, args);
+        let v = pParse.pVdbe.unwrap();
+        let iThis = v.nOp;
+        addr = addOp4(v, OP_Explain, iThis, pParse.addrExplain, 0, zMsg, P4_DYNAMIC);
+        if (bPush) {
+            pParse.addrExplain = iThis;
+        }
+    }
+    return addr;
+}
+
+# Pop the EXPLAIN QUERY PLAN stack one level.
+# C: sqlite3VdbeExplainPop
+pub safe func explainPop(pParse0: Parse): void {
+    let pParse = pParse0;
+    pParse.addrExplain = explainParent(pParse);
+}
+
+# Add an OP_ParseSchema opcode. This routine is broken out from sqlite3VdbeAddOp4() since it needs to also
+# needs to mark all btrees as having been used by the VDBE.
+#
+# The zWhere string must have been obtained from sqlite3_malloc(). This routine will take ownership of the
+# allocated memory.
+# C: sqlite3VdbeAddParseSchemaOp (pParse is C's p->pParse)
+pub safe func addParseSchemaOp(pParse: Parse, p: Vdbe, iDb: int, zWhere: Option[list[uint8]], p5: int): void {
+    addOp4(p, OP_ParseSchema, iDb, 0, 0, zWhere, P4_DYNAMIC);
+    changeP5(p, p5);
+    var j = 0;
+    while (j < p.db.aDb.len()) {
+        usesBtree(p, j);
+        j += 1;
+    }
+    mayAbort(pParse);
+}
+
+# Insert the end of a co-routine
+# C: sqlite3VdbeEndCoroutine (pParse is C's v->pParse)
+pub safe func endCoroutine(pParse0: Parse, v: Vdbe, regYield: int): void {
+    let pParse = pParse0;
+    addOp1(v, OP_EndCoroutine, regYield);
+    # Clear the temporary register cache, thereby ensuring that each co-routine has its own independent set of
+    # registers, because co-routines might expect their registers to be preserved across an OP_Yield, and that
+    # could cause problems if two or more co-routines are using the same temporary register.
+    pParse.nTempReg = 0;
+    pParse.nRangeReg = 0;
+}
+
+# Create a new symbolic label for an instruction that has yet to be coded. The symbolic label is really just a
+# negative number. The label can be used as the P2 value of an operation. Later, when the label is resolved to
+# a specific address, the VDBE will scan through its operation list and change all values of P2 which match the
+# label into the resolved address.
+#
+# The VDBE knows that a P2 value is a label because labels are always negative and P2 values are suppose to be
+# non-negative. Hence, a negative P2 value is a label that has yet to be resolved. (Later:) This is only true
+# for opcodes that have the OPFLG_JUMP property.
+#
+# Variable usage notes:
+#
+#     Vdbe.aLabel[x]      Stores the address that the x-th label resolves into. For testing (SQLITE_DEBUG),
+#                         unresolved labels stores -1, but that is not required.
+#     Vdbe.nLabelAlloc    Number of slots allocated to Vdbe.aLabel[]
+#     Vdbe.nLabel         The *negative* of the number of labels that have been issued. The negative is stored
+#                         because that gives a performance improvement over storing the equivalent positive
+#                         value.
+# C: sqlite3VdbeMakeLabel
+pub safe func makeLabel(pParse: Parse): int {
+    let v = pParse.pVdbe.unwrap();
+    v.nLabel -= 1;
+    return v.nLabel;
+}
+
+# Resolve label "x" to be the address of the next instruction to be inserted. The parameter "x" must have been
+# obtained from a prior call to sqlite3VdbeMakeLabel().
+# C: resizeResolveLabel
+safe func resizeResolveLabel(v0: Vdbe, j: int): void {
+    let v = v0;
+    let nNewSize = 10 - v.nLabel;
+    let charge = dbReallocOrFree(Some(v.db), v.labelCharge, nNewSize * 4);
+    v.labelCharge = charge;
+    if (charge == 0) {
+        v.aLabel = [];
+        v.nLabelAlloc = 0;
+    } else {
+        var i = v.aLabel.len();
+        while (i < nNewSize) {
+            v.aLabel.push(-1);
+            i += 1;
+        }
+        v.nLabelAlloc = nNewSize;
+        v.aLabel[j] = v.nOp;
+    }
+}
+
+# C: sqlite3VdbeResolveLabel
+pub safe func resolveLabel(v0: Vdbe, x: int): void {
+    let v = v0;
+    let j = ADDR(x);
+    if (v.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: resolveLabel on a program that is not being built"); }
+    if (j < 0 || j >= -v.nLabel) { panic("vdbeaux: resolveLabel: not a label of this program"); }
+    if (v.nLabelAlloc + v.nLabel < 0) {
+        resizeResolveLabel(v, j);
+    } else {
+        # Labels may only be resolved once
+        if (v.aLabel[j] != -1) { panic("vdbeaux: resolveLabel: the label is already resolved"); }
+        v.aLabel[j] = v.nOp;
+    }
+}
+
+# Mark the VDBE as one that can only be run one time.
+# C: sqlite3VdbeRunOnlyOnce
+pub safe func runOnlyOnce(p: Vdbe): void {
+    addOp2(p, OP_Expire, 1, 1);
+}
+
+# Mark the VDBE as one that can be run multiple times.
+# C: sqlite3VdbeReusable
+pub safe func reusable(p: Vdbe): void {
+    var i = 1;
+    while (i < p.nOp) {
+        if (p.aOp[i].opcode == OP_Expire) {
+            let pOp = p.aOp[1];
+            pOp.opcode = OP_Noop;
+            break;
+        }
+        i += 1;
+    }
+}
+
+# This routine is called after all opcodes have been inserted. It loops through all the opcodes and fixes up
+# some details.
+#
+# (1) For each jump instruction with a negative P2 value (a label) resolve the P2 value to an actual address.
+#
+# (2) Compute the maximum number of arguments used by any SQL function and return it (C: store that value in
+#     *pMaxFuncArgs).
+#
+# (3) Update the Vdbe.readOnly and Vdbe.bIsReader flags to accurately indicate what the prepared statement
+#     actually does.
+#
+# (4) (discontinued)
+#
+# (5) Reclaim the memory allocated for storing labels.
+#
+# This routine will only function correctly if the mkopcodeh.tcl generator script numbers the opcodes
+# correctly. Changes to this routine must be coordinated with changes to mkopcodeh.tcl.
+# C: resolveP2Values
+safe func resolveP2Values(p0: Vdbe, nMaxArgs0: int): int {
+    let p = p0;
+    var nMaxArgs = nMaxArgs0;
+    p.readOnly = true;
+    p.bIsReader = false;
+    var i = p.nOp - 1;
+    if (p.aOp[0].opcode != OP_Init) { panic("vdbeaux: resolveP2Values: the program does not start with OP_Init"); }
+    while (true) {   # Loop terminates when it reaches the OP_Init opcode
+        let pOp = p.aOp[i];
+        # Only JUMP opcodes and the short list of special opcodes in the switch below need to be considered. The
+        # mkopcodeh.tcl generator script groups all these opcodes together near the front of the opcode list.
+        # Skip any opcode that does not need processing by virtual of the fact that it is larger than
+        # SQLITE_MX_JUMP_OPCODE, as a performance optimization.
+        if (pOp.opcode <= SQLITE_MX_JUMP_OPCODE) {
+            let op = pOp.opcode;
+            if (op == OP_Transaction || op == OP_AutoCommit || op == OP_Savepoint) {
+                if (op == OP_Transaction && pOp.p2 != 0) { p.readOnly = false; }
+                p.bIsReader = true;
+            } else if (op == OP_Checkpoint || op == OP_Vacuum || op == OP_JournalMode) {
+                p.readOnly = false;
+                p.bIsReader = true;
+            } else if (op == OP_Init) {
+                break;
+            } else if (op == OP_VUpdate) {
+                if (pOp.p2 > nMaxArgs) { nMaxArgs = pOp.p2; }
+            } else {
+                if (op == OP_VFilter) {
+                    let n = p.aOp[i - 1].p1;
+                    if (n > nMaxArgs) { nMaxArgs = n; }
+                }
+                if (pOp.p2 < 0) {
+                    # The mkopcodeh.tcl script has so arranged things that the only non-jump opcodes less than
+                    # SQLITE_MX_JUMP_OPCODE are guaranteed to have a positive value for P2.
+                    pOp.p2 = p.aLabel[ADDR(pOp.p2)];
+                }
+            }
+        }
+        i -= 1;
+    }
+    if (p.labelCharge != 0) {
+        dbFree(Some(p.db), p.labelCharge);
+        p.labelCharge = 0;
+    }
+    p.aLabel = [];
+    p.nLabelAlloc = 0;
+    p.nLabel = 0;
+    return nMaxArgs;
+}
+
+# Return the address of the next instruction to be inserted.
+# C: sqlite3VdbeCurrentAddr
+pub func currentAddr(p: Vdbe): int {
+    return p.nOp;
+}
+
+# This function gives the array of VdbeOp structures of the VM to pProgram, with their number. Before it does,
+# it sets the pnMaxArg value (returned here) to the larger of its current value and the number of entries in
+# the Vdbe.apArg[] array required to execute the program.
+# C: sqlite3VdbeTakeOpArray (C returns the array, and writes the number of opcodes and arguments)
+pub safe func takeOpArray(p0: Vdbe, pProgram0: SubProgram, nMaxArg: int): int {
+    let p = p0;
+    let pProgram = pProgram0;
+    # Check that sqlite3VdbeUsesBtree() was not called on this VM
+    if (p.btreeMask != 0) { panic("vdbeaux: takeOpArray: the program uses a b-tree"); }
+    let n = resolveP2Values(p, nMaxArg);
+    pProgram.nOp = p.nOp;
+    var i = 0;
+    while (i < p.nOp) {
+        pProgram.aOp.push(p.aOp[i]);
+        i += 1;
+    }
+    pProgram.charge = p.szOpAlloc;
+    p.aOp = [];
+    p.szOpAlloc = 0;
+    return n;
+}
+
+# Add a whole list of operations to the operation stack. Return the address of the first operation added
+# (C: a pointer to it), -1 if the op array cannot grow.
+# C: sqlite3VdbeAddOpList
+pub safe func addOpList(p0: Vdbe, nOp: int, aOp: list[int], iLineno: int): int {
+    let p = p0;
+    if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: addOpList on a program that is not being built"); }
+    if (p.nOp + nOp > p.nOpAlloc && growOpArray(p, nOp) != SQLITE_OK) {
+        return -1;
+    }
+    let iFirst = p.nOp;
+    var i = 0;
+    while (i < nOp) {
+        let pOut = VdbeOp();
+        pOut.opcode = aOp[4 * i];
+        pOut.p1 = aOp[4 * i + 1];
+        pOut.p2 = aOp[4 * i + 2];
+        if ((opcodeProperty(pOut.opcode) & OPFLG_JUMP) != 0 && pOut.p2 > 0) {
+            pOut.p2 += p.nOp;
+        }
+        pOut.p3 = aOp[4 * i + 3];
+        p.aOp.push(pOut);
+        i += 1;
+    }
+    p.nOp += nOp;
+    return iFirst;
+}
+
+# Change the value of the opcode, or P1, P2, P3, or P5 operands for a specific instruction.
+# C: sqlite3VdbeChangeOpcode
+pub safe func changeOpcode(p: Vdbe, addr: int, iNewOpcode: int): void {
+    let pOp = getOp(p, addr);
+    pOp.opcode = iNewOpcode;
+}
+
+# C: sqlite3VdbeChangeP1
+pub safe func changeP1(p: Vdbe, addr: int, val: int): void {
+    let pOp = getOp(p, addr);
+    pOp.p1 = val;
+}
+
+# C: sqlite3VdbeChangeP2
+pub safe func changeP2(p: Vdbe, addr: int, val: int): void {
+    let pOp = getOp(p, addr);
+    pOp.p2 = val;
+}
+
+# C: sqlite3VdbeChangeP3
+pub safe func changeP3(p: Vdbe, addr: int, val: int): void {
+    let pOp = getOp(p, addr);
+    pOp.p3 = val;
+}
+
+# C: sqlite3VdbeChangeP5
+pub safe func changeP5(p: Vdbe, p5: int): void {
+    if (p.nOp > 0) {
+        let pOp = p.aOp[p.nOp - 1];
+        pOp.p5 = p5;
+    }
+}
+
+# If the previous opcode is an OP_Column that delivers results into register iDest, then add the
+# OPFLAG_TYPEOFARG flag to that opcode.
+# C: sqlite3VdbeTypeofColumn
+pub safe func typeofColumn(p: Vdbe, iDest: int): void {
+    let pOp = getLastOp(p);
+    if (pOp.p3 == iDest && pOp.opcode == OP_Column) {
+        pOp.p5 = pOp.p5 | OPFLAG_TYPEOFARG;
+    }
+}
+
+# Change the P2 operand of instruction addr so that it points to the address of the next instruction to be
+# coded.
+# C: sqlite3VdbeJumpHere
+pub safe func jumpHere(p: Vdbe, addr: int): void {
+    changeP2(p, addr, p.nOp);
+}
+
+# Change the P2 operand of the jump instruction at addr so that the jump lands on the next opcode. Or if the
+# jump instruction was the previous opcode (and is thus a no-op) then simply back up the next instruction
+# counter by one slot so that the jump is overwritten by the next inserted opcode.
+#
+# This routine is an optimization of sqlite3VdbeJumpHere() that strives to omit jumps that will never be taken
+# but are still coded because the caller does not know they are useless at the time of coding.
+# C: sqlite3VdbeJumpHereOrPopInst
+pub safe func jumpHereOrPopInst(p0: Vdbe, addr: int): void {
+    let p = p0;
+    if (addr == p.nOp - 1) {
+        p.aOp.pop();
+        p.nOp -= 1;
+    } else {
+        changeP2(p, addr, p.nOp);
+    }
+}
+
+# Delete a P4 value if necessary: what the operand holds that is counted or charged.
+# C: freeP4, freeP4Mem, freeP4FuncCtx, freeEphemeralFunction
+safe func freeP4(db: Sqlite3, pOp0: VdbeOp): void {
+    let pOp = pOp0;
+    let p4type = pOp.p4type;
+    if (p4type == P4_FUNCCTX) {
+        match (pOp.pCtx) {
+            Some(c) => {
+                let ctx = c;
+                dbFree(Some(db), ctx.charge);
+                ctx.charge = 0;
+            }
+            None => {}
+        }
+    } else if (p4type == P4_KEYINFO) {
+        keyInfoUnref(pOp.pKeyInfo);
+    } else if (p4type == P4_MEM) {
+        match (pOp.pMem) {
+            Some(m) => { valueFree(edits: m); }
+            None => {}
+        }
+    } else if (p4type == P4_TABLEREF) {
+        gDeleteTable(pOp.pTab);
+    }
+}
+
+# Sets the P4 of pOp to nothing.
+safe func clearP4(pOp0: VdbeOp): void {
+    let pOp = pOp0;
+    pOp.p4type = P4_NOTUSED;
+    pOp.p4i = 0;
+    pOp.p4r = 0.0;
+    pOp.p4z = None;
+    pOp.p4ai = [];
+    pOp.pFunc = None;
+    pOp.pCtx = None;
+    pOp.pColl = None;
+    pOp.pMem = None;
+    pOp.pKeyInfo = None;
+    pOp.pProgram = None;
+    pOp.pTab = None;
+}
+
+# Free the space allocated for aOp and any p4 values allocated for the opcodes contained within. If aOp is not
+# empty it is assumed to contain nOp entries.
+# C: vdbeFreeOpArray
+pub safe func vdbeFreeOpArray(db: Sqlite3, aOp: list[VdbeOp], nOp: int, charge: int): void {
+    var i = if (aOp.len() < nOp) { aOp.len() - 1 } else { nOp - 1 };
+    while (i >= 0) {
+        if (aOp[i].p4type <= P4_DYNAMIC) { freeP4(db, aOp[i]); }
+        i -= 1;
+    }
+    dbFree(Some(db), charge);
+}
+
+# Link the SubProgram object passed as the second argument into the linked list at Vdbe.pProgram. This list is
+# used to delete all sub-program objects when the VM is no longer required.
+# C: sqlite3VdbeLinkSubProgram
+pub safe func linkSubProgram(pVdbe0: Vdbe, p0: SubProgram): void {
+    let pVdbe = pVdbe0;
+    let p = p0;
+    p.pNext = pVdbe.pProgram;
+    pVdbe.pProgram = Some(p);
+}
+
+# Return true if the given Vdbe has any SubPrograms.
+# C: sqlite3VdbeHasSubProgram
+pub func hasSubProgram(pVdbe: Vdbe): bool {
+    return pVdbe.pProgram != None;
+}
+
+# Change the opcode at addr into OP_Noop
+# C: sqlite3VdbeChangeToNoop
+pub safe func changeToNoop(p: Vdbe, addr: int): bool {
+    if (p.db.mallocFailed) { return false; }
+    let pOp = p.aOp[addr];
+    freeP4(p.db, pOp);
+    clearP4(pOp);
+    pOp.opcode = OP_Noop;
+    return true;
+}
+
+# If the last opcode is "op" and it is not a jump destination, then remove it. Return true if and only if an
+# opcode was removed.
+# C: sqlite3VdbeDeletePriorOpcode
+pub safe func deletePriorOpcode(p: Vdbe, op: int): bool {
+    if (p.nOp > 0 && p.aOp[p.nOp - 1].opcode == op) {
+        return changeToNoop(p, p.nOp - 1);
+    } else {
+        return false;
+    }
+}
+
+# The instruction whose P4 a changeP4 function sets: the one at addr, the last one when addr is negative. A P4
+# it already has is dropped first (C: vdbeChangeP4Full's start; such a P4 owns nothing).
+safe func p4Target(p: Vdbe, addr0: int): VdbeOp {
+    if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: changeP4 on a program that is not being built"); }
+    var addr = addr0;
+    if (addr < 0) {
+        addr = p.nOp - 1;
+    }
+    let pOp = p.aOp[addr];
+    if (pOp.p4type != P4_NOTUSED) {
+        clearP4(pOp);
+    }
+    return pOp;
+}
+
+# Change the value of the P4 operand for a specific instruction. This routine is useful when a large program is
+# loaded from a static array using sqlite3VdbeAddOpList but we want to make a few minor changes to the program.
+#
+# If n>=0 then the P4 operand is dynamic, meaning that a copy of the string is made. n bytes of zP4 are copied,
+# all of it (up to a zero byte) when n is 0. With n P4_STATIC or P4_DYNAMIC the operand is zP4, when there is
+# one.
+#
+# If addr<0 then change P4 on the most recently inserted instruction.
+# C: sqlite3VdbeChangeP4, vdbeChangeP4Full
+pub safe func changeP4(p: Vdbe, addr: int, zP4: Option[list[uint8]], n: int): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    if (n >= 0) {
+        match (zP4) {
+            Some(z) => { pOp.p4z = Some(textPrefix(z, if (n == 0) { strlen30(z) } else { n })); }
+            None => {}
+        }
+        pOp.p4type = P4_DYNAMIC;
+    } else {
+        match (zP4) {
+            Some(z) => {
+                pOp.p4z = Some(textPrefix(z, z.len()));
+                pOp.p4type = n;
+            }
+            None => {}
+        }
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_INT32
+pub safe func changeP4Int(p: Vdbe, addr: int, i: int): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    pOp.p4i = i;
+    pOp.p4type = P4_INT32;
+}
+
+# C: sqlite3VdbeChangeP4 with P4_COLLSEQ
+pub safe func changeP4Coll(p: Vdbe, addr: int, pColl: Option[CollSeq]): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    match (pColl) {
+        Some(c) => {
+            pOp.pColl = Some(c);
+            pOp.p4type = P4_COLLSEQ;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_KEYINFO: the operand takes the caller's reference to pKeyInfo
+pub safe func changeP4KeyInfo(p: Vdbe, addr: int, pKeyInfo: Option[KeyInfo]): void {
+    if (p.db.mallocFailed) {
+        keyInfoUnref(pKeyInfo);
+        return;
+    }
+    let pOp = p4Target(p, addr);
+    match (pKeyInfo) {
+        Some(k) => {
+            pOp.pKeyInfo = Some(k);
+            pOp.p4type = P4_KEYINFO;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_FUNCDEF
+pub safe func changeP4Func(p: Vdbe, addr: int, pFunc: Option[FuncDef]): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    match (pFunc) {
+        Some(f) => {
+            pOp.pFunc = Some(f);
+            pOp.p4type = P4_FUNCDEF;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_FUNCCTX
+safe func changeP4Ctx(p: Vdbe, addr: int, pCtx0: Sqlite3Context): void {
+    let pCtx = pCtx0;
+    if (p.db.mallocFailed) {
+        dbFree(Some(p.db), pCtx.charge);
+        pCtx.charge = 0;
+        return;
+    }
+    let pOp = p4Target(p, addr);
+    pOp.pCtx = Some(pCtx);
+    pOp.p4type = P4_FUNCCTX;
+}
+
+# C: sqlite3VdbeChangeP4 with P4_MEM: the operand takes the value, made by valueNew
+pub safe func changeP4Mem(p: Vdbe, addr: int, pMem: Option[Mem]): void {
+    if (p.db.mallocFailed) {
+        match (pMem) {
+            Some(m) => { valueFree(edits: m); }
+            None => {}
+        }
+        return;
+    }
+    let pOp = p4Target(p, addr);
+    match (pMem) {
+        Some(m) => {
+            pOp.pMem = Some(m);
+            pOp.p4type = P4_MEM;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_TABLE, or P4_TABLEREF: the operand then takes the caller's reference to pTab
+pub safe func changeP4Table(p: Vdbe, addr: int, pTab: Option[Table], n: int): void {
+    if (p.db.mallocFailed) {
+        if (n == P4_TABLEREF) { gDeleteTable(pTab); }
+        return;
+    }
+    let pOp = p4Target(p, addr);
+    match (pTab) {
+        Some(t) => {
+            pOp.pTab = Some(t);
+            pOp.p4type = n;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_SUBPROGRAM
+pub safe func changeP4Program(p: Vdbe, addr: int, pProgram: Option[SubProgram]): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    match (pProgram) {
+        Some(s) => {
+            pOp.pProgram = Some(s);
+            pOp.p4type = P4_SUBPROGRAM;
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeChangeP4 with P4_INT64
+pub safe func changeP4Int64(p: Vdbe, addr: int, v: int): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    pOp.p4i = v;
+    pOp.p4type = P4_INT64;
+}
+
+# C: sqlite3VdbeChangeP4 with P4_REAL
+pub safe func changeP4Real(p: Vdbe, addr: int, r: float): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    pOp.p4r = r;
+    pOp.p4type = P4_REAL;
+}
+
+# C: sqlite3VdbeChangeP4 with P4_INTARRAY: ai holds the count, then the values
+pub safe func changeP4IntArray(p: Vdbe, addr: int, ai: list[int]): void {
+    if (p.db.mallocFailed) { return; }
+    let pOp = p4Target(p, addr);
+    var i = 0;
+    while (i < ai.len()) {
+        pOp.p4ai.push(ai[i]);
+        i += 1;
+    }
+    pOp.p4type = P4_INTARRAY;
+}
+
+# The last instruction, whose P4 an appendP4 function sets; it must have none. None after a failed allocation.
+safe func appendTarget(p: Vdbe): Option[VdbeOp] {
+    if (p.db.mallocFailed) { return None; }
+    let pOp = p.aOp[p.nOp - 1];
+    if (pOp.p4type != P4_NOTUSED) { panic("vdbeaux: appendP4: the instruction has a P4"); }
+    return Some(pOp);
+}
+
+# Change the P4 operand of the most recently coded instruction to the value defined by the arguments. This is a
+# high-speed version of sqlite3VdbeChangeP4().
+#
+# The P4 operand must not have been previously defined. And the new P4 must not be P4_INT32. Use
+# sqlite3VdbeChangeP4() in either of those cases.
+# C: sqlite3VdbeAppendP4 with P4_STATIC or P4_DYNAMIC
+pub safe func appendP4(p: Vdbe, zP4: Option[list[uint8]], n: int): void {
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = n;
+            match (zP4) {
+                Some(z) => { q.p4z = Some(textPrefix(z, z.len())); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeAppendP4 with P4_KEYINFO: the operand takes the caller's reference to pKeyInfo
+pub safe func appendP4KeyInfo(p: Vdbe, pKeyInfo: KeyInfo): void {
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = P4_KEYINFO;
+            q.pKeyInfo = Some(pKeyInfo);
+        }
+        None => { keyInfoUnref(Some(pKeyInfo)); }
+    }
+}
+
+# C: sqlite3VdbeAppendP4 with P4_COLLSEQ
+pub safe func appendP4Coll(p: Vdbe, pColl: CollSeq): void {
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = P4_COLLSEQ;
+            q.pColl = Some(pColl);
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeAppendP4 with P4_FUNCDEF
+pub safe func appendP4Func(p: Vdbe, pFunc: FuncDef): void {
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = P4_FUNCDEF;
+            q.pFunc = Some(pFunc);
+        }
+        None => {}
+    }
+}
+
+# C: sqlite3VdbeAppendP4 with P4_MEM: the operand takes the value, made by valueNew
+pub safe func appendP4Mem(p: Vdbe, pMem0: Mem): void {
+    let pMem = pMem0;
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = P4_MEM;
+            q.pMem = Some(pMem);
+        }
+        None => { valueFree(edits: pMem); }
+    }
+}
+
+# C: sqlite3VdbeAppendP4 with P4_TABLE, or P4_TABLEREF: the operand then takes the caller's reference to pTab
+pub safe func appendP4Table(p: Vdbe, pTab: Table, n: int): void {
+    match (appendTarget(p)) {
+        Some(pOp) => {
+            let q = pOp;
+            q.p4type = n;
+            q.pTab = Some(pTab);
+        }
+        None => {
+            if (n == P4_TABLEREF) { gDeleteTable(Some(pTab)); }
+        }
+    }
+}
+
+# Return the opcode for a given address. The address must be non-negative. See sqlite3VdbeGetLastOp() to get
+# the most recently added opcode.
+#
+# If a memory allocation error has occurred prior to the calling of this routine, then a dummy opcode is
+# returned: a caller can then write to it, as it could write to an instruction, and nothing comes of it.
+# C: sqlite3VdbeGetOp
+pub safe func getOp(p: Vdbe, addr: int): VdbeOp {
+    if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: getOp on a program that is not being built"); }
+    if (p.db.mallocFailed) {
+        return VdbeOp();
+    } else {
+        return p.aOp[addr];
+    }
+}
+
+# Return the most recently added opcode
+# C: sqlite3VdbeGetLastOp
+pub safe func getLastOp(p: Vdbe): VdbeOp {
+    return getOp(p, p.nOp - 1);
+}
+
+# Compute a string that describes the P4 parameter for an opcode: None where C returns NULL, for an
+# instruction without a P4 (or with one that prints as nothing).
+# C: sqlite3VdbeDisplayP4
+pub safe func displayP4(db: Sqlite3, pOp: VdbeOp): Option[list[uint8]] {
+    var zP4: Option[list[uint8]] = None;
+    let x = StrAccum(0, SQLITE_MAX_LENGTH);
+    let t = pOp.p4type;
+    if (t == P4_KEYINFO) {
+        let pKeyInfo = pOp.pKeyInfo.unwrap();
+        x.appendf("k(%d", [PrintfArg.Int(pKeyInfo.nKeyField)]);
+        var j = 0;
+        while (j < pKeyInfo.nKeyField) {
+            var zColl: list[uint8] = [];
+            match (pKeyInfo.aColl[j]) {
+                Some(c) => { zColl = c.zName; }
+                None => {}
+            }
+            if (zColl == textBytes("BINARY")) { zColl = textBytes("B"); }
+            x.appendf(",%s%s%s", [
+                PrintfArg.Text(textBytes(if ((pKeyInfo.aSortFlags[j] & KEYINFO_ORDER_DESC) != 0) { "-" } else { "" })),
+                PrintfArg.Text(textBytes(if ((pKeyInfo.aSortFlags[j] & KEYINFO_ORDER_BIGNULL) != 0) { "N." } else { "" })),
+                PrintfArg.Text(zColl)]);
+            j += 1;
+        }
+        x.appendf(")", []);
+    } else if (t == P4_COLLSEQ) {
+        let encnames = ["?", "8", "16LE", "16BE"];
+        let pColl = pOp.pColl.unwrap();
+        x.appendf("%.18s-%s", [PrintfArg.Text(pColl.zName), PrintfArg.Text(textBytes(encnames[pColl.enc]))]);
+    } else if (t == P4_FUNCDEF) {
+        let pDef = pOp.pFunc.unwrap();
+        x.appendf("%s(%d)", [PrintfArg.Text(pDef.zName), PrintfArg.Int(pDef.nArg)]);
+    } else if (t == P4_FUNCCTX) {
+        let pDef = pOp.pCtx.unwrap().pFunc.unwrap();
+        x.appendf("%s(%d)", [PrintfArg.Text(pDef.zName), PrintfArg.Int(pDef.nArg)]);
+    } else if (t == P4_INT64) {
+        x.appendf("%lld", [PrintfArg.Int(pOp.p4i)]);
+    } else if (t == P4_INT32) {
+        x.appendf("%d", [PrintfArg.Int(pOp.p4i)]);
+    } else if (t == P4_REAL) {
+        x.appendf("%.16g", [PrintfArg.Float(pOp.p4r)]);
+    } else if (t == P4_MEM) {
+        let pMem = pOp.pMem.unwrap();
+        if ((pMem.flags & MEM_Str) != 0) {
+            zP4 = Some(memText(pMem));
+        } else if ((pMem.flags & (MEM_Int | MEM_IntReal)) != 0) {
+            x.appendf("%lld", [PrintfArg.Int(pMem.i)]);
+        } else if ((pMem.flags & MEM_Real) != 0) {
+            x.appendf("%.16g", [PrintfArg.Float(pMem.r)]);
+        } else if ((pMem.flags & MEM_Null) != 0) {
+            zP4 = Some(textBytes("NULL"));
+        } else {
+            zP4 = Some(textBytes("(blob)"));
+        }
+    } else if (t == P4_VTAB) {
+        panic("vdbeaux: displayP4: P4_VTAB comes with virtual tables (E23)");
+    } else if (t == P4_INTARRAY) {
+        # The first element of an INTARRAY is always the count of the number of elements to follow
+        let n = pOp.p4ai[0];
+        var i = 1;
+        while (i <= n) {
+            x.appendf("%c%u", [PrintfArg.Int(if (i == 1) { 91 } else { 44 }), PrintfArg.Int(pOp.p4ai[i])]);
+            i += 1;
+        }
+        x.appendf("]", []);
+    } else if (t == P4_SUBPROGRAM) {
+        zP4 = Some(textBytes("program"));
+    } else if (t == P4_TABLE) {
+        zP4 = Some(pOp.pTab.unwrap().zName);
+    } else if (t == P4_TABLEREF) {
+        # C prints the Table object's bytes as text
+    } else {
+        zP4 = pOp.p4z;
+    }
+    match (zP4) {
+        Some(z) => { x.appendAll(z); }
+        None => {}
+    }
+    if ((x.accError & SQLITE_NOMEM) != 0) {
+        oomFault(db);
+    }
+    return x.finish();
+}
+
+# The text of a string value as C prints it with %s: up to its end, or its first zero byte.
+func memText(pMem: Mem): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i < pMem.n) {
+        let c = getByte(pMem.z, pMem.zOff + i);
+        if (c == 0) { break; }
+        out.push(c as uint8);
+        i += 1;
+    }
+    return out;
+}
+
+# Declare to the Vdbe that the BTree object at db->aDb[i] is used.
+#
+# The prepared statements need to know in advance the complete set of attached databases that will be use. A
+# mask of these databases is maintained in p->btreeMask. The p->lockMask value is the subset of p->btreeMask
+# of databases that will require a lock: none, without shared cache.
+# C: sqlite3VdbeUsesBtree
+pub safe func usesBtree(p0: Vdbe, i: int): void {
+    let p = p0;
+    p.btreeMask = p.btreeMask | (1 << i);
+}
+
+# Initialize an array of N Mem element: N new values of db with the given flags.
+# C: initMemArray
+safe func initMemArray(N: int, db: Sqlite3, flags: int): list[Mem] {
+    var a: list[Mem] = [];
+    var i = 0;
+    while (i < N) {
+        a.push(memInit(Some(db), flags));
+        i += 1;
+    }
+    return a;
+}
+
+# Release auxiliary memory held in an array of N Mem elements, those of a from iFirst on.
+# C: releaseMemArray
+pub safe func releaseMemArray(a: list[Mem], iFirst: int, N: int): void {
+    var i = iFirst;
+    while (i < iFirst + N) {
+        let p = a[i];
+        # This block is really an inlined version of sqlite3VdbeMemRelease() that takes advantage of the fact
+        # that the memory cell value is being set to NULL after releasing any dynamic resources.
+        if ((p.flags & (MEM_Agg | MEM_Dyn)) != 0 || p.szMalloc != 0) {
+            memRelease(edits: p);
+            p.flags = MEM_Undefined;
+        }
+        i += 1;
+    }
+}
+
+# Locate the next opcode to be displayed in EXPLAIN or EXPLAIN QUERY PLAN mode.
+#
+# pSub holds the sub-programs seen so far, when sub-programs are to be listed (hasSub): one is added when an
+# OP_Program opcode is encountered (the only opcode that has a P4_SUBPROGRAM argument), so that it is listed
+# after the main program. eMode is 0: normal. 1: EQP. 2: TablesUsed. iPc0 is the current rowid.
+#
+# Returns the result code (SQLITE_OK when there is an opcode, SQLITE_DONE at the end), the next rowid, the
+# index of the opcode in its program, and the program: -1 for the main one, else its index in pSub.
+# C: sqlite3VdbeNextOpcode
+pub safe func nextOpcode(p0: Vdbe, hasSub: bool, pSub0: SubProgramList, eMode: int, iPc0: int): (int, int, int, int) {
+    let p = p0;
+    let pSub = pSub0;
+    var rc = SQLITE_OK;
+    var iSub = -1;
+    var i = 0;
+    # When the number of output rows reaches nRow, that means the listing has finished and sqlite3_step()
+    # should return SQLITE_DONE. nRow is the sum of the number of rows in the main program, plus the sum of
+    # the number of rows in all trigger subprograms encountered so far. The nRow value will increase as new
+    # trigger subprograms are encountered, but p->pc will eventually catch up to nRow.
+    var nRow = p.nOp;
+    var nSub = 0;
+    if (hasSub) {
+        nSub = pSub.a.len();
+        var k = 0;
+        while (k < nSub) {
+            nRow += pSub.a[k].nOp;
+            k += 1;
+        }
+    }
+    var iPc = iPc0;
+    while (true) {   # Loop exits via break
+        i = iPc;
+        iPc += 1;
+        if (i >= nRow) {
+            p.rc = SQLITE_OK;
+            rc = SQLITE_DONE;
+            break;
+        }
+        var pOp = p.aOp[0];
+        if (i < p.nOp) {
+            # The rowid is small enough that we are still in the main program.
+            iSub = -1;
+            pOp = p.aOp[i];
+        } else {
+            # We are currently listing subprograms. Figure out which one and pick up the appropriate opcode.
+            i -= p.nOp;
+            var j = 0;
+            while (i >= pSub.a[j].nOp) {
+                i -= pSub.a[j].nOp;
+                j += 1;
+            }
+            iSub = j;
+            pOp = pSub.a[j].aOp[i];
+        }
+        # When an OP_Program opcode is encounter (the only opcode that has a P4_SUBPROGRAM argument), expand the
+        # size of the array of subprograms kept in pSub to hold the new program - assuming this subprogram has
+        # not already been seen.
+        if (hasSub && pOp.p4type == P4_SUBPROGRAM) {
+            let pProgram = pOp.pProgram.unwrap();
+            var j = 0;
+            while (j < nSub) {
+                if (pSub.a[j] == pProgram) { break; }
+                j += 1;
+            }
+            if (j == nSub) {
+                pSub.a.push(pProgram);
+                nSub += 1;
+                nRow += pProgram.nOp;
+            }
+        }
+        if (eMode == 0) { break; }
+        if (eMode == 2) {
+            if (pOp.opcode == OP_OpenRead) { break; }
+            if (pOp.opcode == OP_OpenWrite && (pOp.p5 & OPFLAG_P2ISREG) == 0) { break; }
+            if (pOp.opcode == OP_ReopenIdx) { break; }
+        } else {
+            if (pOp.opcode == OP_Explain) { break; }
+            if (pOp.opcode == OP_Init && iPc > 1) { break; }
+        }
+    }
+    return (rc, iPc, i, iSub);
+}
+
+# Give a listing of the program in the virtual machine.
+#
+# The interface is the same as sqlite3VdbeExec(). But instead of running the code, it invokes the callback once
+# for each instruction. This feature is used to implement "EXPLAIN".
+#
+# When p->explain==1, each instruction is listed. When p->explain==2, only OP_Explain instructions are listed
+# and these are shown in a different format. p->explain==2 is used to implement EXPLAIN QUERY PLAN.
+# 2018-04-24: In p->explain==2 mode, the OP_Init opcodes of triggers are also shown, so that the boundaries
+# between the main program and each trigger are clear.
+#
+# When p->explain==1, first the main program is listed, then each of the trigger subprograms are listed one by
+# one.
+# C: sqlite3VdbeList
+pub safe func vdbeList(p0: Vdbe): int {
+    let p = p0;
+    let db = p.db;
+    var rc = SQLITE_OK;
+    let bListSubprogs = (p.explain == 1 || (db.flags & SQLITE_TriggerEQP) != 0);
+    if (p.explain == 0) { panic("vdbeaux: vdbeList: not an EXPLAIN statement"); }
+    if (p.eVdbeState != VDBE_RUN_STATE) { panic("vdbeaux: vdbeList: the statement is not running"); }
+    # Even though this opcode does not use dynamic strings for the result, result columns may become dynamic if
+    # the user calls sqlite3_column_text16(), causing a translation to UTF-16 encoding.
+    releaseMemArray(p.aMem, 1, 8);
+    if (p.rc == SQLITE_NOMEM) {
+        # This happens if a malloc() inside a call to sqlite3_column_text() or sqlite3_column_text16() failed.
+        oomFault(db);
+        return SQLITE_ERROR;
+    }
+    # Figure out which opcode is next to display
+    let r = nextOpcode(p, bListSubprogs, p.pSubExplain, if (p.explain == 2) { 1 } else { 0 }, p.pc);
+    rc = r.0;
+    p.pc = r.1;
+    let i = r.2;
+    if (rc == SQLITE_OK) {
+        let pOp = if (r.3 < 0) { p.aOp[i] } else { p.pSubExplain.a[r.3].aOp[i] };
+        if (db.isInterrupted) {
+            p.rc = SQLITE_INTERRUPT;
+            rc = SQLITE_ERROR;
+            vdbeError(p, "%s", [PrintfArg.Text(textBytes(errStr(p.rc)))]);
+        } else {
+            let zP4 = displayP4(db, pOp);
+            if (p.explain == 2) {
+                memSetInt64(edits: p.aMem[1], pOp.p1);
+                memSetInt64(edits: p.aMem[2], pOp.p2);
+                memSetInt64(edits: p.aMem[3], pOp.p3);
+                setText(edits: p.aMem[4], zP4);
+            } else {
+                memSetInt64(edits: p.aMem[1], i);
+                memSetStr(edits: p.aMem[2], Some(fromList(terminated(textBytes(opcodeName(pOp.opcode))))), 0, -1,
+                          SQLITE_UTF8, xdelStatic());
+                memSetInt64(edits: p.aMem[3], pOp.p1);
+                memSetInt64(edits: p.aMem[4], pOp.p2);
+                memSetInt64(edits: p.aMem[5], pOp.p3);
+                # aMem[6] for p4 is done last
+                memSetInt64(edits: p.aMem[7], pOp.p5);
+                memSetNull(edits: p.aMem[8]);
+                setText(edits: p.aMem[6], zP4);
+            }
+            p.iResultRow = 1;
+            if (db.mallocFailed) {
+                p.rc = SQLITE_NOMEM;
+                rc = SQLITE_ERROR;
+            } else {
+                p.rc = SQLITE_OK;
+                rc = SQLITE_ROW;
+            }
+        }
+    }
+    return rc;
+}
+
+# z with C's terminator.
+func terminated(z: list[uint8]): list[uint8] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (i < z.len()) {
+        out.push(z[i]);
+        i += 1;
+    }
+    out.push(0 as uint8);
+    return out;
+}
+
+# Sets pMem to the text z, or to NULL (C: sqlite3VdbeMemSetStr(pMem, z, -1, SQLITE_UTF8, sqlite3_free), of a
+# string that sqlite3VdbeDisplayP4 allocated; here the value takes a copy).
+safe func setText(edits pMem: Mem, z0: Option[list[uint8]]): void {
+    match (z0) {
+        Some(z) => { memSetStr(edits: pMem, Some(fromList(terminated(z))), 0, -1, SQLITE_UTF8, xdelTransient()); }
+        None => { memSetStr(edits: pMem, None, 0, -1, SQLITE_UTF8, xdelTransient()); }
+    }
+}
+
+# Rewind the VDBE back to the beginning in preparation for running it.
+# C: sqlite3VdbeRewind
+pub safe func vdbeRewind(p0: Vdbe): void {
+    let p = p0;
+    # There should be at least one opcode.
+    if (p.nOp <= 0) { panic("vdbeaux: vdbeRewind: the program is empty"); }
+    p.eVdbeState = VDBE_READY_STATE;
+    p.pc = -1;
+    p.rc = SQLITE_OK;
+    p.errorAction = OE_Abort;
+    p.nChange = 0;
+    p.cacheCtr = 1;
+    p.minWriteFileFormat = 255;
+    p.iStatement = 0;
+    p.nFkConstraint = 0;
+}
+
+# Prepare a virtual machine for execution for the first time after creating the virtual machine. This involves
+# things such as allocating registers and initializing the program counter. After the VDBE has be prepped, it
+# can be executed by one or more calls to sqlite3VdbeExec().
+#
+# This function may be called exactly once on each virtual machine. After this routine is called the VM has
+# been "finalized" and is not reusable in any way: no further opcodes may be added to it.
+#
+# Use the sqlite3VdbeRewind() procedure to restore a virtual machine back to its initial state after it has
+# been run.
+# C: sqlite3VdbeMakeReady, allocSpace
+pub safe func makeReady(p0: Vdbe, pParse0: Parse): void {
+    let p = p0;
+    let pParse = pParse0;
+    if (p.nOp <= 0) { panic("vdbeaux: makeReady: the program is empty"); }
+    if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: makeReady: the program is not being built"); }
+    p.pVList = pParse.pVList;
+    pParse.pVList = None;
+    let db = p.db;
+    var nVar = pParse.nVar;
+    var nMem = pParse.nMem;
+    var nCursor = pParse.nTab;
+    var nArg = pParse.nMaxArg;
+
+    # Each cursor uses a memory cell. The first cursor (cursor 0) can use aMem[0] which is not otherwise used.
+    # We allocate space for cursor 0 as memory cell number p->nMem. Hence aMem[] has p->nMem+1 slots.
+    nMem += nCursor;
+    if (nCursor == 0 && nMem > 0) { nMem += 1; }   # Space for aMem[0] even if not used
+
+    # Figure out how much reusable memory is available at the end of the opcode array. This extra memory will
+    # be reallocated for other elements of the prepared statement.
+    let n = round8(SIZEOF_OP * p.nOp);              # Bytes of opcode memory used
+    var nFree = roundDown8(p.szOpAlloc - n);        # Bytes of unused memory
+
+    nArg = resolveP2Values(p, nArg);
+    p.usesStmtJournal = (pParse.isMultiWrite != 0 && pParse.mayAbort != 0);
+    if (pParse.explain != 0) {
+        if (nMem < 10) { nMem = 10; }
+        p.explain = pParse.explain;
+        p.nResColumn = 12 - 4 * p.explain;
+    }
+    p.expired = 0;
+
+    # Memory for registers, parameters, cursor, etc, is allocated in one or two passes. On the first pass, we
+    # try to reuse unused memory at the end of the opcode array. If we are unable to satisfy all memory
+    # requirements by reusing the opcode array tail, then the second pass will fill in the remainder using a
+    # fresh memory allocation.
+    #
+    # This two-pass approach that reuses as much memory as possible from the leftover memory at the end of the
+    # opcode array. This can significantly reduce the amount of memory held by a prepared statement.
+    var nNeeded = 0;
+    let sizes = [nMem * SIZEOF_MEM, nVar * SIZEOF_MEM, nArg * SIZEOF_PTR, nCursor * SIZEOF_PTR];
+    var k = 0;
+    while (k < 4) {
+        let nByte = round8(sizes[k]);
+        if (nByte <= nFree) {
+            nFree -= nByte;
+        } else {
+            nNeeded += nByte;
+        }
+        k += 1;
+    }
+    if (nNeeded != 0) {
+        p.pFreeCharge = dbMallocRaw(Some(db), nNeeded);
+    }
+
+    if (db.mallocFailed) {
+        p.nVar = 0;
+        p.nCursor = 0;
+        p.nMem = 0;
+    } else {
+        p.nCursor = nCursor;
+        p.nVar = nVar;
+        p.aVar = initMemArray(nVar, db, MEM_Null);
+        p.nMem = nMem;
+        p.aMem = initMemArray(nMem, db, MEM_Undefined);
+        var c = 0;
+        while (c < nCursor) {
+            p.apCsr.push(None);
+            c += 1;
+        }
+    }
+    vdbeRewind(p);
+}
+
+# Set the number of result columns that will be returned by this SQL statement. This is now set at compile
+# time, rather than during execution of the vdbe program so that sqlite3_column_count() can be called on an SQL
+# statement before sqlite3_step().
+# C: sqlite3VdbeSetNumCols
+pub safe func setNumCols(p0: Vdbe, nResColumn: int): void {
+    let p = p0;
+    let db = p.db;
+    if (p.nResAlloc != 0) {
+        releaseMemArray(p.aColName, 0, p.nResAlloc * COLNAME_N);
+        dbFree(Some(db), p.colNameCharge);
+        p.colNameCharge = 0;
+        p.aColName = [];
+    }
+    let n = nResColumn * COLNAME_N;
+    p.nResColumn = nResColumn;
+    p.nResAlloc = nResColumn;
+    p.colNameCharge = dbMallocRaw(Some(db), SIZEOF_MEM * n);
+    if (p.colNameCharge == 0) { return; }
+    p.aColName = initMemArray(n, db, MEM_Null);
+}
+
+# Set the name of the idx'th column to be returned by the SQL statement. zName must be a pointer to a nul
+# terminated string in C; here it is the text.
+#
+# This call must be made after a call to sqlite3VdbeSetNumCols().
+#
+# The final parameter, xDel, says what becomes of zName, as for memSetStr: static or transient. (C also passes
+# SQLITE_DYNAMIC for text it allocated; pass xdelTransient() for such text.)
+# C: sqlite3VdbeSetColName
+pub safe func setColName(p: Vdbe, idx: int, v: int, zName: Option[list[uint8]], xDel: Xdel): int {
+    if (idx >= p.nResAlloc || v >= COLNAME_N) { panic("vdbeaux: setColName: no such column name"); }
+    if (p.db.mallocFailed) {
+        return SQLITE_NOMEM;
+    }
+    let pColName = p.aColName[idx + v * p.nResAlloc];
+    match (zName) {
+        Some(z) => { return memSetStr(edits: pColName, Some(fromList(terminated(z))), 0, -1, SQLITE_UTF8, xDel); }
+        None => { return memSetStr(edits: pColName, None, 0, -1, SQLITE_UTF8, xDel); }
+    }
+}
+
+# Free all memory associated with the Vdbe passed as the second argument, except for object itself, which is
+# preserved.
+#
+# The difference between this function and sqlite3VdbeDelete() is that VdbeDelete() also unlinks the Vdbe from
+# the list of VMs associated with the database connection and frees the object itself.
+# C: sqlite3VdbeClearObject
+safe func vdbeClearObject(db: Sqlite3, p0: Vdbe): void {
+    let p = p0;
+    if (p.colNameCharge != 0) {
+        releaseMemArray(p.aColName, 0, p.nResAlloc * COLNAME_N);
+        dbFree(Some(db), p.colNameCharge);
+        p.colNameCharge = 0;
+        p.aColName = [];
+    }
+    var pSub = p.pProgram;
+    while (pSub != None) {
+        let x = pSub.unwrap();
+        vdbeFreeOpArray(db, x.aOp, x.nOp, x.charge);
+        x.charge = 0;
+        pSub = x.pNext;
+    }
+    if (p.eVdbeState != VDBE_INIT_STATE) {
+        releaseMemArray(p.aVar, 0, p.nVar);
+        p.pVList = None;
+        dbFree(Some(db), p.pFreeCharge);
+        p.pFreeCharge = 0;
+    }
+    vdbeFreeOpArray(db, p.aOp, p.nOp, p.szOpAlloc);
+    p.szOpAlloc = 0;
+    p.zSql = None;
+    p.zNormSql = None;
+    p.pDblStr = [];
+}
+
+# Delete an entire VDBE.
+# C: sqlite3VdbeDelete (the label table goes with it, where C frees it with the Parse, in
+# sqlite3ParseObjectReset; the unlinking from the connection's list comes with the statement lifecycle)
+pub safe func vdbeDelete(p0: Vdbe): void {
+    let p = p0;
+    let db = p.db;
+    vdbeClearObject(db, p);
+    if (p.labelCharge != 0) {
+        dbFree(Some(db), p.labelCharge);
+        p.labelCharge = 0;
+        p.aLabel = [];
+    }
+}
