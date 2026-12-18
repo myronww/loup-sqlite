@@ -530,6 +530,222 @@ DDL = [*made(3, autovac=1),
 case("making and dropping tables with each call of the VFS failing in turn", "sweep 10 0", DDL)
 case("making and dropping tables under heap limits", "sweepmem 256 8192", DDL)
 
+# ---------------------------------------------------------------------------------------------------------
+# The sorter (vdbesort.c): OP_SorterOpen, SorterInsert, SorterSort, SorterData, SorterNext, SorterCompare and
+# ResetSorter. A sorter needs the main database (its page size, and the VFS of its temporary files): the cases
+# make one. Its records are sorted in memory until they pass the PMA size (250 pages of the main database, or its
+# cache size if more: 128000 bytes on 512-byte pages), then written to temporary files ("PMAs") and merged when
+# read back, a tree of merges past 16 of them. With worker threads ("threads n") the sub-tasks write and merge
+# their own PMAs; the oracle runs each thread when it is made (sqlite3FaultSim(200) fails), as the port does.
+#
+# A sort program: SorterOpen of cursor 0 with keys of N key fields and X more ("flags:coll", flags 1 for DESC),
+# records inserted by the ops of ins, then read back through the pseudo-table cursor 1 on register 30. out
+# "rows" gives a row for each record (its first three columns); "hash" gives one row at the end: a hash of the
+# first two columns of every record in order, and the count.
+
+def keyspec(n=1, x=2, flags=None, colls=None):
+    flags = flags or [0] * (n + x)
+    colls = colls or ["BINARY"] * (n + x)
+    return f"{n} {x} " + " ".join(f"{f}:{c}" for f, c in zip(flags, colls))
+
+def sortprog(ins, keys=None, p3=0, out="rows", ncol=3, pre=(), after=(), nmem=40, width=3):
+    keys = keys or keyspec()
+    ops = [f"op4key SorterOpen 0 {ncol} {p3} {keys}", *pre, *ins, f"op OpenPseudo 1 30 {ncol}",
+           "op Integer 0 31 0", "op Integer 0 32 0", "op SorterSort 0 @end 0", "rd:", "op SorterData 0 30 1"]
+    if out == "rows":
+        ops += ["op Column 1 0 33", "op Column 1 1 34", "op Column 1 2 35", *after, f"op ResultRow 33 {width} 0"]
+        after = ()
+    else:
+        ops += ["op Column 1 0 33", "op Column 1 1 34", "op Integer 31 36 0", "op Multiply 36 31 31",
+                "op Add 33 31 31", "op Multiply 36 31 31", "op Add 34 31 31", "op Integer 1000000007 36 0",
+                "op Remainder 36 31 31", "op AddImm 32 1 0"]
+    ops += [*after, "op SorterNext 0 @rd 0", "end:"]
+    if out != "rows":
+        ops += ["op ResultRow 31 2 0"]
+    ops += ["op Halt 0 0 0"]
+    return prog(ops, nmem, 2)
+
+def insloop(n, mod=13, mul=7919, off=0, scale=1, text="t", big=0, cast=False, label="ins"):
+    """Records (key, i, text) for i = n..1: key ((i*mul) % mod + off) * scale, as text if cast. big > 0 doubles
+    the text that many times."""
+    ops = [f"op Integer {n} 1 0", f"op4 String8 0 4 0 0 {text}"]
+    for _ in range(big):
+        ops += ["op Copy 4 10 0", "op Concat 10 4 4"]
+    ops += [f"{label}:", f"op Integer {mul} 2 0", "op Multiply 1 2 5", f"op Integer {mod} 2 0",
+            "op Remainder 2 5 6", f"op Integer {off} 2 0", "op Add 2 6 6", f"op4i64 Int64 0 2 0 {scale}",
+            "op Multiply 2 6 6"]
+    if cast:
+        ops += ["op Cast 6 66 0"]
+    ops += ["op SCopy 1 7 0", "op SCopy 4 8 0", "op MakeRecord 6 3 9", "op SorterInsert 0 9 0",
+            "op AddImm 1 -1 0", f"op IfPos 1 @{label} 0"]
+    return ops
+
+def insvals(vals):
+    """A record (value, k, "v") for each value: "i <int>", "s <text>" or "n" (NULL), k counting from 1."""
+    ops = []
+    for k, val in enumerate(vals, 1):
+        t = val.split(" ", 1)
+        if t[0] == "i":
+            ops.append(f"op4i64 Int64 0 6 0 {t[1]}")
+        elif t[0] == "s":
+            ops.append(f"op4 String8 0 6 0 0 {t[1]}")
+        else:
+            ops.append("op Null 0 6 0")
+        ops += [f"op Integer {k} 7 0", "op4 String8 0 8 0 0 v", "op MakeRecord 6 3 9", "op SorterInsert 0 9 0"]
+    return ops
+
+def sortrows(n):
+    return v(*(["step", "regs 33 3"] * n + ["step", "vst", "end"]))
+
+HASHED = v("step", "regs 31 2", "vst", "end")
+
+case("a sorter of integer keys in memory: in order, ties in the order of insertion",
+     made(), sortprog(insloop(40)), sortrows(40))
+case("a sorter of integer keys sorted DESC, negative keys among them",
+     made(), sortprog(insloop(30, off=-6), keys=keyspec(flags=[1, 0, 0])), sortrows(30))
+case("integer keys of every size (serial types 1 to 6), both signs",
+     made(), sortprog(insloop(24, mod=11, off=-5, scale=12345678901)), sortrows(24))
+case("integer keys of every size (serial types 1 to 6), DESC",
+     made(), sortprog(insloop(24, mod=11, off=-5, scale=1234567, ), keys=keyspec(flags=[1, 0, 0])), sortrows(24))
+case("text keys of BINARY collation (the text comparator): \"10\" before \"9\", ties in insertion order",
+     made(), sortprog(insloop(30, mod=17, cast=True)), sortrows(30))
+case("text keys sorted DESC",
+     made(), sortprog(insloop(20, mod=7, cast=True), keys=keyspec(flags=[1, 0, 0])), sortrows(20))
+case("text keys of NOCASE collation (the record comparator)",
+     made(), sortprog(insvals(["s banana", "s Apple", "s cherry", "s apple", "s Banana", "s APPLE", "s b"]),
+                      keys=keyspec(colls=["NOCASE", "BINARY", "BINARY"])), sortrows(7))
+case("keys of mixed types: NULL, integers, reals and text (the record comparator)",
+     made(), sortprog(insvals(["s x", "i 5", "n", "i -3", "s a", "i 9223372036854775807", "n", "s 5", "i 0",
+                               "i -9223372036854775808"])), sortrows(10))
+case("integer keys then a text key: the type mask is dropped",
+     made(), sortprog(insloop(6, mod=5) + insvals(["s m", "i 2"])), sortrows(8))
+case("two key fields: ties on the first are ordered by the second (the comparator's tail)",
+     made(), sortprog(insloop(24, mod=3), keys=keyspec(2, 1)), sortrows(24))
+case("two key fields, text, the second DESC",
+     made(), sortprog(insloop(18, mod=4, cast=True), keys=keyspec(2, 1, flags=[0, 1, 0])), sortrows(18))
+case("thirteen columns: the type mask is not used",
+     made(), sortprog(insloop(12, mod=5), keys=keyspec(1, 12)), sortrows(12))
+case("an empty sorter: SorterSort jumps",
+     made(), sortprog([]), v("step", "regs 31 2", "vst", "end"))
+case("one record",
+     made(), sortprog(insvals(["i 42"])), sortrows(1))
+case("a sorter with the temporary store in memory: each record is allocated on its own",
+     made(), v("tempstore 2"), sortprog(insloop(25, mod=9)), sortrows(25))
+case("a stable sort of the first field (P3: CREATE INDEX)",
+     made(), sortprog(insloop(20, mod=4), keys=keyspec(2, 1), p3=1), sortrows(20))
+case("SorterCompare against the record in register 20 on its first P4 fields (1 when equal); a NULL in the "
+     "sorter's key is less",
+     made(),
+     sortprog(insvals(["i 1", "i 2", "i 2", "n", "i 3"]), keys=keyspec(2, 1),
+              pre=["op Integer 2 21 0", "op Integer 0 22 0", "op MakeRecord 21 2 20"],
+              after=["op Integer 0 36 0", "op4int SorterCompare 0 @ne 20 1", "op Integer 1 36 0", "ne:"], width=4),
+     v(*(["step", "regs 33 4"] * 5 + ["step", "vst", "end"])))
+case("ResetSorter empties a sorter, which is then filled and read again",
+     made(),
+     prog(["op4key SorterOpen 0 3 0 " + keyspec(), *insloop(10, mod=4), "op ResetSorter 0 0 0",
+           *insloop(5, mod=3, label="ins2"), "op OpenPseudo 1 30 3", "op SorterSort 0 @end 0", "rd:",
+           "op SorterData 0 30 1", "op Column 1 0 33", "op Column 1 1 34", "op Column 1 2 35",
+           "op ResultRow 33 3 0", "op SorterNext 0 @rd 0", "end:", "op ResetSorter 0 0 0", "op Halt 0 0 0"], 40, 2),
+     sortrows(5))
+case("a sorter read in part, then closed, and one left open when the program halts",
+     made(),
+     prog(["op4key SorterOpen 0 3 0 " + keyspec(), "op4key SorterOpen 2 3 0 " + keyspec(), *insloop(12, mod=5),
+           "op Integer 3 1 0", "loop2:", "op SorterInsert 2 9 0", "op AddImm 1 -1 0", "op IfPos 1 @loop2 0",
+           "op OpenPseudo 1 30 3", "op SorterSort 0 @end 0", "op SorterData 0 30 1", "op Column 1 0 33",
+           "op ResultRow 33 1 0", "op SorterNext 0 @x 0", "x:", "op Close 0 0 0", "op SorterSort 2 @end 0",
+           "op SorterData 2 30 1", "op Column 1 1 33", "op ResultRow 33 1 0", "end:", "op Halt 0 0 0"], 40, 3),
+     v("step", "regs 33 1", "csr 0", "step", "regs 33 1", "csr 0", "step", "vst", "end"))
+
+# Sorts that spill to temporary files
+case("records of 4000 bytes: five PMAs merged as they are read",
+     made(), sortprog(insloop(150, mod=1009, big=12), out="hash"), HASHED)
+case("small records: three PMAs, records and their sizes across the buffers of the readers",
+     made(), sortprog(insloop(6000, mod=100003, text="abcdefghij"), out="hash"), HASHED)
+case("small records, ties across PMAs: the oldest PMA's first",
+     made(), sortprog(insloop(6000, mod=7, text="abcdefghij"), out="hash"), HASHED)
+case("text keys spilled: the text comparator over PMAs",
+     made(), sortprog(insloop(5000, mod=100003, cast=True, text="abcdefghij"), out="hash"), HASHED)
+case("a stable sort spilled (P3 1, two key fields)",
+     made(), sortprog(insloop(5500, mod=5, text="abcdefghij"), keys=keyspec(2, 1), p3=1, out="hash"), HASHED)
+case("records of 4000 bytes: more than 16 PMAs, merged by a tree of merges",
+     made(), sortprog(insloop(560, mod=100003, big=12), out="hash"), HASHED)
+case("a cache size of 400 pages: PMAs of 204800 bytes",
+     made(), v("cachesize 400"), sortprog(insloop(160, mod=1009, big=12), out="hash"), HASHED)
+case("a cache size of -300 (KiB): PMAs of 307200 bytes",
+     made(), v("cachesize -300"), sortprog(insloop(160, mod=1009, big=12), out="hash"), HASHED)
+case("1024-byte pages: PMAs of 256000 bytes",
+     made(size=1024), sortprog(insloop(160, mod=1009, big=12), out="hash"), HASHED)
+case("SorterCompare and ResetSorter on a sorter that spilled",
+     made(),
+     sortprog(insloop(100, mod=10, big=12), keys=keyspec(1, 2),
+              pre=["op Integer 4 21 0", "op MakeRecord 21 1 20", "op Integer 0 38 0"],
+              after=["op4int SorterCompare 0 @ne 20 1", "op AddImm 38 1 0", "ne:"], out="hash"),
+     v("step", "regs 31 2", "regs 38 1", "vst", "end"))
+case("a sorter that spilled, closed before it is read to the end",
+     made(),
+     prog(["op4key SorterOpen 0 3 0 " + keyspec(), *insloop(100, mod=1009, big=12), "op OpenPseudo 1 30 3",
+           "op SorterSort 0 @end 0", "op SorterNext 0 @n 0", "n:", "op SorterData 0 30 1", "op Column 1 0 33",
+           "op ResultRow 33 1 0", "op Close 0 0 0", "end:", "op Halt 0 0 0"], 40, 2),
+     v("step", "regs 33 1", "step", "vst", "end"))
+
+# Worker threads
+case("two worker threads, in memory: the main thread sorts",
+     made(), v("threads 2"), sortprog(insloop(30, mod=7)), sortrows(30))
+case("two worker threads: PMAs written by the workers in turn, merged by a merger of the three sub-tasks",
+     made(), v("threads 2"), sortprog(insloop(150, mod=1009, big=12), out="hash"), HASHED)
+case("one worker thread with more than 16 PMAs: a tree of merges under the worker's",
+     made(), v("threads 1"), sortprog(insloop(560, mod=100003, big=12), out="hash"), HASHED)
+case("four worker threads, small records, ties across PMAs",
+     made(), v("threads 4"), sortprog(insloop(9000, mod=7, text="abcdefghij"), out="hash"), HASHED)
+case("worker threads with the temporary store in memory: none are used",
+     made(), v("threads 2", "tempstore 2"), sortprog(insloop(30, mod=7)), sortrows(30))
+case("worker threads and P3: the stable sort is not used",
+     made(), v("threads 2"), sortprog(insloop(20, mod=4), keys=keyspec(2, 1), p3=1), sortrows(20))
+
+# Failures of a sort that spills: the program is stepped once its records are in (the ResultRow after the
+# inserts), and the VFS fails at one of its calls from there (the last PMA written, then the PMAs read).
+def spillfail(threads, *fails):
+    pre = [*made()] + (v(f"threads {threads}") if threads else [])
+    ops = ["op4key SorterOpen 0 3 0 " + keyspec(), *insloop(100, mod=1009, big=12), "op Integer 0 31 0",
+           "op Integer 0 32 0", "op ResultRow 31 2 0", "op OpenPseudo 1 30 3", "op SorterSort 0 @end 0", "rd:",
+           "op SorterData 0 30 1", "op Column 1 0 33", "op Column 1 1 34", "op Integer 31 36 0",
+           "op Multiply 36 31 31", "op Add 33 31 31", "op Multiply 36 31 31", "op Add 34 31 31",
+           "op Integer 1000000007 36 0", "op Remainder 36 31 31", "op AddImm 32 1 0", "op SorterNext 0 @rd 0",
+           "end:", "op ResultRow 31 2 0", "op Halt 0 0 0"]
+    return [*pre, *prog(ops, 40, 2), *v("step"), *fails, *v("step", "regs 31 2", "vst", "end"), *DISARM]
+
+for op, n in (("write", 1), ("write", 100), ("write", 250), ("read", 1), ("read", 2), ("read", 300),
+              ("read", 900), ("open", 1)):
+    case(f"a sort that spilled, the {n}th {op} of the VFS from the last PMA on failing",
+         spillfail(0, f"fail {op} {n} 10 0"))
+for op, n in (("write", 30), ("read", 1), ("read", 400), ("open", 1), ("open", 2)):
+    case(f"a sort that spilled with two worker threads, the {n}th {op} of the VFS from the last PMA on failing",
+         spillfail(2, f"fail {op} {n} 10 0"))
+case("a sort that spilled, under heap limits",
+     "sweepmem 4096 40960", [*made(), *prog(["op4key SorterOpen 0 3 0 " + keyspec(),
+                                             *insloop(70, mod=1009, big=12), "op OpenPseudo 1 30 3",
+                                             "op Integer 0 31 0", "op Integer 0 32 0", "op SorterSort 0 @end 0",
+                                             "rd:", "op SorterData 0 30 1", "op Column 1 0 33", "op AddImm 32 1 0",
+                                             "op Add 33 31 31", "op SorterNext 0 @rd 0", "end:",
+                                             "op ResultRow 31 2 0", "op Halt 0 0 0"], 40, 2),
+                            "---", *HASHED, *DISARM])
+case("a sort in memory, under heap limits",
+     "sweepmem 256 6144", [*made(), *sortprog(insloop(40, mod=7, big=3), out="hash"), "---", *HASHED, *DISARM])
+case("a sort with two worker threads that spilled, under heap limits",
+     "sweepmem 8192 40960", [*made(), *v("threads 2"), *sortprog(insloop(70, mod=1009, big=12), out="hash"), "---",
+                             *HASHED, *DISARM])
+
+# More sorter cases (after the failures, so that the numbers of the cases above stay)
+case("a spilled sort of small records read a row at a time: the memory of the readers' key buffers between rows",
+     made(), sortprog(insloop(3500, mod=100003, text="abcdefghij")), v(*(["step"] * 60 + ["regs 33 3", "end"])))
+case("records of 65 KB, one per PMA: 18 PMAs merged by a tree whose mergers share the second temporary file",
+     made(), sortprog(insloop(18, mod=1009, big=16), out="hash"), HASHED)
+case("records of 8519 bytes, equal keys: the first PMA is 119297 bytes, so the second starts one byte into a page "
+     "and its reader first reads the rest of that page",
+     made(), sortprog(insloop(20, mod=1, text="abcdefghij" * 13 + "abc", big=6), out="hash"), HASHED)
+case("8 worker threads, the most sqlite3_limit allows (the size of the sorter's allocation)",
+     made(), v("threads 8"), sortprog(insloop(10, mod=4)), sortrows(10))
+
 with OUT.open("w") as f:
     f.write("# Cases for \"kat btree\" (oracle/kat/kat.c, katBtreeCmd) over programs of the interpreter (its \"v\"\n"
             "# commands): one command per line, a blank line between cases. Written by oracle/kat/vbtree-cases.py:\n"

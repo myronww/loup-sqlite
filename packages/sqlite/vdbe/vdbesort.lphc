@@ -1,0 +1,2406 @@
+@mode(host.native)
+
+# Port of vdbesort.c (SQLite 3.46.0 amalgamation): the VdbeSorter, used with a VdbeCursor to sort large numbers
+# of keys for CREATE INDEX statements or by SELECT statements with ORDER BY clauses that cannot be satisfied using
+# indexes and without LIMIT clauses. Records passed to the sorter are held unsorted in memory; when they pass a
+# threshold (the main database's page size times its cache size) they are sorted and written to a temporary file
+# as a "Packed Memory Array" (PMA), and the PMAs are merged when the records are read back. With worker threads
+# (PRAGMA threads, SQLITE_LIMIT_WORKER_THREADS) the PMAs are written and merged by several sub-tasks, each with
+# its own temporary files.
+#
+# The interface is C's: vdbeSorterInit, vdbeSorterWrite, vdbeSorterRewind, vdbeSorterNext, vdbeSorterRowkey,
+# vdbeSorterCompare, vdbeSorterClose and vdbeSorterReset (sqlite3VdbeSorter*). Init and Close take what C reads
+# from the cursor (its KeyInfo; its sorter): sqlite.vdbe.vdbeint holds the cursor and imports this module.
+#
+# Differences from C:
+# - There are no worker threads. A sub-task runs when it is created, as C runs it when its thread cannot be
+#   started (sqlite3ThreadCreate in threads.c runs xTask itself when pthread_create fails, or when
+#   sqlite3FaultSim(200) says it failed): the answers are C's with that fault installed, as the tests install it
+#   in the oracle. The SQLiteThread object is charged as in C.
+# - An in-memory record is an object holding a copy of its bytes. C's linked list of records is a Loup list
+#   with its head last. In the bulk-memory mode (list.aMemory), the bulk memory is a charge whose size and fill
+#   (iMemory) follow C, and the records in it are not charged themselves; otherwise each record is charged as
+#   C's sqlite3Malloc of it.
+# - A pointer into a buffer is the buffer and an offset (KeyRef). The buffers that hold records have 16 bytes
+#   more than C's, not charged: the record comparators read a little past a short record, as C's do.
+# - The configuration is fixed at its defaults: sqlite3GlobalConfig.szPma is SQLITE_SORTER_PMASZ (250),
+#   bSmallMalloc is false and bCoreMutex is true.
+# - The debugging output of SQLITE_DEBUG_SORTER_THREADS is not ported.
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_DONE, SQLITE_IOERR_READ, SQLITE_IOERR_ACCESS,
+                           SQLITE_LIMIT_WORKER_THREADS, SQLITE_OPEN_TEMP_JOURNAL, SQLITE_OPEN_READWRITE,
+                           SQLITE_OPEN_CREATE, SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_DELETEONCLOSE,
+                           SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_CHUNK_SIZE, SQLITE_FCNTL_SIZE_HINT);
+from sqlite.db import (Sqlite3, tempInMemory);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge, dbMallocRaw, dbFree, heapNearlyFull);
+from sqlite.mem.fault import (faultSim);
+from sqlite.util.bytes import (ByteBuf, getByte, putByte, getVarint, getVarint32, putVarint, varintLen, copy,
+                               compare);
+from sqlite.os.os import (Sqlite3File, IntOut, FileOut, BufOut, FcntlArg, osRead, osWrite, osFetch, osUnfetch,
+                          osFileControlHint, osOpenMalloc, osCloseFree);
+from sqlite.btree.btreeint import (dbBtree, dbVfs);
+from sqlite.btree.btree import (btreeGetPageSize);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, MEM_Blob, memClearAndResize, memSetTypeFlag, noBuf);
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, KEYINFO_ORDER_BIGNULL, allocUnpackedRecord,
+                                freeUnpackedRecord, recordUnpack, recordCompare, recordCompareWithSkip,
+                                keyInfoSorterCopy);
+
+# Hard-coded maximum amount of data to accumulate in memory before flushing to a level 0 PMA. The purpose of this
+# limit is to prevent various integer overflows. 512MiB.
+# C: SQLITE_MAX_PMASZ
+const SQLITE_MAX_PMASZ: int = 0x20000000;
+
+# Maximum number of PMAs that a single MergeEngine can merge
+# C: SORTER_MAX_MERGE_COUNT
+const SORTER_MAX_MERGE_COUNT: int = 16;
+
+# C: SQLITE_MAX_WORKER_THREADS, SQLITE_MAX_MMAP_SIZE, sqlite3GlobalConfig.szPma (SQLITE_SORTER_PMASZ)
+const SQLITE_MAX_WORKER_THREADS: int = 8;
+const SQLITE_MAX_MMAP_SIZE: int = 2147418112;
+const SORTER_PMASZ: int = 250;
+
+# C: SORTER_TYPE_INTEGER, SORTER_TYPE_TEXT
+const SORTER_TYPE_INTEGER: int = 0x01;
+const SORTER_TYPE_TEXT: int = 0x02;
+
+# Allowed values for the eMode parameter to vdbeMergeEngineInit() and vdbePmaReaderIncrMergeInit(). Only
+# INCRINIT_NORMAL is valid in single-threaded builds; the others are used when there are worker threads.
+# C: INCRINIT_NORMAL, INCRINIT_TASK, INCRINIT_ROOT
+const INCRINIT_NORMAL: int = 0;
+const INCRINIT_TASK: int = 1;
+const INCRINIT_ROOT: int = 2;
+
+# The comparators of SortSubtask.xCompare (vdbeSorterCompare is sorterCompareRecord here: the name is
+# sqlite3VdbeSorterCompare's).
+# C: vdbeSorterCompare, vdbeSorterCompareInt, vdbeSorterCompareText
+const COMPARE_RECORD: int = 0;
+const COMPARE_INT: int = 1;
+const COMPARE_TEXT: int = 2;
+
+# sizeof() of C's objects on a 64-bit build, as the sorter allocates them.
+const SIZEOF_VDBESORTER: int = 192;
+const SIZEOF_SORTSUBTASK: int = 96;
+const SIZEOF_MERGEENGINE: int = 32;
+const SIZEOF_PMAREADER: int = 80;
+const SIZEOF_INCRMERGER: int = 72;
+const SIZEOF_SORTERRECORD: int = 16;
+const SIZEOF_SQLITETHREAD: int = 40;
+const SIZEOF_KEYINFO: int = 40;
+
+# Bytes past the end of a record buffer that a comparator may read (not charged).
+const SORTER_PAD: int = 16;
+
+# A container for a temp file handle and the current amount of data stored in the file.
+# C: struct SorterFile
+pub class SorterFile {
+    pub var pFd: Option[Sqlite3File] = None;   # File handle
+    pub var iEof: int = 0;                     # Bytes of data stored in pFd
+
+    pub new() {}
+}
+
+# C's struct assignment of a SorterFile.
+safe func sorterFileCopy(f: SorterFile): SorterFile {
+    let g = SorterFile();
+    g.pFd = f.pFd;
+    g.iEof = f.iEof;
+    return g;
+}
+
+# This object is a single record while that record is being held in memory and prior to being written out as
+# part of a PMA. C keeps the bytes right after the header (SRVAL).
+# C: struct SorterRecord
+pub class SorterRecord {
+    pub var nVal: int;              # Size of the record in bytes
+    pub var data: ByteBuf;          # The record (SRVAL), with SORTER_PAD bytes after it
+    pub var charge: int = 0;        # What sqlite3Malloc charged for it; 0 in the bulk memory
+
+    pub new(nVal: int, data: ByteBuf, charge: int) {
+        this.nVal = nVal;
+        this.data = data;
+        this.charge = charge;
+    }
+}
+
+# An in-memory list of objects to be sorted. C links the records; recs is that list with its head last. If
+# aMemory is not 0, all records are stored in the bulk memory it charges.
+# C: struct SorterList
+pub class SorterList {
+    pub var recs: list[SorterRecord] = [];   # Linked list of records (C: pList), head last
+    pub var aMemory: int = 0;                # The charge of the bulk memory to hold pList, 0 for none
+    pub var szPMA: int = 0;                  # Size of pList as PMA in bytes
+
+    pub new() {}
+}
+
+# C's struct assignment of a SorterList.
+safe func sorterListCopy(l: SorterList): SorterList {
+    let m = SorterList();
+    m.recs = l.recs;
+    m.aMemory = l.aMemory;
+    m.szPMA = l.szPMA;
+    return m;
+}
+
+# A pointer into a buffer: the buffer and the offset of the first byte.
+pub class KeyRef {
+    pub var buf: ByteBuf = noBuf();
+    pub var off: int = 0;
+    pub var n: int = 0;
+
+    pub new() {}
+}
+
+# An instance of the following object is used to read records out of a PMA, in sorted order. The next key to be
+# read is cached in nKey/aKey. aKey might point into aMap or into aBuffer. If neither of those locations contain
+# a contiguous representation of the key, then aAlloc is allocated and the key is copied into aAlloc and aKey is
+# made to point to aAlloc.
+#
+# pFd==0 at EOF.
+# C: struct PmaReader
+pub class PmaReader {
+    pub var iReadOff: int = 0;                   # Current read offset
+    pub var iEof: int = 0;                       # 1 byte past EOF for this PmaReader
+    pub var nAlloc: int = 0;                     # Bytes of space at aAlloc
+    pub var nKey: int = 0;                       # Number of bytes in key
+    pub var pFd: Option[Sqlite3File] = None;     # File handle we are reading from
+    pub var aAlloc: ByteBuf = noBuf();           # Space for aKey if aBuffer and pMap wont work
+    pub var allocCharge: int = 0;                # aAlloc's charge, 0 for NULL
+    pub var aKey: ByteBuf = noBuf();             # Pointer to current key (with keyOff)
+    pub var keyOff: int = 0;
+    pub var aBuffer: ByteBuf = noBuf();          # Current read buffer
+    pub var bufCharge: int = 0;                  # aBuffer's charge, 0 for NULL
+    pub var nBuffer: int = 0;                    # Size of read buffer in bytes
+    pub var aMap: Option[ByteBuf] = None;        # Pointer to mapping of entire file (with mapOff)
+    pub var mapOff: int = 0;
+    pub var pIncr: Option[IncrMerger] = None;    # Incremental merger
+
+    pub new() {}
+}
+
+# The MergeEngine object is used to combine two or more smaller PMAs into one big PMA using a merge operation.
+#
+# The aReadr[] array contains a PmaReader object for each of the PMAs being merged. An aReadr[] object either
+# points to a valid key or else is at EOF. For the purposes of the paragraphs below, we assume that the array is
+# actually N elements in size, where N is the smallest power of 2 greater to or equal to the number of PMAs being
+# merged. The extra aReadr[] elements are treated as if they are empty (always at EOF).
+#
+# The aTree[] array is also N elements in size. The value of N is stored in the MergeEngine.nTree variable.
+#
+# The final (N/2) elements of aTree[] contain the results of comparing pairs of PMA keys together. Element i
+# contains the result of comparing aReadr[2*i-N] and aReadr[2*i-N+1]. Whichever key is smaller, the aTree element
+# is set to the index of it. EOF is considered greater than any other key value. The (N/4) elements of aTree[]
+# that precede the final (N/2) contain the index of the smallest of each block of 4 PmaReaders, and so on, so
+# that aTree[1] contains the index of the PmaReader that currently points to the smallest key value. aTree[0] is
+# unused.
+# C: struct MergeEngine
+pub class MergeEngine {
+    pub var nTree: int = 0;                        # Used size of aTree/aReadr (power of 2)
+    pub var pTask: Option[SortSubtask] = None;     # Used by this thread only
+    pub var aTree: list[int] = [];                 # Current state of incremental merge
+    pub var aReadr: list[PmaReader] = [];          # Array of PmaReaders to merge data from
+    pub var charge: int = 0;
+
+    pub new() {}
+}
+
+# Normally, a PmaReader object iterates through an existing PMA stored within a temp file. However, if the
+# PmaReader.pIncr variable points to an object of the following type, it may be used to iterate/merge through
+# multiple PMAs simultaneously.
+#
+# A multi-threaded IncrMerger object uses two temporary files - aFile[0] and aFile[1]. Neither file is allowed to
+# grow to more than mxSz bytes in size. A single-threaded IncrMerger does not open any temporary files of its own.
+# Instead, it has exclusive access to mxSz bytes of space beginning at offset iStartOff of file pTask->file2, which
+# the calling thread "refills" with keys from pMerger whenever the PmaReader runs out of data.
+# C: struct IncrMerger
+pub class IncrMerger {
+    pub var pTask: SortSubtask;                    # Task that owns this merger
+    pub var pMerger: MergeEngine;                  # Merge engine thread reads data from
+    pub var iStartOff: int = 0;                    # Offset to start writing file at
+    pub var mxSz: int = 0;                         # Maximum bytes of data to store
+    pub var bEof: int = 0;                         # Set to true when merge is finished
+    pub var bUseThread: int = 0;                   # True to use a bg thread for this object
+    pub var aFile: list[SorterFile] = [];          # aFile[0] for reading, [1] for writing
+    pub var charge: int = 0;
+
+    pub new(pTask: SortSubtask, pMerger: MergeEngine) {
+        this.pTask = pTask;
+        this.pMerger = pMerger;
+        this.aFile = [SorterFile(), SorterFile()];
+    }
+}
+
+# An instance of this object is used for writing a PMA. It caches writes to the PMA so that aligned, page-size
+# blocks are written.
+# C: struct PmaWriter
+class PmaWriter {
+    pub var eFWErr: int = 0;                       # Non-zero if in an error state
+    pub var aBuffer: ByteBuf = noBuf();            # Pointer to write buffer
+    pub var charge: int = 0;                       # aBuffer's charge, 0 for NULL
+    pub var nBuffer: int = 0;                      # Size of write buffer in bytes
+    pub var iBufStart: int = 0;                    # First byte of buffer to write
+    pub var iBufEnd: int = 0;                      # Last byte of buffer to write
+    pub var iWriteOff: int = 0;                    # Offset of start of buffer in file
+    pub var pFd: Option[Sqlite3File] = None;       # File handle to write to
+
+    pub new() {}
+}
+
+# A background thread: here it has run by the time it is created (see the header).
+# C: struct SQLiteThread (threads.c)
+pub class SqliteThread {
+    pub var done: int = 0;          # Set to true when thread finishes
+    pub var pOut: int = 0;          # Result returned by the thread
+    pub var charge: int = 0;
+
+    pub new() {}
+}
+
+# This object represents a single thread of control in a sort operation. Exactly VdbeSorter.nTask instances of
+# this object are allocated as part of each VdbeSorter object. VdbeSorter.nTask is the number of worker threads
+# allowed plus one (the main thread).
+#
+# Before a background thread is launched, variable bDone is set to 0. Then, right before it exits, the thread
+# itself sets bDone to 1.
+# C: struct SortSubtask
+pub class SortSubtask {
+    pub var pThread: Option[SqliteThread] = None;   # Background thread, if any
+    pub var bDone: int = 0;                         # Set if thread is finished but not joined
+    pub var nPMA: int = 0;                          # Number of PMAs currently in file
+    pub var pSorter: VdbeSorter;                    # Sorter that owns this sub-task
+    pub var pUnpacked: Option[UnpackedRecord] = None;   # Space to unpack a record
+    pub var list: SorterList;                       # List for thread to write to a PMA
+    pub var xCompare: int = COMPARE_RECORD;         # Compare function to use
+    pub var file: SorterFile;                       # Temp file for level-0 PMAs
+    pub var file2: SorterFile;                      # Space for other PMAs
+
+    pub new(pSorter: VdbeSorter) {
+        this.pSorter = pSorter;
+        this.list = SorterList();
+        this.file = SorterFile();
+        this.file2 = SorterFile();
+    }
+}
+
+# Main sorter structure. A single instance of this is allocated for each sorter cursor created by the VDBE.
+#
+# mxKeysize: as records are added to the sorter by calls to vdbeSorterWrite(), this variable is updated so as to
+# be set to the size on disk of the largest record in the sorter.
+# C: struct VdbeSorter
+pub class VdbeSorter {
+    pub var mnPmaSize: int = 0;                     # Minimum PMA size, in bytes
+    pub var mxPmaSize: int = 0;                     # Maximum PMA size, in bytes. 0==no limit
+    pub var mxKeysize: int = 0;                     # Largest serialized key seen so far
+    pub var pgsz: int = 0;                          # Main database page size
+    pub var pReader: Option[PmaReader] = None;      # Readr data from here after Rewind()
+    pub var readerCharge: int = 0;                  # pReader's charge
+    pub var pMerger: Option[MergeEngine] = None;    # Or here, if bUseThreads==0
+    pub var db: Sqlite3;                            # Database connection
+    pub var pKeyInfo: KeyInfo;                      # How to compare records
+    pub var pUnpacked: Option[UnpackedRecord] = None;   # Used by VdbeSorterCompare()
+    pub var list: SorterList;                       # List of in-memory records
+    pub var iMemory: int = 0;                       # Offset of free space in list.aMemory
+    pub var nMemory: int = 0;                       # Size of list.aMemory allocation in bytes
+    pub var bUsePMA: int = 0;                       # True if one or more PMAs created
+    pub var bUseThreads: int = 0;                   # True to use background threads
+    pub var iPrev: int = 0;                         # Previous thread used to flush PMA
+    pub var nTask: int = 0;                         # Size of aTask[] array
+    pub var typeMask: int = 0;
+    pub var aTask: list[SortSubtask] = [];          # One or more subtasks
+    pub var charge: int = 0;                        # The allocation's charge (the sorter and its KeyInfo)
+
+    pub new(db: Sqlite3, pKeyInfo: KeyInfo) {
+        this.db = db;
+        this.pKeyInfo = pKeyInfo;
+        this.list = SorterList();
+    }
+}
+
+# The out-parameter of vdbeSorterInit (C: pCsr->uc.pSorter).
+pub class SorterOut {
+    pub var p: Option[VdbeSorter] = None;
+    pub new() {}
+}
+
+# The out-parameter of the functions that make a MergeEngine (C: MergeEngine **).
+class MergerOut {
+    pub var p: Option[MergeEngine] = None;
+    pub new() {}
+}
+
+# The out-parameter of the functions that make an IncrMerger (C: IncrMerger **).
+class IncrOut {
+    pub var p: Option[IncrMerger] = None;
+    pub new() {}
+}
+
+# The errCode of a sub-task's UnpackedRecord, which the comparators set (C: pTask->pUnpacked->errCode).
+safe func unpackedErr(pTask: SortSubtask): int {
+    match (pTask.pUnpacked) {
+        Some(r) => { return r.errCode; }
+        None => { return SQLITE_OK; }
+    }
+}
+
+# Sets a PmaReader's fields to zero.
+# C: memset(pReadr, 0, sizeof(PmaReader))
+safe func pmaReaderZero(pReadr0: PmaReader): void {
+    let pReadr = pReadr0;
+    pReadr.iReadOff = 0;
+    pReadr.iEof = 0;
+    pReadr.nAlloc = 0;
+    pReadr.nKey = 0;
+    pReadr.pFd = None;
+    pReadr.aAlloc = noBuf();
+    pReadr.allocCharge = 0;
+    pReadr.aKey = noBuf();
+    pReadr.keyOff = 0;
+    pReadr.aBuffer = noBuf();
+    pReadr.bufCharge = 0;
+    pReadr.nBuffer = 0;
+    pReadr.aMap = None;
+    pReadr.mapOff = 0;
+    pReadr.pIncr = None;
+}
+
+# Free all memory belonging to the PmaReader object passed as the argument. All structure fields are set to zero
+# before returning.
+# C: vdbePmaReaderClear
+safe func vdbePmaReaderClear(pReadr: PmaReader): void {
+    memRelease(pReadr.allocCharge);
+    memRelease(pReadr.bufCharge);
+    match (pReadr.aMap) {
+        Some(m) => {
+            match (pReadr.pFd) {
+                Some(fd) => { osUnfetch(fd, 0, Some(m)); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match (pReadr.pIncr) {
+        Some(pIncr) => { vdbeIncrFree(pIncr); }
+        None => {}
+    }
+    pmaReaderZero(pReadr);
+}
+
+# The file a PmaReader reads (C: pReadr->pFd, which the callers know is open).
+safe func readerFd(p: PmaReader): Sqlite3File {
+    match (p.pFd) {
+        Some(fd) => { return fd; }
+        None => { panic("sqlite.vdbe.vdbesort: a PmaReader at EOF read"); }
+    }
+}
+
+# Read the next nByte bytes of data from the PMA p. If successful, set ppOut to point to a buffer containing the
+# data and return SQLITE_OK. Otherwise, if an error occurs, return an SQLite error code.
+#
+# The buffer returned in ppOut is only valid until the next call to this function.
+# C: vdbePmaReadBlob
+safe func vdbePmaReadBlob(p0: PmaReader, nByte: int, ppOut0: KeyRef): int {
+    let p = p0;
+    let ppOut = ppOut0;
+    var iBuf = 0;                   # Offset within buffer to read from
+    var nAvail = 0;                 # Bytes of data available in buffer
+
+    match (p.aMap) {
+        Some(m) => {
+            ppOut.buf = m;
+            ppOut.off = p.mapOff + p.iReadOff;
+            p.iReadOff += nByte;
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+
+    # If there is no more data to be read from the buffer, read the next p->nBuffer bytes of data from the file
+    # into it. Or, if there are less than p->nBuffer bytes remaining in the PMA, read all remaining data.
+    iBuf = p.iReadOff % p.nBuffer;
+    if (iBuf == 0) {
+        var nRead = 0;              # Bytes to read from disk
+
+        # Determine how many bytes of data to read.
+        if ((p.iEof - p.iReadOff) > p.nBuffer) {
+            nRead = p.nBuffer;
+        } else {
+            nRead = p.iEof - p.iReadOff;
+        }
+
+        # Readr data from the file. Return early if an error occurs.
+        let rc = osRead(readerFd(p), p.aBuffer, 0, nRead, p.iReadOff);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    nAvail = p.nBuffer - iBuf;
+
+    if (nByte <= nAvail) {
+        # The requested data is available in the in-memory buffer. In this case there is no need to make a copy
+        # of the data, just return a pointer into the buffer to the caller.
+        ppOut.buf = p.aBuffer;
+        ppOut.off = iBuf;
+        p.iReadOff += nByte;
+    } else {
+        # The requested data is not all available in the in-memory buffer. In this case, allocate space at
+        # p->aAlloc[] to copy the requested range into. Then return a copy of pointer p->aAlloc to the caller.
+        var nRem = 0;               # Bytes remaining to copy
+
+        # Extend the p->aAlloc[] allocation if required.
+        if (p.nAlloc < nByte) {
+            var nNew = if (2 * p.nAlloc > 128) { 2 * p.nAlloc } else { 128 };
+            while (nByte > nNew) { nNew = nNew * 2; }
+            match (memRecharge(p.allocCharge, nNew)) {
+                Some(c) => {
+                    let aNew = ByteBuf(nNew + SORTER_PAD);
+                    copy(edits: aNew, 0, p.aAlloc, 0, p.nAlloc);
+                    p.aAlloc = aNew;
+                    p.allocCharge = c;
+                }
+                None => { return SQLITE_NOMEM; }
+            }
+            p.nAlloc = nNew;
+        }
+
+        # Copy as much data as is available in the buffer into the start of p->aAlloc[].
+        copy(edits: p.aAlloc, 0, p.aBuffer, iBuf, nAvail);
+        p.iReadOff += nAvail;
+        nRem = nByte - nAvail;
+
+        # The following loop copies up to p->nBuffer bytes per iteration into the p->aAlloc[] buffer.
+        let aNext = KeyRef();       # Pointer to buffer to copy data from
+        while (nRem > 0) {
+            var nCopy = nRem;       # Number of bytes to copy
+            if (nRem > p.nBuffer) { nCopy = p.nBuffer; }
+            let rc = vdbePmaReadBlob(p, nCopy, aNext);
+            if (rc != SQLITE_OK) { return rc; }
+            copy(edits: p.aAlloc, nByte - nRem, aNext.buf, aNext.off, nCopy);
+            nRem -= nCopy;
+        }
+
+        ppOut.buf = p.aAlloc;
+        ppOut.off = 0;
+    }
+
+    return SQLITE_OK;
+}
+
+# Read a varint from the stream of data accessed by p. Set pnOut to the value read.
+# C: vdbePmaReadVarint
+safe func vdbePmaReadVarint(p0: PmaReader, pnOut0: IntOut): int {
+    let p = p0;
+    let pnOut = pnOut0;
+    match (p.aMap) {
+        Some(m) => {
+            let (n, v) = getVarint(m, p.mapOff + p.iReadOff);
+            p.iReadOff += n;
+            pnOut.v = v as int;
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+    let iBuf = p.iReadOff % p.nBuffer;
+    if (iBuf != 0 && (p.nBuffer - iBuf) >= 9) {
+        let (n, v) = getVarint(p.aBuffer, iBuf);
+        p.iReadOff += n;
+        pnOut.v = v as int;
+    } else {
+        let aVarint = ByteBuf(16);
+        let a = KeyRef();
+        var i = 0;
+        while (true) {
+            let rc = vdbePmaReadBlob(p, 1, a);
+            if (rc != SQLITE_OK) { return rc; }
+            let b = getByte(a.buf, a.off);
+            putByte(edits: aVarint, i & 0xf, b);
+            i += 1;
+            if ((b & 0x80) == 0) { break; }
+        }
+        let (n, v) = getVarint(aVarint, 0);
+        pnOut.v = v as int;
+    }
+    return SQLITE_OK;
+}
+
+# The iVersion of an open file's methods.
+safe func fileVersion(pFd: Sqlite3File): int {
+    match (pFd.pMethods) {
+        Some(m) => { return m.version(); }
+        None => { return 0; }
+    }
+}
+
+# Attempt to memory map file pFile. If successful, set the PmaReader's aMap to the new mapping and return
+# SQLITE_OK. If the mapping is not attempted (because the file is too large or the VFS layer is configured not to
+# use mmap), return SQLITE_OK and leave it None.
+# C: vdbeSorterMapFile
+safe func vdbeSorterMapFile(pTask: SortSubtask, pFile: SorterFile, pReadr0: PmaReader): int {
+    let pReadr = pReadr0;
+    var rc = SQLITE_OK;
+    if (pFile.iEof <= pTask.pSorter.db.nMaxSorterMmap) {
+        match (pFile.pFd) {
+            Some(pFd) => {
+                if (fileVersion(pFd) >= 3) {
+                    let pp = BufOut();
+                    rc = osFetch(pFd, 0, pFile.iEof, pp);
+                    match (pp.buf) {
+                        Some(m) => {
+                            pReadr.aMap = Some(m);
+                            pReadr.mapOff = pp.off;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# Attach PmaReader pReadr to file pFile (if it is not already attached to that file) and seek it to offset iOff
+# within the file. Return SQLITE_OK if successful, or an SQLite error code if an error occurs.
+# C: vdbePmaReaderSeek
+safe func vdbePmaReaderSeek(pTask: SortSubtask, pReadr0: PmaReader, pFile: SorterFile, iOff: int): int {
+    let pReadr = pReadr0;
+    var rc = SQLITE_OK;
+
+    if (faultSim(201) != SQLITE_OK) { return SQLITE_IOERR_READ; }
+    match (pReadr.aMap) {
+        Some(m) => {
+            osUnfetch(readerFd(pReadr), 0, Some(m));
+            pReadr.aMap = None;
+        }
+        None => {}
+    }
+    pReadr.iReadOff = iOff;
+    pReadr.iEof = pFile.iEof;
+    pReadr.pFd = pFile.pFd;
+
+    rc = vdbeSorterMapFile(pTask, pFile, pReadr);
+    if (rc == SQLITE_OK && pReadr.aMap == None) {
+        let pgsz = pTask.pSorter.pgsz;
+        let iBuf = pReadr.iReadOff % pgsz;
+        if (pReadr.bufCharge == 0) {
+            pReadr.bufCharge = memCharge(pgsz);
+            if (pReadr.bufCharge == 0) {
+                rc = SQLITE_NOMEM;
+            } else {
+                pReadr.aBuffer = ByteBuf(pgsz + SORTER_PAD);
+            }
+            pReadr.nBuffer = pgsz;
+        }
+        if (rc == SQLITE_OK && iBuf != 0) {
+            var nRead = pgsz - iBuf;
+            if ((pReadr.iReadOff + nRead) > pReadr.iEof) {
+                nRead = pReadr.iEof - pReadr.iReadOff;
+            }
+            rc = osRead(readerFd(pReadr), pReadr.aBuffer, iBuf, nRead, pReadr.iReadOff);
+        }
+    }
+
+    return rc;
+}
+
+# Advance PmaReader pReadr to the next key in its PMA. Return SQLITE_OK if no error occurs, or an SQLite error
+# code if one does.
+# C: vdbePmaReaderNext
+safe func vdbePmaReaderNext(pReadr0: PmaReader): int {
+    let pReadr = pReadr0;
+    var rc = SQLITE_OK;             # Return Code
+    let nRec = IntOut();            # Size of record in bytes
+
+    if (pReadr.iReadOff >= pReadr.iEof) {
+        var bEof = 1;
+        match (pReadr.pIncr) {
+            Some(pIncr) => {
+                rc = vdbeIncrSwap(pIncr);
+                if (rc == SQLITE_OK && pIncr.bEof == 0) {
+                    rc = vdbePmaReaderSeek(pIncr.pTask, pReadr, pIncr.aFile[0], pIncr.iStartOff);
+                    bEof = 0;
+                }
+            }
+            None => {}
+        }
+
+        if (bEof != 0) {
+            # This is an EOF condition
+            vdbePmaReaderClear(pReadr);
+            return rc;
+        }
+    }
+
+    if (rc == SQLITE_OK) {
+        rc = vdbePmaReadVarint(pReadr, nRec);
+    }
+    if (rc == SQLITE_OK) {
+        pReadr.nKey = nRec.v;
+        let k = KeyRef();
+        rc = vdbePmaReadBlob(pReadr, nRec.v, k);
+        if (rc == SQLITE_OK) {
+            pReadr.aKey = k.buf;
+            pReadr.keyOff = k.off;
+        }
+    }
+
+    return rc;
+}
+
+# Initialize PmaReader pReadr to scan through the PMA stored in file pFile starting at offset iStart and ending
+# at offset iEof-1. This function leaves the PmaReader pointing to the first key in the PMA (or EOF if the PMA is
+# empty).
+# C: vdbePmaReaderInit
+safe func vdbePmaReaderInit(pTask: SortSubtask, pFile: SorterFile, iStart: int, pReadr0: PmaReader,
+                            pnByte0: IntOut): int {
+    let pReadr = pReadr0;
+    let pnByte = pnByte0;
+    var rc = vdbePmaReaderSeek(pTask, pReadr, pFile, iStart);
+    if (rc == SQLITE_OK) {
+        let nByte = IntOut();       # Size of PMA in bytes
+        rc = vdbePmaReadVarint(pReadr, nByte);
+        pReadr.iEof = pReadr.iReadOff + nByte.v;
+        pnByte.v += nByte.v;
+    }
+
+    if (rc == SQLITE_OK) {
+        rc = vdbePmaReaderNext(pReadr);
+    }
+    return rc;
+}
+
+# Unpacks key2 into the sub-task's UnpackedRecord unless pbKey2Cached says it is there already.
+safe func unpackKey2(pTask: SortSubtask, pbKey2Cached0: IntOut, k2: ByteBuf, o2: int, n2: int): UnpackedRecord {
+    let pbKey2Cached = pbKey2Cached0;
+    match (pTask.pUnpacked) {
+        Some(r2) => {
+            if (pbKey2Cached.v == 0) {
+                recordUnpack(pTask.pSorter.pKeyInfo, n2, k2, o2, r2);
+                pbKey2Cached.v = 1;
+            }
+            return r2;
+        }
+        None => { panic("sqlite.vdbe.vdbesort: a sub-task compares with no UnpackedRecord"); }
+    }
+}
+
+# A version of vdbeSorterCompare() that assumes that it has already been determined that the first field of
+# key1 is equal to the first field of key2.
+# C: vdbeSorterCompareTail
+safe func vdbeSorterCompareTail(pTask: SortSubtask, pbKey2Cached: IntOut, k1: ByteBuf, o1: int, n1: int,
+                                k2: ByteBuf, o2: int, n2: int): int {
+    let r2 = unpackKey2(pTask, pbKey2Cached, k2, o2, n2);
+    return recordCompareWithSkip(n1, k1, o1, r2, true);
+}
+
+# Compare key1 with key2. Use (pTask->pKeyInfo) for the collation sequences used by the comparison. Return the
+# result of the comparison.
+#
+# If IN/OUT parameter pbKey2Cached is true when this function is called, it is assumed that (pTask->pUnpacked)
+# contains the unpacked version of key2. If it is false, (pTask->pUnpacked) is populated with the unpacked
+# version of key2 and pbKey2Cached set to true before returning.
+#
+# If an OOM error is encountered, (pTask->pUnpacked->error_rc) is set to SQLITE_NOMEM.
+# C: vdbeSorterCompare
+safe func sorterCompareRecord(pTask: SortSubtask, pbKey2Cached: IntOut, k1: ByteBuf, o1: int, n1: int,
+                            k2: ByteBuf, o2: int, n2: int): int {
+    let r2 = unpackKey2(pTask, pbKey2Cached, k2, o2, n2);
+    return recordCompare(n1, k1, o1, r2);
+}
+
+# A specially optimized version of vdbeSorterCompare() that assumes that the first field of each key is a TEXT
+# value and that the collation sequence to compare them with is BINARY.
+# C: vdbeSorterCompareText
+safe func vdbeSorterCompareText(pTask: SortSubtask, pbKey2Cached: IntOut, k1: ByteBuf, o1: int, n1: int,
+                                k2: ByteBuf, o2: int, n2: int): int {
+    let v1 = o1 + getByte(k1, o1);      # Pointer to value 1
+    let v2 = o2 + getByte(k2, o2);      # Pointer to value 2
+    let (b1, s1) = getVarint32(k1, o1 + 1);
+    let (b2, s2) = getVarint32(k2, o2 + 1);
+    let nMin = if (s1 < s2) { s1 } else { s2 };
+    var res = compare(k1, v1, k2, v2, (nMin - 13) / 2);
+    if (res == 0) {
+        res = s1 - s2;
+    }
+
+    let pKeyInfo = pTask.pSorter.pKeyInfo;
+    if (res == 0) {
+        if (pKeyInfo.nKeyField > 1) {
+            res = vdbeSorterCompareTail(pTask, pbKey2Cached, k1, o1, n1, k2, o2, n2);
+        }
+    } else {
+        if (pKeyInfo.aSortFlags[0] != 0) {
+            res = res * -1;
+        }
+    }
+
+    return res;
+}
+
+# The size of an integer value of serial type 0 to 9.
+# C: aLen in vdbeSorterCompareInt
+const INT_LEN: list[int] = [0, 1, 2, 3, 4, 6, 8, 0, 0, 0];
+
+# A specially optimized version of vdbeSorterCompare() that assumes that the first field of each key is an
+# INTEGER value.
+# C: vdbeSorterCompareInt
+safe func vdbeSorterCompareInt(pTask: SortSubtask, pbKey2Cached: IntOut, k1: ByteBuf, o1: int, n1: int,
+                               k2: ByteBuf, o2: int, n2: int): int {
+    let s1 = getByte(k1, o1 + 1);       # Left hand serial type
+    let s2 = getByte(k2, o2 + 1);       # Right hand serial type
+    let v1 = o1 + getByte(k1, o1);      # Pointer to value 1
+    let v2 = o2 + getByte(k2, o2);      # Pointer to value 2
+    var res = 0;                        # Return value
+
+    if (s1 == s2) {
+        # The two values have the same sign. Compare using memcmp().
+        let n = INT_LEN[s1];
+        var i = 0;
+        res = 0;
+        while (i < n) {
+            res = getByte(k1, v1 + i) - getByte(k2, v2 + i);
+            if (res != 0) {
+                if (((getByte(k1, v1) ^ getByte(k2, v2)) & 0x80) != 0) {
+                    res = if ((getByte(k1, v1) & 0x80) != 0) { -1 } else { 1 };
+                }
+                break;
+            }
+            i += 1;
+        }
+    } else if (s1 > 7 && s2 > 7) {
+        res = s1 - s2;
+    } else {
+        if (s2 > 7) {
+            res = 1;
+        } else if (s1 > 7) {
+            res = -1;
+        } else {
+            res = s1 - s2;
+        }
+
+        if (res > 0) {
+            if ((getByte(k1, v1) & 0x80) != 0) { res = -1; }
+        } else {
+            if ((getByte(k2, v2) & 0x80) != 0) { res = 1; }
+        }
+    }
+
+    let pKeyInfo = pTask.pSorter.pKeyInfo;
+    if (res == 0) {
+        if (pKeyInfo.nKeyField > 1) {
+            res = vdbeSorterCompareTail(pTask, pbKey2Cached, k1, o1, n1, k2, o2, n2);
+        }
+    } else if (pKeyInfo.aSortFlags[0] != 0) {
+        res = res * -1;
+    }
+
+    return res;
+}
+
+# Calls the sub-task's comparator (C: pTask->xCompare).
+safe func taskCompare(pTask: SortSubtask, pbKey2Cached: IntOut, k1: ByteBuf, o1: int, n1: int, k2: ByteBuf,
+                      o2: int, n2: int): int {
+    if (pTask.xCompare == COMPARE_INT) {
+        return vdbeSorterCompareInt(pTask, pbKey2Cached, k1, o1, n1, k2, o2, n2);
+    }
+    if (pTask.xCompare == COMPARE_TEXT) {
+        return vdbeSorterCompareText(pTask, pbKey2Cached, k1, o1, n1, k2, o2, n2);
+    }
+    return sorterCompareRecord(pTask, pbKey2Cached, k1, o1, n1, k2, o2, n2);
+}
+
+# Whether a collation is the connection's default one (C: pKeyInfo->aColl[0]==db->pDfltColl).
+safe func isDefaultColl(db: Sqlite3, pKeyInfo: KeyInfo): bool {
+    match (pKeyInfo.aColl[0]) {
+        Some(c) => {
+            match (db.pDfltColl) {
+                Some(d) => { return c == d; }
+                None => { return false; }
+            }
+        }
+        None => { return true; }
+    }
+}
+
+# Initialize the temporary index cursor just opened as a sorter cursor, whose KeyInfo is pCsrKeyInfo: the new
+# sorter goes into ppOut (C: pCsr->uc.pSorter), even when a later allocation fails.
+#
+# Usually, the sorter module uses the value of (pCsr->pKeyInfo->nKeyField) to determine the number of fields that
+# should be compared from the records being sorted. However, if the value passed as argument nField is non-zero
+# and the sorter is able to guarantee a stable sort, nField is used instead. This is used when sorting records
+# for a CREATE INDEX statement. The sorter can guarantee a stable sort when running in single-threaded mode, but
+# not in multi-threaded mode.
+#
+# SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+# C: sqlite3VdbeSorterInit
+pub safe func vdbeSorterInit(db: Sqlite3, nField: int, pCsrKeyInfo: KeyInfo, ppOut0: SorterOut): int {
+    let ppOut = ppOut0;
+    var rc = SQLITE_OK;
+    var nWorker = 0;
+
+    # Initialize the upper limit on the number of worker threads
+    if (tempInMemory(db)) {
+        nWorker = 0;
+    } else {
+        nWorker = db.aLimit[SQLITE_LIMIT_WORKER_THREADS];
+    }
+
+    # C does not allow the total number of threads (main thread + all workers) to exceed the maximum merge count
+    # when SQLITE_MAX_WORKER_THREADS>=SORTER_MAX_MERGE_COUNT: it is 8 here, and sqlite3_limit keeps the limit
+    # at or below it, so that test is not compiled.
+
+    let szKeyInfo = SIZEOF_KEYINFO + (pCsrKeyInfo.nKeyField - 1) * 8;
+    let sz = SIZEOF_VDBESORTER + nWorker * SIZEOF_SORTSUBTASK;
+
+    let charge = dbMallocRaw(Some(db), sz + szKeyInfo);
+    ppOut.p = None;
+    if (charge == 0) {
+        rc = SQLITE_NOMEM;
+    } else {
+        let pKeyInfo = keyInfoSorterCopy(pCsrKeyInfo, if (nWorker == 0) { nField } else { 0 });
+        let pSorter = VdbeSorter(db, pKeyInfo);
+        pSorter.charge = charge;
+        ppOut.p = Some(pSorter);
+        let pgsz = btreeGetPageSize(dbBtree(db.aDb[0]));
+        pSorter.pgsz = pgsz;
+        pSorter.nTask = nWorker + 1;
+        pSorter.iPrev = (nWorker - 1) & 0xff;
+        pSorter.bUseThreads = if (pSorter.nTask > 1) { 1 } else { 0 };
+        var i = 0;
+        while (i < pSorter.nTask) {
+            pSorter.aTask.push(SortSubtask(pSorter));
+            i += 1;
+        }
+
+        if (!tempInMemory(db)) {
+            pSorter.mnPmaSize = SORTER_PMASZ * pgsz;
+
+            var mxCache = db.aDb[0].pSchema.cache_size;   # Cache size in bytes
+            if (mxCache < 0) {
+                # A negative cache-size value C indicates that the cache is abs(C) KiB in size.
+                mxCache = mxCache * -1024;
+            } else {
+                mxCache = mxCache * pgsz;
+            }
+            if (mxCache > SQLITE_MAX_PMASZ) { mxCache = SQLITE_MAX_PMASZ; }
+            pSorter.mxPmaSize = if (pSorter.mnPmaSize > mxCache) { pSorter.mnPmaSize } else { mxCache };
+
+            # Avoid large memory allocations if the application has requested SQLITE_CONFIG_SMALL_MALLOC (it has
+            # not).
+            pSorter.nMemory = pgsz;
+            pSorter.list.aMemory = memCharge(pgsz);
+            if (pSorter.list.aMemory == 0) { rc = SQLITE_NOMEM; }
+        }
+
+        if (pKeyInfo.nAllField < 13
+            && isDefaultColl(db, pKeyInfo)
+            && (pKeyInfo.aSortFlags[0] & KEYINFO_ORDER_BIGNULL) == 0) {
+            pSorter.typeMask = SORTER_TYPE_INTEGER | SORTER_TYPE_TEXT;
+        }
+    }
+
+    return rc;
+}
+
+# Free the list of records, each with its charge.
+# C: vdbeSorterRecordFree
+safe func vdbeSorterRecordFree(l: SorterList): void {
+    for (p in l.recs) {
+        memRelease(p.charge);
+    }
+}
+
+# Free all resources owned by the object indicated by argument pTask. All fields of *pTask are zeroed before
+# returning (but pSorter, which the caller sets again).
+# C: vdbeSortSubtaskCleanup
+safe func vdbeSortSubtaskCleanup(db: Sqlite3, pTask0: SortSubtask): void {
+    let pTask = pTask0;
+    match (pTask.pUnpacked) {
+        Some(r) => { freeUnpackedRecord(r); }
+        None => {}
+    }
+    # pTask->list.aMemory can only be non-zero if it was handed memory from the main thread.
+    if (pTask.list.aMemory != 0) {
+        memRelease(pTask.list.aMemory);
+    } else {
+        vdbeSorterRecordFree(pTask.list);
+    }
+    match (pTask.file.pFd) {
+        Some(fd) => { osCloseFree(fd); }
+        None => {}
+    }
+    match (pTask.file2.pFd) {
+        Some(fd) => { osCloseFree(fd); }
+        None => {}
+    }
+    pTask.pThread = None;
+    pTask.bDone = 0;
+    pTask.nPMA = 0;
+    pTask.pUnpacked = None;
+    pTask.list = SorterList();
+    pTask.xCompare = COMPARE_RECORD;
+    pTask.file = SorterFile();
+    pTask.file2 = SorterFile();
+}
+
+# Join thread pTask->thread.
+# C: vdbeSorterJoinThread (with sqlite3ThreadJoin, threads.c)
+safe func vdbeSorterJoinThread(pTask0: SortSubtask): int {
+    let pTask = pTask0;
+    var rc = SQLITE_OK;
+    match (pTask.pThread) {
+        Some(t) => {
+            # The thread has run (t.done): its result is the return code.
+            rc = t.pOut;
+            memRelease(t.charge);
+            pTask.bDone = 0;
+            pTask.pThread = None;
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Launch a background thread to run xTask: it runs now (see the header), as in C when pthread_create fails.
+# C: vdbeSorterCreateThread (with sqlite3ThreadCreate, threads.c)
+safe func vdbeSorterCreateThread(pTask0: SortSubtask, xTask: fn(): int): int {
+    let pTask = pTask0;
+    pTask.pThread = None;
+    let charge = memCharge(SIZEOF_SQLITETHREAD);
+    if (charge == 0) { return SQLITE_NOMEM; }
+    let p = SqliteThread();
+    p.charge = charge;
+    # If the SQLITE_TESTCTRL_FAULT_INSTALL callback is registered to a function that returns SQLITE_ERROR when
+    # passed the argument 200, that forces worker threads to run sequentially and deterministically: they always
+    # do here.
+    faultSim(200);
+    p.done = 1;
+    p.pOut = xTask();
+    pTask.pThread = Some(p);
+    return SQLITE_OK;
+}
+
+# Join all outstanding threads launched by SorterWrite() to create level-0 PMAs.
+# C: vdbeSorterJoinAll
+safe func vdbeSorterJoinAll(pSorter: VdbeSorter, rcin: int): int {
+    var rc = rcin;
+    # Join thread pSorter->aTask[pSorter->nTask-1].pThread first (see C).
+    var i = pSorter.nTask - 1;
+    while (i >= 0) {
+        let rc2 = vdbeSorterJoinThread(pSorter.aTask[i]);
+        if (rc == SQLITE_OK) { rc = rc2; }
+        i -= 1;
+    }
+    return rc;
+}
+
+# Allocate a new MergeEngine object capable of handling up to nReader PmaReader inputs.
+#
+# nReader is automatically rounded up to the next power of two. nReader may not exceed SORTER_MAX_MERGE_COUNT
+# even after rounding up.
+# C: vdbeMergeEngineNew
+safe func vdbeMergeEngineNew(nReader: int): Option[MergeEngine] {
+    var n = 2;                      # Smallest power of two >= nReader
+    while (n < nReader) { n += n; }
+    let nByte = SIZEOF_MERGEENGINE + n * (4 + SIZEOF_PMAREADER);
+
+    let charge = if (faultSim(100) != SQLITE_OK) { 0 } else { memCharge(nByte) };
+    if (charge == 0) { return None; }
+    let pNew = MergeEngine();
+    pNew.charge = charge;
+    pNew.nTree = n;
+    pNew.pTask = None;
+    var i = 0;
+    while (i < n) {
+        pNew.aReadr.push(PmaReader());
+        pNew.aTree.push(0);
+        i += 1;
+    }
+    return Some(pNew);
+}
+
+# Free the MergeEngine object passed as the only argument.
+# C: vdbeMergeEngineFree
+safe func vdbeMergeEngineFree(pMerger0: Option[MergeEngine]): void {
+    match (pMerger0) {
+        Some(pMerger) => {
+            var i = 0;
+            while (i < pMerger.nTree) {
+                vdbePmaReaderClear(pMerger.aReadr[i]);
+                i += 1;
+            }
+            memRelease(pMerger.charge);
+            let m = pMerger;
+            m.charge = 0;
+            m.pTask = None;
+        }
+        None => {}
+    }
+}
+
+# Free all resources associated with the IncrMerger object indicated by the first argument.
+# C: vdbeIncrFree
+safe func vdbeIncrFree(pIncr0: IncrMerger): void {
+    let pIncr = pIncr0;
+    if (pIncr.bUseThread != 0) {
+        vdbeSorterJoinThread(pIncr.pTask);
+        match (pIncr.aFile[0].pFd) {
+            Some(fd) => { osCloseFree(fd); }
+            None => {}
+        }
+        match (pIncr.aFile[1].pFd) {
+            Some(fd) => { osCloseFree(fd); }
+            None => {}
+        }
+    }
+    vdbeMergeEngineFree(Some(pIncr.pMerger));
+    memRelease(pIncr.charge);
+    pIncr.charge = 0;
+}
+
+# Reset a sorting cursor back to its original empty state.
+# C: sqlite3VdbeSorterReset
+pub safe func vdbeSorterReset(db: Sqlite3, pSorter0: VdbeSorter): void {
+    let pSorter = pSorter0;
+    vdbeSorterJoinAll(pSorter, SQLITE_OK);
+    match (pSorter.pReader) {
+        Some(pReader) => {
+            vdbePmaReaderClear(pReader);
+            dbFree(Some(db), pSorter.readerCharge);
+            pSorter.readerCharge = 0;
+            pSorter.pReader = None;
+        }
+        None => {}
+    }
+    vdbeMergeEngineFree(pSorter.pMerger);
+    pSorter.pMerger = None;
+    for (pTask in pSorter.aTask) {
+        vdbeSortSubtaskCleanup(db, pTask);
+    }
+    if (pSorter.list.aMemory == 0) {
+        vdbeSorterRecordFree(pSorter.list);
+    }
+    pSorter.list.recs = [];
+    pSorter.list.szPMA = 0;
+    pSorter.bUsePMA = 0;
+    pSorter.iMemory = 0;
+    pSorter.mxKeysize = 0;
+    match (pSorter.pUnpacked) {
+        Some(r) => { freeUnpackedRecord(r); }
+        None => {}
+    }
+    pSorter.pUnpacked = None;
+}
+
+# Free any cursor components allocated by vdbeSorterXXX routines: the cursor then drops its sorter (C sets
+# pCsr->uc.pSorter to 0).
+# C: sqlite3VdbeSorterClose
+pub safe func vdbeSorterClose(db: Sqlite3, pSorter0: VdbeSorter): void {
+    let pSorter = pSorter0;
+    vdbeSorterReset(db, pSorter);
+    memRelease(pSorter.list.aMemory);
+    pSorter.list.aMemory = 0;
+    dbFree(Some(db), pSorter.charge);
+    pSorter.charge = 0;
+    # The sub-tasks refer to their sorter: dropping them breaks the cycle.
+    pSorter.aTask = [];
+}
+
+# The first argument is a file-handle open on a temporary file. The file is guaranteed to be nByte bytes or
+# smaller in size. This function attempts to extend the file to nByte bytes in size and to ensure that the VFS
+# has memory mapped it.
+# C: vdbeSorterExtendFile
+safe func vdbeSorterExtendFile(db: Sqlite3, pFd: Sqlite3File, nByte: int): void {
+    if (nByte <= db.nMaxSorterMmap && fileVersion(pFd) >= 3) {
+        let chunksize = FcntlArg();
+        chunksize.i = 4 * 1024;
+        osFileControlHint(pFd, SQLITE_FCNTL_CHUNK_SIZE, chunksize);
+        let sizeHint = FcntlArg();
+        sizeHint.i = nByte;
+        osFileControlHint(pFd, SQLITE_FCNTL_SIZE_HINT, sizeHint);
+        let p = BufOut();
+        osFetch(pFd, 0, nByte, p);
+        match (p.buf) {
+            Some(b) => { osUnfetch(pFd, 0, Some(b)); }
+            None => {}
+        }
+    }
+}
+
+# Allocate space for a file-handle and open a temporary file. If successful, set pFile's pFd to point to the
+# malloc'd file-handle and return SQLITE_OK. Otherwise, set it to None and return an SQLite error code.
+# C: vdbeSorterOpenTempFile
+safe func vdbeSorterOpenTempFile(db: Sqlite3, nExtend: int, pFile0: SorterFile): int {
+    let pFile = pFile0;
+    if (faultSim(202) != SQLITE_OK) { return SQLITE_IOERR_ACCESS; }
+    let ppFd = FileOut();
+    let rc = osOpenMalloc(dbVfs(db), None, ppFd,
+                          SQLITE_OPEN_TEMP_JOURNAL | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                          | SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_DELETEONCLOSE, IntOut());
+    pFile.pFd = ppFd.f;
+    if (rc == SQLITE_OK) {
+        match (ppFd.f) {
+            Some(fd) => {
+                let max = FcntlArg();
+                max.i = SQLITE_MAX_MMAP_SIZE;
+                osFileControlHint(fd, SQLITE_FCNTL_MMAP_SIZE, max);
+                if (nExtend > 0) {
+                    vdbeSorterExtendFile(db, fd, nExtend);
+                }
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# If it has not already been allocated, allocate the UnpackedRecord structure at pTask->pUnpacked. Return
+# SQLITE_OK if successful (or if no allocation was required), or SQLITE_NOMEM otherwise.
+# C: vdbeSortAllocUnpacked
+safe func vdbeSortAllocUnpacked(pTask0: SortSubtask): int {
+    let pTask = pTask0;
+    if (pTask.pUnpacked == None) {
+        match (allocUnpackedRecord(pTask.pSorter.pKeyInfo)) {
+            Some(r) => {
+                r.nField = pTask.pSorter.pKeyInfo.nKeyField;
+                r.errCode = 0;
+                pTask.pUnpacked = Some(r);
+            }
+            None => { return SQLITE_NOMEM; }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Merge the two sorted lists p1 and p2 (in head-first order here) into a single list.
+# C: vdbeSorterMerge
+safe func vdbeSorterMerge(pTask: SortSubtask, p1: list[SorterRecord], p2: list[SorterRecord]): list[SorterRecord] {
+    var pFinal: list[SorterRecord] = [];
+    let bCached = IntOut();
+    var i1 = 0;
+    var i2 = 0;
+    while (true) {
+        let r1 = p1[i1];
+        let r2 = p2[i2];
+        let res = taskCompare(pTask, bCached, r1.data, 0, r1.nVal, r2.data, 0, r2.nVal);
+
+        if (res <= 0) {
+            pFinal.push(r1);
+            i1 += 1;
+            if (i1 == p1.len()) {
+                while (i2 < p2.len()) { pFinal.push(p2[i2]); i2 += 1; }
+                break;
+            }
+        } else {
+            pFinal.push(r2);
+            i2 += 1;
+            bCached.v = 0;
+            if (i2 == p2.len()) {
+                while (i1 < p1.len()) { pFinal.push(p1[i1]); i1 += 1; }
+                break;
+            }
+        }
+    }
+    return pFinal;
+}
+
+# Return the SorterCompare function to compare values collected by the sorter object passed as the only
+# argument.
+# C: vdbeSorterGetCompare
+safe func vdbeSorterGetCompare(p: VdbeSorter): int {
+    if (p.typeMask == SORTER_TYPE_INTEGER) {
+        return COMPARE_INT;
+    } else if (p.typeMask == SORTER_TYPE_TEXT) {
+        return COMPARE_TEXT;
+    }
+    return COMPARE_RECORD;
+}
+
+# Sort the linked list of records headed at pTask->pList. Return SQLITE_OK if successful, or an SQLite error
+# code (i.e. SQLITE_NOMEM) if an error occurs.
+# C: vdbeSorterSort
+safe func vdbeSorterSort(pTask0: SortSubtask, pList0: SorterList): int {
+    let pTask = pTask0;
+    let pList = pList0;
+    var aSlot: list[list[SorterRecord]] = [];
+    var aUsed: list[bool] = [];
+
+    let rc = vdbeSortAllocUnpacked(pTask);
+    if (rc != SQLITE_OK) { return rc; }
+
+    pTask.xCompare = vdbeSorterGetCompare(pTask.pSorter);
+    var i = 0;
+    while (i < 64) {
+        aSlot.push([]);
+        aUsed.push(false);
+        i += 1;
+    }
+
+    # From the head: the last record of recs.
+    var k = pList.recs.len() - 1;
+    while (k >= 0) {
+        var p: list[SorterRecord] = [pList.recs[k]];
+        i = 0;
+        while (aUsed[i]) {
+            p = vdbeSorterMerge(pTask, p, aSlot[i]);
+            aSlot[i] = [];
+            aUsed[i] = false;
+            i += 1;
+        }
+        aSlot[i] = p;
+        aUsed[i] = true;
+        k -= 1;
+    }
+
+    var p: list[SorterRecord] = [];
+    var pSet = false;
+    i = 0;
+    while (i < 64) {
+        if (aUsed[i]) {
+            if (pSet) {
+                p = vdbeSorterMerge(pTask, p, aSlot[i]);
+            } else {
+                p = aSlot[i];
+                pSet = true;
+            }
+        }
+        i += 1;
+    }
+    # Head last again
+    var r: list[SorterRecord] = [];
+    k = p.len() - 1;
+    while (k >= 0) {
+        r.push(p[k]);
+        k -= 1;
+    }
+    pList.recs = r;
+
+    return unpackedErr(pTask);
+}
+
+# Initialize a PMA-writer object.
+# C: vdbePmaWriterInit
+safe func vdbePmaWriterInit(pFd: Option[Sqlite3File], p0: PmaWriter, nBuf: int, iStart: int): void {
+    let p = p0;
+    p.eFWErr = 0;
+    p.aBuffer = noBuf();
+    p.nBuffer = 0;
+    p.iBufStart = 0;
+    p.iBufEnd = 0;
+    p.iWriteOff = 0;
+    p.pFd = None;
+    p.charge = memCharge(nBuf);
+    if (p.charge == 0) {
+        p.eFWErr = SQLITE_NOMEM;
+    } else {
+        p.aBuffer = ByteBuf(nBuf);
+        p.iBufStart = iStart % nBuf;
+        p.iBufEnd = p.iBufStart;
+        p.iWriteOff = iStart - p.iBufStart;
+        p.nBuffer = nBuf;
+        p.pFd = pFd;
+    }
+}
+
+# The file a PmaWriter writes (C: p->pFd).
+safe func writerFd(p: PmaWriter): Sqlite3File {
+    match (p.pFd) {
+        Some(fd) => { return fd; }
+        None => { panic("sqlite.vdbe.vdbesort: a PmaWriter with no file"); }
+    }
+}
+
+# Write nData bytes of data to the PMA.
+# C: vdbePmaWriteBlob
+safe func vdbePmaWriteBlob(p0: PmaWriter, pData: ByteBuf, off: int, nData: int): void {
+    let p = p0;
+    var nRem = nData;
+    while (nRem > 0 && p.eFWErr == 0) {
+        var nCopy = nRem;
+        if (nCopy > (p.nBuffer - p.iBufEnd)) {
+            nCopy = p.nBuffer - p.iBufEnd;
+        }
+
+        copy(edits: p.aBuffer, p.iBufEnd, pData, off + nData - nRem, nCopy);
+        p.iBufEnd += nCopy;
+        if (p.iBufEnd == p.nBuffer) {
+            p.eFWErr = osWrite(writerFd(p), p.aBuffer, p.iBufStart, p.iBufEnd - p.iBufStart,
+                               p.iWriteOff + p.iBufStart);
+            p.iBufStart = 0;
+            p.iBufEnd = 0;
+            p.iWriteOff += p.nBuffer;
+        }
+
+        nRem -= nCopy;
+    }
+}
+
+# Flush any buffered data to disk and clean up the PMA-writer object. Return SQLITE_OK if flushing the buffered
+# data succeeds or is not required. Otherwise, return an SQLite error code.
+#
+# Before returning, set pFile's iEof to the offset immediately following the last byte written to the file.
+# C: vdbePmaWriterFinish
+safe func vdbePmaWriterFinish(p0: PmaWriter, pFile0: SorterFile): int {
+    let p = p0;
+    let pFile = pFile0;
+    if (p.eFWErr == 0 && p.charge != 0 && p.iBufEnd > p.iBufStart) {
+        p.eFWErr = osWrite(writerFd(p), p.aBuffer, p.iBufStart, p.iBufEnd - p.iBufStart,
+                           p.iWriteOff + p.iBufStart);
+    }
+    pFile.iEof = p.iWriteOff + p.iBufEnd;
+    memRelease(p.charge);
+    let rc = p.eFWErr;
+    p.charge = 0;
+    p.aBuffer = noBuf();
+    p.eFWErr = 0;
+    p.pFd = None;
+    return rc;
+}
+
+# Write value iVal encoded as a varint to the PMA.
+# C: vdbePmaWriteVarint
+safe func vdbePmaWriteVarint(p: PmaWriter, iVal: int): void {
+    let aByte = ByteBuf(10);
+    let nByte = putVarint(edits: aByte, 0, iVal as uint64);
+    vdbePmaWriteBlob(p, aByte, 0, nByte);
+}
+
+# Write the current contents of in-memory linked-list pList to a level-0 PMA in the temp file belonging to
+# sub-task pTask. Return SQLITE_OK if successful, or an SQLite error code otherwise.
+#
+# The format of a PMA is:
+#
+#     * A varint. This varint contains the total number of bytes of content in the PMA (not including the varint
+#       itself).
+#
+#     * One or more records packed end-to-end in order of ascending keys. Each record consists of a varint
+#       followed by a blob of data (the key). The varint is the number of bytes in the blob of data.
+# C: vdbeSorterListToPMA
+safe func vdbeSorterListToPMA(pTask0: SortSubtask, pList0: SorterList): int {
+    let pTask = pTask0;
+    let pList = pList0;
+    let db = pTask.pSorter.db;
+    var rc = SQLITE_OK;             # Return code
+    let writer = PmaWriter();       # Object used to write to the file
+
+    # If the first temporary PMA file has not been opened, open it now.
+    if (pTask.file.pFd == None) {
+        rc = vdbeSorterOpenTempFile(db, 0, pTask.file);
+    }
+
+    # Try to get the file to memory map
+    if (rc == SQLITE_OK) {
+        match (pTask.file.pFd) {
+            Some(fd) => { vdbeSorterExtendFile(db, fd, pTask.file.iEof + pList.szPMA + 9); }
+            None => {}
+        }
+    }
+
+    # Sort the list
+    if (rc == SQLITE_OK) {
+        rc = vdbeSorterSort(pTask, pList);
+    }
+
+    if (rc == SQLITE_OK) {
+        vdbePmaWriterInit(pTask.file.pFd, writer, pTask.pSorter.pgsz, pTask.file.iEof);
+        pTask.nPMA += 1;
+        vdbePmaWriteVarint(writer, pList.szPMA);
+        var k = pList.recs.len() - 1;
+        while (k >= 0) {
+            let p = pList.recs[k];
+            vdbePmaWriteVarint(writer, p.nVal);
+            vdbePmaWriteBlob(writer, p.data, 0, p.nVal);
+            if (pList.aMemory == 0) { memRelease(p.charge); }
+            k -= 1;
+        }
+        pList.recs = [];
+        rc = vdbePmaWriterFinish(writer, pTask.file);
+    }
+
+    return rc;
+}
+
+# Advance the MergeEngine to its next entry. Set pbEof to true there is no next entry because the MergeEngine has
+# reached the end of all its inputs.
+#
+# Return SQLITE_OK if successful or an error code if an error occurs.
+# C: vdbeMergeEngineStep
+safe func vdbeMergeEngineStep(pMerger0: MergeEngine, pbEof0: IntOut): int {
+    let pMerger = pMerger0;
+    let pbEof = pbEof0;
+    let iPrev = pMerger.aTree[1];   # Index of PmaReader to advance
+    let pTask = taskOf(pMerger);
+
+    # Advance the current PmaReader
+    let rc = vdbePmaReaderNext(pMerger.aReadr[iPrev]);
+
+    # Update contents of aTree[]
+    if (rc == SQLITE_OK) {
+        let bCached = IntOut();
+
+        # Find the first two PmaReaders to compare. The one that was just advanced (iPrev) and the one next to it
+        # in the array.
+        var i1 = iPrev & 0xFFFE;
+        var i2 = iPrev | 0x0001;
+
+        var i = (pMerger.nTree + iPrev) / 2;
+        while (i > 0) {
+            # Compare pReadr1 and pReadr2. Store the result in variable iRes.
+            var iRes = 0;
+            let pReadr1 = pMerger.aReadr[i1];
+            let pReadr2 = pMerger.aReadr[i2];
+            if (pReadr1.pFd == None) {
+                iRes = 1;
+            } else if (pReadr2.pFd == None) {
+                iRes = -1;
+            } else {
+                iRes = taskCompare(pTask, bCached, pReadr1.aKey, pReadr1.keyOff, pReadr1.nKey, pReadr2.aKey,
+                                   pReadr2.keyOff, pReadr2.nKey);
+            }
+
+            # If pReadr1 contained the smaller value, set aTree[i] to its index. Then set pReadr2 to the next
+            # PmaReader to compare to pReadr1. In this case there is no cache of pReadr2 in pTask->pUnpacked.
+            #
+            # Alternatively, if pReadr2 contains the smaller of the two values, set aTree[i] to its index and
+            # update pReadr1. If vdbeSorterCompare() was actually called above, then pTask->pUnpacked now contains
+            # a value equivalent to pReadr2.
+            #
+            # If the two values were equal, then the value from the oldest PMA should be considered smaller. The
+            # VdbeSorter.aReadr[] array is sorted from oldest to newest, so pReadr1 contains older values than
+            # pReadr2 iff (pReadr1<pReadr2).
+            if (iRes < 0 || (iRes == 0 && i1 < i2)) {
+                pMerger.aTree[i] = i1;
+                i2 = pMerger.aTree[i ^ 0x0001];
+                bCached.v = 0;
+            } else {
+                if (pReadr1.pFd != None) { bCached.v = 0; }
+                pMerger.aTree[i] = i2;
+                i1 = pMerger.aTree[i ^ 0x0001];
+            }
+            i = i / 2;
+        }
+        pbEof.v = if (pMerger.aReadr[pMerger.aTree[1]].pFd == None) { 1 } else { 0 };
+    }
+
+    return if (rc == SQLITE_OK) { unpackedErr(pTask) } else { rc };
+}
+
+# The sub-task of a MergeEngine (C: pMerger->pTask, which vdbeMergeEngineInit set).
+safe func taskOf(pMerger: MergeEngine): SortSubtask {
+    match (pMerger.pTask) {
+        Some(t) => { return t; }
+        None => { panic("sqlite.vdbe.vdbesort: a MergeEngine with no sub-task"); }
+    }
+}
+
+# The main routine for background threads that write level-0 PMAs.
+# C: vdbeSorterFlushThread
+safe func vdbeSorterFlushThread(pTask0: SortSubtask): int {
+    let pTask = pTask0;
+    let rc = vdbeSorterListToPMA(pTask, pTask.list);
+    pTask.bDone = 1;
+    return rc;
+}
+
+# Flush the current contents of VdbeSorter.list to a new PMA, possibly using a background thread.
+# C: vdbeSorterFlushPMA
+safe func vdbeSorterFlushPMA(pSorter0: VdbeSorter): int {
+    let pSorter = pSorter0;
+    var rc = SQLITE_OK;
+    var i = 0;
+    let nWorker = pSorter.nTask - 1;
+    var iTask = -1;                 # Thread context used to create new PMA
+
+    # Set the flag to indicate that at least one PMA has been written. Or will be, anyhow.
+    pSorter.bUsePMA = 1;
+
+    # Select a sub-task to sort and flush the current list of in-memory records to disk. If the sorter is running
+    # in multi-threaded mode, round-robin between the first (pSorter->nTask-1) tasks. Except, if the background
+    # thread from a sub-tasks previous turn is still running, skip it. If the first (pSorter->nTask-1) sub-tasks
+    # are all still busy, fall back to using the final sub-task. The first (pSorter->nTask-1) sub-tasks are
+    # preferred as they use background threads - the final sub-task uses the main thread.
+    while (i < nWorker) {
+        let iTest = (pSorter.iPrev + i + 1) % nWorker;
+        iTask = iTest;
+        let pTask = pSorter.aTask[iTest];
+        if (pTask.bDone != 0) {
+            rc = vdbeSorterJoinThread(pTask);
+        }
+        if (rc != SQLITE_OK || pTask.pThread == None) { break; }
+        i += 1;
+    }
+
+    if (rc == SQLITE_OK) {
+        if (i == nWorker) {
+            # Use the foreground thread for this operation
+            rc = vdbeSorterListToPMA(pSorter.aTask[nWorker], pSorter.list);
+        } else {
+            # Launch a background thread for this operation
+            let pTask = pSorter.aTask[iTask];
+            let aMem = pTask.list.aMemory;
+            pSorter.iPrev = iTask;
+            pTask.list = sorterListCopy(pSorter.list);
+            pSorter.list.recs = [];
+            pSorter.list.szPMA = 0;
+            if (aMem != 0) {
+                pSorter.list.aMemory = aMem;
+                pSorter.nMemory = aMem;
+            } else if (pSorter.list.aMemory != 0) {
+                pSorter.list.aMemory = memCharge(pSorter.nMemory);
+                if (pSorter.list.aMemory == 0) { return SQLITE_NOMEM; }
+            }
+
+            rc = vdbeSorterCreateThread(pTask, func(): int { return vdbeSorterFlushThread(pTask); });
+        }
+    }
+
+    return rc;
+}
+
+# Rounds up to a multiple of 8.
+# C: ROUND8
+func round8(n: int): int {
+    return (n + 7) & (bnot 7);
+}
+
+# Add a record to the sorter.
+# C: sqlite3VdbeSorterWrite
+pub safe func vdbeSorterWrite(pSorter0: VdbeSorter, pVal: Mem): int {
+    let pSorter = pSorter0;
+    var rc = SQLITE_OK;             # Return Code
+    var bFlush = false;             # True to flush contents of memory to PMA
+
+    let (nb, t) = getVarint32(pVal.z, pVal.zOff + 1);   # serial type of first record field
+    if (t > 0 && t < 10 && t != 7) {
+        pSorter.typeMask = pSorter.typeMask & SORTER_TYPE_INTEGER;
+    } else if (t > 10 && (t & 0x01) != 0) {
+        pSorter.typeMask = pSorter.typeMask & SORTER_TYPE_TEXT;
+    } else {
+        pSorter.typeMask = 0;
+    }
+
+    # Figure out whether or not the current contents of memory should be flushed to a PMA before continuing. If
+    # so, do so.
+    #
+    # If using the single large allocation mode (pSorter->aMemory!=0), then flush the contents of memory to a new
+    # PMA if (a) at least one value is already in memory and (b) the new value will not fit in memory.
+    #
+    # Or, if using separate allocations for each record, flush the contents of memory to a PMA if either of the
+    # following are true:
+    #
+    #   * The total memory allocated for the in-memory list is greater than (page-size * cache-size), or
+    #
+    #   * The total memory allocated for the in-memory list is greater than (page-size * 10) and
+    #     sqlite3HeapNearlyFull() returns true.
+    let nReq = pVal.n + SIZEOF_SORTERRECORD;    # Bytes of memory required
+    let nPMA = pVal.n + varintLen(pVal.n as uint64);   # Bytes of PMA space required
+    if (pSorter.mxPmaSize != 0) {
+        if (pSorter.list.aMemory != 0) {
+            bFlush = pSorter.iMemory != 0 && (pSorter.iMemory + nReq) > pSorter.mxPmaSize;
+        } else {
+            bFlush = (pSorter.list.szPMA > pSorter.mxPmaSize)
+                     || (pSorter.list.szPMA > pSorter.mnPmaSize && heapNearlyFull());
+        }
+        if (bFlush) {
+            rc = vdbeSorterFlushPMA(pSorter);
+            pSorter.list.szPMA = 0;
+            pSorter.iMemory = 0;
+        }
+    }
+
+    pSorter.list.szPMA += nPMA;
+    if (nPMA > pSorter.mxKeysize) {
+        pSorter.mxKeysize = nPMA;
+    }
+
+    var charge = 0;
+    if (pSorter.list.aMemory != 0) {
+        let nMin = pSorter.iMemory + nReq;
+
+        if (nMin > pSorter.nMemory) {
+            var nNew = 2 * pSorter.nMemory;
+            while (nNew < nMin) { nNew = nNew * 2; }
+            if (nNew > pSorter.mxPmaSize) { nNew = pSorter.mxPmaSize; }
+            if (nNew < nMin) { nNew = nMin; }
+            match (memRecharge(pSorter.list.aMemory, nNew)) {
+                Some(c) => { pSorter.list.aMemory = c; }
+                None => { return SQLITE_NOMEM; }
+            }
+            pSorter.nMemory = nNew;
+        }
+
+        pSorter.iMemory += round8(nReq);
+    } else {
+        charge = memCharge(nReq);
+        if (charge == 0) {
+            return SQLITE_NOMEM;
+        }
+    }
+
+    let data = ByteBuf(pVal.n + SORTER_PAD);
+    copy(edits: data, 0, pVal.z, pVal.zOff, pVal.n);
+    pSorter.list.recs.push(SorterRecord(pVal.n, data, charge));
+
+    return rc;
+}
+
+# Read keys from pIncr->pMerger and populate pIncr->aFile[1]. The format of the data stored in aFile[1] is the
+# same as that used by regular PMAs, except that the number-of-bytes varint is omitted from the start.
+# C: vdbeIncrPopulate
+safe func vdbeIncrPopulate(pIncr: IncrMerger): int {
+    var rc = SQLITE_OK;
+    let iStart = pIncr.iStartOff;
+    let pOut = pIncr.aFile[1];
+    let pTask = pIncr.pTask;
+    let pMerger = pIncr.pMerger;
+    let writer = PmaWriter();
+
+    vdbePmaWriterInit(pOut.pFd, writer, pTask.pSorter.pgsz, iStart);
+    while (rc == SQLITE_OK) {
+        let dummy = IntOut();
+        let pReader = pMerger.aReadr[pMerger.aTree[1]];
+        let nKey = pReader.nKey;
+        let iEof = writer.iWriteOff + writer.iBufEnd;
+
+        # Check if the output file is full or if the input has been exhausted. In either case exit the loop.
+        if (pReader.pFd == None) { break; }
+        if ((iEof + nKey + varintLen(nKey as uint64)) > (iStart + pIncr.mxSz)) { break; }
+
+        # Write the next key to the output.
+        vdbePmaWriteVarint(writer, nKey);
+        vdbePmaWriteBlob(writer, pReader.aKey, pReader.keyOff, nKey);
+        rc = vdbeMergeEngineStep(pIncr.pMerger, dummy);
+    }
+
+    let rc2 = vdbePmaWriterFinish(writer, pOut);
+    if (rc == SQLITE_OK) { rc = rc2; }
+    return rc;
+}
+
+# The main routine for background threads that populate aFile[1] of multi-threaded IncrMerger objects.
+# C: vdbeIncrPopulateThread
+safe func vdbeIncrPopulateThread(pIncr: IncrMerger): int {
+    let rc = vdbeIncrPopulate(pIncr);
+    let pTask = pIncr.pTask;
+    pTask.bDone = 1;
+    return rc;
+}
+
+# Launch a background thread to populate aFile[1] of pIncr.
+# C: vdbeIncrBgPopulate
+safe func vdbeIncrBgPopulate(pIncr: IncrMerger): int {
+    return vdbeSorterCreateThread(pIncr.pTask, func(): int { return vdbeIncrPopulateThread(pIncr); });
+}
+
+# This function is called when the PmaReader corresponding to pIncr has finished reading the contents of
+# aFile[0]. Its purpose is to "refill" aFile[0] such that the PmaReader should start rereading it from the
+# beginning.
+#
+# For single-threaded objects, this is accomplished by literally reading keys from pIncr->pMerger and
+# repopulating aFile[0].
+#
+# For multi-threaded objects, all that is required is to wait until the background thread is finished (if it is
+# not already) and then swap aFile[0] and aFile[1] in place. If the contents of pMerger have not been exhausted,
+# this function also launches a new background thread to populate the new aFile[1].
+#
+# SQLITE_OK is returned on success, or an SQLite error code otherwise.
+# C: vdbeIncrSwap
+safe func vdbeIncrSwap(pIncr0: IncrMerger): int {
+    let pIncr = pIncr0;
+    var rc = SQLITE_OK;
+
+    if (pIncr.bUseThread != 0) {
+        rc = vdbeSorterJoinThread(pIncr.pTask);
+
+        if (rc == SQLITE_OK) {
+            let f0 = pIncr.aFile[0];
+            pIncr.aFile[0] = pIncr.aFile[1];
+            pIncr.aFile[1] = f0;
+        }
+
+        if (rc == SQLITE_OK) {
+            if (pIncr.aFile[0].iEof == pIncr.iStartOff) {
+                pIncr.bEof = 1;
+            } else {
+                rc = vdbeIncrBgPopulate(pIncr);
+            }
+        }
+    } else {
+        rc = vdbeIncrPopulate(pIncr);
+        pIncr.aFile[0] = sorterFileCopy(pIncr.aFile[1]);
+        if (pIncr.aFile[0].iEof == pIncr.iStartOff) {
+            pIncr.bEof = 1;
+        }
+    }
+
+    return rc;
+}
+
+# Allocate and return a new IncrMerger object to read data from pMerger.
+#
+# If an OOM condition is encountered, return NULL. In this case free the pMerger argument before returning.
+# C: vdbeIncrMergerNew
+safe func vdbeIncrMergerNew(pTask0: SortSubtask, pMerger: MergeEngine, ppOut0: IncrOut): int {
+    let pTask = pTask0;
+    let ppOut = ppOut0;
+    var rc = SQLITE_OK;
+    let charge = if (faultSim(100) != SQLITE_OK) { 0 } else { memCharge(SIZEOF_INCRMERGER) };
+    if (charge != 0) {
+        let pIncr = IncrMerger(pTask, pMerger);
+        pIncr.charge = charge;
+        let pSorter = pTask.pSorter;
+        let half = pSorter.mxPmaSize / 2;
+        pIncr.mxSz = if (pSorter.mxKeysize + 9 > half) { pSorter.mxKeysize + 9 } else { half };
+        pTask.file2.iEof += pIncr.mxSz;
+        ppOut.p = Some(pIncr);
+    } else {
+        ppOut.p = None;
+        vdbeMergeEngineFree(Some(pMerger));
+        rc = SQLITE_NOMEM;
+    }
+    return rc;
+}
+
+# Set the "use-threads" flag on object pIncr.
+# C: vdbeIncrMergerSetThreads
+safe func vdbeIncrMergerSetThreads(pIncr0: IncrMerger): void {
+    let pIncr = pIncr0;
+    pIncr.bUseThread = 1;
+    let pTask = pIncr.pTask;
+    pTask.file2.iEof -= pIncr.mxSz;
+}
+
+# Recompute pMerger->aTree[iOut] by comparing the next keys on the two PmaReaders that feed that entry. Neither
+# of the PmaReaders are advanced. This routine merely does the comparison.
+# C: vdbeMergeEngineCompare
+safe func vdbeMergeEngineCompare(pMerger0: MergeEngine, iOut: int): void {
+    let pMerger = pMerger0;
+    var i1 = 0;
+    var i2 = 0;
+    var iRes = 0;
+
+    if (iOut >= (pMerger.nTree / 2)) {
+        i1 = (iOut - pMerger.nTree / 2) * 2;
+        i2 = i1 + 1;
+    } else {
+        i1 = pMerger.aTree[iOut * 2];
+        i2 = pMerger.aTree[iOut * 2 + 1];
+    }
+
+    let p1 = pMerger.aReadr[i1];
+    let p2 = pMerger.aReadr[i2];
+
+    if (p1.pFd == None) {
+        iRes = i2;
+    } else if (p2.pFd == None) {
+        iRes = i1;
+    } else {
+        let pTask = taskOf(pMerger);
+        let bCached = IntOut();
+        let res = taskCompare(pTask, bCached, p1.aKey, p1.keyOff, p1.nKey, p2.aKey, p2.keyOff, p2.nKey);
+        if (res <= 0) {
+            iRes = i1;
+        } else {
+            iRes = i2;
+        }
+    }
+
+    pMerger.aTree[iOut] = iRes;
+}
+
+# Initialize the MergeEngine object passed as the second argument. Once this function returns, the first key of
+# merged data may be read from the MergeEngine object in the usual fashion.
+#
+# If argument eMode is INCRINIT_ROOT, then it is assumed that any IncrMerge objects attached to the PmaReader
+# objects that the merger reads from have already been populated, but that they have not yet populated aFile[0]
+# and set the PmaReader objects up to read from it. In this case all that is required is to call
+# vdbePmaReaderNext() on each PmaReader to point it at its first key.
+#
+# Otherwise, if eMode is any value other than INCRINIT_ROOT, then use vdbePmaReaderIncrMergeInit() to initialize
+# each PmaReader that feeds data to pMerger.
+#
+# SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+# C: vdbeMergeEngineInit
+safe func vdbeMergeEngineInit(pTask: SortSubtask, pMerger0: MergeEngine, eMode: int): int {
+    let pMerger = pMerger0;
+    var rc = SQLITE_OK;             # Return code
+
+    pMerger.pTask = Some(pTask);
+
+    let nTree = pMerger.nTree;      # Number of subtrees to merge
+    var i = 0;
+    while (i < nTree) {
+        if (eMode == INCRINIT_ROOT) {
+            # PmaReaders should be normally initialized in order, as if they are reading from the same temp file
+            # this makes for more linear file IO. However, in the INCRINIT_ROOT case, if PmaReader aReadr[nTask-1]
+            # is in use it will block the vdbePmaReaderNext() call while it uses the main thread to fill its
+            # buffer. So calling PmaReaderNext() on this PmaReader before any of the multi-threaded PmaReaders
+            # takes better advantage of multi-processor hardware.
+            rc = vdbePmaReaderNext(pMerger.aReadr[nTree - i - 1]);
+        } else {
+            rc = vdbePmaReaderIncrInit(pMerger.aReadr[i], INCRINIT_NORMAL);
+        }
+        if (rc != SQLITE_OK) { return rc; }
+        i += 1;
+    }
+
+    i = pMerger.nTree - 1;
+    while (i > 0) {
+        vdbeMergeEngineCompare(pMerger, i);
+        i -= 1;
+    }
+    return unpackedErr(pTask);
+}
+
+# The IncrMerger of a PmaReader (C: pReadr->pIncr, which the callers know is set).
+safe func incrOf(pReadr: PmaReader): IncrMerger {
+    match (pReadr.pIncr) {
+        Some(p) => { return p; }
+        None => { panic("sqlite.vdbe.vdbesort: a PmaReader with no IncrMerger"); }
+    }
+}
+
+# The PmaReader passed as the first argument is guaranteed to be an incremental-reader (pReadr->pIncr!=0). This
+# function serves to open and/or initialize the temp file related fields of the IncrMerge object at
+# (pReadr->pIncr).
+#
+# If argument eMode is set to INCRINIT_NORMAL, then all PmaReaders in the sub-tree headed by pReadr are also
+# initialized. Data is then loaded into the buffers belonging to pReadr and it is set to point to the first key
+# in its range.
+#
+# If argument eMode is set to INCRINIT_TASK, then pReadr is guaranteed to be a multi-threaded PmaReader and this
+# function is being called in a background thread. In this case all PmaReaders in the sub-tree are initialized
+# as for INCRINIT_NORMAL and the aFile[1] buffer belonging to pReadr is populated. However, pReadr itself is not
+# set up to point to its first key. A call to vdbePmaReaderNext() is still required to do that.
+#
+# Finally, if argument eMode is set to INCRINIT_ROOT, it may be assumed that pReadr->pIncr is a multi-threaded
+# IncrMerge objects, and that all child-trees have already been initialized using IncrInit(INCRINIT_TASK). In this
+# case vdbePmaReaderNext() is called on all child PmaReaders and the current PmaReader set to point to the first
+# key in its range.
+#
+# SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+# C: vdbePmaReaderIncrMergeInit
+safe func vdbePmaReaderIncrMergeInit(pReadr: PmaReader, eMode: int): int {
+    var rc = SQLITE_OK;
+    let pIncr = incrOf(pReadr);
+    let pTask = pIncr.pTask;
+    let db = pTask.pSorter.db;
+
+    rc = vdbeMergeEngineInit(pTask, pIncr.pMerger, eMode);
+
+    # Set up the required files for pIncr. A multi-threaded IncrMerge object requires two temp files to itself,
+    # whereas a single-threaded object only requires a region of pTask->file2.
+    if (rc == SQLITE_OK) {
+        let mxSz = pIncr.mxSz;
+        if (pIncr.bUseThread != 0) {
+            rc = vdbeSorterOpenTempFile(db, mxSz, pIncr.aFile[0]);
+            if (rc == SQLITE_OK) {
+                rc = vdbeSorterOpenTempFile(db, mxSz, pIncr.aFile[1]);
+            }
+        } else {
+            let file2 = pTask.file2;
+            if (file2.pFd == None) {
+                rc = vdbeSorterOpenTempFile(db, file2.iEof, file2);
+                file2.iEof = 0;
+            }
+            if (rc == SQLITE_OK) {
+                let f1 = pIncr.aFile[1];
+                f1.pFd = file2.pFd;
+                let p = pIncr;
+                p.iStartOff = file2.iEof;
+                file2.iEof += mxSz;
+            }
+        }
+    }
+
+    if (rc == SQLITE_OK && pIncr.bUseThread != 0) {
+        # Use the current thread to populate aFile[1], even though this PmaReader is multi-threaded. If this is an
+        # INCRINIT_TASK object, then this function is already running in background thread pIncr->pTask->thread.
+        #
+        # If this is the INCRINIT_ROOT object, then it is running in the main VDBE thread. But that is Ok, as that
+        # thread cannot return control to the VDBE or proceed with anything useful until the first results are
+        # ready from this merger object anyway.
+        rc = vdbeIncrPopulate(pIncr);
+    }
+
+    if (rc == SQLITE_OK && eMode != INCRINIT_TASK) {
+        rc = vdbePmaReaderNext(pReadr);
+    }
+
+    return rc;
+}
+
+# The main routine for vdbePmaReaderIncrMergeInit() operations run in background threads.
+# C: vdbePmaReaderBgIncrInit
+safe func vdbePmaReaderBgIncrInit(pReader: PmaReader): int {
+    let rc = vdbePmaReaderIncrMergeInit(pReader, INCRINIT_TASK);
+    let pTask = incrOf(pReader).pTask;
+    pTask.bDone = 1;
+    return rc;
+}
+
+# If the PmaReader passed as the first argument is not an incremental-reader (if pReadr->pIncr==0), then this
+# function is a no-op. Otherwise, it invokes the vdbePmaReaderIncrMergeInit() function with the parameters passed
+# to this routine to initialize the incremental merge.
+#
+# If the IncrMerger object is multi-threaded (IncrMerger.bUseThread==1), then a background thread is launched to
+# call vdbePmaReaderIncrMergeInit(). Or, if the IncrMerger is single threaded, the same function is called using
+# the current thread.
+# C: vdbePmaReaderIncrInit
+safe func vdbePmaReaderIncrInit(pReadr: PmaReader, eMode: int): int {
+    var rc = SQLITE_OK;             # Return code
+    match (pReadr.pIncr) {
+        Some(pIncr) => {
+            if (pIncr.bUseThread != 0) {
+                rc = vdbeSorterCreateThread(pIncr.pTask, func(): int { return vdbePmaReaderBgIncrInit(pReadr); });
+            } else {
+                rc = vdbePmaReaderIncrMergeInit(pReadr, eMode);
+            }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Allocate a new MergeEngine object to merge the contents of nPMA level-0 PMAs from pTask->file. If no error
+# occurs, set ppOut to point to the new object and return SQLITE_OK. Or, if an error does occur, set ppOut to
+# NULL and return an SQLite error code.
+#
+# When this function is called, piOffset is set to the offset of the first PMA to read from pTask->file. Assuming
+# no error occurs, it is set to the offset immediately following the last byte of the last PMA before returning.
+# If an error does occur, then the final value of piOffset is undefined.
+# C: vdbeMergeEngineLevel0
+safe func vdbeMergeEngineLevel0(pTask: SortSubtask, nPMA: int, piOffset0: IntOut, ppOut0: MergerOut): int {
+    let piOffset = piOffset0;
+    let ppOut = ppOut0;
+    var iOff = piOffset.v;
+    var rc = SQLITE_OK;
+
+    let pNew0 = vdbeMergeEngineNew(nPMA);
+    ppOut.p = pNew0;
+    match (pNew0) {
+        Some(pNew) => {
+            var i = 0;
+            while (i < nPMA && rc == SQLITE_OK) {
+                let nDummy = IntOut();
+                let pReadr = pNew.aReadr[i];
+                rc = vdbePmaReaderInit(pTask, pTask.file, iOff, pReadr, nDummy);
+                iOff = pReadr.iEof;
+                i += 1;
+            }
+            if (rc != SQLITE_OK) {
+                vdbeMergeEngineFree(Some(pNew));
+                ppOut.p = None;
+            }
+        }
+        None => { rc = SQLITE_NOMEM; }
+    }
+
+    piOffset.v = iOff;
+    return rc;
+}
+
+# Return the depth of a tree comprising nPMA PMAs, assuming a fanout of SORTER_MAX_MERGE_COUNT. The returned value
+# does not include leaf nodes.
+#
+# i.e.
+#
+#   nPMA<=16    -> TreeDepth() == 0
+#   nPMA<=256   -> TreeDepth() == 1
+#   nPMA<=65536 -> TreeDepth() == 2
+# C: vdbeSorterTreeDepth
+func vdbeSorterTreeDepth(nPMA: int): int {
+    var nDepth = 0;
+    var nDiv = SORTER_MAX_MERGE_COUNT;
+    while (nDiv < nPMA) {
+        nDiv = nDiv * SORTER_MAX_MERGE_COUNT;
+        nDepth += 1;
+    }
+    return nDepth;
+}
+
+# pRoot is the root of an incremental merge-tree with depth nDepth (according to vdbeSorterTreeDepth()). pLeaf is
+# the iSeq'th leaf to be added to the tree, counting from zero. This function adds pLeaf to the tree.
+#
+# If successful, SQLITE_OK is returned. If an error occurs, an SQLite error code is returned and pLeaf is freed.
+# C: vdbeSorterAddToTree
+safe func vdbeSorterAddToTree(pTask: SortSubtask, nDepth: int, iSeq: int, pRoot: MergeEngine,
+                              pLeaf: MergeEngine): int {
+    var rc = SQLITE_OK;
+    var nDiv = 1;
+    var p = pRoot;
+    let pIncr = IncrOut();
+
+    rc = vdbeIncrMergerNew(pTask, pLeaf, pIncr);
+
+    var i = 1;
+    while (i < nDepth) {
+        nDiv = nDiv * SORTER_MAX_MERGE_COUNT;
+        i += 1;
+    }
+
+    i = 1;
+    while (i < nDepth && rc == SQLITE_OK) {
+        let iIter = (iSeq / nDiv) % SORTER_MAX_MERGE_COUNT;
+        let pReadr = p.aReadr[iIter];
+
+        if (pReadr.pIncr == None) {
+            match (vdbeMergeEngineNew(SORTER_MAX_MERGE_COUNT)) {
+                Some(pNew) => {
+                    let out = IncrOut();
+                    rc = vdbeIncrMergerNew(pTask, pNew, out);
+                    pReadr.pIncr = out.p;
+                }
+                None => { rc = SQLITE_NOMEM; }
+            }
+        }
+        if (rc == SQLITE_OK) {
+            p = incrOf(pReadr).pMerger;
+            nDiv = nDiv / SORTER_MAX_MERGE_COUNT;
+        }
+        i += 1;
+    }
+
+    if (rc == SQLITE_OK) {
+        let r = p.aReadr[iSeq % SORTER_MAX_MERGE_COUNT];
+        r.pIncr = pIncr.p;
+    } else {
+        match (pIncr.p) {
+            Some(x) => { vdbeIncrFree(x); }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# This function is called as part of a SorterRewind() operation on a sorter that has already written two or more
+# level-0 PMAs to one or more temp files. It builds a tree of MergeEngine/IncrMerger/PmaReader objects that can
+# be used to incrementally merge all PMAs on disk.
+#
+# If successful, SQLITE_OK is returned and ppOut set to point to the MergeEngine object at the root of the tree
+# before returning. Or, if an error occurs, an SQLite error code is returned and the final value of ppOut is
+# undefined.
+# C: vdbeSorterMergeTreeBuild
+safe func vdbeSorterMergeTreeBuild(pSorter: VdbeSorter, ppOut0: MergerOut): int {
+    let ppOut = ppOut0;
+    var pMain: Option[MergeEngine] = None;
+    var rc = SQLITE_OK;
+
+    # If the sorter uses more than one task, then create the top-level MergeEngine here. This MergeEngine will
+    # read data from exactly one PmaReader per sub-task.
+    if (pSorter.nTask > 1) {
+        pMain = vdbeMergeEngineNew(pSorter.nTask);
+        if (pMain == None) { rc = SQLITE_NOMEM; }
+    }
+
+    var iTask = 0;
+    while (rc == SQLITE_OK && iTask < pSorter.nTask) {
+        let pTask = pSorter.aTask[iTask];
+        if (pTask.nPMA != 0) {
+            let pRoot = MergerOut();    # Root node of tree for this task
+            let nDepth = vdbeSorterTreeDepth(pTask.nPMA);
+            let iReadOff = IntOut();
+
+            if (pTask.nPMA <= SORTER_MAX_MERGE_COUNT) {
+                rc = vdbeMergeEngineLevel0(pTask, pTask.nPMA, iReadOff, pRoot);
+            } else {
+                var iSeq = 0;
+                pRoot.p = vdbeMergeEngineNew(SORTER_MAX_MERGE_COUNT);
+                if (pRoot.p == None) { rc = SQLITE_NOMEM; }
+                var i = 0;
+                while (i < pTask.nPMA && rc == SQLITE_OK) {
+                    let pMerger = MergerOut();   # New level-0 PMA merger
+                    # Number of level-0 PMAs to merge
+                    let nReader = if (pTask.nPMA - i < SORTER_MAX_MERGE_COUNT) { pTask.nPMA - i }
+                                  else { SORTER_MAX_MERGE_COUNT };
+                    rc = vdbeMergeEngineLevel0(pTask, nReader, iReadOff, pMerger);
+                    if (rc == SQLITE_OK) {
+                        match (pRoot.p) {
+                            Some(root) => {
+                                match (pMerger.p) {
+                                    Some(leaf) => { rc = vdbeSorterAddToTree(pTask, nDepth, iSeq, root, leaf); }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                        iSeq += 1;
+                    }
+                    i += SORTER_MAX_MERGE_COUNT;
+                }
+            }
+
+            if (rc == SQLITE_OK) {
+                match (pMain) {
+                    Some(m) => {
+                        match (pRoot.p) {
+                            Some(root) => {
+                                let out = IncrOut();
+                                rc = vdbeIncrMergerNew(pTask, root, out);
+                                let r = m.aReadr[iTask];
+                                r.pIncr = out.p;
+                            }
+                            None => {}
+                        }
+                    }
+                    None => { pMain = pRoot.p; }
+                }
+            } else {
+                vdbeMergeEngineFree(pRoot.p);
+            }
+        }
+        iTask += 1;
+    }
+
+    if (rc != SQLITE_OK) {
+        vdbeMergeEngineFree(pMain);
+        pMain = None;
+    }
+    ppOut.p = pMain;
+    return rc;
+}
+
+# This function is called as part of a vdbeSorterRewind() operation on a sorter that has written two or more
+# PMAs to temporary files. It sets up either VdbeSorter.pMerger (for single threaded sorters) or pReader (for
+# multi-threaded sorters) so that it can be used to iterate through all records stored in the sorter.
+#
+# SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+# C: vdbeSorterSetupMerge
+safe func vdbeSorterSetupMerge(pSorter0: VdbeSorter): int {
+    let pSorter = pSorter0;
+    var rc = SQLITE_OK;             # Return code
+    let pTask0 = pSorter.aTask[0];
+    let pMainOut = MergerOut();
+    let db = pTask0.pSorter.db;
+    let xCompare = vdbeSorterGetCompare(pSorter);
+    for (t in pSorter.aTask) {
+        let u = t;
+        u.xCompare = xCompare;
+    }
+
+    rc = vdbeSorterMergeTreeBuild(pSorter, pMainOut);
+    var pMain = pMainOut.p;
+    if (rc == SQLITE_OK) {
+        if (pSorter.bUseThreads != 0) {
+            let pLast = pSorter.aTask[pSorter.nTask - 1];
+            rc = vdbeSortAllocUnpacked(pLast);
+            var pReadr: Option[PmaReader] = None;
+            if (rc == SQLITE_OK) {
+                pSorter.readerCharge = dbMallocRaw(Some(db), SIZEOF_PMAREADER);
+                if (pSorter.readerCharge == 0) {
+                    pSorter.pReader = None;
+                    rc = SQLITE_NOMEM;
+                } else {
+                    let r = PmaReader();
+                    pSorter.pReader = Some(r);
+                    pReadr = Some(r);
+                }
+            }
+            match (pReadr) {
+                Some(r) => {
+                    match (pMain) {
+                        Some(m) => {
+                            let out = IncrOut();
+                            rc = vdbeIncrMergerNew(pLast, m, out);
+                            r.pIncr = out.p;
+                            if (rc == SQLITE_OK) {
+                                vdbeIncrMergerSetThreads(incrOf(r));
+                                var iTask = 0;
+                                while (iTask < pSorter.nTask - 1) {
+                                    match (m.aReadr[iTask].pIncr) {
+                                        Some(pIncr) => { vdbeIncrMergerSetThreads(pIncr); }
+                                        None => {}
+                                    }
+                                    iTask += 1;
+                                }
+                                iTask = 0;
+                                while (rc == SQLITE_OK && iTask < pSorter.nTask) {
+                                    rc = vdbePmaReaderIncrInit(m.aReadr[iTask], INCRINIT_TASK);
+                                    iTask += 1;
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    pMain = None;
+                    if (rc == SQLITE_OK) {
+                        rc = vdbePmaReaderIncrMergeInit(r, INCRINIT_ROOT);
+                    }
+                }
+                None => {}
+            }
+        } else {
+            match (pMain) {
+                Some(m) => {
+                    rc = vdbeMergeEngineInit(pTask0, m, INCRINIT_NORMAL);
+                    pSorter.pMerger = Some(m);
+                }
+                None => {}
+            }
+            pMain = None;
+        }
+    }
+
+    if (rc != SQLITE_OK) {
+        vdbeMergeEngineFree(pMain);
+    }
+    return rc;
+}
+
+# Once the sorter has been populated by calls to vdbeSorterWrite, this function is called to prepare for
+# iterating through the records in sorted order.
+# C: sqlite3VdbeSorterRewind
+pub safe func vdbeSorterRewind(pSorter: VdbeSorter, pbEof0: IntOut): int {
+    let pbEof = pbEof0;
+    var rc = SQLITE_OK;             # Return code
+
+    # If no data has been written to disk, then do not do so now. Instead, sort the VdbeSorter.pRecord list. The
+    # vdbe layer will read data directly from the in-memory list.
+    if (pSorter.bUsePMA == 0) {
+        if (pSorter.list.recs.len() > 0) {
+            pbEof.v = 0;
+            rc = vdbeSorterSort(pSorter.aTask[0], pSorter.list);
+        } else {
+            pbEof.v = 1;
+        }
+        return rc;
+    }
+
+    # Write the current in-memory list to a PMA. When the VdbeSorterWrite() function flushes the contents of
+    # memory to disk, it immediately always creates a new list consisting of a single key immediately afterwards.
+    # So the list is never empty at this point.
+    rc = vdbeSorterFlushPMA(pSorter);
+
+    # Join all threads
+    rc = vdbeSorterJoinAll(pSorter, rc);
+
+    # Assuming no errors have occurred, set up a merger structure to incrementally read and merge all remaining
+    # PMAs.
+    if (rc == SQLITE_OK) {
+        rc = vdbeSorterSetupMerge(pSorter);
+        pbEof.v = 0;
+    }
+
+    return rc;
+}
+
+# Advance to the next element in the sorter. Return value:
+#
+#    SQLITE_OK     success
+#    SQLITE_DONE   end of data
+#    otherwise     some kind of error.
+# C: sqlite3VdbeSorterNext
+pub safe func vdbeSorterNext(db: Sqlite3, pSorter0: VdbeSorter): int {
+    let pSorter = pSorter0;
+    var rc = SQLITE_OK;             # Return code
+    if (pSorter.bUsePMA != 0) {
+        if (pSorter.bUseThreads != 0) {
+            match (pSorter.pReader) {
+                Some(pReader) => {
+                    rc = vdbePmaReaderNext(pReader);
+                    if (rc == SQLITE_OK && pReader.pFd == None) { rc = SQLITE_DONE; }
+                }
+                None => {}
+            }
+        } else {
+            match (pSorter.pMerger) {
+                Some(pMerger) => {
+                    let res = IntOut();
+                    rc = vdbeMergeEngineStep(pMerger, res);
+                    if (rc == SQLITE_OK && res.v != 0) { rc = SQLITE_DONE; }
+                }
+                None => {}
+            }
+        }
+    } else {
+        let pFree = pSorter.list.recs.pop();
+        if (pSorter.list.aMemory == 0) { dbFree(Some(db), pFree.charge); }
+        rc = if (pSorter.list.recs.len() > 0) { SQLITE_OK } else { SQLITE_DONE };
+    }
+    return rc;
+}
+
+# Return a pointer to a buffer owned by the sorter that contains the current key.
+# C: vdbeSorterRowkey
+safe func sorterRowkeyRef(pSorter: VdbeSorter): KeyRef {
+    let k = KeyRef();
+    if (pSorter.bUsePMA != 0) {
+        var pReader = PmaReader();
+        if (pSorter.bUseThreads != 0) {
+            match (pSorter.pReader) {
+                Some(r) => { pReader = r; }
+                None => {}
+            }
+        } else {
+            match (pSorter.pMerger) {
+                Some(m) => { pReader = m.aReadr[m.aTree[1]]; }
+                None => {}
+            }
+        }
+        k.n = pReader.nKey;
+        k.buf = pReader.aKey;
+        k.off = pReader.keyOff;
+    } else {
+        let r = pSorter.list.recs[pSorter.list.recs.len() - 1];
+        k.n = r.nVal;
+        k.buf = r.data;
+        k.off = 0;
+    }
+    return k;
+}
+
+# Copy the current sorter key into the memory cell pOut.
+# C: sqlite3VdbeSorterRowkey
+pub safe func vdbeSorterRowkey(pSorter: VdbeSorter, edits pOut: Mem): int {
+    let k = sorterRowkeyRef(pSorter);
+    if (memClearAndResize(edits: pOut, k.n) != SQLITE_OK) {
+        return SQLITE_NOMEM;
+    }
+    pOut.n = k.n;
+    memSetTypeFlag(edits: pOut, MEM_Blob);
+    copy(edits: pOut.z, pOut.zOff, k.buf, k.off, k.n);
+
+    return SQLITE_OK;
+}
+
+# Compare the key in memory cell pVal with the key that the sorter cursor passed as the first argument currently
+# points to. For the purposes of the comparison, ignore the rowid field at the end of each record. pKeyInfo is the
+# cursor's (C: pCsr->pKeyInfo).
+#
+# If the sorter cursor key contains any NULL values, consider it to be less than pVal. Even if pVal also contains
+# NULL values.
+#
+# If an error occurs, return an SQLite error code (i.e. SQLITE_NOMEM). Otherwise, set pRes to a negative, zero or
+# positive value if the key in pVal is smaller than, equal to or larger than the current sorter key.
+#
+# This routine forms the core of the OP_SorterCompare opcode, which in turn is used to verify uniqueness when
+# constructing a UNIQUE INDEX.
+# C: sqlite3VdbeSorterCompare
+pub safe func vdbeSorterCompare(pSorter0: VdbeSorter, pKeyInfo: KeyInfo, pVal: Mem, nKeyCol: int,
+                                pRes0: IntOut): int {
+    let pSorter = pSorter0;
+    let pRes = pRes0;
+    if (pSorter.pUnpacked == None) {
+        match (allocUnpackedRecord(pKeyInfo)) {
+            Some(r) => {
+                r.nField = nKeyCol;
+                pSorter.pUnpacked = Some(r);
+            }
+            None => { return SQLITE_NOMEM; }
+        }
+    }
+    match (pSorter.pUnpacked) {
+        Some(r2) => {
+            let k = sorterRowkeyRef(pSorter);
+            recordUnpack(pKeyInfo, k.n, k.buf, k.off, r2);
+            var i = 0;
+            while (i < nKeyCol) {
+                if ((r2.aMem[i].flags & MEM_Null) != 0) {
+                    pRes.v = -1;
+                    return SQLITE_OK;
+                }
+                i += 1;
+            }
+
+            pRes.v = recordCompare(pVal.n, pVal.z, pVal.zOff, r2);
+        }
+        None => {}
+    }
+    return SQLITE_OK;
+}

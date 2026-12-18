@@ -3674,6 +3674,14 @@ static void kvCommand(char *zLine){
     kvDb->nVdbeExec = atoi(a[1]);
   }else if( strcmp(zCmd, "limitlen")==0 ){
     kvDb->aLimit[SQLITE_LIMIT_LENGTH] = atoi(a[1]);
+  }else if( strcmp(zCmd, "threads")==0 ){
+    /* threads n: the sorter's worker threads (PRAGMA threads), which run when they are made (katFaultSim) */
+    kvDb->aLimit[SQLITE_LIMIT_WORKER_THREADS] = atoi(a[1]);
+  }else if( strcmp(zCmd, "cachesize")==0 ){
+    /* cachesize n: the main database's cache_size, which sizes the sorter's PMAs (PRAGMA cache_size) */
+    kvDb->aDb[0].pSchema->cache_size = atoi(a[1]);
+  }else if( strcmp(zCmd, "tempstore")==0 ){
+    kvDb->temp_store = (u8)atoi(a[1]);
   }else if( strcmp(zCmd, "expand")==0 ){
     /* sqlite3VdbeExpandSql of a text with \HH escapes */
     char *zIn = (char*)kvText(1);
@@ -7944,9 +7952,13 @@ static void katBtreeEnd(void){
     kbDb->pErr = 0;
   }
   kbDb->errCode = 0;
+  /* the sorter's settings */
+  kbDb->aLimit[SQLITE_LIMIT_WORKER_THREADS] = SQLITE_DEFAULT_WORKER_THREADS;
+  kbDb->temp_store = 0;
   /* and what a program sets of the schemas (OP_SetCookie, OP_Transaction): the next case starts from none */
   for(k=0; k<2; k++){
     Schema *pS = kbDb->aDb[k].pSchema;
+    pS->cache_size = 0;
     pS->schema_cookie = 0;
     pS->iGeneration = 0;
     pS->file_format = 0;
@@ -7973,9 +7985,15 @@ static void katBtreeEnd(void){
   sqlite3Config.nStmtSpill = 64*1024;
   kpBase = 0;
 }
+/* The fault simulator of btree mode: sqlite3FaultSim(200) fails, so that the sorter's worker threads run when they
+** are made, one after the other (threads.c), as the port's do. */
+static int katFaultSim(int iTest){
+  return iTest==200 ? SQLITE_ERROR : SQLITE_OK;
+}
 static void katBtree(const char *zFile){
   int n;
   sqlite3_initialize();
+  sqlite3_test_control(SQLITE_TESTCTRL_FAULT_INSTALL, katFaultSim);
   sqlite3_open(":memory:", &kbDb);
   /* no lookaside: every allocation of the connection is counted and can be made to fail */
   sqlite3_db_config(kbDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);

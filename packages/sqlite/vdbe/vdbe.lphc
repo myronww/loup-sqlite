@@ -26,7 +26,7 @@
 # - A b-tree payload has no offset into its buffer: a register that holds a part of a buffer is copied before
 #   OP_Insert or OP_IdxInsert hands it to the b-tree (bytesAtZero).
 # Left out, each with what brings it:
-# - the opcodes of the sorter (vdbesort.c, E10 s3), of virtual tables (E23), and those that run SQL or read the
+# - the opcodes of virtual tables (E23), and those that run SQL or read the
 #   schema: OP_SqlExec, OP_ParseSchema, OP_LoadAnalysis, OP_DropTable, OP_DropIndex, OP_DropTrigger (E13, E24),
 #   OP_Vacuum (E16), OP_Checkpoint and OP_JournalMode (E07). An opcode that is not ported stops the program,
 #   saying which it is;
@@ -55,7 +55,7 @@ from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, memCharge);
 from sqlite.os.os import (IntOut);
 from sqlite.util.ctype import (CTYPE_MAP);
 from sqlite.util.random import (randomness);
-from sqlite.btree.btreeint import (Btree, BtCursor, BtreePayload, btreeOfDb, BTREE_OMIT_JOURNAL, BTREE_SINGLE,
+from sqlite.btree.btreeint import (Btree, BtCursor, BtreePayload, btreeOfDb, dbBtree, dbVfs, BTREE_OMIT_JOURNAL, BTREE_SINGLE,
                                    BTREE_UNORDERED, BTREE_BLOBKEY, BTREE_SCHEMA_VERSION, BTREE_FILE_FORMAT,
                                    BTREE_SEEK_EQ, BTREE_WRCSR, BTREE_AUXDELETE);
 from sqlite.btree.btree import (BtreeOut, ErrMsgOut, btreeOpen, btreeClose, btreeBeginTransaction, btreeBeginStmt,
@@ -88,21 +88,23 @@ from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int,
                                  memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove,
                                  memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet,
                                  memInit, memReleaseMalloc, intFloatCompare, isNoBuf, xdelFunc);
+from sqlite.vdbe.vdbesort import (VdbeSorter, SorterOut, vdbeSorterInit, vdbeSorterWrite, vdbeSorterRewind,
+                                  vdbeSorterNext, vdbeSorterRowkey, vdbeSorterCompare, vdbeSorterReset);
 from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, makeRecord, serialTypeLen, oneByteSerialTypeLen, serialGet,
                                 allocUnpackedRecord, freeUnpackedRecord, recordUnpack, recordCompareWithSkip);
 from sqlite.vdbe.opcodes import (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_BitAnd, OP_BitOr, OP_ShiftLeft,
                                  OP_Ne, OP_Eq, OP_Gt, OP_Le, OP_Lt, OP_Ge, OP_And, OP_Once, OP_String,
                                  OP_Trace, OP_AggStep1, OP_ReopenIdx, OP_OpenWrite, OP_SeekLT, OP_SeekGE, OP_SeekGT,
                                  OP_IfNoHope, OP_NoConflict, OP_Found, OP_SeekRowid, OP_SeekEnd, OP_Last,
-                                 OP_Rewind, OP_Prev, OP_DeferredSeek, OP_IdxLT, opcodeName);
+                                 OP_Rewind, OP_Prev, OP_SorterNext, OP_DeferredSeek, OP_IdxLT, opcodeName);
 from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, Sqlite3Context, P4_DYNAMIC, P4_MEM,
                                  P4_FUNCCTX, SQLITE_PREPARE_SAVESQL, SIZEOF_CONTEXT,
                                  SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE,
                                  CURTYPE_BTREE, CURTYPE_PSEUDO, CURTYPE_SORTER, CURTYPE_VTAB, CACHE_STALE, P4_KEYINFO,
                                  P4_INT32, RCStr, VdbeTxtBlbCache, rcStrRef, rcStrUnref);
-from sqlite.vdbe.vdbeaux import (dbBtree, vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
+from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
                                  transferError, setChanges, frameRestore, frameMemDel, initMemArray, freeCursor,
-                                 freeCursorNN, deleteAuxData, dbVfs, finishMoveto, handleMovedCursor, cursorRestore,
+                                 freeCursorNN, deleteAuxData, finishMoveto, handleMovedCursor, cursorRestore,
                                  memFromBtree, memFromBtreeZeroOffset, idxRowid, idxKeyCompare);
 from sqlite.vdbe.vdbeapi import (callStep, memFinalize, memAggValue, valueTextUtf8);
 
@@ -2928,6 +2930,42 @@ safe func opOpenAutoindex(x0: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# The sorter of a sorter cursor (C: pC->uc.pSorter).
+safe func sorterOf(pC: VdbeCursor): VdbeSorter {
+    match (pC.pSorter) {
+        Some(s) => { return s; }
+        None => { panic("sqlite.vdbe.vdbe: a sorter cursor with no sorter"); }
+    }
+}
+
+# Opcode: SorterOpen P1 P2 P3 P4 *
+#
+# This opcode works like OP_OpenEphemeral except that it opens a transient index that is specifically designed to
+# sort large tables using an external merge-sort algorithm.
+#
+# If argument P3 is non-zero, then it indicates that the sorter may assume that a stable sort considering the
+# first P3 fields of each key is sufficient to produce the required results.
+# C: case OP_SorterOpen
+safe func opSorterOpen(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    match (allocateCursor(x.p, pOp.p1, pOp.p2, CURTYPE_SORTER)) {
+        Some(pCx) => {
+            pCx.pKeyInfo = pOp.pKeyInfo;
+            match (pOp.pKeyInfo) {
+                Some(pKeyInfo) => {
+                    let ppOut = SorterOut();
+                    x.rc = vdbeSorterInit(x.db, pOp.p3, pKeyInfo, ppOut);
+                    pCx.pSorter = ppOut.p;
+                }
+                None => { panic("sqlite.vdbe.vdbe: OP_SorterOpen with no KeyInfo"); }
+            }
+        }
+        None => { return D_NOMEM; }
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
 # Opcode: SequenceTest P1 P2 * * *
 #
 # P1 is a sorter cursor. If the sequence counter is currently zero, jump to P2. Regardless of whether or not
@@ -3785,6 +3823,59 @@ safe func opResetCount(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: SorterCompare P1 P2 P3 P4
+# Synopsis: if key(P1)!=trim(r[P3],P4) goto P2
+#
+# P1 is a sorter cursor. This instruction compares a prefix of the record blob in register P3 against a prefix of
+# the entry that the sorter cursor currently points to. Only the first P4 fields of r[P3] and the sorter record
+# are compared.
+#
+# If either P3 or the sorter contains a NULL in one of their significant fields (not counting the P4 fields at the
+# end which are ignored) then the comparison is assumed to be equal.
+#
+# Fall through to next instruction if the two records compare equal to each other. Jump to P2 if they are
+# different.
+# C: case OP_SorterCompare
+safe func opSorterCompare(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pIn3 = p.aMem[pOp.p3];
+    let nKeyCol = pOp.p4i;
+    let res = IntOut();
+    res.v = 0;
+    match (pC.pKeyInfo) {
+        Some(pKeyInfo) => { x.rc = vdbeSorterCompare(sorterOf(pC), pKeyInfo, pIn3, nKeyCol, res); }
+        None => { panic("sqlite.vdbe.vdbe: a sorter cursor with no KeyInfo"); }
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    if (res.v != 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: SorterData P1 P2 P3 * *
+# Synopsis: r[P2]=data
+#
+# Write into register P2 the current sorter data for sorter cursor P1. Then clear the column header cache on
+# cursor P3.
+#
+# This opcode is normally used to move a record out of the sorter and into a register that is the source for a
+# pseudo-table cursor created using OpenPseudo. That pseudo-table cursor is the one that is identified by
+# parameter P3. Clearing the P3 column cache as part of this opcode saves us from having to issue a separate
+# NullRow instruction to clear that cache.
+# C: case OP_SorterData
+safe func opSorterData(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    var pOut = p.aMem[pOp.p2];
+    let pC = p.apCsr[pOp.p1].unwrap();
+    x.rc = vdbeSorterRowkey(sorterOf(pC), edits: pOut);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    let pC3 = p.apCsr[pOp.p3].unwrap();
+    pC3.cacheStatus = CACHE_STALE;
+    return D_NEXT;
+}
+
 # Opcode: RowData P1 P2 P3 * *
 # Synopsis: r[P2]=data
 #
@@ -4000,7 +4091,7 @@ safe func opSorterSort(x0: Exec, pOp: VdbeOp): int {
     let res = IntOut();
     res.v = 1;
     if (pC.eCurType == CURTYPE_SORTER) {
-        panic("sqlite.vdbe.vdbe: OP_Rewind on a sorter comes with vdbesort.c (E10 s3)");
+        x.rc = vdbeSorterRewind(sorterOf(pC), res);
     } else {
         let pCrsr = pC.pCursor.unwrap();
         x.rc = btreeFirst(pCrsr, res);
@@ -4050,12 +4141,20 @@ safe func opSorterSort(x0: Exec, pOp: VdbeOp): int {
 # instruction could have been omitted if that index had been unique. P3 is usually 0. P3 is always either 0 or 1.
 #
 # If P5 is positive and the jump is taken, then event counter number P5-1 in the prepared statement is incremented.
-# C: case OP_Prev, OP_Next
-safe func opPrev(x0: Exec, pOp: VdbeOp): int {
+#
+# Opcode: SorterNext P1 P2 * * P5
+#
+# This opcode works just like OP_Next except that P1 must be a sorter object for which the OP_SorterSort opcode
+# has been invoked. This opcode advances the cursor to the next sorted record, or jumps to P2 if there are no more
+# sorted records.
+# C: case OP_SorterNext, OP_Prev, OP_Next
+safe func opSorterNext(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
     let p = x.p;
     let pC = p.apCsr[pOp.p1].unwrap();
-    if (pOp.opcode == OP_Prev) {
+    if (pOp.opcode == OP_SorterNext) {
+        x.rc = vdbeSorterNext(x.db, sorterOf(pC));
+    } else if (pOp.opcode == OP_Prev) {
         x.rc = btreePrevious(pC.pCursor.unwrap(), pOp.p3);
     } else {
         x.rc = btreeNext(pC.pCursor.unwrap(), pOp.p3);
@@ -4095,7 +4194,6 @@ safe func opPrev(x0: Exec, pOp: VdbeOp): int {
 #
 # This instruction only works for indices. The equivalent instruction for tables is OP_Insert.
 #
-# The sorter's OP_SorterInsert comes with vdbesort.c (E10 s3).
 # C: case OP_IdxInsert
 safe func opIdxInsert(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
@@ -4112,6 +4210,24 @@ safe func opIdxInsert(x0: Exec, pOp: VdbeOp): int {
     x.rc = btreeInsert(pC.pCursor.unwrap(), px, pOp.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION | OPFLAG_PREFORMAT),
                        if ((pOp.p5 & OPFLAG_USESEEKRESULT) != 0) { pC.seekResult } else { 0 });
     pC.cacheStatus = CACHE_STALE;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: SorterInsert P1 P2 * * *
+# Synopsis: key=r[P2]
+#
+# Register P2 holds an SQL index key made using the MakeRecord instructions. This opcode writes that key into the
+# sorter P1. Data for the entry is nil.
+# C: case OP_SorterInsert
+safe func opSorterInsert(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    var pIn2 = p.aMem[pOp.p2];
+    x.rc = expandBlob(edits: pIn2);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    x.rc = vdbeSorterWrite(sorterOf(pC), pIn2);
     if (x.rc != SQLITE_OK) { return D_ERROR; }
     return D_NEXT;
 }
@@ -4389,7 +4505,7 @@ safe func opResetSorter(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
     let pC = x.p.apCsr[pOp.p1].unwrap();
     if (pC.eCurType == CURTYPE_SORTER) {
-        panic("sqlite.vdbe.vdbe: OP_ResetSorter on a sorter comes with vdbesort.c (E10 s3)");
+        vdbeSorterReset(x.db, sorterOf(pC));
     } else {
         x.rc = btreeClearTableOfCursor(pC.pCursor.unwrap());
         if (x.rc != SQLITE_OK) { return D_ERROR; }
@@ -5321,8 +5437,9 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         34 => { return opSorterSort(x, pOp); }          # OP_SorterSort
         35 => { return opSorterSort(x, pOp); }          # OP_Sort
         36 => { return opSorterSort(x, pOp); }          # OP_Rewind
-        38 => { return opPrev(x, pOp); }                # OP_Prev
-        39 => { return opPrev(x, pOp); }                # OP_Next
+        37 => { return opSorterNext(x, pOp); }          # OP_SorterNext
+        38 => { return opSorterNext(x, pOp); }          # OP_Prev
+        39 => { return opSorterNext(x, pOp); }          # OP_Next
         40 => { return opIdxLE(x, pOp); }               # OP_IdxLE
         41 => { return opIdxLE(x, pOp); }               # OP_IdxGT
         42 => { return opIdxLE(x, pOp); }               # OP_IdxLT
@@ -5401,6 +5518,7 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         116 => { return opOpenAutoindex(x, pOp); }      # OP_OpenAutoindex
         117 => { return opString8(x, pOp); }            # OP_String8
         118 => { return opOpenAutoindex(x, pOp); }      # OP_OpenEphemeral
+        119 => { return opSorterOpen(x, pOp); }         # OP_SorterOpen
         120 => { return opSequenceTest(x, pOp); }       # OP_SequenceTest
         121 => { return opOpenPseudo(x, pOp); }         # OP_OpenPseudo
         122 => { return opClose(x, pOp); }              # OP_Close
@@ -5413,11 +5531,14 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         129 => { return opRowCell(x, pOp); }            # OP_RowCell
         130 => { return opDelete(x, pOp); }             # OP_Delete
         131 => { return opResetCount(x, pOp); }         # OP_ResetCount
+        132 => { return opSorterCompare(x, pOp); }      # OP_SorterCompare
+        133 => { return opSorterData(x, pOp); }         # OP_SorterData
         134 => { return opRowData(x, pOp); }            # OP_RowData
         135 => { return opRowid(x, pOp); }              # OP_Rowid
         136 => { return opNullRow(x, pOp); }            # OP_NullRow
         137 => { return opSeekEnd(x, pOp); }            # OP_SeekEnd
         138 => { return opIdxInsert(x, pOp); }          # OP_IdxInsert
+        139 => { return opSorterInsert(x, pOp); }       # OP_SorterInsert
         140 => { return opIdxDelete(x, pOp); }          # OP_IdxDelete
         141 => { return opDeferredSeek(x, pOp); }       # OP_DeferredSeek
         142 => { return opDeferredSeek(x, pOp); }       # OP_IdxRowid
