@@ -29,8 +29,10 @@
 #   which keeps the memory when the cursor is closed: that register is charged the same. What OP_Column keeps
 #   of the cursor's row (aRow, szRow, payloadSize, nHdrParsed, iHdrOffset, aType, aOffset) is the cursor's rec,
 #   the RecordCursor that sqlite.vdbe.record's recordColumn reads.
-# Left out so far: the fields of a cursor that belong to the b-tree, the sorter and virtual tables (E08, E10 s3,
-# E23), ScanStatus (SQLITE_ENABLE_STMT_SCANSTATUS is off) and the debug-only fields (rcApp, nWrite,
+# - C's unions of a cursor are fields of their own: pCursor (uc.pCursor), pBtx and aAltMap (ub). A large TEXT or
+#   BLOB value cached by OP_Column (VdbeTxtBlbCache) is held in an RCStr, a buffer with a count of references
+#   that is charged as C's sqlite3RCStrNew allocation.
+# Left out so far: the fields of a cursor that belong to the sorter and virtual tables (E10 s3, E23), ScanStatus (SQLITE_ENABLE_STMT_SCANSTATUS is off) and the debug-only fields (rcApp, nWrite,
 # iFrameMagic).
 
 from sqlite.consts import (SQLITE_OK);
@@ -41,6 +43,8 @@ from sqlite.util.vlist import (VList);
 from sqlite.vdbe.vdbemem import (Mem, noBuf);
 from sqlite.util.bytes import (ByteBuf);
 from sqlite.vdbe.record import (KeyInfo, RecordCursor);
+from sqlite.btree.btreeint import (Btree, BtCursor);
+from sqlite.mem.malloc import (memRelease);
 
 # ---- vdbe.h ----
 
@@ -92,6 +96,8 @@ pub const SIZEOF_MEM: int = 56;
 pub const SIZEOF_PTR: int = 8;
 # C: sizeof(sqlite3_context), with one argv slot
 pub const SIZEOF_CONTEXT: int = 56;
+# C: sizeof(Vdbe) on the oracle build, as its allocation is charged (rounded up to 8 bytes)
+pub const SIZEOF_VDBE: int = 320;
 
 # The index of the label a negative P2 stands for (and back): a label is a negative number until
 # resolveP2Values replaces it with an address.
@@ -125,7 +131,8 @@ pub class VdbeOp {
     # The text of an OP_String, in the encoding of the database and with its terminator: what OP_String8 makes
     # of p4z the first time it runs (C: p4.z itself, which OP_String8 replaces when the encoding is not UTF-8;
     # p4z is then the text as C's readers of p4.z see it, up to its first zero byte). p4Charge is what the
-    # converted text is charged, 0 for UTF-8 (decision 0005).
+    # converted text is charged, 0 for UTF-8 (decision 0005); it is also the charge of the P4 values that C
+    # allocates: a text copied or given as P4_DYNAMIC, an 8-byte P4_INT64 or P4_REAL, a P4_INTARRAY.
     pub var p4buf: ByteBuf = noBuf();
     pub var p4Charge: int = 0;
 
@@ -192,6 +199,11 @@ pub class VdbeCursor {
     pub var nField: int = 0;              # Number of fields in the header
     pub var movetoTarget: int = 0;        # Argument to the deferred sqlite3BtreeMoveto()
     pub var maskUsed: int = 0;            # Mask of columns used by this cursor
+    pub var pCursor: Option[BtCursor] = None;   # CURTYPE_BTREE or _PSEUDO. Btree cursor (C: uc.pCursor)
+    pub var pBtx: Option[Btree] = None;         # Separate file holding temporary table (C: ub.pBtx)
+    # Mapping from table to index column numbers (C: ub.aAltMap; empty for NULL)
+    pub var aAltMap: list[int] = [];
+    pub var pCache: Option[VdbeTxtBlbCache] = None;   # Cache of large TEXT or BLOB values
     # The record the cursor is on, as OP_Column reads it (C: the fields aRow, szRow, payloadSize, nHdrParsed,
     # iHdrOffset, aType and aOffset)
     pub var rec: RecordCursor;
@@ -200,6 +212,52 @@ pub class VdbeCursor {
         this.nField = nField;
         this.rec = RecordCursor(noBuf(), 0, 0, nField);
     }
+}
+
+# A reference-counted buffer (C: RCStr, printf.c): the bytes of a large TEXT or BLOB value read from overflow
+# pages, which the cache of a cursor and the registers that hold the value share. It is charged as C's
+# sqlite3_malloc of the RCStr header and the bytes, and given back when the last reference goes.
+pub class RCStr {
+    pub var z: ByteBuf;
+    pub var nRCRef: int = 1;
+    pub var charge: int = 0;
+
+    pub new(z: ByteBuf, charge: int) {
+        this.z = z;
+        this.charge = charge;
+    }
+}
+
+# C: sqlite3RCStrRef
+pub safe func rcStrRef(p0: RCStr): void {
+    let p = p0;
+    p.nRCRef += 1;
+}
+
+# C: sqlite3RCStrUnref
+pub safe func rcStrUnref(p0: RCStr): void {
+    let p = p0;
+    if (p.nRCRef >= 2) {
+        p.nRCRef -= 1;
+    } else {
+        memRelease(p.charge);
+        p.charge = 0;
+    }
+}
+
+# Large TEXT or BLOB values can be slow to load, so we want to avoid loading them more than once. For that
+# reason, large TEXT and BLOB values can be stored in a cache defined by this object, and attached to the
+# VdbeCursor using the pCache field.
+# C: struct VdbeTxtBlbCache
+pub class VdbeTxtBlbCache {
+    pub var pCValue: Option[RCStr] = None;   # A RCStr buffer to hold the value
+    pub var iOffset: int = 0;               # File offset of the row being cached
+    pub var iCol: int = 0;                  # Column for which the cache is valid
+    pub var cacheStatus: int = 0;           # Vdbe.cacheCtr value
+    pub var colCacheCtr: int = 0;           # Column cache counter
+    pub var charge: int = 0;                # C: sqlite3DbMallocZero(db, sizeof(VdbeTxtBlbCache))
+
+    pub new() {}
 }
 
 # A value for VdbeCursor.cacheStatus that means the cache is always invalid.
@@ -362,6 +420,8 @@ pub class Vdbe {
     pub var pFreeCharge: int = 0;
     pub var labelCharge: int = 0;
     pub var colNameCharge: int = 0;
+    # The charge of the Vdbe object itself (C: sizeof(Vdbe))
+    pub var charge: int = 0;
 
     pub new(db: Sqlite3) {
         this.db = db;

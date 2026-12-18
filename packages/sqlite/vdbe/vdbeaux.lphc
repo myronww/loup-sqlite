@@ -21,9 +21,8 @@
 #   (C: register 9).
 # - The op array is charged as C allocates it (decision 0005), so the SQLITE_LIMIT_VDBE_OP and out-of-memory
 #   paths behave as in C; the registers, parameters and cursors are charged what C allocates for them beyond
-#   the unused end of the op array. P4 text and the small objects are not charged.
-# - sqlite3VdbeCreate returns None when the connection has already failed an allocation, where C's allocation
-#   of the Vdbe fails.
+#   the unused end of the op array. The Vdbe object, and the P4 values C allocates (text, 8-byte copies, arrays)
+#   are charged too; the other small objects are not.
 # - After a failed allocation sqlite3VdbeGetOp answers a new empty instruction each time, where C answers one
 #   static dummy that keeps what callers write to it.
 # - The connection lists the statement's link (sqlite.db's StmtLink) where C links the Vdbe itself, and
@@ -32,17 +31,18 @@
 # - sqlite3VdbeTransferError sets the connection's message as sqlite.compile.prepare does (C: the value pErr).
 #   The buffer that C copies the message to is charged (Sqlite3.errBufCharge): it is kept between messages
 #   and grows for a longer one, and when it cannot grow the message is lost and the code is kept, as in C. The
-#   value itself is not charged, and a message set by sqlite.compile.prepare does not go through the buffer.
+#   value is charged when the first message comes (Sqlite3.errValCharge); a message set by
+#   sqlite.compile.prepare goes through neither.
 # - A statement's message (sqlite3VdbeError) is charged its length and terminator, so a message that cannot be
 #   allocated leaves the connection out of memory as in C. What C allocates while it formats a text of more
 #   than 70 bytes is not charged.
-# - No database has a b-tree before E08, so what sqlite3VdbeHalt does to the b-trees is not written yet:
-#   vdbeCommit and vdbeCloseStatement do what C does when no database has one, and stop the program if one has
-#   (the super-journal of vdbeCommit comes with the pager, E06). The virtual-table calls of the two
-#   (sqlite3VtabSync, sqlite3VtabCommit, sqlite3VtabSavepoint, sqlite3VtabInSync) come with E23.
+# - The virtual-table calls of vdbeCommit and vdbeCloseStatement (sqlite3VtabSync, sqlite3VtabCommit,
+#   sqlite3VtabSavepoint, sqlite3VtabInSync) come with E23.
+# - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset of vdbemem.c are here, after the cursor
+#   functions: sqlite.vdbe.vdbemem is below the b-tree.
 # Left out:
-# - sqlite3VdbeSwap (with sqlite3Reprepare, E24); the cursors of the b-tree, the sorter and virtual tables in
-#   sqlite3VdbeFreeCursor (E08, E10 s3, E23) and the cursor functions after sqlite3VdbeDelete;
+# - sqlite3VdbeSwap (with sqlite3Reprepare, E24); the cursors of the sorter and virtual tables in
+#   sqlite3VdbeFreeCursor (E10 s3, E23);
 #   sqlite3NotPureFunc (with the function API) and sqlite3VdbePreUpdateHook (with the hook, E24);
 # - sqlite3VdbeSetP4KeyInfo: with build.c's sqlite3KeyInfoOfIndex, which is above this module;
 # - the comments (sqlite3VdbeComment, sqlite3VdbeNoopComment, sqlite3VdbeDisplayComment: no
@@ -55,22 +55,38 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
                            SQLITE_DONE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_VDBE_OP, SQLITE_IOERR,
                            SQLITE_FULL, SQLITE_CORRUPT, SQLITE_SCHEMA, SQLITE_CONSTRAINT,
-                           SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_ABORT_ROLLBACK);
-from sqlite.db import (Sqlite3, StmtLink, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP, SQLITE_DeferFKs,
+                           SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_ABORT_ROLLBACK, SQLITE_TXN_WRITE,
+                           SQLITE_CONSTRAINT_COMMITHOOK, SQLITE_ACCESS_EXISTS, SQLITE_OPEN_READWRITE,
+                           SQLITE_OPEN_CREATE, SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_SUPER_JOURNAL,
+                           SQLITE_IOCAP_SEQUENTIAL, SQLITE_SYNC_NORMAL);
+from sqlite.db import (Sqlite3, Db, StmtLink, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP, SQLITE_DeferFKs,
                        SQLITE_CorruptRdOnly, DBFLAG_SchemaChange, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK);
 from sqlite.collseq import (CollSeq);
 from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll);
 from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree, oomFault);
+from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
+from sqlite.os.os import (Sqlite3Vfs, IntOut, FileOut, osAccess, osOpenMalloc, osWrite, osSync, osDelete, osCloseFree,
+                          osDeviceCharacteristics);
+from sqlite.util.random import (randomness);
+from sqlite.pager.pager import (PAGER_SYNCHRONOUS_OFF, PAGER_JOURNALMODE_DELETE, PAGER_JOURNALMODE_PERSIST,
+                                PAGER_JOURNALMODE_TRUNCATE, pagerGetJournalMode, pagerIsMemdb, pagerExclusiveLock);
+from sqlite.btree.btreeint import (Btree, BtCursor, btreeOfDb);
+from sqlite.btree.btree import (btreeTxnState, btreePager, btreeGetFilename, btreeGetJournalname,
+                                btreeCommitPhaseOne, btreeCommitPhaseTwo, btreeSavepoint, btreeCloseCursor,
+                                btreeTableMoveto, btreeCursorRestore, btreeCursorHasMoved, btreeMaxRecordSize,
+                                btreePayload, btreePayloadFetch, btreePayloadFetchOffset, btreePayloadSize);
 from sqlite.compile.objects import (FuncDef, Table, OE_Abort, OE_Fail, NC_SelfRef, OPFLAG_TYPEOFARG, OPFLAG_P2ISREG,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL);
 from sqlite.parse.context import (Parse, progressCheck);
-from sqlite.util.bytes import (ByteBuf, fromList, getByte, textBytes);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, textBytes, getVarint32);
 from sqlite.util.util import (strlen30);
-from sqlite.util.printf import (PrintfArg, StrAccum, mprintfInternal);
+from sqlite.util.printf import (PrintfArg, StrAccum, mprintfInternal, snprintf);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Undefined, MEM_Str, MEM_Int, MEM_IntReal, MEM_Real,
                                  MEM_Agg, MEM_Dyn, noBuf, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
-                                 valueFree, valueNew, memCopy, valueApplyAffinity, xdelStatic, xdelTransient);
-from sqlite.vdbe.record import (KeyInfo, keyInfoUnref);
+                                 valueFree, valueNew, memCopy, valueApplyAffinity, xdelStatic, xdelTransient,
+                                 MEM_Blob, MEM_Ephem, memClearAndResize, memReleaseMalloc);
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, keyInfoUnref, serialTypeLen, serialGet,
+                                recordCompareWithSkip);
 from sqlite.vdbe.opcodes import (OP_Init, OP_Goto, OP_String8, OP_Null, OP_Integer, OP_ResultRow, OP_PureFunc,
                                  OP_Function, OP_Explain, OP_ParseSchema, OP_EndCoroutine, OP_Expire, OP_Noop,
                                  OP_Transaction, OP_AutoCommit, OP_Savepoint, OP_Checkpoint, OP_Vacuum,
@@ -82,7 +98,8 @@ from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, Sqlit
                                  SQLITE_PREPARE_SAVESQL, SIZEOF_OP, SIZEOF_MEM, SIZEOF_PTR, ADDR, VDBE_INIT_STATE,
                                  VDBE_READY_STATE, VDBE_RUN_STATE,
                                  VdbeCursor, VdbeFrame, AuxData, CURTYPE_SORTER, CURTYPE_BTREE, CURTYPE_VTAB, VDBE_HALT_STATE,
-                                 SIZEOF_CONTEXT);
+                                 CACHE_STALE, rcStrUnref,
+                                 SIZEOF_CONTEXT, SIZEOF_VDBE);
 
 
 # The table reference of a P4_TABLEREF operand is given back with build.c's sqlite3DeleteTable, which is above
@@ -111,7 +128,8 @@ pub safe func vdbeCreate(pParse0: Parse): Option[Vdbe] {
     let pParse = pParse0;
     let db = pParse.db;
     let p = Vdbe(db);
-    if (db.mallocFailed) { return None; }
+    p.charge = dbMallocRaw(Some(db), SIZEOF_VDBE);
+    if (p.charge == 0) { return None; }
     db.aStmt.push(p.link);
     pParse.pVdbe = Some(p);
     addOp2(p, OP_Init, 0, 1);
@@ -382,9 +400,17 @@ pub safe func addOp4Program(p: Vdbe, op: int, p1: int, p2: int, p3: int, pProgra
 }
 
 # C: sqlite3VdbeAddOp4 with P4_INTARRAY: ai holds the count, then the values
+#
+# The array is charged as its caller allocates it in C (4 bytes for each value), before the instruction is added.
 pub safe func addOp4IntArray(p: Vdbe, op: int, p1: int, p2: int, p3: int, ai: list[int]): int {
+    let charge = dbMallocRaw(Some(p.db), 4 * ai.len());
     let addr = addOp3(p, op, p1, p2, p3);
+    if (charge == 0 || p.db.mallocFailed) {
+        dbFree(Some(p.db), charge);
+        return addr;
+    }
     changeP4IntArray(p, addr, ai);
+    p.aOp[addr].p4Charge = charge;
     return addr;
 }
 
@@ -428,17 +454,33 @@ safe func mayAbort(pParse0: Parse): void {
 
 # Add an opcode that includes the p4 value with a P4_INT64 type.
 # C: sqlite3VdbeAddOp4Dup8 with P4_INT64
+#
+# C copies the value to an allocation of 8 bytes first, which the instruction then owns.
 pub safe func addOp4Int64(p: Vdbe, op: int, p1: int, p2: int, p3: int, v: int): int {
+    let charge = dbMallocRaw(Some(p.db), 8);
     let addr = addOp3(p, op, p1, p2, p3);
+    if (charge == 0 || p.db.mallocFailed) {
+        dbFree(Some(p.db), charge);
+        return addr;
+    }
     changeP4Int64(p, addr, v);
+    p.aOp[addr].p4Charge = charge;
     return addr;
 }
 
 # Add an opcode that includes the p4 value with a P4_REAL type.
 # C: sqlite3VdbeAddOp4Dup8 with P4_REAL
+#
+# C copies the value to an allocation of 8 bytes first, which the instruction then owns.
 pub safe func addOp4Real(p: Vdbe, op: int, p1: int, p2: int, p3: int, r: float): int {
+    let charge = dbMallocRaw(Some(p.db), 8);
     let addr = addOp3(p, op, p1, p2, p3);
+    if (charge == 0 || p.db.mallocFailed) {
+        dbFree(Some(p.db), charge);
+        return addr;
+    }
     changeP4Real(p, addr, r);
+    p.aOp[addr].p4Charge = charge;
     return addr;
 }
 
@@ -802,8 +844,9 @@ safe func freeP4(db: Sqlite3, pOp0: VdbeOp): void {
         }
     } else if (p4type == P4_TABLEREF) {
         gDeleteTable(pOp.pTab);
-    } else if (p4type == P4_DYNAMIC) {
-        # The text OP_String8 converted to the encoding of the database
+    } else if (p4type == P4_DYNAMIC || p4type == P4_INT64 || p4type == P4_REAL || p4type == P4_INTARRAY) {
+        # A text copied or given as P4_DYNAMIC (or the text OP_String8 converted to the encoding of the
+        # database), an 8-byte copy, an array
         dbFree(Some(db), pOp.p4Charge);
         pOp.p4Charge = 0;
     }
@@ -878,7 +921,7 @@ pub safe func deletePriorOpcode(p: Vdbe, op: int): bool {
 }
 
 # The instruction whose P4 a changeP4 function sets: the one at addr, the last one when addr is negative. A P4
-# it already has is dropped first (C: vdbeChangeP4Full's start; such a P4 owns nothing).
+# it already has is freed first (C: vdbeChangeP4Full's start).
 safe func p4Target(p: Vdbe, addr0: int): VdbeOp {
     if (p.eVdbeState != VDBE_INIT_STATE) { panic("vdbeaux: changeP4 on a program that is not being built"); }
     var addr = addr0;
@@ -887,6 +930,7 @@ safe func p4Target(p: Vdbe, addr0: int): VdbeOp {
     }
     let pOp = p.aOp[addr];
     if (pOp.p4type != P4_NOTUSED) {
+        freeP4(p.db, pOp);
         clearP4(pOp);
     }
     return pOp;
@@ -901,12 +945,19 @@ safe func p4Target(p: Vdbe, addr0: int): VdbeOp {
 #
 # If addr<0 then change P4 on the most recently inserted instruction.
 # C: sqlite3VdbeChangeP4, vdbeChangeP4Full
+#
+# The copy is charged as C's sqlite3DbStrNDup, and a P4_DYNAMIC text as the allocation its caller made (its
+# length and terminator): freeP4 gives either back.
 pub safe func changeP4(p: Vdbe, addr: int, zP4: Option[list[uint8]], n: int): void {
     if (p.db.mallocFailed) { return; }
     let pOp = p4Target(p, addr);
     if (n >= 0) {
         match (zP4) {
-            Some(z) => { pOp.p4z = Some(textPrefix(z, if (n == 0) { strlen30(z) } else { n })); }
+            Some(z) => {
+                let t = textPrefix(z, if (n == 0) { strlen30(z) } else { n });
+                pOp.p4Charge = dbMallocRaw(Some(p.db), t.len() + 1);
+                if (pOp.p4Charge != 0) { pOp.p4z = Some(t); }
+            }
             None => {}
         }
         pOp.p4type = P4_DYNAMIC;
@@ -915,6 +966,7 @@ pub safe func changeP4(p: Vdbe, addr: int, zP4: Option[list[uint8]], n: int): vo
             Some(z) => {
                 pOp.p4z = Some(textPrefix(z, z.len()));
                 pOp.p4type = n;
+                if (n == P4_DYNAMIC) { pOp.p4Charge = dbMallocRaw(Some(p.db), strlen30(z) + 1); }
             }
             None => {}
         }
@@ -1619,17 +1671,41 @@ pub safe func freeCursor(p: Vdbe, pCx: Option[VdbeCursor]): void {
     }
 }
 
-# C: sqlite3VdbeFreeCursorNN (freeCursorWithCache comes with the cache of a column read from overflow pages,
-# and the cursors of the sorter, the b-tree and virtual tables with them: a pseudo-table cursor holds nothing;
-# the memory of the cursor itself stays with its register, see allocateCursor)
+# The cursor has a column cache: free the cache, then the cursor.
+# C: freeCursorWithCache
+safe func freeCursorWithCache(p: Vdbe, pCx0: VdbeCursor): void {
+    let pCx = pCx0;
+    # A match binding, not unwrap(): natively, a local bound from unwrap() takes no reference, so clearing the
+    # field would free the cache under it (Loup B14's family).
+    match (pCx.pCache) {
+        Some(pCache) => {
+            pCx.colCache = false;
+            pCx.pCache = None;
+            match (pCache.pCValue) {
+                Some(v) => {
+                    rcStrUnref(v);
+                    pCache.pCValue = None;
+                }
+                None => {}
+            }
+            dbFree(Some(p.db), pCache.charge);
+        }
+        None => {}
+    }
+    freeCursorNN(p, pCx);
+}
+
+# C: sqlite3VdbeFreeCursorNN (the cursors of the sorter and of virtual tables come with E10 s3 and E23; the
+# memory of the cursor itself stays with its register, see allocateCursor)
 pub safe func freeCursorNN(p: Vdbe, pCx: VdbeCursor): void {
     if (pCx.colCache) {
-        panic("sqlite.vdbe.vdbeaux: a cursor's column cache comes with the b-tree (E08)");
+        freeCursorWithCache(p, pCx);
+        return;
     }
     if (pCx.eCurType == CURTYPE_SORTER) {
         panic("sqlite.vdbe.vdbeaux: sorter cursors come with vdbesort.c (E10 s3)");
     } else if (pCx.eCurType == CURTYPE_BTREE) {
-        panic("sqlite.vdbe.vdbeaux: b-tree cursors come with the b-tree (E08)");
+        btreeCloseCursor(pCx.pCursor.unwrap());
     } else if (pCx.eCurType == CURTYPE_VTAB) {
         panic("sqlite.vdbe.vdbeaux: virtual-table cursors come with virtual tables (E23)");
     }
@@ -1764,17 +1840,205 @@ pub safe func setColName(p: Vdbe, idx: int, v: int, zName: Option[list[uint8]], 
 # A read or write transaction may or may not be active on database handle db. If a transaction is active,
 # commit it. If there is a write-transaction spanning more than one database file, this routine takes care of
 # the super-journal trickery.
-# C: vdbeCommit (what it does when no database has a b-tree: there is nothing to commit, and the commit hook,
-# which C calls when a b-tree has a write transaction, is not called)
+#
+# C's db->pVfs is the VFS of the main database's pager here: the connection has no VFS of its own before E24.
+# The name of the super-journal is charged its length and terminator, as C's sqlite3MPrintf charges a name
+# shorter than 70 bytes.
+# C: vdbeCommit (sqlite3VtabSync and sqlite3VtabCommit come with E23)
 safe func vdbeCommit(db: Sqlite3, p: Vdbe): int {
     var i = 0;
-    while (i < db.aDb.len()) {
-        if (db.aDb[i].hasBt) {
-            panic("sqlite.vdbe.vdbeaux: vdbeCommit does not commit a b-tree yet (E08)");
+    # Number of databases with an active write-transaction that are candidates for a two-phase commit using a
+    # super-journal
+    var nTrans = 0;
+    var rc = SQLITE_OK;
+    var needXcommit = false;
+
+    # This loop determines (a) if the commit hook should be invoked and (b) how many database files have open
+    # write transactions, not including the temp database. (b) is important because if more than one database
+    # file has an open write transaction, a super-journal file is required for an atomic commit.
+    while (rc == SQLITE_OK && i < db.aDb.len()) {
+        let pBt = btreeOfDb(db.aDb[i]);
+        if (btreeTxnState(pBt) == SQLITE_TXN_WRITE) {
+            # Whether or not a database might need a super-journal depends upon its journal mode (among other
+            # things): DELETE, PERSIST and TRUNCATE use one, OFF, MEMORY and WAL do not.
+            let pPager = btreePager(pBt.unwrap());
+            needXcommit = true;
+            let eMode = pagerGetJournalMode(pPager);
+            if (db.aDb[i].safety_level != PAGER_SYNCHRONOUS_OFF
+                && (eMode == PAGER_JOURNALMODE_DELETE || eMode == PAGER_JOURNALMODE_PERSIST
+                    || eMode == PAGER_JOURNALMODE_TRUNCATE)
+                && !pagerIsMemdb(pPager)) {
+                nTrans += 1;
+            }
+            rc = pagerExclusiveLock(pPager);
         }
         i += 1;
     }
-    return SQLITE_OK;
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+
+    # If there are any write-transactions at all, invoke the commit hook
+    if (needXcommit && db.hasCommitCallback) {
+        rc = db.xCommitCallback();
+        if (rc != 0) {
+            return SQLITE_CONSTRAINT_COMMITHOOK;
+        }
+    }
+
+    # The simple case - no more than one database file (not counting the TEMP database) has a transaction
+    # active. There is no need for the super-journal.
+    #
+    # If the return value of sqlite3BtreeGetFilename() is a zero length string, it means the main database is
+    # :memory: or a temp file. In that case we do not support atomic multi-file commits, so use the simple case
+    # then too.
+    let pMain = btreeOfDb(db.aDb[0]);
+    let zMainFile = match (pMain) { Some(b) => { btreeGetFilename(b) } None => { [] } };
+    if (strlen30(zMainFile) == 0 || nTrans <= 1) {
+        i = 0;
+        while (rc == SQLITE_OK && i < db.aDb.len()) {
+            match (btreeOfDb(db.aDb[i])) {
+                Some(pBt) => { rc = btreeCommitPhaseOne(pBt, None); }
+                None => {}
+            }
+            i += 1;
+        }
+
+        # Do the commit only if all databases successfully complete phase 1. If one of the
+        # BtreeCommitPhaseOne() calls fails, this indicates an IO error while deleting or truncating a journal
+        # file. It is unlikely, but could happen. In this case abandon processing and return the error.
+        i = 0;
+        while (rc == SQLITE_OK && i < db.aDb.len()) {
+            match (btreeOfDb(db.aDb[i])) {
+                Some(pBt) => { rc = btreeCommitPhaseTwo(pBt, 0); }
+                None => {}
+            }
+            i += 1;
+        }
+        return rc;
+    }
+
+    # The complex case - There is a multi-file write-transaction active. This requires a super-journal file to
+    # ensure the transaction is committed atomically.
+    let pVfs = btreePager(pMain.unwrap()).pVfs;
+    var res = IntOut();
+    var retryCount = 0;
+    let nMainFile = strlen30(zMainFile);
+
+    # Select a super-journal file name
+    let nSuper = dbMallocRaw(Some(db), 4 + nMainFile + 16 + 1);
+    if (nSuper == 0) { return SQLITE_NOMEM; }
+    var zSuper: list[uint8] = [];
+    while (true) {
+        if (retryCount != 0) {
+            if (retryCount > 100) {
+                osDelete(pVfs, zSuper, 0);
+                break;
+            }
+        }
+        retryCount += 1;
+        let r = randomness(4);
+        let iRandom = (r[0] as int) | ((r[1] as int) << 8) | ((r[2] as int) << 16) | ((r[3] as int) << 24);
+        zSuper = zMainFile[0 : nMainFile] + snprintf(13, "-mj%06X9%02X", [PrintfArg.Int((iRandom >> 8) & 0xffffff),
+                                                     PrintfArg.Int(iRandom & 0xff)]);
+        rc = osAccess(pVfs, zSuper, SQLITE_ACCESS_EXISTS, res);
+        if (!(rc == SQLITE_OK && res.v != 0)) { break; }
+    }
+    let ppSuper = FileOut();
+    if (rc == SQLITE_OK) {
+        # Open the super-journal.
+        rc = osOpenMalloc(pVfs, Some(zSuper), ppSuper,
+                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE
+                          | SQLITE_OPEN_SUPER_JOURNAL, IntOut());
+    }
+    if (rc != SQLITE_OK) {
+        dbFree(Some(db), nSuper);
+        return rc;
+    }
+    let pSuperJrnl = ppSuper.f.unwrap();
+
+    # Write the name of each database file in the transaction into the new super-journal file. If an error
+    # occurs at this point close and delete the super-journal file. All the individual journal files still have
+    # 'null' as the super-journal pointer, so they will roll back independently if a failure occurs.
+    var offset = 0;
+    i = 0;
+    while (i < db.aDb.len()) {
+        let pBt = btreeOfDb(db.aDb[i]);
+        if (btreeTxnState(pBt) == SQLITE_TXN_WRITE) {
+            let zFile = btreeGetJournalname(pBt.unwrap());
+            if (zFile.len() > 0) {
+                # (TEMP and :memory: databases have no journal name, and are ignored)
+                let n = strlen30(zFile) + 1;
+                var aFile = zFile[0 : n - 1];
+                aFile.push(0);
+                rc = osWrite(pSuperJrnl, fromList(aFile), 0, n, offset);
+                offset += n;
+                if (rc != SQLITE_OK) {
+                    osCloseFree(pSuperJrnl);
+                    osDelete(pVfs, zSuper, 0);
+                    dbFree(Some(db), nSuper);
+                    return rc;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    # Sync the super-journal file. If the IOCAP_SEQUENTIAL device flag is set this is not required.
+    if ((osDeviceCharacteristics(pSuperJrnl) & SQLITE_IOCAP_SEQUENTIAL) == 0) {
+        rc = osSync(pSuperJrnl, SQLITE_SYNC_NORMAL);
+        if (rc != SQLITE_OK) {
+            osCloseFree(pSuperJrnl);
+            osDelete(pVfs, zSuper, 0);
+            dbFree(Some(db), nSuper);
+            return rc;
+        }
+    }
+
+    # Sync all the db files involved in the transaction. The same call sets the super-journal pointer in each
+    # individual journal. If an error occurs here, do not delete the super-journal file.
+    #
+    # If the error occurs during the first call to sqlite3BtreeCommitPhaseOne(), then there is a chance that the
+    # super-journal file will be orphaned. But we cannot delete it, in case the super-journal file name was
+    # written into the journal file before the failure occurred.
+    i = 0;
+    while (rc == SQLITE_OK && i < db.aDb.len()) {
+        match (btreeOfDb(db.aDb[i])) {
+            Some(pBt) => { rc = btreeCommitPhaseOne(pBt, Some(zSuper)); }
+            None => {}
+        }
+        i += 1;
+    }
+    osCloseFree(pSuperJrnl);
+    if (rc != SQLITE_OK) {
+        dbFree(Some(db), nSuper);
+        return rc;
+    }
+
+    # Delete the super-journal file. This commits the transaction. After doing this the directory is synced
+    # again before any individual transaction files are deleted.
+    rc = osDelete(pVfs, zSuper, 1);
+    dbFree(Some(db), nSuper);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+
+    # All files and directories have already been synced, so the following calls to
+    # sqlite3BtreeCommitPhaseTwo() are only closing files and deleting or truncating journals. If something
+    # goes wrong while this is happening we don't really care. The integrity of the transaction is already
+    # guaranteed, but some stray 'cold' journals may be lying around. Returning an error code won't help
+    # matters.
+    beginBenignMalloc();
+    i = 0;
+    while (i < db.aDb.len()) {
+        match (btreeOfDb(db.aDb[i])) {
+            Some(pBt) => { btreeCommitPhaseTwo(pBt, 1); }
+            None => {}
+        }
+        i += 1;
+    }
+    endBenignMalloc();
+    return rc;
 }
 
 # If the Vdbe passed as the first argument opened a statement-transaction, close it now. Argument eOp must be
@@ -1782,15 +2046,26 @@ safe func vdbeCommit(db: Sqlite3, p: Vdbe): int {
 # is rolled back. If eOp is SAVEPOINT_RELEASE, then the statement transaction is committed.
 #
 # If an IO error occurs, an SQLITE_IOERR_XXX error code is returned. Otherwise SQLITE_OK.
-# C: vdbeCloseStatement (the savepoint of each b-tree comes with E08)
+# C: vdbeCloseStatement (sqlite3VtabSavepoint comes with E23)
 safe func vdbeCloseStatement(p0: Vdbe, eOp: int): int {
     let p = p0;
     let db = p.db;
-    let rc = SQLITE_OK;
+    var rc = SQLITE_OK;
+    let iSavepoint = p.iStatement - 1;
     var i = 0;
     while (i < db.aDb.len()) {
-        if (db.aDb[i].hasBt) {
-            panic("sqlite.vdbe.vdbeaux: vdbeCloseStatement does not close a b-tree's savepoint yet (E08)");
+        var rc2 = SQLITE_OK;
+        let pBt = btreeOfDb(db.aDb[i]);
+        if (pBt != None) {
+            if (eOp == SAVEPOINT_ROLLBACK) {
+                rc2 = btreeSavepoint(pBt, SAVEPOINT_ROLLBACK, iSavepoint);
+            }
+            if (rc2 == SQLITE_OK) {
+                rc2 = btreeSavepoint(pBt, SAVEPOINT_RELEASE, iSavepoint);
+            }
+            if (rc == SQLITE_OK) {
+                rc = rc2;
+            }
         }
         i += 1;
     }
@@ -2021,20 +2296,27 @@ pub safe func transferError(p: Vdbe): int {
     let rc = p.rc;
     match (p.zErrMsg) {
         Some(z) => {
-            if (z.len() > db.aLimit[SQLITE_LIMIT_LENGTH]) {
+            # The allocations are benign: a message that cannot be kept is lost, and the connection is not out
+            # of memory
+            db.bBenignMalloc += 1;
+            if (!db.hasErr) {
+                # C: db->pErr = sqlite3ValueNew(db)
+                db.errValCharge = dbMallocRaw(Some(db), SIZEOF_MEM);
+                db.hasErr = db.errValCharge != 0;
+            }
+            if (!db.hasErr) {
+                # C: no value: sqlite3ValueSetStr does nothing
+            } else if (z.len() > db.aLimit[SQLITE_LIMIT_LENGTH]) {
                 # C: sqlite3ValueSetStr refuses a text past the length limit, and the value is NULL
                 db.zErrMsg = None;
             } else {
-                # C: sqlite3VdbeMemClearAndResize of the value, where a failed allocation is benign: the
-                # message is lost, and the connection is not out of memory
+                # C: sqlite3VdbeMemClearAndResize of the value: a buffer of at least 32 bytes, kept and grown
                 var nAlloc = z.len() + 1;
                 if (nAlloc < 32) { nAlloc = 32; }
                 var fits = true;
                 if (db.errBufCharge < nAlloc) {
-                    db.bBenignMalloc += 1;
                     dbFree(Some(db), db.errBufCharge);
                     db.errBufCharge = dbMallocRaw(Some(db), nAlloc);
-                    db.bBenignMalloc -= 1;
                     fits = db.errBufCharge != 0;
                 }
                 if (fits) {
@@ -2045,7 +2327,7 @@ pub safe func transferError(p: Vdbe): int {
                     db.zErrMsg = None;
                 }
             }
-            db.hasErr = true;
+            db.bBenignMalloc -= 1;
         }
         None => {
             if (db.hasErr) { db.zErrMsg = None; }
@@ -2198,6 +2480,8 @@ pub safe func vdbeDelete(p0: Vdbe): void {
         p.labelCharge = 0;
         p.aLabel = [];
     }
+    dbFree(Some(db), p.charge);
+    p.charge = 0;
 }
 
 # Set the value returned by future calls to sqlite3_changes() on the database handle 'db'.
@@ -2244,4 +2528,182 @@ pub safe func setVarmask(v0: Vdbe, iVar: int): void {
     } else {
         v.expmask = v.expmask | (1 << (iVar - 1));
     }
+}
+
+# The VFS of the connection (C: db->pVfs): the connection has none of its own before E24, so it is the VFS the
+# main database's pager opened its file with.
+pub safe func dbVfs(db: Sqlite3): Sqlite3Vfs {
+    return btreePager(dbBtree(db.aDb[0])).pVfs;
+}
+
+# The b-tree of a database that has one (C: pDb->pBt where the caller knows it is set). A match, not
+# btreeOfDb(...).unwrap(): natively, unwrap() of the Option a call returns releases the Btree once too often.
+pub safe func dbBtree(pDb: Db): Btree {
+    match (btreeOfDb(pDb)) {
+        Some(pBt) => { return pBt; }
+        None => { panic("database has no b-tree"); }
+    }
+}
+
+# ---- the cursor functions of vdbeaux.c ----
+
+# The cursor "p" has a pending seek operation that has not yet been carried out. Seek the cursor now. If an
+# error occurs, return the appropriate error code.
+# C: sqlite3VdbeFinishMoveto
+pub safe func finishMoveto(p0: VdbeCursor): int {
+    let p = p0;
+    let res = IntOut();
+    let rc = btreeTableMoveto(p.pCursor.unwrap(), p.movetoTarget, 0, res);
+    if (rc != SQLITE_OK) { return rc; }
+    if (res.v != 0) { return SQLITE_CORRUPT; }
+    p.deferredMoveto = 0;
+    p.cacheStatus = CACHE_STALE;
+    return SQLITE_OK;
+}
+
+# Something has moved cursor "p" out of place. Maybe the row it was pointed to was deleted out from under it. Or
+# maybe the btree was rebalanced. Whatever the cause, try to restore "p" to the place it is supposed to be
+# pointing. If the row was deleted out from under the cursor, set the cursor to point to a NULL row.
+# C: sqlite3VdbeHandleMovedCursor
+pub safe func handleMovedCursor(p0: VdbeCursor): int {
+    let p = p0;
+    let isDifferentRow = IntOut();
+    let rc = btreeCursorRestore(p.pCursor.unwrap(), isDifferentRow);
+    p.cacheStatus = CACHE_STALE;
+    if (isDifferentRow.v != 0) { p.nullRow = 1; }
+    return rc;
+}
+
+# Check to ensure that the cursor is valid. Restore the cursor if need be. Return any I/O error from the
+# restore operation.
+# C: sqlite3VdbeCursorRestore
+pub safe func cursorRestore(p: VdbeCursor): int {
+    if (btreeCursorHasMoved(p.pCursor.unwrap())) {
+        return handleMovedCursor(p);
+    }
+    return SQLITE_OK;
+}
+
+# Move data out of a btree key or data field and into a Mem structure. The data is payload from the entry that
+# pCur is currently pointing to.
+#
+# pMem is assumed to be uninitialized when this routine is called; on return it holds MEM_Blob content of amt
+# bytes and a zero byte after them, in its own buffer.
+#
+# vdbemem.c is below the b-tree in the port's modules: this function and the next are here.
+# C: sqlite3VdbeMemFromBtree (vdbemem.c)
+pub safe func memFromBtree(pCur: BtCursor, offset: int, amt: int, edits pMem: Mem): int {
+    pMem.flags = MEM_Null;
+    if (btreeMaxRecordSize(pCur) < offset + amt) {
+        return SQLITE_CORRUPT;
+    }
+    var rc = memClearAndResize(edits: pMem, amt + 1);
+    if (rc == SQLITE_OK) {
+        rc = btreePayload(pCur, offset, amt, pMem.z, pMem.zOff);
+        if (rc == SQLITE_OK) {
+            # Overrun area used when reading malformed records
+            putByte(edits: pMem.z, pMem.zOff + amt, 0);
+            pMem.flags = MEM_Blob;
+            pMem.n = amt;
+        } else {
+            memRelease(edits: pMem);
+        }
+    }
+    return rc;
+}
+
+# The first amt bytes of the payload of pCur's entry: a MEM_Blob|MEM_Ephem view of the page when they are all on
+# it, a copy otherwise.
+# C: sqlite3VdbeMemFromBtreeZeroOffset (vdbemem.c)
+pub safe func memFromBtreeZeroOffset(pCur: BtCursor, amt: int, edits pMem: Mem): int {
+    # Number of bytes available on the local btree page
+    let available = IntOut();
+    var rc = SQLITE_OK;
+    let z = btreePayloadFetch(pCur, available);
+    if (amt <= available.v) {
+        pMem.z = z;
+        pMem.zOff = btreePayloadFetchOffset(pCur);
+        pMem.flags = MEM_Blob | MEM_Ephem;
+        pMem.n = amt;
+    } else {
+        rc = memFromBtree(pCur, 0, amt, edits: pMem);
+    }
+    return rc;
+}
+
+# pCur points at an index entry created using the OP_MakeRecord opcode. Read the rowid (the last field in the
+# record) and store it in rowid. Return SQLITE_OK if everything works, or an error code otherwise.
+#
+# pCur might be pointing to text obtained from a corrupt database file. So the content cannot be trusted. Do
+# appropriate checks on the content.
+# C: sqlite3VdbeIdxRowid
+pub safe func idxRowid(db: Sqlite3, pCur: BtCursor, rowid0: IntOut): int {
+    let rowid = rowid0;
+    # Get the size of the index entry. Only indices entries of less than 2GiB are support - anything large must
+    # be database corruption. Any corruption is detected in sqlite3BtreeParseCellPtr(), though, so this code
+    # can safely assume that nCellKey is 32-bits
+    let nCellKey = btreePayloadSize(pCur);
+
+    # Read in the complete content of the index entry
+    var m = memInit(Some(db), 0);
+    let rc = memFromBtreeZeroOffset(pCur, nCellKey, edits: m);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+
+    # The index entry must begin with a header size
+    let (nb0, szHdr) = getVarint32(m.z, m.zOff);
+    if (szHdr < 3 || szHdr > m.n) {
+        # idx_rowid_corruption:
+        memReleaseMalloc(edits: m);
+        return SQLITE_CORRUPT;
+    }
+
+    # The last field of the index should be an integer - the ROWID. Verify that the last entry really is an
+    # integer.
+    let (nb1, typeRowid) = getVarint32(m.z, m.zOff + szHdr - 1);
+    if (typeRowid < 1 || typeRowid > 9 || typeRowid == 7) {
+        memReleaseMalloc(edits: m);
+        return SQLITE_CORRUPT;
+    }
+    let lenRowid = serialTypeLen(typeRowid);
+    if (m.n < szHdr + lenRowid) {
+        memReleaseMalloc(edits: m);
+        return SQLITE_CORRUPT;
+    }
+
+    # Fetch the integer off the end of the index record
+    var v = Mem();
+    serialGet(m.z, m.zOff + m.n - lenRowid, typeRowid, edits: v);
+    rowid.v = v.i;
+    memReleaseMalloc(edits: m);
+    return SQLITE_OK;
+}
+
+# Compare the key of the index entry that cursor pC is pointing to against the key string in pUnpacked. Write
+# into res a number that is negative, zero, or positive if pC is less than, equal to, or greater than
+# pUnpacked. Return SQLITE_OK on success.
+#
+# pUnpacked is either created without a rowid or is truncated so that it omits the rowid at the end. The rowid
+# at the end of the index entry is ignored as well. Hence, this routine only compares the prefixes of the keys
+# prior to the final rowid, not the entire key.
+# C: sqlite3VdbeIdxKeyCompare
+pub safe func idxKeyCompare(db: Sqlite3, pC: VdbeCursor, pUnpacked: UnpackedRecord, res0: IntOut): int {
+    let res = res0;
+    let pCur = pC.pCursor.unwrap();
+    let nCellKey = btreePayloadSize(pCur);
+    # nCellKey will always be between 0 and 0xffffffff because of the way that btreeParseCellPtr() and
+    # sqlite3GetVarint32() are implemented
+    if (nCellKey <= 0 || nCellKey > 0x7fffffff) {
+        res.v = 0;
+        return SQLITE_CORRUPT;
+    }
+    var m = memInit(Some(db), 0);
+    let rc = memFromBtreeZeroOffset(pCur, nCellKey, edits: m);
+    if (rc != SQLITE_OK) {
+        return rc;
+    }
+    res.v = recordCompareWithSkip(m.n, m.z, m.zOff, pUnpacked, false);
+    memReleaseMalloc(edits: m);
+    return SQLITE_OK;
 }

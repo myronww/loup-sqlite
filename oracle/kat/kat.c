@@ -3106,6 +3106,9 @@ static void kvBindDel(void *p){ nKvBindDel++; sqlite3_free(p); }
 static Parse kvOther;             /* "other": a second statement of the connection */
 static Vdbe *kvOtherV;
 static int kvInSub;
+/* Set by the b-tree harness, whose "v" commands run here on its connection: it echoes the command itself, and the
+** schema of its connection is not read again at "end" (its main database is one of the harness's b-trees). */
+static int kvNoEcho, kvNoInit;
 static int aKvLabel[64], nKvLabel;
 static SubProgram *apKvProg[8];
 static int nKvProg;
@@ -3251,7 +3254,10 @@ static void kvCell(Mem *p){
     printf(" r=%016llx", (unsigned long long)b);
   }
   if( p->flags & (MEM_Str|MEM_Blob) ){
-    printf(" n=%d enc=%d [", p->n, p->enc);
+    /* the encoding of a text (a blob's may be what the memory held before: initMemArray leaves it) */
+    printf(" n=%d", p->n);
+    if( p->flags & MEM_Str ) printf(" enc=%d", p->enc);
+    printf(" [");
     kvPrintEscaped(p->z, p->n);
     printf("]");
     if( p->flags & MEM_Zero ) printf(" zero=%d", p->u.nZero);
@@ -3426,7 +3432,7 @@ static void kvCommand(char *zLine){
   int n = 0, addr, rcEnd, oomEnd;
   const char *zCmd;
   static char zCopy[1000];
-  printf("> %s\n", zLine);
+  if( !kvNoEcho ) printf("> %s\n", zLine);
   strcpy(zCopy, zLine);
   for(z=strtok(zCopy, " "); z && n<KV_MAXTOK; z=strtok(0, " ")) a[n++] = z;
   memcpy(azKvTok, a, sizeof(a));
@@ -3912,6 +3918,33 @@ static void kvCommand(char *zLine){
       kvCell(&kvV->aMem[atoi(a[1])+k]);
       printf("\n");
     }
+  }else if( strcmp(zCmd, "regtype")==0 ){
+    /* regtype i n: the flags of registers and the length of a text or blob, for values whose content is not
+    ** read (OP_Column for typeof() or length() gives a bogus one) */
+    int k;
+    for(k=0; k<atoi(a[2]); k++){
+      Mem *pM = &kvV->aMem[atoi(a[1])+k];
+      printf("< reg %d f=%04x", atoi(a[1])+k, pM->flags);
+      if( pM->flags & (MEM_Str|MEM_Blob) ) printf(" n=%d", pM->n);
+      printf("\n");
+    }
+  }else if( strcmp(zCmd, "regsum")==0 ){
+    /* regsum i n: as regs, a text or blob given by its length and a hash of its bytes (h*31+b, 32 bits) */
+    int k, j;
+    for(k=0; k<atoi(a[2]); k++){
+      Mem *pM = &kvV->aMem[atoi(a[1])+k];
+      printf("< reg %d f=%04x", atoi(a[1])+k, pM->flags);
+      if( pM->flags & (MEM_Int|MEM_IntReal) ) printf(" i=%lld", (long long)pM->u.i);
+      if( pM->flags & (MEM_Str|MEM_Blob) ){
+        unsigned h = 0;
+        for(j=0; j<pM->n; j++) h = h*31 + (unsigned char)pM->z[j];
+        printf(" n=%d", pM->n);
+        if( pM->flags & MEM_Str ) printf(" enc=%d", pM->enc);
+        printf(" #%08x", h);
+        if( pM->flags & MEM_Zero ) printf(" zero=%d", pM->u.nZero);
+      }
+      printf("\n");
+    }
   }else if( strcmp(zCmd, "reg")==0 ){
     /* reg i kind value: sets a register, text in the encoding of the database */
     Mem *pReg = &kvV->aMem[atoi(a[1])];
@@ -4011,7 +4044,7 @@ static void kvCommand(char *zLine){
     kvDb->nTotalChange = 0;
     kvDb->nVdbeActive = kvDb->nVdbeRead = kvDb->nVdbeWrite = 0;
     /* sqlite3RollbackAll after a schema change drops the schema: the tables t1 and t2 are read again */
-    if( !DbHasProperty(kvDb, 0, DB_SchemaLoaded) ){
+    if( !kvNoInit && !DbHasProperty(kvDb, 0, DB_SchemaLoaded) ){
       char *zInitErr = 0;
       kvDb->init.busy = 0;
       sqlite3Init(kvDb, &zInitErr);
@@ -7410,6 +7443,16 @@ static int kbClose(int k){
   aKbFailed[k] = 0;
   return rc;
 }
+/* "dbbt": the b-trees of the connection's databases before a case put the harness's in their place */
+static Btree *apKbDbBt[2];
+static int bKbDbBt;
+static void kbDbBtRestore(void){
+  if( bKbDbBt ){
+    kbDb->aDb[0].pBt = apKbDbBt[0];
+    kbDb->aDb[1].pBt = apKbDbBt[1];
+    bKbDbBt = 0;
+  }
+}
 static void katBtreeCmd(char *zLine){
   static const char zWrite[] = " insert iinsert delete fill ifill delrange idel idelrange create drop clear cleartab"
       " setmeta incrvac putdata transfer newdb commit1 commit stmt sp setversion ";
@@ -7420,6 +7463,33 @@ static void katBtreeCmd(char *zLine){
   int iBt = -1;                    /* the b-tree of the command */
   char *z = zLine;
   printf("> %s\n", zLine);
+  if( zLine[0]=='v' && zLine[1]==' ' ){
+    /* v command...: a command of the interpreter's harness (kvCommand), on this connection: a program that runs
+    ** on the b-trees that "dbbt" made the connection's databases. kvCommand prints its answers itself: in quiet
+    ** mode they go nowhere. */
+    int fdOut = -1;
+    if( kpQuiet ){
+      int fdNull = open("/dev/null", O_WRONLY);
+      fflush(stdout);
+      fdOut = dup(1);
+      dup2(fdNull, 1);
+      close(fdNull);
+    }
+    kvDb = kbDb;
+    kvNoEcho = 1;
+    kvNoInit = 1;
+    kvCommand(zLine + 2);
+    kvNoEcho = 0;
+    if( fdOut>=0 ){
+      fflush(stdout);
+      dup2(fdOut, 1);
+      close(fdOut);
+    }
+    if( kpQuiet ) kvLogDrop();
+    kvLogFlush();
+    kbState();
+    return;
+  }
   while( *z && n<16 ){
     a[n++] = z;
     while( *z && *z!=' ' ) z++;
@@ -7451,6 +7521,15 @@ static void katBtreeCmd(char *zLine){
     kbDb->nVdbeRead = atoi(a[1]);
   }else if( strcmp(a[0], "dbsp")==0 ){
     kbDb->nSavepoint = atoi(a[1]);
+  }else if( strcmp(a[0], "dbbt")==0 ){
+    /* dbbt i b: database i of the connection (0 main, 1 temp) is b-tree b, or has none (b -1), until the case
+    ** ends */
+    if( !bKbDbBt ){
+      apKbDbBt[0] = kbDb->aDb[0].pBt;
+      apKbDbBt[1] = kbDb->aDb[1].pBt;
+      bKbDbBt = 1;
+    }
+    kbDb->aDb[atoi(a[1])].pBt = atoi(a[2])<0 ? 0 : apKb[atoi(a[2])];
   }else if( strcmp(a[0], "progress")==0 ){
     /* progress n k: a progress handler called every n steps, that answers 1 (interrupt) at its k-th call and 0 at
     ** the others (k 0: always 0); n 0 removes it */
@@ -7858,6 +7937,21 @@ static void katBtreeCmd(char *zLine){
 }
 static void katBtreeEnd(void){
   int k;
+  kbDbBtRestore();
+  /* the error value of the connection, which a program's error makes and grows, is made again by the next */
+  if( kbDb->pErr ){
+    sqlite3ValueFree(kbDb->pErr);
+    kbDb->pErr = 0;
+  }
+  kbDb->errCode = 0;
+  /* and what a program sets of the schemas (OP_SetCookie, OP_Transaction): the next case starts from none */
+  for(k=0; k<2; k++){
+    Schema *pS = kbDb->aDb[k].pSchema;
+    pS->schema_cookie = 0;
+    pS->iGeneration = 0;
+    pS->file_format = 0;
+    pS->schemaFlags = 0;
+  }
   /* what a case left open is closed, and its settings undone */
   for(k=0; k<KB_NBTREE; k++){
     if( apKb[k] ) kbClose(k);
@@ -7888,6 +7982,8 @@ static void katBtree(const char *zFile){
   sqlite3_busy_handler(kbDb, kbBusy, 0);
   /* the b-tree's functions are called with the connection's mutex held */
   sqlite3_mutex_enter(kbDb->mutex);
+  /* the VFS of the connection (OP_OpenEphemeral's) is kv too, as the port's is that of its main database */
+  kbDb->pVfs = &kvVfs;
   kbDbFlags = kbDb->flags;
   for(n=1; n<=2; n++) apKbKey[n] = sqlite3KeyInfoAlloc(kbDb, n, 2-n);
   kvLogDigest = 1;

@@ -7,6 +7,12 @@
 # in-memory files (tests/kvfs.lphc, and its twin in oracle/kat/kat.c). Each command is followed by its results,
 # the calls the VFS received as a count and a hash, the state of each open b-tree and cursor when it changed and
 # the memory in use when it changed. The port runs the same commands and must give the same lines.
+#
+# The same harness runs tests/data/vbtree.kat (oracle/kat/vbtree.cases), the known answers of the opcodes that
+# run on b-trees (vbtree01_test.lpscr to vbtree04_test.lpscr): "dbbt i b" makes b-tree b database i of the
+# connection, and "v command" runs a command of the interpreter's harness (tests/vdbekat.lphc) on it. The
+# connection is newConnection()'s, as C's is sqlite3_open's; its error value and what programs set of its
+# schemas are dropped at the end of each case, so that a case gives the same answers whichever cases ran before.
 
 from sqlite.btree.btree import (BtreeOut, ErrMsgOut, btreeIntegrityCheck, btreeOpen, btreeClose, btreeSetCacheSize,
                                 btreeSetSpillSize,
@@ -36,7 +42,10 @@ from sqlite.pager.pager import (DbPageOut, pagerGet, pagerUnref, pagerGetData, p
 from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, keyInfoAlloc, allocUnpackedRecord, freeUnpackedRecord,
                                 recordUnpack);
 from sqlite.vdbe.vdbemem import (Mem);
-from sqlite.db import (Sqlite3);
+from sqlite.db import (Sqlite3, DbBtree, newConnection);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.tests.vdbekat import (VdbeRig, vdbeRun);
 from sqlite.consts import (SQLITE_NOMEM);
 from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
 from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
@@ -44,7 +53,7 @@ from sqlite.os.os import (Sqlite3Vfs, IntOut);
 from sqlite.tests.kvfs import (decimal, kvEnvCommand, kvVfs, kvReset, kvLog, kvTakeLog, kvSetQuiet, kvSetDigest,
                                kvHash, hexOf, hex8, textOf);
 from sqlite.util.random import (setPrngSeed);
-from sqlite.mem.malloc import (memoryUsed, memCharge, memRelease, hardHeapLimit64, softHeapLimit64, mallocEnd);
+from sqlite.mem.malloc import (memoryUsed, memCharge, memRelease, hardHeapLimit64, softHeapLimit64, mallocEnd, dbFree);
 from sqlite.util.bytes import (ByteBuf, putByte, putVarint, textBytes);
 from debug.assert import (expectEq);
 from io.fs import (readText);
@@ -95,10 +104,21 @@ class Rig {
     pub var quiet: bool = false;           # C prints nothing: results are not worked out
     pub var lastMem: int = -1;
     pub var base: int = 0;
+    # The flags of the connection as opened (C: kbDbFlags), which "dbflags" adds to
+    pub var dbFlags: int = 0;
+    # The interpreter's harness on this connection, for the "v" commands
+    pub var vr: VdbeRig;
+    # "dbbt": whether a case put a b-tree in the place of the connection's databases' (main and temp), and theirs
+    pub var dbBtSet: bool = false;
+    pub var dbBtSaved: list[Option[DbBtree]] = [None, None];
 
     pub new(kv: Sqlite3Vfs, db: Sqlite3) {
         this.kv = kv;
         this.db = db;
+        this.dbFlags = db.flags;
+        let vr = VdbeRig(db);
+        safe { vr.checkMem = false; }
+        this.vr = vr;
     }
 }
 
@@ -506,6 +526,13 @@ safe func allowed(g: Rig, f: list[string]): bool {
 # C: katBtreeCmd
 safe func run(g0: Rig, f0: list[string]): list[string] {
     let g = g0;
+    if (f0[0] == "v") {
+        # v command...: a command of the interpreter's harness (tests/vdbekat.lphc), on this connection: a program
+        # that runs on the b-trees that "dbbt" made the connection's databases
+        var vout = vdbeRun(g.vr, f0[1 : f0.len()]);
+        stateLines(g, edits: vout);
+        return vout;
+    }
     var f = f0;
     while (f.len() < 16) { f.push("0"); }
     var out: list[string] = [];
@@ -523,11 +550,33 @@ safe func run(g0: Rig, f0: list[string]): list[string] {
     } else if (kvEnvCommand(f, g.quiet, edits: out)) {
         # a command about the files or the process
     } else if (cmd == "dbflags") {
-        g.db.flags = k;
+        g.db.flags = g.dbFlags | k;
     } else if (cmd == "dbreads") {
         g.db.nVdbeRead = k;
     } else if (cmd == "dbsp") {
         g.db.nSavepoint = k;
+    } else if (cmd == "dbbt") {
+        # dbbt i b: database i of the connection (0 main, 1 temp) is b-tree b, or has none (b -1), until the case
+        # ends
+        if (!g.dbBtSet) {
+            g.dbBtSaved = [g.db.aDb[0].pBt, g.db.aDb[1].pBt];
+            g.dbBtSet = true;
+        }
+        if (a2 < 0) {
+            g.db.aDb[k].pBt = None;
+            g.db.aDb[k].hasBt = false;
+        } else {
+            # Through a match binding and a typed local: natively, Some(l[i].unwrap()) stored in a field takes no
+            # reference (B14).
+            match (g.bts[a2]) {
+                Some(b) => {
+                    let o: Option[DbBtree] = Some(b);
+                    g.db.aDb[k].pBt = o;
+                    g.db.aDb[k].hasBt = true;
+                }
+                None => {}
+            }
+        }
     } else if (cmd == "progress") {
         # progress n k: a progress handler called every n steps, that answers 1 (interrupt) at its k-th call and
         # 0 at the others (k 0: always 0); n 0 removes it
@@ -620,6 +669,14 @@ safe func run(g0: Rig, f0: list[string]): list[string] {
             g.failed[iBt] = true;
         }
     }
+    stateLines(g, edits: out);
+    return out;
+}
+
+# The calls the VFS received in a command, then what changed of the b-trees, the cursors and the memory in use.
+# C: kvLogFlush, kbState
+safe func stateLines(g0: Rig, edits out: list[string]): void {
+    let g = g0;
     var log = kvTakeLog();
     for (l in log) { out.push(l); }
     # C: kbState
@@ -653,7 +710,6 @@ safe func run(g0: Rig, f0: list[string]): list[string] {
         g.lastMem = memoryUsed() - g.base;
         out.push("mem " + str(g.lastMem));
     }
-    return out;
 }
 
 # Closes a b-tree, its cursors first. A b-tree opened for one table closes with its last cursor.
@@ -825,6 +881,8 @@ safe func runBtree(g0: Rig, f: list[string], p: Btree, edits out: list[string]):
             }
             None => {}
         }
+        # C: sqlite3_free(z)
+        memRelease(zOut.charge);
     } else if (cmd == "tripall") {
         out.push("tripall " + str(btreeTripAllCursors(Some(p), a2, a3)));
     } else if (cmd == "dump" || cmd == "dumpv") {
@@ -1044,6 +1102,29 @@ safe func runCursor(g0: Rig, f: list[string], pC: BtCursor, edits out: list[stri
 # C: katBtreeEnd
 safe func endCase(g0: Rig): void {
     let g = g0;
+    # the error value of the connection, which a program's error makes and grows, is made again by the next
+    dbFree(Some(g.db), g.db.errValCharge);
+    dbFree(Some(g.db), g.db.errBufCharge);
+    g.db.errValCharge = 0;
+    g.db.errBufCharge = 0;
+    g.db.hasErr = false;
+    g.db.zErrMsg = None;
+    g.db.errCode = 0;
+    # and what a program sets of the schemas (OP_SetCookie, OP_Transaction): the next case starts from none
+    for (d in g.db.aDb) {
+        let pS = d.pSchema;
+        pS.schema_cookie = 0;
+        pS.iGeneration = 0;
+        pS.file_format = 0;
+        pS.schemaFlags = 0;
+    }
+    if (g.dbBtSet) {
+        g.db.aDb[0].pBt = g.dbBtSaved[0];
+        g.db.aDb[0].hasBt = g.dbBtSaved[0] != None;
+        g.db.aDb[1].pBt = g.dbBtSaved[1];
+        g.db.aDb[1].hasBt = g.dbBtSaved[1] != None;
+        g.dbBtSet = false;
+    }
     var i = 0;
     while (i < NBTREE) {
         if (g.bts[i] != None) { closeBtree(g, i); }
@@ -1057,7 +1138,7 @@ safe func endCase(g0: Rig): void {
         i += 1;
     }
     g.busy.n = 0;
-    g.db.flags = 0;
+    g.db.flags = g.dbFlags;
     g.db.nSavepoint = 0;
     g.db.nVdbeRead = 0;
     g.db.mallocFailed = false;
@@ -1073,6 +1154,17 @@ safe func endCase(g0: Rig): void {
 # Runs the cases lo <= i < hi of tests/data/btree.kat (counted from 0) and compares their results with C's; the
 # file must hold NCASE cases.
 pub func btreeKnownAnswers(lo: int, hi: int): void {
+    knownAnswers("btree.kat", NCASE, lo, hi);
+}
+
+# Runs the cases lo <= i < hi of tests/data/vbtree.kat, the programs of the interpreter that run on b-trees; the
+# file must hold NCASE_VBTREE cases.
+pub func vbtreeKnownAnswers(lo: int, hi: int): void {
+    knownAnswers("vbtree.kat", NCASE_VBTREE, lo, hi);
+}
+
+# Runs the cases lo <= i < hi of the file of known answers kat, which must hold nWant cases.
+func knownAnswers(kat: string, nWant: int, lo: int, hi: int): void {
     # C: sqlite3_initialize() with the default configuration
     safe {
         pcacheShutdown();
@@ -1083,7 +1175,14 @@ pub func btreeKnownAnswers(lo: int, hi: int): void {
     }
     var kv: Option[Sqlite3Vfs] = None;
     safe { kv = Some(kvVfs()); }
-    let db = Sqlite3();
+    # C: sqlite3_open(":memory:"); its main database has no b-tree here until "dbbt" gives it one
+    var db0: Option[Sqlite3] = None;
+    registerBuiltinFunctions();
+    safe {
+        installCompiler();
+        db0 = Some(newConnection());
+    }
+    let db = db0.unwrap();
     let g = Rig(kv.unwrap(), db);
     safe {
         db.busyHandler.xBusyHandler = busyOf(g.busy);
@@ -1092,7 +1191,7 @@ pub func btreeKnownAnswers(lo: int, hi: int): void {
         g.keys[2] = keyInfoAlloc(db, 2, 0);
         kvSetDigest(true);
     }
-    let lines = katLines("btree.kat");
+    let lines = katLines(kat);
     var pos = 0;
     var nCase = 0;
     var nCmd = 0;
@@ -1170,7 +1269,8 @@ pub func btreeKnownAnswers(lo: int, hi: int): void {
     var report = "";
     for (b in bad) { report = report + " || " + b; }
     expectEq(report, "", "lines that differ from C");
-    expectEq(nCase, NCASE, "cases");
+    expectEq(nCase, nWant, "cases");
 }
 
 pub const NCASE: int = 1256;
+pub const NCASE_VBTREE: int = 304;

@@ -16,7 +16,17 @@ fail=0
 step() { printf '\n== %s\n' "$1"; }
 
 step "loup check (packages/sqlite)"
-(cd "$ROOT/packages/sqlite" && "$LOUP" check --no-color --format short) || fail=1
+# Each module on its own: `loup check` of the package checks only its entry module, and with several files it can
+# print nothing for errors it finds. Four at a time.
+bad="$(cd "$ROOT/packages/sqlite" && find . -name '*.lphc' | sort | xargs -P 4 -I{} sh -c \
+        '"$1" check --no-color --format short "$2" >/dev/null 2>&1 || echo "$2"' _ "$LOUP" {} | sort)"
+if [[ -z "$bad" ]]; then echo "ok"
+else
+    # A module that fails fails every module importing it: the errors are those of the first.
+    echo "failing modules:" $bad
+    (cd "$ROOT/packages/sqlite" && "$LOUP" check --no-color --format short "$(head -1 <<<"$bad")" 2>&1 | head -30)
+    fail=1
+fi
 
 step "lint (packages/sqlite)"
 # Destructuring assignment to existing variables is a silent no-op in Loup 1.36.1 (ask ak_KK43KH59X70D).

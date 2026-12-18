@@ -21,14 +21,19 @@
 #   in the Vdbe's aFrame. A Loup list is copied when it is assigned, so a frame's copy of its caller's cursors
 #   (apCsr) is taken each time the sub-program is called, not only when the frame is made.
 # - sqlite3_log is not ported: an aborted statement is not logged.
+# - C's db->pVfs, which OP_OpenEphemeral opens its b-tree with, is the VFS of the main database's pager (dbVfs):
+#   the connection has no VFS of its own before E24.
+# - A b-tree payload has no offset into its buffer: a register that holds a part of a buffer is copied before
+#   OP_Insert or OP_IdxInsert hands it to the b-tree (bytesAtZero).
 # Left out, each with what brings it:
-# - the opcodes that read or write a cursor, the b-tree or the schema, and OP_Savepoint, OP_Transaction and
-#   the cookies (E08, E10 s3, E13, E23). OP_Column
-#   reads the row of a pseudo-table only, and OP_NullRow does not clear a b-tree cursor: both stop the program
-#   on a b-tree cursor (E08). An opcode that is not ported stops the program, saying which it is;
+# - the opcodes of the sorter (vdbesort.c, E10 s3), of virtual tables (E23), and those that run SQL or read the
+#   schema: OP_SqlExec, OP_ParseSchema, OP_LoadAnalysis, OP_DropTable, OP_DropIndex, OP_DropTrigger (E13, E24),
+#   OP_Vacuum (E16), OP_Checkpoint and OP_JournalMode (E07). An opcode that is not ported stops the program,
+#   saying which it is;
+# - the update hook and the pre-update hook of OP_Insert and OP_Delete (E24), and sqlite3VtabSavepoint in
+#   OP_Savepoint and OP_Transaction (E23);
 # - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
-#   sqlite3ResetOneSchema after a failed schema change (with OP_SetCookie and OP_ParseSchema), sqlite3VdbeEnter
-#   and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
+#   sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
 #   SQLITE_ENABLE_STMT_SCANSTATUS add;
 # - in sqlite3Step, the profile callback (E24) and the WAL callbacks (doWalCallbacks, E07); in sqlite3_step,
 #   the recompilation of a statement whose schema changed (sqlite3Reprepare, E24): it returns SQLITE_SCHEMA.
@@ -38,16 +43,40 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, S
                            SQLITE_IOERR_NOMEM, SQLITE_IOERR_CORRUPTFS, SQLITE_ABORT_ROLLBACK,
                            SQLITE_CONSTRAINT_DATATYPE, SQLITE_UTF8, SQLITE_LIMIT_LENGTH,
                            SQLITE_LIMIT_TRIGGER_DEPTH, SQLITE_STMTSTATUS_VM_STEP, SQLITE_STMTSTATUS_RUN,
-                           SQLITE_STMTSTATUS_FILTER_MISS, SQLITE_STMTSTATUS_FILTER_HIT);
-from sqlite.db import (Sqlite3, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, expirePreparedStatements);
-from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit);
-from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
-from sqlite.compile.objects import (OE_Ignore, OPFLAG_PERMUTE, SQLITE_JUMPIFNULL, SQLITE_NULLEQ,
+                           SQLITE_STMTSTATUS_FILTER_MISS, SQLITE_STMTSTATUS_FILTER_HIT, SQLITE_READONLY,
+                           SQLITE_FULL, SQLITE_LOCKED, SQLITE_CORRUPT_INDEX, SQLITE_STMTSTATUS_SORT,
+                           SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_EXCLUSIVE,
+                           SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_TRANSIENT_DB);
+from sqlite.db import (Sqlite3, Savepoint, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, SQLITE_QueryOnly,
+                       DBFLAG_SchemaChange, SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK,
+                       expirePreparedStatements, writableSchema);
+from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit, resetAllSchemas);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, memCharge);
+from sqlite.os.os import (IntOut);
+from sqlite.util.ctype import (CTYPE_MAP);
+from sqlite.util.random import (randomness);
+from sqlite.btree.btreeint import (Btree, BtCursor, BtreePayload, btreeOfDb, BTREE_OMIT_JOURNAL, BTREE_SINGLE,
+                                   BTREE_UNORDERED, BTREE_BLOBKEY, BTREE_SCHEMA_VERSION, BTREE_FILE_FORMAT,
+                                   BTREE_SEEK_EQ, BTREE_WRCSR, BTREE_AUXDELETE);
+from sqlite.btree.btree import (BtreeOut, ErrMsgOut, btreeOpen, btreeClose, btreeBeginTransaction, btreeBeginStmt,
+                                btreeGetMeta, btreeUpdateMeta, btreeCursorOpen, btreeCursorZero, btreeClearCursor,
+                                btreeCursorHintFlags, btreeCursorHasHint, btreeCursorIsValidNN,
+                                btreeFakeValidCursor, btreeCursorHasMoved, btreeClearTable, btreeCreateTable,
+                                btreeDropTable, btreeTableMoveto, btreeIndexMoveto, btreeFirst, btreeLast,
+                                btreeNext, btreePrevious, btreeEof, btreeIntegerKey, btreePayloadSize,
+                                btreePayloadFetch, btreePayloadFetchOffset, btreePayload, btreeOffset, btreeInsert,
+                                btreeDelete, btreeTransferRow, btreeCount, btreeRowCountEst, btreeTripAllCursors,
+                                btreeSavepoint, btreeIntegrityCheck, btreeIncrVacuum, btreeCursorPin,
+                                btreeCursorUnpin, btreeLastPage, btreeMaxPageCount, btreeClearTableOfCursor);
+from sqlite.compile.objects import (OE_Ignore, OE_Abort, OPFLAG_PERMUTE, OPFLAG_BYTELENARG, OPFLAG_TYPEOFARG,
+                                    OPFLAG_BULKCSR, OPFLAG_SEEKEQ, OPFLAG_FORDELETE, OPFLAG_P2ISREG, OPFLAG_ISNOOP,
+                                    OPFLAG_NCHANGE, OPFLAG_LASTROWID, OPFLAG_USESEEKRESULT, OPFLAG_APPEND,
+                                    OPFLAG_SAVEPOSITION, OPFLAG_PREFORMAT, OPFLAG_AUXDELETE, SQLITE_JUMPIFNULL, SQLITE_NULLEQ,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL, COLFLAG_GENERATED,
                                     COLFLAG_VIRTUAL, COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL,
                                     COLTYPE_TEXT, stdType);
-from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes);
-from sqlite.util.util import (strlen30, addInt64, subInt64, mulInt64, atoF, atoi64);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes, getVarint32);
+from sqlite.util.util import (strlen30, strICmp, logEst, addInt64, subInt64, mulInt64, atoF, atoi64);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int, MEM_Real, MEM_Blob, MEM_IntReal,
                                  MEM_AffMask, MEM_FromBind, MEM_Cleared, MEM_Term, MEM_Zero, MEM_Subtype,
@@ -58,18 +87,23 @@ from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int,
                                  realValue, booleanValue, memIntegerify, memRealify, memCast, memSetNull,
                                  memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove,
                                  memSetStr, applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet,
-                                 memInit);
-from sqlite.vdbe.record import (makeRecord, recordColumn);
+                                 memInit, memReleaseMalloc, intFloatCompare, isNoBuf, xdelFunc);
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, makeRecord, serialTypeLen, oneByteSerialTypeLen, serialGet,
+                                allocUnpackedRecord, freeUnpackedRecord, recordUnpack, recordCompareWithSkip);
 from sqlite.vdbe.opcodes import (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_BitAnd, OP_BitOr, OP_ShiftLeft,
                                  OP_Ne, OP_Eq, OP_Gt, OP_Le, OP_Lt, OP_Ge, OP_And, OP_Once, OP_String,
-                                 OP_Trace, OP_AggStep1, opcodeName);
+                                 OP_Trace, OP_AggStep1, OP_ReopenIdx, OP_OpenWrite, OP_SeekLT, OP_SeekGE, OP_SeekGT,
+                                 OP_IfNoHope, OP_NoConflict, OP_Found, OP_SeekRowid, OP_SeekEnd, OP_Last,
+                                 OP_Rewind, OP_Prev, OP_DeferredSeek, OP_IdxLT, opcodeName);
 from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, VdbeFrame, VdbeCursor, Sqlite3Context, P4_DYNAMIC, P4_MEM,
                                  P4_FUNCCTX, SQLITE_PREPARE_SAVESQL, SIZEOF_CONTEXT,
                                  SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE,
-                                 CURTYPE_BTREE, CURTYPE_PSEUDO, CACHE_STALE);
-from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
+                                 CURTYPE_BTREE, CURTYPE_PSEUDO, CURTYPE_SORTER, CURTYPE_VTAB, CACHE_STALE, P4_KEYINFO,
+                                 P4_INT32, RCStr, VdbeTxtBlbCache, rcStrRef, rcStrUnref);
+from sqlite.vdbe.vdbeaux import (dbBtree, vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
                                  transferError, setChanges, frameRestore, frameMemDel, initMemArray, freeCursor,
-                                 freeCursorNN, deleteAuxData);
+                                 freeCursorNN, deleteAuxData, dbVfs, finishMoveto, handleMovedCursor, cursorRestore,
+                                 memFromBtree, memFromBtreeZeroOffset, idxRowid, idxKeyCompare);
 from sqlite.vdbe.vdbeapi import (callStep, memFinalize, memAggValue, valueTextUtf8);
 
 const LARGEST_INT64: int = 9223372036854775807;
@@ -81,6 +115,31 @@ const SIZEOF_FRAME: int = 112;
 # C: ROUND8P(sizeof(VdbeCursor)) and sqlite3BtreeCursorSize() on the oracle build
 const SIZEOF_CURSOR: int = 120;
 const SIZEOF_BTCURSOR: int = 296;
+# C: sizeof(Savepoint), sizeof(VdbeTxtBlbCache) and sizeof(RCStr) on the oracle build
+const SIZEOF_SAVEPOINT: int = 32;
+const SIZEOF_TXTBLBCACHE: int = 32;
+const SIZEOF_RCSTR: int = 8;
+
+# C: SCHEMA_ROOT, the root page of the schema table, and MAX_ROWID (the largest 64-bit integer)
+const SCHEMA_ROOT: int = 1;
+const MAX_ROWID: int = 9223372036854775807;
+
+# build.c's sqlite3ResetOneSchema and sqlite3RootPageMoved, which are above this module: sqlite.compile.prepare's
+# installCompiler installs them.
+safe func noResetOneSchema(db: Sqlite3, iDb: int): void {
+    panic("sqlite.vdbe.vdbe: sqlite3ResetOneSchema is not installed (run sqlite.compile.prepare.installCompiler)");
+}
+safe func noRootPageMoved(db: Sqlite3, iDb: int, iFrom: int, iTo: int): void {
+    panic("sqlite.vdbe.vdbe: sqlite3RootPageMoved is not installed (run sqlite.compile.prepare.installCompiler)");
+}
+var gResetOneSchema: fn(Sqlite3, int): void = noResetOneSchema;
+var gRootPageMoved: fn(Sqlite3, int, int, int): void = noRootPageMoved;
+
+# Installs build.c's sqlite3ResetOneSchema and sqlite3RootPageMoved (sqlite.compile.prepare.installCompiler).
+pub safe func installSchemaHooks(xResetOne: fn(Sqlite3, int): void, xMoved: fn(Sqlite3, int, int, int): void): void {
+    gResetOneSchema = xResetOne;
+    gRootPageMoved = xMoved;
+}
 
 # C: sqlite3GlobalConfig.iOnceResetThreshold (SQLITE_DEFAULT_..., 0x7ffffffe)
 const ONCE_RESET_THRESHOLD: int = 0x7ffffffe;
@@ -106,6 +165,8 @@ class Exec {
     pub var iCompare: int = 0;                # Result of last comparison
     pub var nVmStep: int = 0;                 # Number of virtual machine steps
     pub var nProgressLimit: int = LARGEST_INT64;   # Invoke xProgress() when nVmStep reaches this
+    pub var resetSchemaOnFault: int = 0;      # Reset schema after an error if positive
+    pub var colCacheCtr: int = 0;             # Column cache counter
 
     pub new(p: Vdbe) {
         this.p = p;
@@ -142,6 +203,11 @@ safe func allocateCursor(p: Vdbe, iCur: int, nField: int, eCurType: int): Option
     }
     let pCx = VdbeCursor(nField);
     pCx.eCurType = eCurType;
+    if (eCurType == CURTYPE_BTREE) {
+        let pCur = BtCursor();
+        btreeCursorZero(pCur);
+        pCx.pCursor = Some(pCur);
+    }
     a.apCsr[iCur] = Some(pCx);
     return Some(pCx);
 }
@@ -301,6 +367,15 @@ safe func checkForInterrupt(x0: Exec): int {
         }
     }
     return D_NEXT;
+}
+
+# The bytes of a string or blob register from its first one: a BtreePayload has no offset into its buffers, and
+# a register can hold a part of a buffer (a page, after OP_RowData without P3). Not in C, which passes a pointer.
+safe func bytesAtZero(pMem: Mem): ByteBuf {
+    if (pMem.zOff == 0) { return pMem.z; }
+    let b = ByteBuf(pMem.n);
+    copy(edits: b, 0, pMem.z, pMem.zOff, pMem.n);
+    return b;
 }
 
 # Opcode:  Goto * P2 * * *
@@ -524,6 +599,7 @@ safe func opString8(x: Exec, pOp0: VdbeOp): int {
         if (rc != SQLITE_OK) { return D_TOOBIG; }
         if (changeEncoding(edits: pOut, x.encoding) != SQLITE_OK) { return D_NOMEM; }
         # The instruction takes the converted text, and its charge, from the register.
+        if (pOp.p4type == P4_DYNAMIC) { dbFree(Some(db), pOp.p4Charge); }
         pOp.p4Charge = pOut.szMalloc;
         pOut.szMalloc = 0;
         pOut.flags = pOut.flags | MEM_Static;
@@ -1646,67 +1722,379 @@ safe func opIfNullRow(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Read a TEXT or BLOB value of serial type t from the overflow pages of the row of cursor pC, at iOffset of its
+# payload, into pDest. A value of more than 4000 bytes in a table is kept in the cursor's cache, an RCStr the
+# register shares, so that reading it again does not copy it again.
+# C: vdbeColumnFromOverflow
+safe func vdbeColumnFromOverflow(pC0: VdbeCursor, iCol: int, t: int, iOffset: int, cacheStatus: int,
+                                 colCacheCtr: int, edits pDest: Mem): int {
+    let pC = pC0;
+    var rc = SQLITE_OK;
+    let db = pDest.db.unwrap();
+    let encoding = pDest.enc;
+    let len = serialTypeLen(t);
+    if (len > db.aLimit[SQLITE_LIMIT_LENGTH]) { return SQLITE_TOOBIG; }
+    if (len > 4000 && pC.pKeyInfo == None) {
+        # Cache large column values that are on overflow pages using an RCStr (reference counted string) so
+        # that if they are reloaded, that do not have to be copied a second time. The overhead of creating and
+        # managing the cache is such that this is only profitable for larger TEXT and BLOB values.
+        #
+        # Only do this on table-btrees so that writes to index-btrees do not need to clear the cache. This buys
+        # performance in the common case in exchange for generality.
+        if (!pC.colCache) {
+            let charge = dbMallocRaw(Some(db), SIZEOF_TXTBLBCACHE);
+            if (charge == 0) { return SQLITE_NOMEM; }
+            let pNew = VdbeTxtBlbCache();
+            pNew.charge = charge;
+            pC.pCache = Some(pNew);
+            pC.colCache = true;
+        }
+        # Match bindings and a typed local, not unwrap(): natively, a value bound from unwrap() and stored in a
+        # field takes no reference to it (Loup B14).
+        match (pC.pCache) {
+            Some(pCache) => {
+                let pCrsr = pC.pCursor.unwrap();
+                var reload = true;
+                match (pCache.pCValue) {
+                    Some(v) => {
+                        reload = pCache.iCol != iCol || pCache.cacheStatus != cacheStatus
+                                 || pCache.colCacheCtr != colCacheCtr || pCache.iOffset != btreeOffset(pCrsr);
+                        if (reload) { rcStrUnref(v); }
+                    }
+                    None => {}
+                }
+                if (reload) {
+                    pCache.pCValue = None;
+                    let charge = memCharge(SIZEOF_RCSTR + len + 3);
+                    if (charge == 0) { return SQLITE_NOMEM; }
+                    let pNewBuf = RCStr(ByteBuf(len + 3), charge);
+                    let o: Option[RCStr] = Some(pNewBuf);
+                    pCache.pCValue = o;
+                    rc = btreePayload(pCrsr, iOffset, len, pNewBuf.z, 0);
+                    if (rc != SQLITE_OK) { return rc; }
+                    pCache.iCol = iCol;
+                    pCache.cacheStatus = cacheStatus;
+                    pCache.colCacheCtr = colCacheCtr;
+                    pCache.iOffset = btreeOffset(pCrsr);
+                }
+                match (pCache.pCValue) {
+                    Some(pBuf) => {
+                        rcStrRef(pBuf);
+                        let xDel = xdelFunc(rcStrUnrefOf(pBuf));
+                        if ((t & 1) != 0) {
+                            rc = memSetStr(edits: pDest, Some(pBuf.z), 0, len, encoding, xDel);
+                            pDest.flags = pDest.flags | MEM_Term;
+                        } else {
+                            rc = memSetStr(edits: pDest, Some(pBuf.z), 0, len, 0, xDel);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    } else {
+        rc = memFromBtree(pC.pCursor.unwrap(), iOffset, len, edits: pDest);
+        if (rc != SQLITE_OK) { return rc; }
+        serialGet(pDest.z, pDest.zOff, t, edits: pDest);
+        if ((t & 1) != 0 && encoding == SQLITE_UTF8) {
+            putByte(edits: pDest.z, pDest.zOff + len, 0);
+            pDest.flags = pDest.flags | MEM_Term;
+        }
+    }
+    pDest.flags = pDest.flags & bnot MEM_Ephem;
+    return rc;
+}
+
+# The destructor of a register that holds an RCStr (C: sqlite3RCStrUnref as the xDel of the value).
+safe func rcStrUnrefOf(p: RCStr): fn(ByteBuf): void {
+    return func(b: ByteBuf): void {
+        rcStrUnref(p);
+    };
+}
+
 # Opcode: Column P1 P2 P3 P4 P5
+# Synopsis: r[P3]=PX cursor P1 column P2
 #
 # Interpret the data that cursor P1 points to as a structure built using the MakeRecord instruction. (See the
-# MakeRecord opcode for additional information about the format of the data.) Extract the P2-th column from
-# this record. If there are less than (P2+1) values in the record, extract a NULL.
+# MakeRecord opcode for additional information about the format of the data.) Extract the P2-th column from this
+# record. If there are less than (P2+1) values in the record, extract a NULL.
 #
 # The value extracted is stored in register P3.
 #
 # If the record contains fewer than P2 fields, then extract a NULL. Or, if the P4 argument is a P4_MEM use the
 # value of the P4 argument as the result.
 #
-# If the OPFLAG_LENGTHARG bit is set in P5 then the result is guaranteed to only be used by the length()
-# function or the equivalent. The content of large blobs is not loaded, thus saving CPU cycles. If the
-# OPFLAG_TYPEOFARG bit is set then the result will only be used by the typeof() function or the IS NULL or IS
-# NOT NULL operators or the equivalent. In this case, all content loading can be omitted.
-#
-# The record is read by sqlite.vdbe.record's recordColumn, which is the rest of this case in C. Only the row of
-# a pseudo-table is read so far: the row of a b-tree cursor comes with the b-tree (E08).
+# If the OPFLAG_LENGTHARG bit is set in P5 then the result is guaranteed to only be used by the length() function
+# or the equivalent. The content of large blobs is not loaded, thus saving CPU cycles. If the OPFLAG_TYPEOFARG bit
+# is set then the result will only be used by the typeof() function or the IS NULL or IS NOT NULL operators or the
+# equivalent. In this case, all content loading can be omitted.
 # C: case OP_Column
 safe func opColumn(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
     let p = x.p;
-    let pC = p.apCsr[pOp.p1].unwrap();
-    let pDest = p.aMem[pOp.p3];
-    if (pC.cacheStatus != p.cacheCtr) {
-        if (pC.nullRow != 0) {
-            if (pC.eCurType == CURTYPE_PSEUDO && pC.seekResult > 0) {
-                # For the special case of as pseudo-cursor, the seekResult field identifies the register that
-                # holds the record
-                let pReg = p.aMem[pC.seekResult];
-                pC.rec.payloadSize = pReg.n;
-                pC.rec.szRow = pReg.n;
-                pC.rec.aRow = pReg.z;
-                pC.rec.rowOff = pReg.zOff;
+    var pC = p.apCsr[pOp.p1].unwrap();   # The VDBE cursor
+    var p2 = pOp.p2;                     # column number to retrieve
+    var t = 0;                           # A type code from the record header
+    var zData = noBuf();                 # Part of the record being decoded
+    var zDataOff = 0;
+    var readHeader = false;              # C: goto op_column_read_header
+    var sMem = memInit(Some(x.db), MEM_Null);   # For storing the record being decoded
+    var c = pC.rec;
+
+    # op_column_restart:
+    while (true) {
+        c = pC.rec;
+        if (pC.cacheStatus != p.cacheCtr) {
+            if (pC.nullRow != 0) {
+                if (pC.eCurType == CURTYPE_PSEUDO && pC.seekResult > 0) {
+                    # For the special case of as pseudo-cursor, the seekResult field identifies the register
+                    # that holds the record
+                    let pReg = p.aMem[pC.seekResult];
+                    c.payloadSize = pReg.n;
+                    c.szRow = pReg.n;
+                    c.aRow = pReg.z;
+                    c.rowOff = pReg.zOff;
+                } else {
+                    let pDest = p.aMem[pOp.p3];
+                    memSetNull(edits: pDest);
+                    return D_NEXT;
+                }
+            } else {
+                let pCrsr = pC.pCursor.unwrap();
+                if (pC.deferredMoveto != 0) {
+                    if (pC.aAltMap.len() > 0) {
+                        let iMap = pC.aAltMap[1 + p2];
+                        if (iMap > 0) {
+                            pC = pC.pAltCursor.unwrap();
+                            p2 = iMap - 1;
+                            continue;
+                        }
+                    }
+                    x.rc = finishMoveto(pC);
+                    if (x.rc != SQLITE_OK) { return D_ERROR; }
+                } else if (btreeCursorHasMoved(pCrsr)) {
+                    x.rc = handleMovedCursor(pC);
+                    if (x.rc != SQLITE_OK) { return D_ERROR; }
+                    continue;
+                }
+                c.payloadSize = btreePayloadSize(pCrsr);
+                let amt = IntOut();
+                c.aRow = btreePayloadFetch(pCrsr, amt);
+                c.rowOff = btreePayloadFetchOffset(pCrsr);
+                c.szRow = amt.v;
+            }
+            pC.cacheStatus = p.cacheCtr;
+            c.cacheValid = true;
+            let b0 = getByte(c.aRow, c.rowOff);
+            if (b0 < 0x80) {
+                c.aOffset[0] = b0;
+                c.iHdrOffset = 1;
+            } else {
+                let (nb, v) = getVarint32(c.aRow, c.rowOff);
+                c.aOffset[0] = v;
+                c.iHdrOffset = nb;
+            }
+            c.nHdrParsed = 0;
+
+            if (c.szRow < c.aOffset[0]) {
+                # pC.aRow does not have to hold the entire row, but it does at least need to cover the header of
+                # the record. If pC.aRow does not contain the complete header, then set it to zero, forcing the
+                # header to be dynamically allocated.
+                c.aRow = noBuf();
+                c.rowOff = 0;
+                c.szRow = 0;
+
+                # Make sure a corrupt database has not given us an oversize header. Do this now to avoid an
+                # oversize memory allocation.
+                #
+                # Type entries can be between 1 and 5 bytes each. But 4 and 5 byte type entries are used for
+                # strings and blobs larger than 1GB and for records with more than 32767 columns, neither of
+                # which is reachable in a valid database: 98307 is the largest header possible.
+                if (c.aOffset[0] > 98307 || c.aOffset[0] > c.payloadSize) {
+                    return columnCorrupt(x);
+                }
+            } else {
+                # This is an optimization. By skipping over the first few tests (ex: pC.nHdrParsed<=p2) in the
+                # next section, we achieve a 3.8% performance improvement.
+                zData = c.aRow;
+                zDataOff = c.rowOff;
+                readHeader = true;
+            }
+        } else if (btreeCursorHasMoved(pC.pCursor.unwrap())) {
+            x.rc = handleMovedCursor(pC);
+            if (x.rc != SQLITE_OK) { return D_ERROR; }
+            continue;
+        }
+        break;
+    }
+
+    # Make sure at least the first p2+1 entries of the header have been parsed. If no entries have been parsed,
+    # it means that the header is not yet parsed.
+    if (readHeader || c.nHdrParsed <= p2) {
+        # If there is more header available for parsing in the record, try to extract additional fields up
+        # through the p2+1-th field
+        if (readHeader || c.iHdrOffset < c.aOffset[0]) {
+            # Make sure zData points to enough of the record to cover the header.
+            let rowNull = isNoBuf(c.aRow);
+            if (!readHeader) {
+                if (rowNull) {
+                    x.rc = memFromBtreeZeroOffset(pC.pCursor.unwrap(), c.aOffset[0], edits: sMem);
+                    if (x.rc != SQLITE_OK) { return D_ERROR; }
+                    zData = sMem.z;
+                    zDataOff = sMem.zOff;
+                } else {
+                    zData = c.aRow;
+                    zDataOff = c.rowOff;
+                }
+            }
+
+            # Fill in pC.aType[i] and aOffset[i] values through the p2-th field.
+            # op_column_read_header:
+            var i = c.nHdrParsed;
+            var offset64 = c.aOffset[i];
+            var zHdr = c.iHdrOffset;
+            let zEndHdr = c.aOffset[0];
+            while (true) {
+                t = getByte(zData, zDataOff + zHdr);
+                if (t < 0x80) {
+                    c.aType[i] = t;
+                    zHdr += 1;
+                    offset64 += oneByteSerialTypeLen(t);
+                } else {
+                    let (nb, v) = getVarint32(zData, zDataOff + zHdr);
+                    t = v;
+                    zHdr += nb;
+                    c.aType[i] = t;
+                    offset64 += serialTypeLen(t);
+                }
+                i += 1;
+                c.aOffset[i] = offset64 & 0xffffffff;
+                if (!(i <= p2 && zHdr < zEndHdr)) { break; }
+            }
+
+            # The record is corrupt if any of the following are true:
+            # (1) the bytes of the header extend past the declared header size
+            # (2) the entire header was used but not all data was used
+            # (3) the end of the data extends beyond the end of the record.
+            if ((zHdr >= zEndHdr && (zHdr > zEndHdr || offset64 != c.payloadSize)) || offset64 > c.payloadSize) {
+                if (c.aOffset[0] == 0) {
+                    i = 0;
+                    zHdr = zEndHdr;
+                } else {
+                    if (rowNull) { memRelease(edits: sMem); }
+                    return columnCorrupt(x);
+                }
+            }
+
+            c.nHdrParsed = i;
+            c.iHdrOffset = zHdr;
+            if (rowNull) { memRelease(edits: sMem); }
+        } else {
+            t = 0;
+        }
+
+        # If after trying to extract new entries from the header, nHdrParsed is still not up to p2, that means
+        # that the record has fewer than p2 columns. So the result will be either the default value or a NULL.
+        if (c.nHdrParsed <= p2) {
+            let pDest = p.aMem[pOp.p3];
+            if (pOp.p4type == P4_MEM) {
+                memShallowCopy(edits: pDest, pOp.pMem.unwrap(), MEM_Static);
             } else {
                 memSetNull(edits: pDest);
-                return D_NEXT;
             }
-        } else {
-            panic("sqlite.vdbe.vdbe: OP_Column on a b-tree cursor comes with the b-tree (E08)");
+            return D_NEXT;
         }
-        pC.cacheStatus = p.cacheCtr;
-        pC.rec.cacheValid = false;
-    } else if (pC.eCurType == CURTYPE_BTREE) {
-        panic("sqlite.vdbe.vdbe: OP_Column on a b-tree cursor comes with the b-tree (E08)");
+    } else {
+        t = c.aType[p2];
     }
-    let pDefault = if (pOp.p4type == P4_MEM) { pOp.pMem } else { None };
-    let rc = recordColumn(pC.rec, pOp.p2, edits: pDest, pDefault, x.encoding, x.db);
-    if (rc == SQLITE_OK) { return D_NEXT; }
-    if (rc == SQLITE_NOMEM) { return D_NOMEM; }
-    if (rc == SQLITE_TOOBIG) { return D_TOOBIG; }
-    if (rc != SQLITE_CORRUPT) {
-        panic("sqlite.vdbe.vdbe: OP_Column on a record with overflow pages comes with the b-tree (E08)");
+
+    # Extract the content for the p2+1-th column. Control can only reach this point if aOffset[p2],
+    # aOffset[p2+1], and pC.aType[p2] are all valid.
+    let pDest = p.aMem[pOp.p3];
+    if (vdbeMemDynamic(pDest)) {
+        memSetNull(edits: pDest);
     }
-    # op_column_corrupt:
+    if (c.szRow >= c.aOffset[p2 + 1]) {
+        # This is the common case where the desired content fits on the original page - where the content is not
+        # on an overflow page
+        let zOff = c.rowOff + c.aOffset[p2];
+        if (t < 12) {
+            serialGet(c.aRow, zOff, t, edits: pDest);
+        } else {
+            # If the column value is a string, we need a persistent value, not a MEM_Ephem value. This branch is
+            # a inlined equivalent of:
+            #     pDest.flags = MEM_Blob|MEM_Ephem;
+            #     sqlite3VdbeSerialGet(zData, t, pDest);
+            #     sqlite3VdbeMemMakeWriteable(pDest);
+            let len = (t - 12) / 2;
+            pDest.n = len;
+            pDest.enc = x.encoding;
+            if (pDest.szMalloc < len + 2) {
+                if (len > x.db.aLimit[SQLITE_LIMIT_LENGTH]) { return D_TOOBIG; }
+                pDest.flags = MEM_Null;
+                if (memGrow(edits: pDest, len + 2, false) != SQLITE_OK) { return D_NOMEM; }
+            } else {
+                pDest.z = pDest.zMalloc;
+                pDest.zOff = 0;
+            }
+            copy(edits: pDest.z, pDest.zOff, c.aRow, zOff, len);
+            putByte(edits: pDest.z, pDest.zOff + len, 0);
+            putByte(edits: pDest.z, pDest.zOff + len + 1, 0);
+            pDest.flags = if ((t & 1) == 1) { MEM_Str | MEM_Term } else { MEM_Blob };
+        }
+    } else {
+        pDest.enc = x.encoding;
+        # This branch happens only when content is on overflow pages
+        let p5 = pOp.p5 & OPFLAG_BYTELENARG;
+        if ((p5 != 0 && (p5 == OPFLAG_TYPEOFARG || (t >= 12 && ((t & 1) == 0 || p5 == OPFLAG_BYTELENARG))))
+            || serialTypeLen(t) == 0) {
+            # Content is irrelevant for
+            #    1. the typeof() function,
+            #    2. the length(X) function if X is a blob, and
+            #    3. if the content length is zero.
+            #    4. the octet_length(X) function if X is a blob or a string
+            # So we might as well use bogus content rather than reading content from disk.
+            #
+            # Although sqlite3VdbeSerialGet() may read at most 8 bytes from the buffer passed into it, that
+            # buffer is only used for numbers: a string or a blob keeps only its length here.
+            serialGet(ctypeMapBuf(), 0, t, edits: pDest);
+        } else {
+            x.rc = vdbeColumnFromOverflow(pC, p2, t, c.aOffset[p2], p.cacheCtr, x.colCacheCtr, edits: pDest);
+            if (x.rc != SQLITE_OK) {
+                if (x.rc == SQLITE_NOMEM) { return D_NOMEM; }
+                if (x.rc == SQLITE_TOOBIG) { return D_TOOBIG; }
+                return D_ERROR;
+            }
+        }
+    }
+    return D_NEXT;
+}
+
+# op_column_corrupt: a corrupt record makes OP_Column jump to the address in P3 of the first instruction if
+# there is one (OP_Init's), or fail with SQLITE_CORRUPT.
+# C: the label op_column_corrupt of OP_Column
+safe func columnCorrupt(x0: Exec): int {
+    let x = x0;
+    let p = x.p;
     if (p.aOp[0].p3 > 0) {
         x.pc = p.aOp[0].p3 - 1;
         return D_NEXT;
     }
     x.rc = SQLITE_CORRUPT;
     return D_ERROR;
+}
+
+# sqlite3CtypeMap, the bogus content OP_Column gives a value whose content is irrelevant (its length may pass
+# the end of the table: nothing reads that content).
+safe func ctypeMapBuf(): ByteBuf {
+    let b = ByteBuf(256);
+    var i = 0;
+    while (i < 256) {
+        putByte(edits: b, i, CTYPE_MAP[i]);
+        i += 1;
+    }
+    return b;
 }
 
 # True for an integer that a REAL column keeps as an integer (48 bits).
@@ -1868,6 +2256,193 @@ safe func opMakeRecord(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: Count P1 P2 P3 * *
+# Synopsis: r[P2]=count()
+#
+# Store the number of entries (an integer value) in the table or index opened by cursor P1 in register P2.
+#
+# If P3==0, then an exact count is obtained, which involves visiting every btree page of the table. But if P3 is
+# non-zero, an estimate is returned based on the current cursor position.
+# C: case OP_Count
+safe func opCount(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pCrsr = p.apCsr[pOp.p1].unwrap().pCursor.unwrap();
+    var nEntry = 0;
+    if (pOp.p3 != 0) {
+        nEntry = btreeRowCountEst(pCrsr);
+    } else {
+        let n = IntOut();
+        x.rc = btreeCount(x.db, pCrsr, n);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        nEntry = n.v;
+    }
+    let pOut = out2Prerelease(p, pOp);
+    pOut.i = nEntry;
+    return D_CHECK;
+}
+
+# Opcode: Savepoint P1 * * P4 *
+#
+# Open, release or rollback the savepoint named by parameter P4, depending on the value of P1. To open a new
+# savepoint set P1==0 (SAVEPOINT_BEGIN). To release (commit) an existing savepoint set P1==1 (SAVEPOINT_RELEASE).
+# To rollback an existing savepoint set P1==2 (SAVEPOINT_ROLLBACK).
+#
+# The savepoint is charged as C allocates it: the object (SIZEOF_SAVEPOINT) and its name with a terminator.
+# sqlite3VtabSavepoint comes with E23.
+# C: case OP_Savepoint
+safe func opSavepoint(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let p1 = pOp.p1;
+    let zName = pOp.p4z.unwrap();
+    var rc = SQLITE_OK;
+    if (p1 == SAVEPOINT_BEGIN) {
+        if (db.nVdbeWrite > 0) {
+            # A new savepoint cannot be created if there are active write statements (i.e. open read/write
+            # incremental blob handles).
+            vdbeError(p, "cannot open savepoint - SQL statements in progress", []);
+            rc = SQLITE_BUSY;
+        } else {
+            let nName = strlen30(zName);
+            # Create a new savepoint structure.
+            let charge = dbMallocRaw(Some(db), SIZEOF_SAVEPOINT + nName + 1);
+            if (charge != 0) {
+                let pNew = Savepoint();
+                pNew.charge = charge;
+                pNew.zName = zName[0 : nName];
+                # If there is no open transaction, then mark this as a special "transaction savepoint".
+                if (db.autoCommit) {
+                    db.autoCommit = false;
+                    db.isTransactionSavepoint = 1;
+                } else {
+                    db.nSavepoint += 1;
+                }
+                # Link the new savepoint into the database handle's list.
+                pNew.pNext = db.pSavepoint;
+                db.pSavepoint = Some(pNew);
+                pNew.nDeferredCons = db.nDeferredCons;
+                pNew.nDeferredImmCons = db.nDeferredImmCons;
+            }
+        }
+    } else {
+        var iSavepoint = 0;
+        # Find the named savepoint. If there is no such savepoint, then an an error is returned to the user.
+        var pFound = db.pSavepoint;
+        while (true) {
+            match (pFound) {
+                Some(s) => {
+                    if (strICmp(s.zName, zName) == 0) { break; }
+                    pFound = s.pNext;
+                    iSavepoint += 1;
+                }
+                None => { break; }
+            }
+        }
+        if (pFound == None) {
+            vdbeError(p, "no such savepoint: %s", [PrintfArg.Text(zName)]);
+            rc = SQLITE_ERROR;
+        } else if (db.nVdbeWrite > 0 && p1 == SAVEPOINT_RELEASE) {
+            # It is not possible to release (commit) a savepoint if there are active write statements.
+            vdbeError(p, "cannot release savepoint - SQL statements in progress", []);
+            rc = SQLITE_BUSY;
+        } else {
+            let pSavepoint = pFound.unwrap();
+            # Determine whether or not this is a transaction savepoint. If so, and this is a RELEASE command, then
+            # the current transaction is committed.
+            let isTransaction = pSavepoint.pNext == None && db.isTransactionSavepoint != 0;
+            if (isTransaction && p1 == SAVEPOINT_RELEASE) {
+                rc = checkFk(p, true);
+                if (rc != SQLITE_OK) {
+                    x.rc = rc;
+                    return D_RETURN;
+                }
+                db.autoCommit = true;
+                if (vdbeHalt(p) == SQLITE_BUSY) {
+                    p.pc = x.pc;
+                    db.autoCommit = false;
+                    p.rc = SQLITE_BUSY;
+                    x.rc = SQLITE_BUSY;
+                    return D_RETURN;
+                }
+                rc = p.rc;
+                if (rc != SQLITE_OK) {
+                    db.autoCommit = false;
+                } else {
+                    db.isTransactionSavepoint = 0;
+                }
+            } else {
+                var isSchemaChange = false;
+                iSavepoint = db.nSavepoint - iSavepoint - 1;
+                if (p1 == SAVEPOINT_ROLLBACK) {
+                    isSchemaChange = (db.mDbFlags & DBFLAG_SchemaChange) != 0;
+                    var ii = 0;
+                    while (ii < db.aDb.len()) {
+                        rc = btreeTripAllCursors(btreeOfDb(db.aDb[ii]), SQLITE_ABORT_ROLLBACK,
+                                                 if (isSchemaChange) { 0 } else { 1 });
+                        if (rc != SQLITE_OK) {
+                            x.rc = rc;
+                            return D_ERROR;
+                        }
+                        ii += 1;
+                    }
+                }
+                var ii = 0;
+                while (ii < db.aDb.len()) {
+                    rc = btreeSavepoint(btreeOfDb(db.aDb[ii]), p1, iSavepoint);
+                    if (rc != SQLITE_OK) {
+                        x.rc = rc;
+                        return D_ERROR;
+                    }
+                    ii += 1;
+                }
+                if (isSchemaChange) {
+                    expirePreparedStatements(db, 0);
+                    resetAllSchemas(db);
+                    db.mDbFlags = db.mDbFlags | DBFLAG_SchemaChange;
+                }
+            }
+            if (rc != SQLITE_OK) {
+                x.rc = rc;
+                return D_ERROR;
+            }
+
+            # Regardless of whether this is a RELEASE or ROLLBACK, destroy all savepoints nested inside of the
+            # savepoint being operated on.
+            while (db.pSavepoint.unwrap() != pSavepoint) {
+                let pTmp = db.pSavepoint.unwrap();
+                db.pSavepoint = pTmp.pNext;
+                dbFree(Some(db), pTmp.charge);
+                db.nSavepoint -= 1;
+            }
+
+            # If it is a RELEASE, then destroy the savepoint being operated on too. If it is a ROLLBACK TO, then
+            # set the number of deferred constraint violations present in the database to the value stored when
+            # the savepoint was created.
+            if (p1 == SAVEPOINT_RELEASE) {
+                db.pSavepoint = pSavepoint.pNext;
+                dbFree(Some(db), pSavepoint.charge);
+                if (!isTransaction) {
+                    db.nSavepoint -= 1;
+                }
+            } else {
+                db.nDeferredCons = pSavepoint.nDeferredCons;
+                db.nDeferredImmCons = pSavepoint.nDeferredImmCons;
+            }
+        }
+    }
+    if (rc != SQLITE_OK) {
+        x.rc = rc;
+        return D_ERROR;
+    }
+    if (p.eVdbeState == VDBE_HALT_STATE) {
+        x.rc = SQLITE_DONE;
+        return D_RETURN;
+    }
+    return D_NEXT;
+}
+
 # Opcode: AutoCommit P1 P2 * * *
 #
 # Set the database auto-commit flag to P1 (1 or 0). If P2 is true, roll back any currently active btree
@@ -1925,6 +2500,434 @@ safe func opAutoCommit(x0: Exec, pOp: VdbeOp): int {
     return D_ERROR;
 }
 
+# Opcode: Transaction P1 P2 P3 P4 P5
+#
+# Begin a transaction on database P1 if a transaction is not already active. If P2 is non-zero, then a
+# write-transaction is started, or if a read-transaction is already active, it is upgraded to a write-transaction.
+# If P2 is zero, then a read-transaction is started. If P2 is 2 or more then an exclusive transaction is started.
+#
+# P1 is the index of the database file on which the transaction is started. Index 0 is the main database file and
+# index 1 is the file used for temporary tables. Indices of 2 or more are used for attached databases.
+#
+# If a write-transaction is started and the Vdbe.usesStmtJournal flag is true (this flag is set if the Vdbe may
+# modify more than one row and may throw an ABORT exception), a statement transaction may also be opened. More
+# specifically, a statement transaction is opened iff the database connection is currently not in autocommit mode,
+# or if there are other active statements. A statement transaction allows the changes made by this VDBE to be
+# rolled back after an error without having to roll back the entire transaction. If no error is encountered, the
+# statement transaction will automatically commit when the VDBE halts.
+#
+# If P5!=0 then this opcode also checks the schema cookie against P3 and the schema generation counter against P4.
+# The cookie changes its value whenever the database schema changes. This operation is used to detect when that the
+# cookie has changed and that the current process needs to reread the schema. If the schema cookie in P3 differs
+# from the schema cookie in the database header or if the schema generation counter in P4 differs from the current
+# generation counter, then an SQLITE_SCHEMA error is raised and execution halts. The sqlite3_step() wrapper
+# function might then reprepare the statement and rerun it from the beginning.
+#
+# sqlite3VtabSavepoint comes with E23.
+# C: case OP_Transaction
+safe func opTransaction(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let iMeta = IntOut();
+    if (pOp.p2 != 0 && (db.flags & (SQLITE_QueryOnly | SQLITE_CorruptRdOnly)) != 0) {
+        if ((db.flags & SQLITE_QueryOnly) != 0) {
+            # Writes prohibited by the "PRAGMA query_only=TRUE" statement
+            x.rc = SQLITE_READONLY;
+        } else {
+            # Writes prohibited due to a prior SQLITE_CORRUPT in the current transaction
+            x.rc = SQLITE_CORRUPT;
+        }
+        return D_ERROR;
+    }
+    let pDb = db.aDb[pOp.p1];
+    match (btreeOfDb(pDb)) {
+        Some(pBt) => {
+            x.rc = btreeBeginTransaction(pBt, pOp.p2, Some(iMeta));
+            if (x.rc != SQLITE_OK) {
+                if ((x.rc & 0xff) == SQLITE_BUSY) {
+                    p.pc = x.pc;
+                    p.rc = x.rc;
+                    return D_RETURN;
+                }
+                return D_ERROR;
+            }
+            if (p.usesStmtJournal && pOp.p2 != 0 && (!db.autoCommit || db.nVdbeRead > 1)) {
+                if (p.iStatement == 0) {
+                    db.nStatement += 1;
+                    p.iStatement = db.nSavepoint + db.nStatement;
+                }
+                x.rc = btreeBeginStmt(pBt, p.iStatement);
+
+                # Store the current value of the database handles deferred constraint counter. If the statement
+                # transaction needs to be rolled back, the value of this counter needs to be restored too.
+                p.nStmtDefCons = db.nDeferredCons;
+                p.nStmtDefImmCons = db.nDeferredImmCons;
+            }
+        }
+        None => {}
+    }
+    if (x.rc == SQLITE_OK && pOp.p5 != 0 && (iMeta.v != pOp.p3 || pDb.pSchema.iGeneration != pOp.p4i)) {
+        # IMPLEMENTATION-OF: R-03189-51135 As each SQL statement runs, the schema version is checked to ensure
+        # that the schema has not changed since the SQL statement was prepared.
+        vdbeError(p, "database schema has changed", []);
+
+        # If the schema-cookie from the database file matches the cookie stored with the in-memory
+        # representation of the schema, do not reload the schema from the database file.
+        #
+        # If virtual-tables are in use, this is not just an optimization. Often, v-tables store their data in
+        # other SQLite tables, which are queried from within xNext() and other v-table methods using prepared
+        # queries. If such a query is out-of-date, we do not want to discard the database schema, as the user
+        # code implementing the v-table would have to be ready for the sqlite3_vtab structure itself to be
+        # invalidated whenever sqlite3_step() is called from within a v-table method.
+        if (db.aDb[pOp.p1].pSchema.schema_cookie != iMeta.v) {
+            gResetOneSchema(db, pOp.p1);
+        }
+        p.link.expired = 1;
+        x.rc = SQLITE_SCHEMA;
+
+        # Set changeCntOn to 0 to prevent the value returned by sqlite3_changes() from being modified in
+        # sqlite3VdbeHalt(). If this statement is reprepared, changeCntOn will be set again.
+        p.changeCntOn = false;
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: ReadCookie P1 P2 P3 * *
+#
+# Read cookie number P3 from database P1 and write it into register P2. P3==1 is the schema version. P3==2 is the
+# database format. P3==3 is the recommended pager cache size, and so forth. P1==0 is the main database file and
+# P1==1 is the database file used to store temporary tables.
+#
+# There must be a read-lock on the database (either a transaction must be started or there must be an open cursor)
+# before executing this instruction.
+# C: case OP_ReadCookie
+safe func opReadCookie(x: Exec, pOp: VdbeOp): int {
+    let p = x.p;
+    let iDb = pOp.p1;
+    let iCookie = pOp.p3;
+    let iMeta = IntOut();
+    btreeGetMeta(dbBtree(x.db.aDb[iDb]), iCookie, iMeta);
+    let pOut = out2Prerelease(p, pOp);
+    # C reads the u32 meta value as an int
+    pOut.i = if (iMeta.v >= 0x80000000) { iMeta.v - 0x100000000 } else { iMeta.v };
+    return D_NEXT;
+}
+
+# Opcode: SetCookie P1 P2 P3 * P5
+#
+# Write the integer value P3 into cookie number P2 of database P1. P2==1 is the schema version. P2==2 is the
+# database format. P2==3 is the recommended pager cache size, and so forth. P1==0 is the main database file and
+# P1==1 is the database file used to store temporary tables.
+#
+# A transaction must be started before executing this opcode.
+#
+# If P2 is the SCHEMA_VERSION cookie (cookie number 1) then the internal schema version is set to P3-P5. The
+# "PRAGMA schema_version=N" statement has P5 set to 1, so that the internal schema version will be different from
+# the database schema version, resulting in a schema reset.
+#
+# sqlite3FkClearTriggerCache does nothing before the triggers of foreign keys (E18): no FKey holds one.
+# C: case OP_SetCookie
+safe func opSetCookie(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let pDb = db.aDb[pOp.p1];
+    # See note about index shifting on OP_ReadCookie
+    x.rc = btreeUpdateMeta(dbBtree(pDb), pOp.p2, pOp.p3 & 0xffffffff);
+    if (pOp.p2 == BTREE_SCHEMA_VERSION) {
+        # When the schema cookie changes, record the new cookie internally
+        let v = (pOp.p3 - pOp.p5) & 0xffffffff;
+        pDb.pSchema.schema_cookie = if (v >= 0x80000000) { v - 0x100000000 } else { v };
+        db.mDbFlags = db.mDbFlags | DBFLAG_SchemaChange;
+    } else if (pOp.p2 == BTREE_FILE_FORMAT) {
+        # Record changes in the file format
+        pDb.pSchema.file_format = pOp.p3 & 0xff;
+    }
+    if (pOp.p1 == 1) {
+        # Invalidate all prepared statements whenever the TEMP database schema is changed. Ticket #1644
+        expirePreparedStatements(db, 0);
+        p.link.expired = 0;
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: ReopenIdx P1 P2 P3 P4 P5
+# Synopsis: root=P2 iDb=P3
+#
+# The ReopenIdx opcode works like OP_OpenRead except that it first checks to see if the cursor on P1 is already
+# open on the same b-tree and if it is this opcode becomes a no-op. In other words, if the cursor is already open,
+# do not reopen it.
+#
+# The ReopenIdx opcode may only be used with P5==0 or P5==OPFLAG_SEEKEQ and with P4 being a P4_KEYINFO object.
+# Furthermore, the P3 value must be the same as every other ReopenIdx or OpenRead for the same cursor number.
+#
+# Allowed P5 bits:
+# <ul>
+# <li>  <b>0x02 OPFLAG_SEEKEQ</b>: This cursor will only be used for
+#       equality lookups (implemented as a pair of opcodes OP_SeekGE/OP_IdxGT
+#       of OP_SeekLE/OP_IdxLT)
+# </ul>
+#
+# See also: OP_OpenRead, OP_OpenWrite
+#
+# Opcode: OpenRead P1 P2 P3 P4 P5
+# Synopsis: root=P2 iDb=P3
+#
+# Open a read-only cursor for the database table whose root page is P2 in a database file. The database file is
+# determined by P3. P3==0 means the main database, P3==1 means the database used for temporary tables, and P3>1
+# means used the corresponding attached database. Give the new cursor an identifier of P1. The P1 values need not
+# be contiguous but all P1 values should be small integers. It is an error for P1 to be negative.
+#
+# Allowed P5 bits:
+# <ul>
+# <li>  <b>0x02 OPFLAG_SEEKEQ</b>: This cursor will only be used for
+#       equality lookups (implemented as a pair of opcodes OP_SeekGE/OP_IdxGT
+#       of OP_SeekLE/OP_IdxLT)
+# </ul>
+#
+# The P4 value may be either an integer (P4_INT32) or a pointer to a KeyInfo structure (P4_KEYINFO). If it is a
+# pointer to a KeyInfo object, then table being opened must be an [index b-tree] where the KeyInfo object defines
+# the content and collating sequence of that index b-tree. Otherwise, if P4 is an integer value, then the table
+# being opened must be a [table b-tree] with a number of columns no less than the value of P4.
+#
+# See also: OpenWrite, ReopenIdx
+#
+# Opcode: OpenWrite P1 P2 P3 P4 P5
+# Synopsis: root=P2 iDb=P3
+#
+# Open a read/write cursor named P1 on the table or index whose root page is P2 (or whose root page is held in
+# register P2 if the OPFLAG_P2ISREG bit is set in P5 - see below).
+#
+# The P4 value may be either an integer (P4_INT32) or a pointer to a KeyInfo structure (P4_KEYINFO). If it is a
+# pointer to a KeyInfo object, then table being opened must be an [index b-tree] where the KeyInfo object defines
+# the content and collating sequence of that index b-tree. Otherwise, if P4 is an integer value, then the table
+# being opened must be a [table b-tree] with a number of columns no less than the value of P4.
+#
+# Allowed P5 bits:
+# <ul>
+# <li>  <b>0x02 OPFLAG_SEEKEQ</b>: This cursor will only be used for
+#       equality lookups (implemented as a pair of opcodes OP_SeekGE/OP_IdxGT
+#       of OP_SeekLE/OP_IdxLT)
+# <li>  <b>0x08 OPFLAG_FORDELETE</b>: This cursor is used only to seek
+#       and subsequently delete entries in an index btree.  This is a
+#       hint to the storage engine that the storage engine is allowed to
+#       ignore.  The hint is not used by the official SQLite b*tree storage
+#       engine, but is used by COMDB2.
+# <li>  <b>0x10 OPFLAG_P2ISREG</b>: Use the content of register P2
+#       as the root page, not the value of P2 itself.
+# </ul>
+#
+# This instruction works like OpenRead except that it opens the cursor in read/write mode.
+#
+# See also: OP_OpenRead, OP_ReopenIdx
+# C: case OP_ReopenIdx, OP_OpenRead, OP_OpenWrite
+safe func opReopenIdx(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    if (pOp.opcode == OP_ReopenIdx) {
+        match (p.apCsr[pOp.p1]) {
+            Some(pCur) => {
+                if (pCur.pgnoRoot == (pOp.p2 & 0xffffffff)) {
+                    btreeClearCursor(pCur.pCursor.unwrap());
+                    # open_cursor_set_hints:
+                    btreeCursorHintFlags(pCur.pCursor.unwrap(), pOp.p5 & (OPFLAG_BULKCSR | OPFLAG_SEEKEQ));
+                    return D_NEXT;
+                }
+            }
+            None => {}
+        }
+        # If the cursor is not currently open or is open on a different index, then fall through into
+        # OP_OpenRead to force a reopen
+    }
+    if (p.link.expired == 1) {
+        x.rc = SQLITE_ABORT_ROLLBACK;
+        return D_ERROR;
+    }
+    var nField = 0;
+    var pKeyInfo: Option[KeyInfo] = None;
+    var p2 = pOp.p2 & 0xffffffff;
+    let iDb = pOp.p3;
+    let pDb = db.aDb[iDb];
+    let pX = dbBtree(pDb);
+    var wrFlag = 0;
+    if (pOp.opcode == OP_OpenWrite) {
+        wrFlag = BTREE_WRCSR | (pOp.p5 & OPFLAG_FORDELETE);
+        if (pDb.pSchema.file_format < p.minWriteFileFormat) {
+            p.minWriteFileFormat = pDb.pSchema.file_format;
+        }
+    }
+    if ((pOp.p5 & OPFLAG_P2ISREG) != 0) {
+        let pIn2 = p.aMem[p2];
+        memIntegerify(edits: pIn2);
+        p2 = pIn2.i & 0xffffffff;
+        # The p2 value always comes from a prior OP_CreateBtree opcode and that opcode will always set the p2
+        # value to 2 or more or else fail. If there were a failure, the prepared statement would have halted
+        # before reaching this instruction.
+    }
+    if (pOp.p4type == P4_KEYINFO) {
+        pKeyInfo = pOp.pKeyInfo;
+        nField = pKeyInfo.unwrap().nAllField;
+    } else if (pOp.p4type == P4_INT32) {
+        nField = pOp.p4i;
+    }
+    match (allocateCursor(p, pOp.p1, nField, CURTYPE_BTREE)) {
+        Some(pCur) => {
+            pCur.iDb = iDb;
+            pCur.nullRow = 1;
+            pCur.isOrdered = true;
+            pCur.pgnoRoot = p2;
+            pCur.wrFlag = wrFlag;
+            x.rc = btreeCursorOpen(pX, p2, wrFlag, pKeyInfo, pCur.pCursor.unwrap());
+            pCur.pKeyInfo = pKeyInfo;
+            # Set the VdbeCursor.isTable variable. Previous versions of SQLite used to check if the root-page
+            # flags were sane at this point and report database corruption if they were not, but this check has
+            # since moved into the btree layer.
+            pCur.isTable = if (pOp.p4type != P4_KEYINFO) { 1 } else { 0 };
+            # open_cursor_set_hints:
+            btreeCursorHintFlags(pCur.pCursor.unwrap(), pOp.p5 & (OPFLAG_BULKCSR | OPFLAG_SEEKEQ));
+            if (x.rc != SQLITE_OK) { return D_ERROR; }
+            return D_NEXT;
+        }
+        None => { return D_NOMEM; }
+    }
+}
+
+# Opcode: OpenDup P1 P2 * * *
+#
+# Open a new cursor P1 that points to the same ephemeral table as cursor P2. The P2 cursor must have been opened by
+# a prior OP_OpenEphemeral opcode. Only ephemeral cursors may be duplicated.
+#
+# Duplicate ephemeral cursors are used for self-joins of materialized views.
+# C: case OP_OpenDup
+safe func opOpenDup(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pOrig = p.apCsr[pOp.p2].unwrap();
+    match (allocateCursor(p, pOp.p1, pOrig.nField, CURTYPE_BTREE)) {
+        Some(pCx) => {
+            pCx.nullRow = 1;
+            pCx.isEphemeral = true;
+            pCx.pKeyInfo = pOrig.pKeyInfo;
+            pCx.isTable = pOrig.isTable;
+            pCx.pgnoRoot = pOrig.pgnoRoot;
+            pCx.isOrdered = pOrig.isOrdered;
+            pCx.pBtx = pOrig.pBtx;
+            pCx.noReuse = true;
+            pOrig.noReuse = true;
+            x.rc = btreeCursorOpen(pCx.pBtx.unwrap(), pCx.pgnoRoot, BTREE_WRCSR, pCx.pKeyInfo,
+                                   pCx.pCursor.unwrap());
+            # The sqlite3BtreeCursor() routine can only fail for the first cursor of a btree, which the original
+            # cursor already is.
+            return D_NEXT;
+        }
+        None => { return D_NOMEM; }
+    }
+}
+
+# Opcode: OpenEphemeral P1 P2 P3 P4 P5
+# Synopsis: nColumn=P2
+#
+# Open a new cursor P1 to a transient table. The cursor is always opened read/write even if the main database is
+# read-only. The ephemeral table is deleted automatically when the cursor is closed.
+#
+# If the cursor P1 is already opened on an ephemeral table, the table is cleared (all content is erased).
+#
+# P2 is the number of columns in the ephemeral table. The cursor points to a BTree table if P4==0 and to a BTree
+# index if P4 is not 0. If P4 is not NULL, it points to a KeyInfo structure that defines the format of keys in the
+# index.
+#
+# The P5 parameter can be a mask of the BTREE_* flags defined in btree.h. These flags control aspects of the
+# operation of the btree. The BTREE_OMIT_JOURNAL and BTREE_SINGLE flags are added automatically.
+#
+# If P3 is positive, then reg[P3] is modified slightly so that it can be used as zero-length data for OP_Insert.
+# This is an optimization that avoids an extra OP_Blob opcode to initialize that register.
+#
+# Opcode: OpenAutoindex P1 P2 * P4 *
+# Synopsis: nColumn=P2
+#
+# This opcode works the same as OP_OpenEphemeral. It has a different name to distinguish its use. Tables created
+# using by this opcode will be used for automatically created transient indices in joins.
+#
+# C's db->pVfs is the VFS of the main database (dbVfs).
+# C: case OP_OpenAutoindex, OP_OpenEphemeral
+safe func opOpenAutoindex(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let vfsFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_DELETEONCLOSE
+                   | SQLITE_OPEN_TRANSIENT_DB;
+    if (pOp.p3 > 0) {
+        # Make register reg[P3] into a value that can be used as the data form sqlite3BtreeInsert() where the
+        # length of the data is zero.
+        let pMem = p.aMem[pOp.p3];
+        pMem.n = 0;
+        pMem.z = fromList([0]);     # C: ""
+        pMem.zOff = 0;
+    }
+    let pOld = p.apCsr[pOp.p1];
+    var reuse = false;
+    match (pOld) {
+        Some(c) => { reuse = !c.noReuse && pOp.p2 <= c.nField; }
+        None => {}
+    }
+    var pCx = pOld;
+    if (reuse) {
+        # If the ephemeral table is already open and has no duplicates from OP_OpenDup, then erase all existing
+        # content so that the table is empty again, rather than creating a new table.
+        let c = pCx.unwrap();
+        c.seqCount = 0;
+        c.cacheStatus = CACHE_STALE;
+        x.rc = btreeClearTable(c.pBtx.unwrap(), c.pgnoRoot, None);
+    } else {
+        pCx = allocateCursor(p, pOp.p1, pOp.p2, CURTYPE_BTREE);
+        if (pCx == None) { return D_NOMEM; }
+        let c = pCx.unwrap();
+        c.isEphemeral = true;
+        let ppBtx = BtreeOut();
+        x.rc = btreeOpen(dbVfs(db), None, db, ppBtx, BTREE_OMIT_JOURNAL | BTREE_SINGLE | pOp.p5, vfsFlags);
+        c.pBtx = ppBtx.p;
+        if (x.rc == SQLITE_OK) {
+            let pBtx = c.pBtx.unwrap();
+            x.rc = btreeBeginTransaction(pBtx, 1, None);
+            if (x.rc == SQLITE_OK) {
+                # If a transient index is required, create it by calling sqlite3BtreeCreateTable() with the
+                # BTREE_BLOBKEY flag before using sqlite3BtreeCursor() to open the index. Otherwise, if no
+                # transient index is required, use the root page of the default table created by
+                # sqlite3BtreeOpen().
+                c.pKeyInfo = pOp.pKeyInfo;
+                match (pOp.pKeyInfo) {
+                    Some(pKeyInfo) => {
+                        let pgno = IntOut();
+                        x.rc = btreeCreateTable(pBtx, pgno, BTREE_BLOBKEY | pOp.p5);
+                        c.pgnoRoot = pgno.v;
+                        if (x.rc == SQLITE_OK) {
+                            x.rc = btreeCursorOpen(pBtx, c.pgnoRoot, BTREE_WRCSR, Some(pKeyInfo),
+                                                   c.pCursor.unwrap());
+                        }
+                        c.isTable = 0;
+                    }
+                    None => {
+                        c.pgnoRoot = SCHEMA_ROOT;
+                        x.rc = btreeCursorOpen(pBtx, SCHEMA_ROOT, BTREE_WRCSR, None, c.pCursor.unwrap());
+                        c.isTable = 1;
+                    }
+                }
+            }
+            c.isOrdered = pOp.p5 != BTREE_UNORDERED;
+            if (x.rc != SQLITE_OK) {
+                btreeClose(pBtx);
+            }
+        }
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    pCx.unwrap().nullRow = 1;
+    return D_NEXT;
+}
+
 # Opcode: SequenceTest P1 P2 * * *
 #
 # P1 is a sorter cursor. If the sequence counter is currently zero, jump to P2. Regardless of whether or not
@@ -1959,6 +2962,9 @@ safe func opOpenPseudo(x: Exec, pOp: VdbeOp): int {
             pCx.nullRow = 1;
             pCx.seekResult = pOp.p2;
             pCx.isTable = 1;
+            # Give this pseudo-cursor a fake BtCursor pointer so that pCx.uc.pCursor will never be NULL. This
+            # avoids the need to check for NULL pointers in OP_Column and other places.
+            pCx.pCursor = Some(btreeFakeValidCursor());
             return D_NEXT;
         }
         None => { return D_NOMEM; }
@@ -1976,6 +2982,555 @@ safe func opClose(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: SeekLT P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If cursor P1 refers to an SQL table (B-Tree that uses integer keys), use the value in register P3 as a key. If
+# cursor P1 refers to an SQL index, then P3 is the first in an array of P4 registers that are used as an unpacked
+# index key.
+#
+# Reposition cursor P1 so that it points to the largest entry that is less than the key value. If there are no
+# records less than the key and P2 is not zero, then jump to P2.
+#
+# This opcode leaves the cursor configured to move in reverse order, from the end toward the beginning. In other
+# words, the cursor is configured to use Prev, not Next.
+#
+# See also: Found, NotFound, SeekGt, SeekGe, SeekLe
+#
+# Opcode: SeekLE P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If cursor P1 refers to an SQL table (B-Tree that uses integer keys), use the value in register P3 as a key. If
+# cursor P1 refers to an SQL index, then P3 is the first in an array of P4 registers that are used as an unpacked
+# index key.
+#
+# Reposition cursor P1 so that it points to the largest entry that is less than or equal to the key value. If there
+# are no records less than or equal to the key and P2 is not zero, then jump to P2.
+#
+# This opcode leaves the cursor configured to move in reverse order, from the end toward the beginning. In other
+# words, the cursor is configured to use Prev, not Next.
+#
+# If the cursor P1 was opened using the OPFLAG_SEEKEQ flag, then this opcode will either land on a record that
+# exactly matches the key, or else it will cause a jump to P2. When the cursor is OPFLAG_SEEKEQ, this opcode must
+# be followed by an IdxLE opcode with the same arguments. The IdxGE opcode will be skipped if this opcode succeeds,
+# but the IdxGE opcode will be used on subsequent loop iterations. The OPFLAG_SEEKEQ flags is a hint to the btree
+# layer to say that this is an equality search.
+#
+# See also: Found, NotFound, SeekGt, SeekGe, SeekLt
+#
+# Opcode: SeekGE P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If cursor P1 refers to an SQL table (B-Tree that uses integer keys), use the value in register P3 as the key. If
+# cursor P1 refers to an SQL index, then P3 is the first in an array of P4 registers that are used as an unpacked
+# index key.
+#
+# Reposition cursor P1 so that it points to the smallest entry that is greater than or equal to the key value. If
+# there are no records greater than or equal to the key and P2 is not zero, then jump to P2.
+#
+# If the cursor P1 was opened using the OPFLAG_SEEKEQ flag, then this opcode will either land on a record that
+# exactly matches the key, or else it will cause a jump to P2. When the cursor is OPFLAG_SEEKEQ, this opcode must
+# be followed by an IdxLE opcode with the same arguments. The IdxGT opcode will be skipped if this opcode succeeds,
+# but the IdxGT opcode will be used on subsequent loop iterations. The OPFLAG_SEEKEQ flags is a hint to the btree
+# layer to say that this is an equality search.
+#
+# This opcode leaves the cursor configured to move in forward order, from the beginning toward the end. In other
+# words, the cursor is configured to use Next, not Prev.
+#
+# See also: Found, NotFound, SeekLt, SeekGt, SeekLe
+#
+# Opcode: SeekGT P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If cursor P1 refers to an SQL table (B-Tree that uses integer keys), use the value in register P3 as a key. If
+# cursor P1 refers to an SQL index, then P3 is the first in an array of P4 registers that are used as an unpacked
+# index key.
+#
+# Reposition cursor P1 so that it points to the smallest entry that is greater than the key value. If there are no
+# records greater than the key and P2 is not zero, then jump to P2.
+#
+# This opcode leaves the cursor configured to move in forward order, from the beginning toward the end. In other
+# words, the cursor is configured to use Next, not Prev.
+#
+# See also: Found, NotFound, SeekLt, SeekGe, SeekLe
+# C: case OP_SeekLT, OP_SeekLE, OP_SeekGE, OP_SeekGT
+safe func opSeekLT(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+    var oc = pOp.opcode;
+    var eqOnly = false;
+    let res = IntOut();
+    pC.nullRow = 0;
+    pC.seekOp = pOp.opcode;
+    pC.deferredMoveto = 0;
+    pC.cacheStatus = CACHE_STALE;
+    if (pC.isTable != 0) {
+        # The input value in P3 might be of any type: integer, real, string, blob, or NULL. But it needs to be
+        # an integer before we can do the seek, so convert it.
+        let pIn3 = p.aMem[pOp.p3];
+        let flags3 = pIn3.flags;
+        if ((flags3 & (MEM_Int | MEM_Real | MEM_IntReal | MEM_Str)) == MEM_Str) {
+            applyNumericAffinity(edits: pIn3, false);
+        }
+        let iKey = intValue(pIn3);   # Get the integer key value
+        let newType = pIn3.flags;    # Record the type after applying numeric affinity
+        pIn3.flags = flags3;         # But convert the type back to its original
+
+        # If the P3 value could not be converted into an integer without loss of information, then special
+        # processing is required...
+        if ((newType & (MEM_Int | MEM_IntReal)) == 0) {
+            if ((newType & MEM_Real) == 0) {
+                if ((newType & MEM_Null) != 0 || oc >= OP_SeekGE) {
+                    return D_JUMP;
+                } else {
+                    x.rc = btreeLast(pCrsr, res);
+                    if (x.rc != SQLITE_OK) { return D_ERROR; }
+                    # seek_not_found:
+                    return seekNotFound(x, res.v, eqOnly);
+                }
+            }
+            let c = intFloatCompare(iKey, pIn3.r);
+
+            # If the approximation iKey is larger than the actual real search term, substitute >= for > and <
+            # for <=. e.g. if the search term is 4.9 and the integer approximation 5:
+            #
+            #        (x >  4.9)    ->     (x >= 5)
+            #        (x <= 4.9)    ->     (x <  5)
+            if (c > 0) {
+                if ((oc & 0x0001) == (OP_SeekGT & 0x0001)) { oc -= 1; }
+            } else if (c < 0) {
+                # If the approximation iKey is smaller than the actual real search term, substitute <= for < and
+                # > for >=.
+                if ((oc & 0x0001) == (OP_SeekLT & 0x0001)) { oc += 1; }
+            }
+        }
+        x.rc = btreeTableMoveto(pCrsr, iKey, 0, res);
+        pC.movetoTarget = iKey;   # Used by OP_Delete
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    } else {
+        # For a cursor with the OPFLAG_SEEKEQ/BTREE_SEEK_EQ hint, only the OP_SeekGE and OP_SeekLE opcodes are
+        # allowed, each of which will be immediately followed by an OP_IdxGT or OP_IdxLT opcode, respectively,
+        # with the same key.
+        if (btreeCursorHasHint(pCrsr, BTREE_SEEK_EQ)) {
+            eqOnly = true;
+        }
+        let nField = pOp.p4i;
+        let r = UnpackedRecord(pC.pKeyInfo.unwrap());
+        r.nField = nField;
+
+        # The next line of code computes as follows, only faster:
+        #   if( oc==OP_SeekGT || oc==OP_SeekLE ){
+        #     r.default_rc = -1;
+        #   }else{
+        #     r.default_rc = +1;
+        #   }
+        r.defaultRc = if ((1 & (oc - OP_SeekLT)) != 0) { -1 } else { 1 };
+        r.aMem = p.aMem[pOp.p3 : pOp.p3 + nField];
+        r.eqSeen = false;
+        x.rc = btreeIndexMoveto(pCrsr, r, res);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (eqOnly && !r.eqSeen) {
+            return seekNotFound(x, 1, eqOnly);
+        }
+    }
+    if (oc >= OP_SeekGE) {
+        if (res.v < 0 || (res.v == 0 && oc == OP_SeekGT)) {
+            res.v = 0;
+            x.rc = btreeNext(pCrsr, 0);
+            if (x.rc != SQLITE_OK) {
+                if (x.rc == SQLITE_DONE) {
+                    x.rc = SQLITE_OK;
+                    res.v = 1;
+                } else {
+                    return D_ERROR;
+                }
+            }
+        } else {
+            res.v = 0;
+        }
+    } else {
+        if (res.v > 0 || (res.v == 0 && oc == OP_SeekLT)) {
+            res.v = 0;
+            x.rc = btreePrevious(pCrsr, 0);
+            if (x.rc != SQLITE_OK) {
+                if (x.rc == SQLITE_DONE) {
+                    x.rc = SQLITE_OK;
+                    res.v = 1;
+                } else {
+                    return D_ERROR;
+                }
+            }
+        } else {
+            # res might be negative because the table is empty. Check to see if this is the case.
+            res.v = if (btreeEof(pCrsr)) { 1 } else { 0 };
+        }
+    }
+    return seekNotFound(x, res.v, eqOnly);
+}
+
+# The end of the seek opcodes: jump to P2 when res is not zero, or skip the OP_IdxLt or OP_IdxGT that follows
+# an eqOnly seek.
+# C: the label seek_not_found of OP_SeekGT
+safe func seekNotFound(x0: Exec, res: int, eqOnly: bool): int {
+    let x = x0;
+    if (res != 0) {
+        return D_JUMP;
+    } else if (eqOnly) {
+        x.pc += 1;   # Skip the OP_IdxLt or OP_IdxGT that follows
+    }
+    return D_NEXT;
+}
+
+# Opcode: SeekScan  P1 P2 * * P5
+# Synopsis: Scan-ahead up to P1 rows
+#
+# This opcode is a prefix opcode to OP_SeekGE. In other words, this opcode must be immediately followed by
+# OP_SeekGE. This constraint is checked by assert() statements.
+#
+# This opcode uses the P1 through P4 operands of the subsequent OP_SeekGE. In the text that follows, the operands
+# of the subsequent OP_SeekGE opcode are denoted as SeekOP.P1 through SeekOP.P4. Only the P1, P2 and P5 operands of
+# this opcode are also used, and are called This.P1, This.P2 and This.P5.
+#
+# This opcode helps to optimize IN operators on a multi-column index where the IN operator is on the later terms of
+# the index by avoiding unnecessary seeks on the btree, substituting steps to the next row of the b-tree instead. A
+# correct answer is obtained if this opcode is omitted or is a no-op.
+#
+# The SeekGE.P3 and SeekGE.P4 operands identify an unpacked key which is the desired entry that we want the cursor
+# SeekGE.P1 to be pointing to. Call this SeekGE.P3/P4 row the "target".
+#
+# If the SeekGE.P1 cursor is not currently pointing to a valid row, then this opcode is a no-op and control passes
+# through into the OP_SeekGE.
+#
+# If the SeekGE.P1 cursor is pointing to a valid row, then that row might be the target row, or it might be near
+# and slightly before the target row, or it might be after the target row. If the cursor is currently before the
+# target row, then this opcode attempts to position the cursor on or after the target row by invoking
+# sqlite3BtreeStep() on the cursor between 1 and This.P1 times.
+#
+# The This.P5 parameter is a flag that indicates what to do if the cursor ends up pointing at a valid row that is
+# past the target row. If This.P5 is false (0) then a jump is made to SeekGE.P2. If This.P5 is true (non-zero) then
+# a jump is made to This.P2. The P5==0 case occurs when there are no inequality constraints to the right of the IN
+# constraint. The jump to SeekGE.P2 ends the loop. The P5!=0 case occurs when there are inequality constraints to
+# the right of the IN operator. In that case, the This.P2 will point either directly to or to setup code prior to
+# the OP_IdxGT or OP_IdxGE opcode that checks for loop terminate.
+#
+# Possible outcomes from this opcode:<ol>
+#
+# <li> If the cursor is initially not pointed to any valid row, then
+#      fall through into the subsequent OP_SeekGE opcode.
+#
+# <li> If the cursor is left pointing to a row that is before the target
+#      row, even after making as many as This.P1 calls to
+#      sqlite3BtreeNext(), then also fall through into OP_SeekGE.
+#
+# <li> If the cursor is left pointing at the target row, either because it
+#      was at the target row to begin with or because one or more
+#      sqlite3BtreeNext() calls moved the cursor to the target row,
+#      then jump to This.P2..,
+#
+# <li> If the cursor started out before the target row and a call to
+#      to sqlite3BtreeNext() moved the cursor off the end of the index
+#      (indicating that the target row definitely does not exist in the
+#      btree) then jump to SeekGE.P2, ending the loop.
+#
+# <li> If the cursor ends up on a valid row that is past the target row
+#      (indicating that the target row does not exist in the btree) then
+#      jump to SeekOP.P2 if This.P5==0 or to This.P2 if This.P5>0.
+# </ol>
+# C: case OP_SeekScan
+safe func opSeekScan(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    # If pOp.p5 is clear, then pOp.p2 points to the first instruction past the OP_IdxGT that follows the
+    # OP_SeekGE. Otherwise, it points to the first opcode past the OP_SeekGE itself.
+    let pOp1 = p.aOp[x.pc + 1];
+    let pC = p.apCsr[pOp1.p1].unwrap();
+    if (!btreeCursorIsValidNN(pC.pCursor.unwrap())) {
+        return D_NEXT;
+    }
+    var nStep = pOp.p1;
+    let r = UnpackedRecord(pC.pKeyInfo.unwrap());
+    r.nField = pOp1.p4i;
+    r.defaultRc = 0;
+    r.aMem = p.aMem[pOp1.p3 : pOp1.p3 + r.nField];
+    let res = IntOut();
+    while (true) {
+        x.rc = idxKeyCompare(x.db, pC, r, res);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (res.v > 0 && pOp.p5 == 0) {
+            # seekscan_search_fail: Jump to SeekGE.P2, ending the loop
+            x.pc += 1;
+            return D_JUMP;
+        }
+        if (res.v >= 0) {
+            # Jump to This.P2, bypassing the OP_SeekGE opcode
+            return D_JUMP;
+        }
+        if (nStep <= 0) {
+            break;
+        }
+        nStep -= 1;
+        pC.cacheStatus = CACHE_STALE;
+        x.rc = btreeNext(pC.pCursor.unwrap(), 0);
+        if (x.rc != SQLITE_OK) {
+            if (x.rc == SQLITE_DONE) {
+                x.rc = SQLITE_OK;
+                # seekscan_search_fail:
+                x.pc += 1;
+                return D_JUMP;
+            } else {
+                return D_ERROR;
+            }
+        }
+    }
+    return D_NEXT;
+}
+
+# Opcode: SeekHit P1 P2 P3 * *
+# Synopsis: set P2<=seekHit<=P3
+#
+# Increase or decrease the seekHit value for cursor P1, if necessary, so that it is no less than P2 and no greater
+# than P3.
+#
+# The seekHit integer represents the maximum of terms in an index for which there is known to be at least one
+# match. If the seekHit value is smaller than the total number of equality terms in an index lookup, then the
+# OP_IfNoHope opcode might run to see if the IN loop can be abandoned early, thus saving work. This is part of the
+# IN-early-out optimization.
+#
+# P1 must be a valid b-tree cursor.
+# C: case OP_SeekHit
+safe func opSeekHit(x: Exec, pOp: VdbeOp): int {
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    if (pC.seekHit < pOp.p2) {
+        pC.seekHit = pOp.p2;
+    } else if (pC.seekHit > pOp.p3) {
+        pC.seekHit = pOp.p3;
+    }
+    return D_NEXT;
+}
+
+# Opcode: IfNotOpen P1 P2 * * *
+# Synopsis: if( !csr[P1] ) goto P2
+#
+# If cursor P1 is not open or if P1 is set to a NULL row using the OP_NullRow opcode, then jump to instruction P2.
+# Otherwise, fall through.
+# C: case OP_IfNotOpen
+safe func opIfNotOpen(x: Exec, pOp: VdbeOp): int {
+    match (x.p.apCsr[pOp.p1]) {
+        Some(pCur) => {
+            if (pCur.nullRow != 0) { return D_JUMP_CHECK; }
+        }
+        None => { return D_JUMP_CHECK; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: Found P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If P4==0 then register P3 holds a blob constructed by MakeRecord. If P4>0 then register P3 is the first of P4
+# registers that form an unpacked record.
+#
+# Cursor P1 is on an index btree. If the record identified by P3 and P4 is a prefix of any entry in P1 then a jump
+# is made to P2 and P1 is left pointing at the matching entry.
+#
+# This operation leaves the cursor in a state where it can be advanced in the forward direction. The Next
+# instruction will work, but not the Prev instruction.
+#
+# See also: NotFound, NoConflict, NotExists. SeekGe
+#
+# Opcode: NotFound P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If P4==0 then register P3 holds a blob constructed by MakeRecord. If P4>0 then register P3 is the first of P4
+# registers that form an unpacked record.
+#
+# Cursor P1 is on an index btree. If the record identified by P3 and P4 is not the prefix of any entry in P1 then a
+# jump is made to P2. If P1 does contain an entry whose prefix matches the P3/P4 record then control falls through
+# to the next instruction and P1 is left pointing at the matching entry.
+#
+# This operation leaves the cursor in a state where it cannot be advanced in either direction. In other words, the
+# Next and Prev opcodes do not work after this operation.
+#
+# See also: Found, NotExists, NoConflict, IfNoHope
+#
+# Opcode: IfNoHope P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# Register P3 is the first of P4 registers that form an unpacked record. Cursor P1 is an index btree. P2 is a jump
+# destination. In other words, the operands to this opcode are the same as the operands to OP_NotFound and
+# OP_IdxGT.
+#
+# This opcode is an optimization attempt only. If this opcode always falls through, the correct answer is still
+# obtained, but extra work is performed.
+#
+# A value of N in the seekHit flag of cursor P1 means that there exists a key P3:N that will match some record in
+# the index. We want to know if it is possible for a record P3:P4 to match some record in the index. If it is not
+# possible, we can skip some work. So if seekHit is less than P4, attempt to find out if a match is possible by
+# running OP_NotFound.
+#
+# This opcode is used in IN clause processing for a multi-column key. If an IN clause is attached to an element of
+# the key other than the left-most element, and if there are no matches on the most recent seek over the whole key,
+# then it might be that one of the key element to the left is prohibiting a match, and hence there is "no hope" of
+# any match regardless of how many IN clause elements are checked. In such a case, we abandon the IN clause search
+# early, using this opcode. The opcode name comes from the fact that the jump is taken if there is "no hope" of
+# achieving a match.
+#
+# See also: NotFound, SeekHit
+#
+# Opcode: NoConflict P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# If P4==0 then register P3 holds a blob constructed by MakeRecord. If P4>0 then register P3 is the first of P4
+# registers that form an unpacked record.
+#
+# Cursor P1 is on an index btree. If the record identified by P3 and P4 contains any NULL value, jump immediately
+# to P2. If all terms of the record are not-NULL then a check is done to determine if any row in the P1 index btree
+# has a matching key prefix. If there are no matches, jump immediately to P2. If there is a match, fall through and
+# leave the P1 cursor pointing to the matching row.
+#
+# This opcode is similar to OP_NotFound with the exceptions that the branch is always taken if any part of the
+# search key input is NULL.
+#
+# This operation leaves the cursor in a state where it cannot be advanced in either direction. In other words, the
+# Next and Prev opcodes do not work after this operation.
+#
+# See also: NotFound, Found, NotExists
+# C: case OP_IfNoHope, OP_NoConflict, OP_NotFound, OP_Found
+safe func opIfNoHope(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    if (pOp.opcode == OP_IfNoHope) {
+        if (pC.seekHit >= pOp.p4i) { return D_NEXT; }
+        # Fall through into OP_NotFound
+    }
+    let pKeyInfo = pC.pKeyInfo.unwrap();
+    let r = UnpackedRecord(pKeyInfo);
+    r.nField = pOp.p4i;
+    let seekResult = IntOut();
+    if (r.nField > 0) {
+        # Key values in an array of registers
+        r.aMem = p.aMem[pOp.p3 : pOp.p3 + r.nField];
+        r.defaultRc = 0;
+        x.rc = btreeIndexMoveto(pC.pCursor.unwrap(), r, seekResult);
+    } else {
+        # Composite key generated by OP_MakeRecord
+        let pKey = p.aMem[pOp.p3];
+        x.rc = expandBlob(edits: pKey);
+        if (x.rc != SQLITE_OK) { return D_NOMEM; }
+        match (allocUnpackedRecord(pKeyInfo)) {
+            Some(pIdxKey) => {
+                recordUnpack(pKeyInfo, pKey.n, pKey.z, pKey.zOff, pIdxKey);
+                pIdxKey.defaultRc = 0;
+                x.rc = btreeIndexMoveto(pC.pCursor.unwrap(), pIdxKey, seekResult);
+                freeUnpackedRecord(pIdxKey);
+            }
+            None => { return D_NOMEM; }
+        }
+    }
+    pC.seekResult = seekResult.v;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    let alreadyExists = pC.seekResult == 0;
+    pC.nullRow = if (alreadyExists) { 0 } else { 1 };
+    pC.deferredMoveto = 0;
+    pC.cacheStatus = CACHE_STALE;
+    if (pOp.opcode == OP_Found) {
+        if (alreadyExists) { return D_JUMP; }
+    } else {
+        if (!alreadyExists) {
+            return D_JUMP;
+        }
+        if (pOp.opcode == OP_NoConflict) {
+            # For the OP_NoConflict opcode, take the jump if any of the input fields are NULL, since any key with
+            # a NULL will not conflict
+            var ii = 0;
+            while (ii < r.nField) {
+                if ((p.aMem[pOp.p3 + ii].flags & MEM_Null) != 0) {
+                    return D_JUMP;
+                }
+                ii += 1;
+            }
+        }
+        if (pOp.opcode == OP_IfNoHope) {
+            pC.seekHit = pOp.p4i;
+        }
+    }
+    return D_NEXT;
+}
+
+# Opcode: SeekRowid P1 P2 P3 * *
+# Synopsis: intkey=r[P3]
+#
+# P1 is the index of a cursor open on an SQL table btree (with integer keys). If register P3 does not contain an
+# integer or if P1 does not contain a record with rowid P3 then jump immediately to P2. Or, if P2 is 0, raise an
+# SQLITE_CORRUPT error. If P1 does contain a record with rowid P3 then leave the cursor pointing at that record and
+# fall through to the next instruction.
+#
+# The OP_NotExists opcode performs the same operation, but with OP_NotExists the P3 register must be guaranteed to
+# contain an integer value. With this opcode, register P3 might not contain an integer.
+#
+# The OP_NotFound opcode performs the same operation on index btrees (with arbitrary multi-value keys).
+#
+# This opcode leaves the cursor in a state where it cannot be advanced in either direction. In other words, the
+# Next and Prev opcodes will not work following this opcode.
+#
+# See also: Found, NotFound, NoConflict, SeekRowid
+#
+# Opcode: NotExists P1 P2 P3 * *
+# Synopsis: intkey=r[P3]
+#
+# P1 is the index of a cursor open on an SQL table btree (with integer keys). P3 is an integer rowid. If P1 does
+# not contain a record with rowid P3 then jump immediately to P2. Or, if P2 is 0, raise an SQLITE_CORRUPT error. If
+# P1 does contain a record with rowid P3 then leave the cursor pointing at that record and fall through to the next
+# instruction.
+#
+# The OP_SeekRowid opcode performs the same operation but also allows the P3 register to contain a non-integer
+# value, in which case the jump is always taken. This opcode requires that P3 always contain an integer.
+#
+# The OP_NotFound opcode performs the same operation on index btrees (with arbitrary multi-value keys).
+#
+# This opcode leaves the cursor in a state where it cannot be advanced in either direction. In other words, the
+# Next and Prev opcodes will not work following this opcode.
+#
+# See also: Found, NotFound, NoConflict, SeekRowid
+# C: case OP_SeekRowid, OP_NotExists
+safe func opSeekRowid(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pIn3 = p.aMem[pOp.p3];
+    var iKey = pIn3.i;
+    if (pOp.opcode == OP_SeekRowid && (pIn3.flags & (MEM_Int | MEM_IntReal)) == 0) {
+        # If pIn3.u.i does not contain an integer, compute iKey as the integer value of pIn3. Jump to P2 if pIn3
+        # cannot be converted into an integer without loss of information. Take care to avoid changing the
+        # datatype of pIn3, however, as it is used by other parts of the prepared statement.
+        var m = memInit(pIn3.db, MEM_Null);
+        memShallowCopy(edits: m, pIn3, MEM_Ephem);
+        applyAffinity(edits: m, SQLITE_AFF_NUMERIC, x.encoding);
+        if ((m.flags & MEM_Int) == 0) { return D_JUMP; }
+        iKey = m.i;
+    }
+    # notExistsWithKey:
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let res = IntOut();
+    x.rc = btreeTableMoveto(pC.pCursor.unwrap(), iKey, 0, res);
+    pC.movetoTarget = iKey;   # Used by OP_Delete
+    pC.nullRow = 0;
+    pC.cacheStatus = CACHE_STALE;
+    pC.deferredMoveto = 0;
+    pC.seekResult = res.v;
+    if (res.v != 0) {
+        if (pOp.p2 == 0) {
+            x.rc = SQLITE_CORRUPT;
+        } else {
+            return D_JUMP;
+        }
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
 # Opcode: Sequence P1 P2 * * *
 #
 # Find the next available sequence number for cursor P1. Write the sequence number into register P2. The
@@ -1990,6 +3545,234 @@ safe func opSequence(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: NewRowid P1 P2 P3 * *
+# Synopsis: r[P2]=rowid
+#
+# Get a new integer record number (a.k.a "rowid") used as the key to a table. The record number is not previously
+# used as a key in the database table that cursor P1 points to. The new record number is written written to
+# register P2.
+#
+# If P3>0 then P3 is a register in the root frame of this VDBE that holds the largest previously generated record
+# number. No new record numbers are allowed to be less than this value. When this value reaches its maximum, an
+# SQLITE_FULL error is generated. The P3 register is updated with the ' generated record number. This P3 mechanism
+# is used to help implement the AUTOINCREMENT feature.
+# C: case OP_NewRowid
+safe func opNewRowid(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    var v = 0;                # The new rowid
+    let res = IntOut();       # Result of an sqlite3BtreeLast()
+    let pOut = out2Prerelease(p, pOp);
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+
+    # The next rowid or record number (different terms for the same thing) is obtained in a two-step
+    # algorithm.
+    #
+    # First we attempt to find the largest existing rowid and add one to that. But if the largest existing
+    # rowid is already the maximum positive integer, we have to fall through to the second probabilistic
+    # algorithm
+    #
+    # The second algorithm is to select a rowid at random and see if it already exists in the table. If it does
+    # not exist, we have succeeded. If the random rowid does exist, we select a new one and try again, up to 100
+    # times.
+    if (!pC.useRandomRowid) {
+        x.rc = btreeLast(pCrsr, res);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (res.v != 0) {
+            v = 1;   # IMP: R-61914-48074
+        } else {
+            v = btreeIntegerKey(pCrsr);
+            if (v >= MAX_ROWID) {
+                pC.useRandomRowid = true;
+            } else {
+                v += 1;   # IMP: R-29538-34987
+            }
+        }
+    }
+
+    if (pOp.p3 != 0) {
+        # Assert that P3 is a valid memory cell.
+        let pMem = rootRegister(p, pOp.p3);
+        memIntegerify(edits: pMem);
+        if (pMem.i == MAX_ROWID || pC.useRandomRowid) {
+            x.rc = SQLITE_FULL;   # IMP: R-17817-00630
+            return D_ERROR;
+        }
+        if (v < pMem.i + 1) {
+            v = pMem.i + 1;
+        }
+        pMem.i = v;
+    }
+    if (pC.useRandomRowid) {
+        # IMPLEMENTATION-OF: R-07677-41881 If the largest ROWID is equal to the largest possible integer
+        # (9223372036854775807) then the database engine starts picking positive candidate ROWIDs at random until
+        # it finds one that is not previously used.
+        var cnt = 0;
+        while (true) {
+            let r = randomness(8);
+            v = 0;
+            var k = 7;
+            while (k >= 0) {
+                v = (v << 8) | (r[k] as int);
+                k -= 1;
+            }
+            v = v & (MAX_ROWID >> 1);
+            v += 1;   # Ensure that v is greater than zero
+            x.rc = btreeTableMoveto(pCrsr, v, 0, res);
+            if (!(x.rc == SQLITE_OK && res.v == 0)) { break; }
+            cnt += 1;
+            if (cnt >= 100) { break; }
+        }
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (res.v == 0) {
+            x.rc = SQLITE_FULL;   # IMP: R-38219-53002
+            return D_ERROR;
+        }
+    }
+    pC.deferredMoveto = 0;
+    pC.cacheStatus = CACHE_STALE;
+    pOut.i = v;
+    return D_NEXT;
+}
+
+# Opcode: Insert P1 P2 P3 P4 P5
+# Synopsis: intkey=r[P3] data=r[P2]
+#
+# Write an entry into the table of cursor P1. A new entry is created if it doesn't already exist or the data for an
+# existing entry is overwritten. The data is the value MEM_Blob stored in register number P2. The key is stored in
+# register P3. The key must be a MEM_Int.
+#
+# If the OPFLAG_NCHANGE flag of P5 is set, then the row change count is incremented (otherwise not). If the
+# OPFLAG_LASTROWID flag of P5 is set, then rowid is stored for subsequent return by the sqlite3_last_insert_rowid()
+# function (otherwise it is unmodified).
+#
+# If the OPFLAG_USESEEKRESULT flag of P5 is set, the implementation might run faster by avoiding an unnecessary
+# seek on cursor P1. However, the OPFLAG_USESEEKRESULT flag must only be set if there have been no prior seeks on
+# the cursor or if the most recent seek used a key equal to P3.
+#
+# If the OPFLAG_ISUPDATE flag is set, then this opcode is part of an UPDATE operation. Otherwise (if the flag is
+# clear) then this opcode is part of an INSERT operation. The difference is only important to the update hook.
+#
+# Parameter P4 may point to a Table structure, or may be NULL. If it is not NULL, then the update-hook
+# (sqlite3.xUpdateCallback) is invoked following a successful insert.
+#
+# (WARNING/TODO: If P1 is a pseudo-cursor and P2 is dynamically allocated, then ownership of P2 is transferred to
+# the pseudo-cursor and register P2 becomes ephemeral. If the cursor is changed, the value of register P2 will then
+# change. Make sure this does not cause any problems.)
+#
+# This instruction only works on tables. The equivalent instruction for indices is OP_IdxInsert.
+#
+# The update hook and the pre-update hook come with E24: no connection has one, so no table is passed to them.
+# C: case OP_Insert
+safe func opInsert(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let pData = p.aMem[pOp.p2];       # MEM cell holding data for the record to be inserted
+    let pC = p.apCsr[pOp.p1].unwrap();   # Cursor to table into which insert is written
+    let pKey = p.aMem[pOp.p3];        # MEM cell holding key for the record
+    let px = BtreePayload();          # Payload to be inserted
+    px.nKey = pKey.i;
+    if ((pOp.p5 & OPFLAG_ISNOOP) != 0) { return D_NEXT; }
+    if ((pOp.p5 & OPFLAG_NCHANGE) != 0) {
+        p.nChange += 1;
+        if ((pOp.p5 & OPFLAG_LASTROWID) != 0) { db.lastRowid = px.nKey; }
+    }
+    px.pData = Some(bytesAtZero(pData));
+    px.nData = pData.n;
+    # Result of prior seek or 0 if no USESEEKRESULT flag
+    let seekResult = if ((pOp.p5 & OPFLAG_USESEEKRESULT) != 0) { pC.seekResult } else { 0 };
+    if ((pData.flags & MEM_Zero) != 0) {
+        px.nZero = pData.i;
+    } else {
+        px.nZero = 0;
+    }
+    px.pKey = None;
+    x.rc = btreeInsert(pC.pCursor.unwrap(), px, pOp.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION | OPFLAG_PREFORMAT),
+                       seekResult);
+    pC.deferredMoveto = 0;
+    pC.cacheStatus = CACHE_STALE;
+    x.colCacheCtr += 1;
+
+    # Invoke the update-hook if required.
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: RowCell P1 P2 P3 * *
+#
+# P1 and P2 are both open cursors. Both must be opened on the same type of table - intkey or index. This opcode is
+# used as part of copying the current row from P2 into P1. If the cursors are opened on intkey tables, register P3
+# contains the rowid to use with the new record in P1. If they are opened on index tables, P3 is not used.
+#
+# This opcode must be followed by either an Insert or InsertIdx opcode with the OPFLAG_PREFORMAT flag set to
+# complete the insert operation.
+# C: case OP_RowCell
+safe func opRowCell(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pDest = p.apCsr[pOp.p1].unwrap();   # Cursor to write to
+    let pSrc = p.apCsr[pOp.p2].unwrap();    # Cursor to read from
+    let iKey = if (pOp.p3 != 0) { p.aMem[pOp.p3].i } else { 0 };   # Rowid value to insert with
+    x.rc = btreeTransferRow(pDest.pCursor.unwrap(), pSrc.pCursor.unwrap(), iKey);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: Delete P1 P2 P3 P4 P5
+#
+# Delete the record at which the P1 cursor is currently pointing.
+#
+# If the OPFLAG_SAVEPOSITION bit of the P5 parameter is set, then the cursor will be left pointing at either the
+# next or the previous record in the table. If it is left pointing at the next record, then the next Next
+# instruction will be a no-op. As a result, in this case it is ok to delete a record from within a Next loop. If
+# OPFLAG_SAVEPOSITION bit of P5 is clear, then the cursor will be left in an undefined state.
+#
+# If the OPFLAG_AUXDELETE bit is set on P5, that indicates that this delete is one of several associated with
+# deleting a table row and all its associated index entries. Exactly one of those deletes is the "primary" delete.
+# The others are all on OPFLAG_FORDELETE cursors or else are marked with the AUXDELETE flag.
+#
+# If the OPFLAG_NCHANGE (0x01) flag of P2 (NB: P2 not P5) is set, then the row change count is incremented
+# (otherwise not).
+#
+# If the OPFLAG_ISNOOP (0x40) flag of P2 (not P5!) is set, then the pre-update-hook for deletes is run, but the
+# btree is otherwise unchanged. This happens when the OP_Delete is to be shortly followed by an OP_Insert with the
+# same key, causing the btree entry to be overwritten.
+#
+# P1 must not be pseudo-table. It has to be a real table with multiple rows.
+#
+# If P4 is not NULL then it points to a Table object. In this case either the update or pre-update hook, or both,
+# may be invoked. The P1 cursor must have been positioned using OP_NotFound prior to invoking this opcode in this
+# case. Specifically, if one is configured, the pre-update hook is invoked if P4 is not NULL. The update-hook is
+# invoked if one is configured, P4 is not NULL, and the OPFLAG_NCHANGE flag is set in P2.
+#
+# If the OPFLAG_ISUPDATE flag is set in P2, then P3 contains the address of the memory cell that contains the value
+# that the rowid of the row will be set to by the update.
+#
+# The update hook and the pre-update hook come with E24: no connection has one, so no table is passed to them.
+# C: case OP_Delete
+safe func opDelete(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let opflags = pOp.p2;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    if ((opflags & OPFLAG_ISNOOP) != 0) { return D_NEXT; }
+
+    # Only flags that can be set are SAVEPOISTION and AUXDELETE
+    x.rc = btreeDelete(pC.pCursor.unwrap(), pOp.p5);
+    pC.cacheStatus = CACHE_STALE;
+    x.colCacheCtr += 1;
+    pC.seekResult = 0;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+
+    # Invoke the update-hook if required.
+    if ((opflags & OPFLAG_NCHANGE) != 0) {
+        p.nChange += 1;
+    }
+    return D_NEXT;
+}
+
 # Opcode: ResetCount * * * * *
 #
 # The value of the change counter is copied to the database handle change counter (returned by subsequent calls
@@ -1999,6 +3782,83 @@ safe func opResetCount(x: Exec, pOp: VdbeOp): int {
     let p = x.p;
     setChanges(x.db, p.nChange);
     p.nChange = 0;
+    return D_NEXT;
+}
+
+# Opcode: RowData P1 P2 P3 * *
+# Synopsis: r[P2]=data
+#
+# Write into register P2 the complete row content for the row at which cursor P1 is currently pointing. There is no
+# interpretation of the data. It is just copied onto the P2 register exactly as it is found in the database file.
+#
+# If cursor P1 is an index, then the content is the key of the row. If cursor P2 is a table, then the content
+# extracted is the data.
+#
+# If the P1 cursor must be pointing to a valid row (not a NULL row) of a real table, not a pseudo-table.
+#
+# If P3!=0 then this opcode is allowed to make an ephemeral pointer into the database page. That means that the
+# content of the output register will be invalidated as soon as the cursor moves - including moves caused by other
+# cursors that "save" the current cursors position in order that they can write to the same table. If P3==0 then a
+# copy of the data is made into memory. P3!=0 is faster, but P3==0 is safer.
+#
+# If P3!=0 then the content of the P2 register is unsuitable for use in OP_Result and any OP_Result will invalidate
+# the P2 register content. The P2 register content is invalidated by opcodes like OP_Function or by any use of
+# another cursor pointing to the same table.
+# C: case OP_RowData
+safe func opRowData(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+
+    # The OP_RowData opcodes always follow OP_NotExists or OP_SeekRowid or OP_Rewind/Op_Next with no
+    # intervening instructions that might invalidate the cursor. If this where not the case, on of the following
+    # assert()s would fail. Should this ever change (because of changes in the code generator) then the fix
+    # would be to insert a call to sqlite3VdbeCursorMoveto().
+    let n = btreePayloadSize(pCrsr);
+    if (n > x.db.aLimit[SQLITE_LIMIT_LENGTH]) {
+        return D_TOOBIG;
+    }
+    x.rc = memFromBtreeZeroOffset(pCrsr, n, edits: pOut);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    if (pOp.p3 == 0 && !deephemeralize(edits: pOut)) { return D_NOMEM; }
+    return D_NEXT;
+}
+
+# Opcode: Rowid P1 P2 * * *
+# Synopsis: r[P2]=PX rowid of P1
+#
+# Store in register P2 an integer which is the key of the table entry that P1 is currently point to.
+#
+# P1 can be either an ordinary table or a virtual table. There used to be a separate OP_VRowid opcode for use with
+# virtual tables, but this one opcode now works for both table types.
+#
+# The cursors of virtual tables come with E23.
+# C: case OP_Rowid
+safe func opRowid(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    let pC = p.apCsr[pOp.p1].unwrap();
+    var v = 0;
+    if (pC.nullRow != 0) {
+        pOut.flags = MEM_Null;
+        return D_NEXT;
+    } else if (pC.deferredMoveto != 0) {
+        v = pC.movetoTarget;
+    } else if (pC.eCurType == CURTYPE_VTAB) {
+        panic("sqlite.vdbe.vdbe: OP_Rowid on a virtual table comes with E23");
+    } else {
+        x.rc = cursorRestore(pC);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (pC.nullRow != 0) {
+            pOut.flags = MEM_Null;
+            return D_NEXT;
+        }
+        v = btreeIntegerKey(pC.pCursor.unwrap());
+    }
+    pOut.i = v;
     return D_NEXT;
 }
 
@@ -2022,6 +3882,7 @@ safe func opNullRow(x: Exec, pOp: VdbeOp): int {
                 pNew.seekResult = 0;
                 pNew.isTable = 1;
                 pNew.noReuse = true;
+                pNew.pCursor = Some(btreeFakeValidCursor());
             }
             None => { return D_NOMEM; }
         }
@@ -2030,9 +3891,581 @@ safe func opNullRow(x: Exec, pOp: VdbeOp): int {
     pC.nullRow = 1;
     pC.cacheStatus = CACHE_STALE;
     if (pC.eCurType == CURTYPE_BTREE) {
-        panic("sqlite.vdbe.vdbe: OP_NullRow on a b-tree cursor comes with the b-tree (E08)");
+        btreeClearCursor(pC.pCursor.unwrap());
     }
     return D_NEXT;
+}
+
+# Opcode: Last P1 P2 * * *
+#
+# The next use of the Rowid or Column or Prev instruction for P1 will refer to the last entry in the database table
+# or index. If the table or index is empty and P2>0, then jump immediately to P2. If P2 is 0 or if the table or
+# index is not empty, fall through to the following instruction.
+#
+# This opcode leaves the cursor configured to move in reverse order, from the end toward the beginning. In other
+# words, the cursor is configured to use Prev, not Next.
+#
+# Opcode: SeekEnd P1 * * * *
+#
+# Position cursor P1 at the end of the btree for the purpose of appending a new entry onto the btree.
+#
+# It is assumed that the cursor is used only for appending and so if the cursor is valid, then the cursor must
+# already be pointing at the end of the btree and so no changes are made to the cursor.
+# C: case OP_SeekEnd, OP_Last
+safe func opSeekEnd(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+    let res = IntOut();
+    if (pOp.opcode == OP_SeekEnd) {
+        pC.seekResult = -1;
+        if (btreeCursorIsValidNN(pCrsr)) {
+            return D_NEXT;
+        }
+    }
+    x.rc = btreeLast(pCrsr, res);
+    pC.nullRow = res.v;
+    pC.deferredMoveto = 0;
+    pC.cacheStatus = CACHE_STALE;
+    pC.seekOp = OP_Last;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    if (pOp.p2 > 0) {
+        if (res.v != 0) { return D_JUMP; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: IfSizeBetween P1 P2 P3 P4 *
+#
+# Let N be the approximate number of rows in the table or index with cursor P1 and let X be 10*log2(N) if N is
+# positive or -1 if N is zero.
+#
+# Jump to P2 if X is in between P3 and P4, inclusive.
+# C: case OP_IfSizeBetween
+safe func opIfSizeBetween(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+    let res = IntOut();
+    x.rc = btreeFirst(pCrsr, res);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    var sz = 0;
+    if (res.v != 0) {
+        sz = -1;   # -Infinity encoding
+    } else {
+        sz = logEst(btreeRowCountEst(pCrsr) as uint64);
+    }
+    if (sz >= pOp.p3 && sz <= pOp.p4i) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: Rewind P1 P2 * * *
+#
+# The next use of the Rowid or Column or Next instruction for P1 will refer to the first entry in the database
+# table or index. If the table or index is empty, jump immediately to P2. If the table or index is not empty, fall
+# through to the following instruction.
+#
+# If P2 is zero, that is an assertion that the P1 table is never empty and hence the jump will never be taken.
+#
+# This opcode leaves the cursor configured to move in forward order, from the beginning toward the end. In other
+# words, the cursor is configured to use Next, not Prev.
+#
+# Opcode: SorterSort P1 P2 * * *
+#
+# After all records have been inserted into the Sorter object identified by P1, invoke this opcode to actually do
+# the sorting. Jump to P2 if there are no records to be sorted.
+#
+# This opcode is an alias for OP_Sort and OP_Rewind that is used for Sorter objects.
+#
+# Opcode: Sort P1 P2 * * *
+#
+# This opcode does exactly the same thing as OP_Rewind except that it increments an undocumented global variable
+# used for testing.
+#
+# Sorting is accomplished by writing records into a sorting index, then rewinding that index and playing it back
+# from beginning to end. We use the OP_Sort opcode instead of OP_Rewind to do the rewinding so that the global
+# variable will be incremented and regression tests can determine whether or not the optimizer is correctly
+# optimizing out sorts.
+#
+# A sorter cursor is rewound by vdbesort.c, which comes with E10 s3.
+# C: case OP_SorterSort, OP_Sort, OP_Rewind
+safe func opSorterSort(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    if (pOp.opcode != OP_Rewind) {
+        p.aCounter[SQLITE_STMTSTATUS_SORT] += 1;
+        # Fall through into OP_Rewind
+    }
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let res = IntOut();
+    res.v = 1;
+    if (pC.eCurType == CURTYPE_SORTER) {
+        panic("sqlite.vdbe.vdbe: OP_Rewind on a sorter comes with vdbesort.c (E10 s3)");
+    } else {
+        let pCrsr = pC.pCursor.unwrap();
+        x.rc = btreeFirst(pCrsr, res);
+        pC.deferredMoveto = 0;
+        pC.cacheStatus = CACHE_STALE;
+    }
+    pC.seekOp = OP_Rewind;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    pC.nullRow = res.v;
+    if (pOp.p2 > 0) {
+        if (res.v != 0) { return D_JUMP; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: Next P1 P2 P3 * P5
+#
+# Advance cursor P1 so that it points to the next key/data pair in its table or index. If there are no more
+# key/value pairs then fall through to the following instruction. But if the cursor advance was successful, jump
+# immediately to P2.
+#
+# The Next opcode is only valid following an SeekGT, SeekGE, or OP_Rewind opcode used to position the cursor. Next
+# is not allowed to follow SeekLT, SeekLE, or OP_Last.
+#
+# The P1 cursor must be for a real table, not a pseudo-table. P1 must have been opened prior to this opcode or the
+# program will segfault.
+#
+# The P3 value is a hint to the btree implementation. If P3==1, that means P1 is an SQL index and that this
+# instruction could have been omitted if that index had been unique. P3 is usually 0. P3 is always either 0 or 1.
+#
+# If P5 is positive and the jump is taken, then event counter number P5-1 in the prepared statement is incremented.
+#
+# See also: Prev
+#
+# Opcode: Prev P1 P2 P3 * P5
+#
+# Back up cursor P1 so that it points to the previous key/data pair in its table or index. If there is no previous
+# key/value pairs then fall through to the following instruction. But if the cursor backup was successful, jump
+# immediately to P2.
+#
+# The Prev opcode is only valid following an SeekLT, SeekLE, or OP_Last opcode used to position the cursor. Prev is
+# not allowed to follow SeekGT, SeekGE, or OP_Rewind.
+#
+# The P1 cursor must be for a real table, not a pseudo-table. If P1 is not open then the behavior is undefined.
+#
+# The P3 value is a hint to the btree implementation. If P3==1, that means P1 is an SQL index and that this
+# instruction could have been omitted if that index had been unique. P3 is usually 0. P3 is always either 0 or 1.
+#
+# If P5 is positive and the jump is taken, then event counter number P5-1 in the prepared statement is incremented.
+# C: case OP_Prev, OP_Next
+safe func opPrev(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    if (pOp.opcode == OP_Prev) {
+        x.rc = btreePrevious(pC.pCursor.unwrap(), pOp.p3);
+    } else {
+        x.rc = btreeNext(pC.pCursor.unwrap(), pOp.p3);
+    }
+    # next_tail:
+    pC.cacheStatus = CACHE_STALE;
+    if (x.rc == SQLITE_OK) {
+        pC.nullRow = 0;
+        p.aCounter[pOp.p5] += 1;
+        return D_JUMP_CHECK;
+    }
+    if (x.rc != SQLITE_DONE) { return D_ERROR; }
+    x.rc = SQLITE_OK;
+    pC.nullRow = 1;
+    return D_CHECK;
+}
+
+# Opcode: IdxInsert P1 P2 P3 P4 P5
+# Synopsis: key=r[P2]
+#
+# Register P2 holds an SQL index key made using the MakeRecord instructions. This opcode writes that key into the
+# index P1. Data for the entry is nil.
+#
+# If P4 is not zero, then it is the number of values in the unpacked key of reg(P2). In that case, P3 is the index
+# of the first register for the unpacked key. The availability of the unpacked key can sometimes be an
+# optimization.
+#
+# If P5 has the OPFLAG_APPEND bit set, that is a hint to the b-tree layer that this insert is likely to be an
+# append.
+#
+# If P5 has the OPFLAG_NCHANGE bit set, then the change counter is incremented by this instruction. If the
+# OPFLAG_NCHANGE bit is clear, then the change counter is unchanged.
+#
+# If the OPFLAG_USESEEKRESULT flag of P5 is set, the implementation might run faster by avoiding an unnecessary
+# seek on cursor P1. However, the OPFLAG_USESEEKRESULT flag must only be set if there have been no prior seeks on
+# the cursor or if the most recent seek used a key equivalent to P2.
+#
+# This instruction only works for indices. The equivalent instruction for tables is OP_Insert.
+#
+# The sorter's OP_SorterInsert comes with vdbesort.c (E10 s3).
+# C: case OP_IdxInsert
+safe func opIdxInsert(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pIn2 = p.aMem[pOp.p2];
+    if ((pOp.p5 & OPFLAG_NCHANGE) != 0) { p.nChange += 1; }
+    x.rc = expandBlob(edits: pIn2);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    let px = BtreePayload();
+    px.nKey = pIn2.n;
+    px.pKey = Some(bytesAtZero(pIn2));
+    px.aMem = p.aMem[pOp.p3 : pOp.p3 + pOp.p4i];
+    x.rc = btreeInsert(pC.pCursor.unwrap(), px, pOp.p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION | OPFLAG_PREFORMAT),
+                       if ((pOp.p5 & OPFLAG_USESEEKRESULT) != 0) { pC.seekResult } else { 0 });
+    pC.cacheStatus = CACHE_STALE;
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: IdxDelete P1 P2 P3 * P5
+# Synopsis: key=r[P2@P3]
+#
+# The content of P3 registers starting at register P2 form an unpacked index key. This opcode removes that entry
+# from the index opened by cursor P1.
+#
+# If P5 is not zero, then raise an SQLITE_CORRUPT_INDEX error if no matching index entry is found. This happens
+# when running an UPDATE or DELETE statement and the index entry to be updated or deleted is not found. For some
+# uses of IdxDelete (example: the EXCEPT operator) it does not matter that no matching entry is found. For those
+# cases, P5 is zero. Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
+#
+# C's sqlite3ReportError logs the corruption (sqlite3_log is not ported) and returns its code.
+# C: case OP_IdxDelete
+safe func opIdxDelete(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let pCrsr = pC.pCursor.unwrap();
+    let r = UnpackedRecord(pC.pKeyInfo.unwrap());
+    r.nField = pOp.p3;
+    r.defaultRc = 0;
+    r.aMem = p.aMem[pOp.p2 : pOp.p2 + pOp.p3];
+    let res = IntOut();
+    x.rc = btreeIndexMoveto(pCrsr, r, res);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    if (res.v == 0) {
+        x.rc = btreeDelete(pCrsr, BTREE_AUXDELETE);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    } else if (pOp.p5 != 0 && !writableSchema(x.db)) {
+        x.rc = SQLITE_CORRUPT_INDEX;
+        return D_ERROR;
+    }
+    pC.cacheStatus = CACHE_STALE;
+    pC.seekResult = 0;
+    return D_NEXT;
+}
+
+# Opcode: DeferredSeek P1 * P3 P4 *
+# Synopsis: Move P3 to P1.rowid if needed
+#
+# P1 is an open index cursor and P3 is a cursor on the corresponding table. This opcode does a deferred seek of the
+# P3 table cursor to the row that corresponds to the current row of P1.
+#
+# This is a deferred seek. Nothing actually happens until the cursor is used to read a record. That way, if no
+# reads occur, no unnecessary I/O happens.
+#
+# P4 may be an array of integers (type P4_INTARRAY) containing one entry for each column in the P3 table. If array
+# entry a(i) is non-zero, then reading column a(i)-1 from cursor P3 is equivalent to performing the deferred seek
+# and then reading column i from P1. This information is stored in P3 and used to redirect reads against P3 over to
+# P1, thus possibly avoiding the need to seek and read cursor P3.
+#
+# Opcode: IdxRowid P1 P2 * * *
+# Synopsis: r[P2]=rowid
+#
+# Write into register P2 an integer which is the last entry in the record at the end of the index key pointed to by
+# cursor P1. This integer should be the rowid of the table entry to which this index entry points.
+#
+# See also: Rowid, MakeRecord.
+# C: case OP_DeferredSeek, OP_IdxRowid
+safe func opDeferredSeek(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();   # The P1 index cursor
+
+    # The IdxRowid and Seek opcodes are combined because of the commonality of sqlite3VdbeCursorRestore() and
+    # sqlite3VdbeIdxRowid().
+    x.rc = cursorRestore(pC);
+
+    # sqlite3VdbeCursorRestore() may fail if the cursor has been disturbed since it was last positioned and an
+    # error (e.g. OOM or an IO error) occurs while trying to reposition it.
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    if (pC.nullRow == 0) {
+        let rowid = IntOut();   # Rowid that P1 current points to
+        x.rc = idxRowid(x.db, pC.pCursor.unwrap(), rowid);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (pOp.opcode == OP_DeferredSeek) {
+            let pTabCur = p.apCsr[pOp.p3].unwrap();   # The P2 table cursor (OP_DeferredSeek only)
+            pTabCur.nullRow = 0;
+            pTabCur.movetoTarget = rowid.v;
+            pTabCur.deferredMoveto = 1;
+            pTabCur.cacheStatus = CACHE_STALE;
+            pTabCur.aAltMap = pOp.p4ai;
+            # Through a typed local: natively, Some(x) of a local bound from unwrap() stored in a field takes no
+            # reference (B14).
+            let o: Option[VdbeCursor] = Some(pC);
+            pTabCur.pAltCursor = o;
+        } else {
+            let pOut = out2Prerelease(p, pOp);
+            pOut.i = rowid.v;
+        }
+    } else {
+        memSetNull(edits: p.aMem[pOp.p2]);
+    }
+    return D_NEXT;
+}
+
+# Opcode: FinishSeek P1 * * * *
+#
+# If cursor P1 was previously moved via OP_DeferredSeek, complete that seek operation now, without further delay.
+# If the cursor seek has already occurred, this instruction is a no-op.
+# C: case OP_FinishSeek
+safe func opFinishSeek(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pC = x.p.apCsr[pOp.p1].unwrap();   # The P1 index cursor
+    if (pC.deferredMoveto != 0) {
+        x.rc = finishMoveto(pC);
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: IdxGE P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key
+# value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
+#
+# If the P1 index entry is greater than or equal to the key value then jump to P2. Otherwise fall through to the
+# next instruction.
+#
+# Opcode: IdxGT P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY. Compare this key
+# value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID fields at the end.
+#
+# If the P1 index entry is greater than the key value then jump to P2. Otherwise fall through to the next
+# instruction.
+#
+# Opcode: IdxLT P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY or ROWID. Compare
+# this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID on the P1
+# index.
+#
+# If the P1 index entry is less than the key value then jump to P2. Otherwise fall through to the next instruction.
+#
+# Opcode: IdxLE P1 P2 P3 P4 *
+# Synopsis: key=r[P3@P4]
+#
+# The P4 register values beginning with P3 form an unpacked index key that omits the PRIMARY KEY or ROWID. Compare
+# this key value against the index that P1 is currently pointing to, ignoring the PRIMARY KEY or ROWID on the P1
+# index.
+#
+# If the P1 index entry is less than or equal to the key value then jump to P2. Otherwise fall through to the next
+# instruction.
+# C: case OP_IdxLE, OP_IdxGT, OP_IdxLT, OP_IdxGE
+safe func opIdxLE(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pC = p.apCsr[pOp.p1].unwrap();
+    let r = UnpackedRecord(pC.pKeyInfo.unwrap());
+    r.nField = pOp.p4i;
+    if (pOp.opcode < OP_IdxLT) {
+        r.defaultRc = -1;
+    } else {
+        r.defaultRc = 0;
+    }
+    r.aMem = p.aMem[pOp.p3 : pOp.p3 + r.nField];
+
+    # Inlined version of sqlite3VdbeIdxKeyCompare()
+    let pCur = pC.pCursor.unwrap();
+    let nCellKey = btreePayloadSize(pCur);
+    # nCellKey will always be between 0 and 0xffffffff because of the way that btreeParseCellPtr() and
+    # sqlite3GetVarint32() are implemented
+    if (nCellKey <= 0 || nCellKey > 0x7fffffff) {
+        x.rc = SQLITE_CORRUPT;
+        return D_ERROR;
+    }
+    var m = memInit(Some(x.db), 0);
+    x.rc = memFromBtreeZeroOffset(pCur, nCellKey, edits: m);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    var res = recordCompareWithSkip(m.n, m.z, m.zOff, r, false);
+    memReleaseMalloc(edits: m);
+    # End of inlined sqlite3VdbeIdxKeyCompare()
+
+    if ((pOp.opcode & 1) == (OP_IdxLT & 1)) {
+        res = -res;
+    } else {
+        res += 1;
+    }
+    if (res > 0) { return D_JUMP; }
+    return D_NEXT;
+}
+
+# Opcode: Destroy P1 P2 P3 * *
+#
+# Delete an entire database table or index whose root page in the database file is given by P1.
+#
+# The table being destroyed is in the main database file if P3==0. If P3==1 then the table to be destroyed is in
+# the auxiliary database file that is used to store tables create using CREATE TEMPORARY TABLE.
+#
+# If AUTOVACUUM is enabled then it is possible that another root page might be moved into the newly deleted root
+# page in order to keep all root pages contiguous at the beginning of the database. The former value of the root
+# page that moved - its value before the move occurred - is stored in register P2. If no page movement was required
+# (because the table being dropped was already the last one in the database) then a zero is stored in register P2.
+# If AUTOVACUUM is disabled then a zero is stored in register P2.
+#
+# This opcode throws an error if there are any active reader VMs when it is invoked. This is done to avoid the
+# difficulty associated with updating existing cursors when a root page is moved in an AUTOVACUUM database. This
+# error is thrown even if the database is not an AUTOVACUUM db in order to avoid introducing an incompatibility
+# between autovacuum and non-autovacuum modes.
+#
+# See also: Clear
+#
+# C's sqlite3RootPageMoved is in build.c, above this module: sqlite.compile.prepare's installCompiler installs it.
+# C: case OP_Destroy
+safe func opDestroy(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let pOut = out2Prerelease(p, pOp);
+    pOut.flags = MEM_Null;
+    if (db.nVdbeRead > db.nVDestroy + 1) {
+        x.rc = SQLITE_LOCKED;
+        p.errorAction = OE_Abort;
+        return D_ERROR;
+    } else {
+        let iDb = pOp.p3;
+        let iMoved = IntOut();
+        x.rc = btreeDropTable(dbBtree(db.aDb[iDb]), pOp.p1, iMoved);
+        pOut.flags = MEM_Int;
+        pOut.i = iMoved.v;
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+        if (iMoved.v != 0) {
+            gRootPageMoved(db, iDb, iMoved.v, pOp.p1);
+            # All OP_Destroy operations occur on the same btree
+            x.resetSchemaOnFault = iDb + 1;
+        }
+    }
+    return D_NEXT;
+}
+
+# Opcode: Clear P1 P2 P3
+#
+# Delete all contents of the database table or index whose root page in the database file is given by P1. But,
+# unlike Destroy, do not remove the table or index from the database file.
+#
+# The table being cleared is in the main database file if P2==0. If P2==1 then the table to be cleared is in the
+# auxiliary database file that is used to store tables create using CREATE TEMPORARY TABLE.
+#
+# If the P3 value is non-zero, then the row change count is incremented by the number of rows in the table being
+# cleared. If P3 is greater than zero, then the value stored in register P3 is also incremented by the number of
+# rows in the table being cleared.
+#
+# See also: Destroy
+# C: case OP_Clear
+safe func opClear(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let nChange = IntOut();
+    x.rc = btreeClearTable(dbBtree(x.db.aDb[pOp.p2]), pOp.p1 & 0xffffffff, Some(nChange));
+    if (pOp.p3 != 0) {
+        p.nChange += nChange.v;
+        if (pOp.p3 > 0) {
+            p.aMem[pOp.p3].i += nChange.v;
+        }
+    }
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    return D_NEXT;
+}
+
+# Opcode: ResetSorter P1 * * * *
+#
+# Delete all contents from the ephemeral table or sorter that is open on cursor P1.
+#
+# This opcode only works for cursors used for sorting and opened with OP_OpenEphemeral or OP_SorterOpen.
+# C: case OP_ResetSorter
+safe func opResetSorter(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    if (pC.eCurType == CURTYPE_SORTER) {
+        panic("sqlite.vdbe.vdbe: OP_ResetSorter on a sorter comes with vdbesort.c (E10 s3)");
+    } else {
+        x.rc = btreeClearTableOfCursor(pC.pCursor.unwrap());
+        if (x.rc != SQLITE_OK) { return D_ERROR; }
+    }
+    return D_NEXT;
+}
+
+# Opcode: CreateBtree P1 P2 P3 * *
+# Synopsis: r[P2]=root iDb=P1 flags=P3
+#
+# Allocate a new b-tree in the main database file if P1==0 or in the TEMP database file if P1==1 or in an attached
+# database if P1>1. The P3 argument must be 1 (BTREE_INTKEY) for a rowid table it must be 2 (BTREE_BLOBKEY) for an
+# index or WITHOUT ROWID table. The root page number of the new b-tree is stored in register P2.
+# C: case OP_CreateBtree
+safe func opCreateBtree(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let pOut = out2Prerelease(p, pOp);
+    let pgno = IntOut();
+    let pDb = x.db.aDb[pOp.p1];
+    x.rc = btreeCreateTable(dbBtree(pDb), pgno, pOp.p3);
+    if (x.rc != SQLITE_OK) { return D_ERROR; }
+    pOut.i = pgno.v;
+    return D_NEXT;
+}
+
+# Opcode: IntegrityCk P1 P2 P3 P4 P5
+#
+# Do an analysis of the currently open database. Store in register (P1+1) the text of an error message describing
+# any problems. If no problems are found, store a NULL in register (P1+1).
+#
+# The register (P1) contains one less than the maximum number of allowed errors. At most reg(P1) errors will be
+# reported. In other words, the analysis stops as soon as reg(P1) errors are seen. Reg(P1) is updated with the
+# number of errors remaining.
+#
+# The root page numbers of all tables in the database are integers stored in P4_INTARRAY argument.
+#
+# If P5 is not zero, the check is done on the auxiliary database file, not the main database file.
+#
+# This opcode is used to implement the integrity_check pragma.
+#
+# The report is charged as C's accumulator allocated it, and given back when the register lets go of it.
+# C: case OP_IntegrityCk
+safe func opIntegrityCk(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let p = x.p;
+    let db = x.db;
+    let nRoot = pOp.p2;               # Number of tables to check. (Number of root pages.)
+    let aRoot = pOp.p4ai;             # Array of rootpage numbers for tables to be checked
+    let pnErr = p.aMem[pOp.p1];       # Register keeping track of errors remaining
+    let pIn1 = p.aMem[pOp.p1 + 1];
+    let nErr = IntOut();              # Number of errors reported
+    let z = ErrMsgOut();              # Text of the error report
+    x.rc = btreeIntegrityCheck(db, dbBtree(db.aDb[pOp.p5]), aRoot[1 : aRoot.len()],
+                               p.aMem[pOp.p3 : pOp.p3 + nRoot], 0, nRoot, pnErr.i + 1, nErr, z);
+    memSetNull(edits: pIn1);
+    if (nErr.v == 0) {
+        # (no report)
+    } else if (x.rc != SQLITE_OK) {
+        dbFree(None, z.charge);
+        return D_ERROR;
+    } else {
+        pnErr.i -= nErr.v - 1;
+        var t = z.z.unwrap();
+        t.push(0);
+        memSetStr(edits: pIn1, Some(fromList(t)), 0, -1, SQLITE_UTF8, xdelFunc(freeCharge(z.charge)));
+    }
+    changeEncoding(edits: pIn1, x.encoding);
+    return D_CHECK;
+}
+
+# A destructor that gives back what a text was charged (C: sqlite3_free).
+safe func freeCharge(charge: int): fn(ByteBuf): void {
+    return func(b: ByteBuf): void {
+        dbFree(None, charge);
+    };
 }
 
 # Opcode: RowSetAdd P1 P2 * * *
@@ -2561,6 +4994,23 @@ safe func opAggFinal(x0: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Opcode: IncrVacuum P1 P2 * * *
+#
+# Perform a single step of the incremental vacuum procedure on the P1 database. If the vacuum has finished, jump to
+# instruction P2. Otherwise, fall through to the next instruction.
+# C: case OP_IncrVacuum
+safe func opIncrVacuum(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    let pBt = dbBtree(x.db.aDb[pOp.p1]);
+    x.rc = btreeIncrVacuum(pBt);
+    if (x.rc != SQLITE_OK) {
+        if (x.rc != SQLITE_DONE) { return D_ERROR; }
+        x.rc = SQLITE_OK;
+        return D_JUMP;
+    }
+    return D_NEXT;
+}
+
 # Opcode: Expire P1 P2 * * *
 #
 # Cause precompiled statements to expire. When an expired statement is executed using sqlite3_step() it will
@@ -2581,6 +5031,55 @@ safe func opExpire(x: Exec, pOp: VdbeOp): int {
         let link = x.p.link;
         link.expired = pOp.p2 + 1;
     }
+    return D_NEXT;
+}
+
+# Opcode: CursorLock P1 * * * *
+#
+# Lock the btree to which cursor P1 is pointing so that the btree cannot be written by an other cursor.
+# C: case OP_CursorLock
+safe func opCursorLock(x: Exec, pOp: VdbeOp): int {
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    btreeCursorPin(pC.pCursor.unwrap());
+    return D_NEXT;
+}
+
+# Opcode: CursorUnlock P1 * * * *
+#
+# Unlock the btree to which cursor P1 is pointing so that it can be written by other cursors.
+# C: case OP_CursorUnlock
+safe func opCursorUnlock(x: Exec, pOp: VdbeOp): int {
+    let pC = x.p.apCsr[pOp.p1].unwrap();
+    btreeCursorUnpin(pC.pCursor.unwrap());
+    return D_NEXT;
+}
+
+# Opcode: Pagecount P1 P2 * * *
+#
+# Write the current number of pages in database P1 to memory cell P2.
+# C: case OP_Pagecount
+safe func opPagecount(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    pOut.i = btreeLastPage(dbBtree(x.db.aDb[pOp.p1]));
+    return D_NEXT;
+}
+
+# Opcode: MaxPgcnt P1 P2 P3 * *
+#
+# Try to set the maximum page count for database P1 to the value in P3. Do not let the maximum page count fall
+# below the current page count and do not change the maximum page count value if P3==0.
+#
+# Store the maximum page count after the change in register P2.
+# C: case OP_MaxPgcnt
+safe func opMaxPgcnt(x: Exec, pOp: VdbeOp): int {
+    let pOut = out2Prerelease(x.p, pOp);
+    let pBt = dbBtree(x.db.aDb[pOp.p1]);
+    var newMax = 0;
+    if (pOp.p3 != 0) {
+        newMax = btreeLastPage(pBt);
+        if (newMax < (pOp.p3 & 0xffffffff)) { newMax = pOp.p3 & 0xffffffff; }
+    }
+    pOut.i = btreeMaxPageCount(pBt, newMax);
     return D_NEXT;
 }
 
@@ -2772,7 +5271,10 @@ safe func opInit(x: Exec, pOp0: VdbeOp): int {
 #
 # OP_Explain does nothing when it runs, and OP_Abortable and OP_ReleaseReg do something in a build with
 # SQLITE_DEBUG only.
-# C: case OP_Noop, OP_Explain, OP_Abortable, OP_ReleaseReg (the default of the switch)
+# OP_Offset, OP_ColumnsUsed, OP_TableLock and OP_CursorHint are left out of C's switch by this build's options
+# (SQLITE_ENABLE_OFFSET_SQL_FUNC, SQLITE_ENABLE_COLUMN_USED_MASK and SQLITE_ENABLE_CURSOR_HINTS are not defined,
+# SQLITE_OMIT_SHARED_CACHE is): they reach its default, as here.
+# C: case OP_Noop, OP_Explain, OP_Abortable, OP_ReleaseReg, OP_Offset, OP_ColumnsUsed, OP_TableLock, OP_CursorHint (the default of the switch)
 safe func opNoop(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
@@ -2787,7 +5289,9 @@ safe func opNotPorted(x: Exec, pOp: VdbeOp): int {
 # C: switch( pOp->opcode ) in sqlite3VdbeExec
 safe func dispatch(x: Exec, pOp: VdbeOp): int {
     match (pOp.opcode) {
+        0 => { return opSavepoint(x, pOp); }            # OP_Savepoint
         1 => { return opAutoCommit(x, pOp); }           # OP_AutoCommit
+        2 => { return opTransaction(x, pOp); }          # OP_Transaction
         8 => { return opInit(x, pOp); }                 # OP_Init
         9 => { return opGoto(x, pOp); }                 # OP_Goto
         10 => { return opGosub(x, pOp); }               # OP_Gosub
@@ -2801,8 +5305,30 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         18 => { return opIsType(x, pOp); }              # OP_IsType
         19 => { return opNot(x, pOp); }                 # OP_Not
         20 => { return opIfNullRow(x, pOp); }           # OP_IfNullRow
+        21 => { return opSeekLT(x, pOp); }              # OP_SeekLT
+        22 => { return opSeekLT(x, pOp); }              # OP_SeekLE
+        23 => { return opSeekLT(x, pOp); }              # OP_SeekGE
+        24 => { return opSeekLT(x, pOp); }              # OP_SeekGT
+        25 => { return opIfNotOpen(x, pOp); }           # OP_IfNotOpen
+        26 => { return opIfNoHope(x, pOp); }            # OP_IfNoHope
+        27 => { return opIfNoHope(x, pOp); }            # OP_NoConflict
+        28 => { return opIfNoHope(x, pOp); }            # OP_NotFound
+        29 => { return opIfNoHope(x, pOp); }            # OP_Found
+        30 => { return opSeekRowid(x, pOp); }           # OP_SeekRowid
+        31 => { return opSeekRowid(x, pOp); }           # OP_NotExists
+        32 => { return opSeekEnd(x, pOp); }             # OP_Last
+        33 => { return opIfSizeBetween(x, pOp); }       # OP_IfSizeBetween
+        34 => { return opSorterSort(x, pOp); }          # OP_SorterSort
+        35 => { return opSorterSort(x, pOp); }          # OP_Sort
+        36 => { return opSorterSort(x, pOp); }          # OP_Rewind
+        38 => { return opPrev(x, pOp); }                # OP_Prev
+        39 => { return opPrev(x, pOp); }                # OP_Next
+        40 => { return opIdxLE(x, pOp); }               # OP_IdxLE
+        41 => { return opIdxLE(x, pOp); }               # OP_IdxGT
+        42 => { return opIdxLE(x, pOp); }               # OP_IdxLT
         43 => { return opAnd(x, pOp); }                 # OP_Or
         44 => { return opAnd(x, pOp); }                 # OP_And
+        45 => { return opIdxLE(x, pOp); }               # OP_IdxGE
         46 => { return opRowSetRead(x, pOp); }          # OP_RowSetRead
         47 => { return opRowSetTest(x, pOp); }          # OP_RowSetTest
         48 => { return opProgram(x, pOp); }             # OP_Program
@@ -2819,6 +5345,7 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         59 => { return opIfPos(x, pOp); }               # OP_IfPos
         60 => { return opIfNotZero(x, pOp); }           # OP_IfNotZero
         61 => { return opDecrJumpZero(x, pOp); }        # OP_DecrJumpZero
+        62 => { return opIncrVacuum(x, pOp); }          # OP_IncrVacuum
         64 => { return opFilter(x, pOp); }              # OP_Filter
         65 => { return opFunction(x, pOp); }            # OP_PureFunc
         66 => { return opFunction(x, pOp); }            # OP_Function
@@ -2848,10 +5375,15 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         90 => { return opCompare(x, pOp); }             # OP_Compare
         91 => { return opIsTrue(x, pOp); }              # OP_IsTrue
         92 => { return opZeroOrNull(x, pOp); }          # OP_ZeroOrNull
+        93 => { return opNoop(x, pOp); }                # OP_Offset
         94 => { return opColumn(x, pOp); }              # OP_Column
         95 => { return opTypeCheck(x, pOp); }           # OP_TypeCheck
         96 => { return opAffinity(x, pOp); }            # OP_Affinity
         97 => { return opMakeRecord(x, pOp); }          # OP_MakeRecord
+        98 => { return opCount(x, pOp); }               # OP_Count
+        99 => { return opReadCookie(x, pOp); }          # OP_ReadCookie
+        100 => { return opSetCookie(x, pOp); }          # OP_SetCookie
+        101 => { return opReopenIdx(x, pOp); }          # OP_ReopenIdx
         102 => { return opBitAnd(x, pOp); }             # OP_BitAnd
         103 => { return opBitAnd(x, pOp); }             # OP_BitOr
         104 => { return opBitAnd(x, pOp); }             # OP_ShiftLeft
@@ -2862,15 +5394,40 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         109 => { return opAdd(x, pOp); }                # OP_Divide
         110 => { return opAdd(x, pOp); }                # OP_Remainder
         111 => { return opConcat(x, pOp); }             # OP_Concat
+        112 => { return opReopenIdx(x, pOp); }          # OP_OpenRead
+        113 => { return opReopenIdx(x, pOp); }          # OP_OpenWrite
         114 => { return opBitNot(x, pOp); }             # OP_BitNot
+        115 => { return opOpenDup(x, pOp); }            # OP_OpenDup
+        116 => { return opOpenAutoindex(x, pOp); }      # OP_OpenAutoindex
         117 => { return opString8(x, pOp); }            # OP_String8
+        118 => { return opOpenAutoindex(x, pOp); }      # OP_OpenEphemeral
         120 => { return opSequenceTest(x, pOp); }       # OP_SequenceTest
         121 => { return opOpenPseudo(x, pOp); }         # OP_OpenPseudo
         122 => { return opClose(x, pOp); }              # OP_Close
+        123 => { return opNoop(x, pOp); }               # OP_ColumnsUsed
+        124 => { return opSeekScan(x, pOp); }           # OP_SeekScan
+        125 => { return opSeekHit(x, pOp); }            # OP_SeekHit
         126 => { return opSequence(x, pOp); }           # OP_Sequence
+        127 => { return opNewRowid(x, pOp); }           # OP_NewRowid
+        128 => { return opInsert(x, pOp); }             # OP_Insert
+        129 => { return opRowCell(x, pOp); }            # OP_RowCell
+        130 => { return opDelete(x, pOp); }             # OP_Delete
         131 => { return opResetCount(x, pOp); }         # OP_ResetCount
+        134 => { return opRowData(x, pOp); }            # OP_RowData
+        135 => { return opRowid(x, pOp); }              # OP_Rowid
         136 => { return opNullRow(x, pOp); }            # OP_NullRow
+        137 => { return opSeekEnd(x, pOp); }            # OP_SeekEnd
+        138 => { return opIdxInsert(x, pOp); }          # OP_IdxInsert
+        140 => { return opIdxDelete(x, pOp); }          # OP_IdxDelete
+        141 => { return opDeferredSeek(x, pOp); }       # OP_DeferredSeek
+        142 => { return opDeferredSeek(x, pOp); }       # OP_IdxRowid
+        143 => { return opFinishSeek(x, pOp); }         # OP_FinishSeek
+        144 => { return opDestroy(x, pOp); }            # OP_Destroy
+        145 => { return opClear(x, pOp); }              # OP_Clear
+        146 => { return opResetSorter(x, pOp); }        # OP_ResetSorter
+        147 => { return opCreateBtree(x, pOp); }        # OP_CreateBtree
         153 => { return opReal(x, pOp); }               # OP_Real
+        155 => { return opIntegrityCk(x, pOp); }        # OP_IntegrityCk
         156 => { return opRowSetAdd(x, pOp); }          # OP_RowSetAdd
         157 => { return opParam(x, pOp); }              # OP_Param
         158 => { return opFkCounter(x, pOp); }          # OP_FkCounter
@@ -2882,11 +5439,17 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         164 => { return opAggFinal(x, pOp); }           # OP_AggValue
         165 => { return opAggFinal(x, pOp); }           # OP_AggFinal
         166 => { return opExpire(x, pOp); }             # OP_Expire
+        167 => { return opCursorLock(x, pOp); }         # OP_CursorLock
+        168 => { return opCursorUnlock(x, pOp); }       # OP_CursorUnlock
+        169 => { return opNoop(x, pOp); }               # OP_TableLock
+        178 => { return opPagecount(x, pOp); }          # OP_Pagecount
+        179 => { return opMaxPgcnt(x, pOp); }           # OP_MaxPgcnt
         180 => { return opClrSubtype(x, pOp); }         # OP_ClrSubtype
         181 => { return opGetSubtype(x, pOp); }         # OP_GetSubtype
         182 => { return opSetSubtype(x, pOp); }         # OP_SetSubtype
         183 => { return opFilterAdd(x, pOp); }          # OP_FilterAdd
         184 => { return opInit(x, pOp); }               # OP_Trace
+        185 => { return opNoop(x, pOp); }               # OP_CursorHint
         186 => { return opNoop(x, pOp); }               # OP_ReleaseReg
         187 => { return opNoop(x, pOp); }               # OP_Noop
         188 => { return opNoop(x, pOp); }               # OP_Explain
@@ -2973,6 +5536,9 @@ pub safe func vdbeExec(p0: Vdbe): int {
                 db.flags = db.flags | SQLITE_CorruptRdOnly;
             }
             x.rc = SQLITE_ERROR;
+            if (x.resetSchemaOnFault > 0) {
+                gResetOneSchema(db, x.resetSchemaOnFault - 1);
+            }
         }
 
         # This is the only way out of this procedure (C: vdbe_return).
