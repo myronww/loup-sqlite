@@ -1,0 +1,1176 @@
+@mode(host.native)
+
+# The known-answer harness of sqlite.btree.btree (btree.c), shared by the tests btree01_test.lpscr to
+# btree12_test.lpscr: each runs a range of the cases, so that each stays inside loup test's time limit in the
+# interpreter. Known answers come from C SQLite 3.46.0 (tests/data/btree.kat, made by oracle/kat/gen.sh from
+# oracle/kat/btree.cases): up to four b-trees and eight cursors of one connection, on "kv", a VFS of named
+# in-memory files (tests/kvfs.lphc, and its twin in oracle/kat/kat.c). Each command is followed by its results,
+# the calls the VFS received as a count and a hash, the state of each open b-tree and cursor when it changed and
+# the memory in use when it changed. The port runs the same commands and must give the same lines.
+
+from sqlite.btree.btree import (BtreeOut, ErrMsgOut, btreeIntegrityCheck, btreeOpen, btreeClose, btreeSetCacheSize,
+                                btreeSetSpillSize,
+                                btreeSetMmapLimit, btreeSetPagerFlags, btreeSetPageSize, btreeGetPageSize,
+                                btreeGetReserveNoMutex, btreeGetRequestedReserve, btreeMaxPageCount,
+                                btreeSecureDelete, btreeSetAutoVacuum, btreeGetAutoVacuum, btreeNewDb,
+                                btreeBeginTransaction, btreeIncrVacuum, btreeCommitPhaseOne, btreeCommitPhaseTwo,
+                                btreeCommit, btreeTripAllCursors, btreeRollback, btreeBeginStmt, btreeSavepoint,
+                                btreeCursorOpen, btreeCursorSize, btreeCursorZero, btreeCloseCursor,
+                                btreeIntegerKey, btreeCursorPin, btreeCursorUnpin, btreeOffset, btreePayloadSize,
+                                btreeMaxRecordSize, btreePayload, btreePayloadChecked, btreePayloadFetch,
+                                btreePayloadFetchOffset, btreeFirst, btreeLast, btreeTableMoveto,
+                                btreeIndexMoveto, btreeEof, btreeRowCountEst, btreeNext, btreePrevious,
+                                btreeInsert, btreeTransferRow, btreeDelete, btreeCreateTable, btreeClearTable,
+                                btreeClearTableOfCursor, btreeDropTable, btreeGetMeta, btreeUpdateMeta,
+                                btreeCount, btreeGetFilename, btreeGetJournalname, btreeTxnState,
+                                btreeCheckpoint, btreeIsInBackup, btreeSchemaLocked, btreePutData,
+                                btreeIncrblobCursor, btreeSetVersion, btreeCursorHasHint, btreeIsReadonly,
+                                headerSizeBtree, btreeClearCache, btreeLastPage, btreeClearCursor,
+                                btreeCursorHasMoved, btreeCursorRestore, btreeCursorHintFlags);
+from sqlite.btree.btreeint import (Btree, BtShared, BtCursor, BtreePayload, TRANS_NONE, TRANS_WRITE, CURSOR_VALID,
+                                   CURSOR_FAULT, BTCF_WriteFlag, BTCF_Incrblob, BTS_READ_ONLY, BTREE_SINGLE,
+                                   BTREE_PREFORMAT,
+                                   CURSOR_INVALID);
+from sqlite.pager.pager import (DbPageOut, pagerGet, pagerUnref, pagerGetData, pendingByte, setPendingByte,
+                                configStmtjrnlSpill);
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, keyInfoAlloc, allocUnpackedRecord, freeUnpackedRecord,
+                                recordUnpack);
+from sqlite.vdbe.vdbemem import (Mem);
+from sqlite.db import (Sqlite3);
+from sqlite.consts import (SQLITE_NOMEM);
+from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.os.os import (Sqlite3Vfs, IntOut);
+from sqlite.tests.kvfs import (decimal, kvEnvCommand, kvVfs, kvReset, kvLog, kvTakeLog, kvSetQuiet, kvSetDigest,
+                               kvHash, hexOf, hex8, textOf);
+from sqlite.util.random import (setPrngSeed);
+from sqlite.mem.malloc import (memoryUsed, memCharge, memRelease, hardHeapLimit64, softHeapLimit64, mallocEnd);
+from sqlite.util.bytes import (ByteBuf, putByte, putVarint, textBytes);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+func bit(b: bool): string {
+    return if (b) { "1" } else { "0" };
+}
+
+# How many more times the busy handler answers 1.
+class BusyCount {
+    pub var n: int = 0;
+    pub new() {}
+}
+
+# The progress handler's state: the call that answers 1 (0: none) and the calls so far.
+class ProgressCount {
+    pub var k: int = 0;
+    pub var n: int = 0;
+    pub new() {}
+}
+
+const NBTREE: int = 4;
+const NCUR: int = 8;
+
+# The connection, b-trees and cursors of the commands.
+class Rig {
+    pub var kv: Sqlite3Vfs;
+    pub var db: Sqlite3;
+    pub var bts: list[Option[Btree]] = [None, None, None, None];
+    pub var curs: list[Option[BtCursor]] = [None, None, None, None, None, None, None, None];
+    pub var curBt: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];       # the b-tree of each cursor
+    pub var curCharge: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];   # what each cursor is charged (C: sqlite3_malloc)
+    pub var blobSize: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];    # the size of the row a cursor was made to write in
+    pub var keys: list[Option[KeyInfo]] = [None, None, None];  # [n]: an index of n key fields out of 2
+    pub var busy: BusyCount = BusyCount();
+    pub var progress: ProgressCount = ProgressCount();
+    pub var failed: list[bool] = [false, false, false, false];   # a write failed, not rolled back since
+    pub var lastBt: list[list[string]] = [[], [], [], []];
+    pub var lastCur: list[list[string]] = [[], [], [], [], [], [], [], []];
+    pub var quiet: bool = false;           # C prints nothing: results are not worked out
+    pub var lastMem: int = -1;
+    pub var base: int = 0;
+
+    pub new(kv: Sqlite3Vfs, db: Sqlite3) {
+        this.kv = kv;
+        this.db = db;
+    }
+}
+
+# C: kbBusy
+safe func busyOf(b0: BusyCount): fn(int): int {
+    return func(n: int): int {
+        let b = b0;
+        var r = 0;
+        safe {
+            if (b.n > 0) {
+                b.n -= 1;
+                kvLog("busy " + str(n) + " 1");
+                r = 1;
+            } else {
+                kvLog("busy " + str(n) + " 0");
+            }
+        }
+        return r;
+    };
+}
+
+# The progress handler of the command "progress": logged, and 1 (interrupt) at its k-th call.
+# C: kbProgress
+safe func progressOf(p0: ProgressCount): fn(): int {
+    return func(): int {
+        let p = p0;
+        var r = 0;
+        safe {
+            p.n += 1;
+            if (p.n == p.k) { r = 1; }
+            kvLog("progress " + str(p.n) + " " + str(r));
+        }
+        return r;
+    };
+}
+
+# The filename a command gives: "-" is no name, "''" the empty name; laid out as the pager expects (name, 0, 0).
+func nameOf(zArg: string): Option[list[uint8]] {
+    if (zArg == "-") { return None; }
+    var out: list[uint8] = [];
+    if (zArg != "''") {
+        for (c in textBytes(zArg)) { out.push(c); }
+    }
+    out.push(0 as uint8);
+    out.push(0 as uint8);
+    return Some(out);
+}
+
+# The state of a b-tree as kat.c prints it (kbState): fields separated by spaces.
+safe func btState(p: Btree): list[string] {
+    let pBt = p.pBt.unwrap();
+    let pPager = pBt.pPager;
+    var nCur = 0;
+    var pC = pBt.pCursor;
+    while (true) {
+        match (pC) {
+            Some(c) => {
+                nCur += 1;
+                pC = c.pNext;
+            }
+            None => { break; }
+        }
+    }
+    return ["it" + str(pBt.inTransaction), "nt" + str(pBt.nTransaction), "np" + str(pBt.nPage),
+            "fl" + hexOf(pBt.btsFlags), "ps" + str(pBt.pageSize), "us" + str(pBt.usableSize),
+            "av" + bit(pBt.autoVacuum), "iv" + bit(pBt.incrVacuum), "dt" + bit(pBt.bDoTruncate),
+            "ml" + str(pBt.maxLocal), "mn" + str(pBt.minLocal), "xl" + str(pBt.maxLeaf), "nl" + str(pBt.minLeaf),
+            "m1" + str(pBt.max1bytePayload), "of" + hexOf(pBt.openFlags), "p1" + bit(pBt.pPage1 != None),
+            "nc" + str(nCur), "hc" + bit(pBt.pHasContent != None), "ts" + bit(pBt.pTmpSpace != None),
+            "pf" + str(pBt.nPreformatSize), "T" + str(p.inTrans), "ib" + bit(p.hasIncrblobCur),
+            "bk" + str(p.nBackup), "dv" + str(p.iBDataVersion), "pe" + str(pPager.eState),
+            "pl" + str(pPager.eLock), "ds" + str(pPager.dbSize), "rf" + str(pPager.pPCache.refCount())];
+}
+
+# The state of a cursor as kat.c prints it (kbState).
+safe func curState(pC: BtCursor): list[string] {
+    var out = ["e" + str(pC.eState), "f" + hexOf(pC.curFlags), "pf" + hexOf(pC.curPagerFlags),
+               "h" + hexOf(pC.hints), "sk" + str(pC.skipNext), "ip" + str(pC.iPage), "ix" + str(pC.ix),
+               "ik" + bit(pC.curIntKey), "r" + str(pC.pgnoRoot), "nk" + str(pC.nKey), "k" + bit(pC.pKey != None)];
+    if (pC.info.nSize != 0) {
+        out.push("in" + str(pC.info.nSize) + "." + str(pC.info.nKey) + "." + str(pC.info.nPayload) + "."
+                 + str(pC.info.nLocal));
+    } else {
+        out.push("in0");
+    }
+    var s = "pg";
+    var i = 0;
+    while (i < pC.iPage) {
+        s = s + str(pC.apPage[i].unwrap().pgno) + "." + str(pC.aiIdx[i]) + "/";
+        i += 1;
+    }
+    if (pC.iPage >= 0) { s = s + str(pC.pPage.unwrap().pgno); }
+    out.push(s);
+    return out;
+}
+
+# The fields of a state that differ from those of `was` (all of them when `was` is empty), as text.
+# C: kbDiff
+func stateText(now: list[string], was: list[string]): string {
+    var out = "";
+    var i = 0;
+    while (i < now.len()) {
+        if (was.len() == 0 || now[i] != was[i]) { out = out + " " + now[i]; }
+        i += 1;
+    }
+    return out;
+}
+
+# The byte i of the content of seed s.
+# C: kbByte
+func rowByte(s: int, i: int): int {
+    return (s * 131 + i * 7 + (i >> 8) * 13) & 255;
+}
+
+# C: kbData
+func rowData(n: int, seed: int): ByteBuf {
+    let b = ByteBuf(n);
+    var i = 0;
+    while (i < n) {
+        putByte(edits: b, i, seed * 131 + i * 7 + (i >> 8) * 13);
+        i += 1;
+    }
+    return b;
+}
+
+func varintLen(v0: int): int {
+    var n = 1;
+    var v = v0 >> 7;
+    while (v != 0) {
+        n += 1;
+        v = v >> 7;
+    }
+    return n;
+}
+
+# An index key: the record of an integer (8 bytes) and a blob of nBlob bytes of a seed.
+# C: kbRecord
+func recordOf(iKey: int, nBlob: int, seed: int): ByteBuf {
+    let nHdr = 2 + varintLen(12 + 2 * nBlob);
+    let b = ByteBuf(nHdr + 8 + nBlob);
+    putByte(edits: b, 0, nHdr);
+    putByte(edits: b, 1, 6);
+    var n = 2 + putVarint(edits: b, 2, (12 + 2 * nBlob) as uint64);
+    var i = 0;
+    while (i < 8) {
+        putByte(edits: b, n, (iKey >> (56 - 8 * i)) & 255);
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < nBlob) {
+        putByte(edits: b, n, rowByte(seed, i));
+        n += 1;
+        i += 1;
+    }
+    return b;
+}
+
+# A hash of the whole payload of the row a cursor is on, or of its error.
+# C: kbRowHash
+safe func rowHash(pC: BtCursor): int {
+    let n = btreePayloadSize(pC);
+    let a = ByteBuf(n + 1);
+    let rc = btreePayload(pC, 0, n, a, 0);
+    return if (rc != 0) { 0xE0000000 + rc } else { kvHash(a, 0, n) };
+}
+
+# C: kbInsert
+safe func insertRow(pC: BtCursor, iKey: int, nData: int, seed: int, nZero: int, flags: int, seek: int): int {
+    let x = BtreePayload();
+    x.nKey = iKey;
+    x.pData = Some(rowData(nData, seed));
+    x.nData = nData;
+    x.nZero = nZero;
+    return btreeInsert(pC, x, flags, seek);
+}
+
+# C: kbIndexInsert
+safe func insertKey(pC: BtCursor, iKey: int, nBlob: int, seed: int, flags: int, seek: int, bMem: bool): int {
+    let x = BtreePayload();
+    let a = recordOf(iKey, nBlob, seed);
+    x.pKey = Some(a);
+    x.nKey = a.len();
+    var pR: Option[UnpackedRecord] = None;
+    if (bMem) {
+        let pKeyInfo = pC.pKeyInfo.unwrap();
+        pR = allocUnpackedRecord(pKeyInfo);
+        match (pR) {
+            Some(r) => {
+                recordUnpack(pKeyInfo, a.len(), a, 0, r);
+                var aMem: list[Mem] = [];
+                var i = 0;
+                while (i < r.nField) {
+                    aMem.push(r.aMem[i]);
+                    i += 1;
+                }
+                x.aMem = aMem;
+            }
+            None => { return SQLITE_NOMEM; }
+        }
+    }
+    let rc = btreeInsert(pC, x, flags, seek);
+    match (pR) {
+        Some(r) => { freeUnpackedRecord(r); }
+        None => {}
+    }
+    return rc;
+}
+
+# C: kbIndexSeek; returns [rc, res, eqSeen]
+safe func seekKey(pC: BtCursor, iKey: int, nBlob: int, seed: int, defaultRc: int, nField: int): list[int] {
+    let a = recordOf(iKey, nBlob, seed);
+    let pKeyInfo = pC.pKeyInfo.unwrap();
+    match (allocUnpackedRecord(pKeyInfo)) {
+        Some(r) => {
+            recordUnpack(pKeyInfo, a.len(), a, 0, r);
+            r.defaultRc = defaultRc;
+            if (nField > 0) { r.nField = nField; }
+            r.eqSeen = false;                  # as OP_SeekGE does
+            let res = IntOut();
+            res.v = -9;
+            let rc = btreeIndexMoveto(pC, r, res);
+            let eq = if (r.eqSeen) { 1 } else { 0 };
+            freeUnpackedRecord(r);
+            return [rc, res.v, eq];
+        }
+        None => { return [SQLITE_NOMEM, -9, 0]; }
+    }
+}
+
+# C: kbWritable
+safe func writable(pC: BtCursor): bool {
+    let pBt = pC.pBt.unwrap();
+    return (pC.curFlags & BTCF_WriteFlag) != 0 && pBt.inTransaction == TRANS_WRITE
+           && (pBt.btsFlags & BTS_READ_ONLY) == 0;
+}
+
+const BT_COMMANDS: string = " close pagesize info cachesize spill mmap flags maxpage secure autovac begin commit1"
+    + " commit2 commit rollback stmt sp incrvac create drop clear meta setmeta newdb setversion checkpoint"
+    + " clearcache lastpage tripall dump dumpv check ";
+const WR_COMMANDS: string = " commit1 stmt sp incrvac create drop clear setmeta newdb ";
+const RD_COMMANDS: string = " meta lastpage dump dumpv check ";
+const CUR_COMMANDS: string = " closecur first last next prev eof seek iseek insert iinsert delete key size data"
+    + " datac fetch maxrec offset count rowest pin unpin hints hasmoved restore clearcur putdata incrblob cleartab"
+    + " scan rscan fill ifill delrange idel idelrange ";
+const VALID_COMMANDS: string = " key size data fetch offset maxrec ";
+const RANGE_COMMANDS: string = " data datac putdata ";
+const WRCUR_COMMANDS: string = " insert iinsert delete putdata cleartab fill ifill delrange idel idelrange ";
+const AFTER_FAIL_COMMANDS: string = " rollback close closecur info ";
+const WRITE_COMMANDS: string = " insert iinsert delete fill ifill delrange idel idelrange create drop clear cleartab"
+    + " setmeta incrvac putdata transfer newdb commit1 commit stmt sp setversion ";
+const BT_WRITE_COMMANDS: string = " create drop clear setmeta incrvac newdb commit1 commit stmt sp setversion ";
+const ANYTIME_COMMANDS: string = " closecur eof pin unpin hints hasmoved clearcur ";
+
+# Whether a command may run. The b-tree's functions rely on what the VDBE guarantees (a transaction is open, a
+# cursor that is read is on a row, ...), and a case in which an earlier command failed may no longer guarantee
+# it: such a command prints "< skip" and does nothing.
+# C: kbAllowed
+safe func allowed(g: Rig, f: list[string]): bool {
+    let c = f[0];
+    let key = " " + c + " ";
+    if (c == "open") { return g.bts[decimal(f[1])] == None; }
+    # after a write failed, the VDBE rolls back: nothing else is done with the b-tree or its cursors
+    if (AFTER_FAIL_COMMANDS.indexOf(key) < 0) {
+        if (BT_COMMANDS.indexOf(key) >= 0 && g.failed[decimal(f[1])]) { return false; }
+        if (c == "cursor" && g.failed[decimal(f[2])]) { return false; }
+        if (c == "transfer" && g.curs[decimal(f[2])] != None && g.failed[g.curBt[decimal(f[2])]]) { return false; }
+        if ((CUR_COMMANDS.indexOf(key) >= 0 || c == "transfer") && g.curs[decimal(f[1])] != None
+            && g.failed[g.curBt[decimal(f[1])]]) {
+            return false;
+        }
+    }
+    if (BT_COMMANDS.indexOf(key) >= 0) {
+        match (g.bts[decimal(f[1])]) {
+            Some(p) => {
+                # a transaction ends with its cursors closed, unless another statement is reading (dbreads 2):
+                # then it becomes a read transaction
+                if (c == "commit" || c == "commit2" || c == "rollback") {
+                    var nRead = 0;     # cursors that the command leaves usable
+                    var nWrite = 0;
+                    let bOthers = g.db.nVdbeRead > 1;
+                    var pC = p.pBt.unwrap().pCursor;
+                    while (true) {
+                        match (pC) {
+                            Some(cur) => {
+                                if (cur.eState != CURSOR_FAULT) {
+                                    if ((cur.curFlags & BTCF_WriteFlag) != 0) { nWrite += 1; } else { nRead += 1; }
+                                }
+                                pC = cur.pNext;
+                            }
+                            None => { break; }
+                        }
+                    }
+                    if (c == "rollback") {
+                        # a rollback with a trip code trips the write cursors, or every cursor; without one it
+                        # has no write cursor
+                        if (decimal(f[2]) == 0) {
+                            if (nWrite > 0 || (nRead > 0 && !bOthers)) { return false; }
+                        } else if (decimal(f[3]) != 0 && nRead > 0 && !bOthers) {
+                            return false;
+                        }
+                    } else if (nRead + nWrite > 0 && !bOthers && p.inTrans != TRANS_NONE) {
+                        return false;
+                    }
+                }
+                if (c == "commit2" && p.inTrans == TRANS_WRITE) {
+                    # the second phase of a commit follows a first phase that succeeded
+                    let e = p.pBt.unwrap().pPager.eState;
+                    return e == 2 || e == 5;
+                }
+                if (WR_COMMANDS.indexOf(key) >= 0) {
+                    return p.inTrans == TRANS_WRITE && p.pBt.unwrap().inTransaction == TRANS_WRITE;
+                }
+                if (RD_COMMANDS.indexOf(key) >= 0) { return p.inTrans != TRANS_NONE; }
+                # the largest page count is asked of a pager that has read the size of its file
+                if (c == "maxpage") { return p.pBt.unwrap().pPager.eState != 0; }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    if (c == "cursor") {
+        match (g.bts[decimal(f[2])]) {
+            Some(p) => {
+                if (g.curs[decimal(f[1])] != None || p.inTrans == TRANS_NONE) { return false; }
+                if (decimal(f[4]) != 0
+                    && (p.inTrans != TRANS_WRITE || (p.pBt.unwrap().btsFlags & BTS_READ_ONLY) != 0)) {
+                    return false;
+                }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    if (c == "transfer") {
+        match (g.curs[decimal(f[1])]) {
+            Some(pD) => {
+                match (g.curs[decimal(f[2])]) {
+                    Some(pS) => {
+                        return writable(pD) && pS.eState == CURSOR_VALID && pD.iPage >= 0
+                               && (pD.pKeyInfo == None) == (pS.pKeyInfo == None);
+                    }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+    if (CUR_COMMANDS.indexOf(key) >= 0) {
+        match (g.curs[decimal(f[1])]) {
+            Some(pC) => {
+                if (c == "key" && pC.pKeyInfo != None) { return false; }
+                # bytes are read and written inside the row. A cursor that is not on a row is given to the
+                # checked read and to the write when it has no row to go back to, or, the checked read, for no
+                # bytes
+                if (RANGE_COMMANDS.indexOf(key) >= 0) {
+                    if (pC.pBtree.unwrap().inTrans == TRANS_NONE) { return false; }
+                    if (c == "putdata"
+                        && (!writable(pC) || pC.pKeyInfo != None || (pC.curFlags & BTCF_Incrblob) == 0)) {
+                        return false;
+                    }
+                    if (pC.eState == CURSOR_VALID) {
+                        return decimal(f[2]) + decimal(f[3]) <= btreePayloadSize(pC);
+                    }
+                    if (c == "data") { return false; }
+                    if (pC.eState == CURSOR_INVALID) { return true; }
+                    # a cursor made to write in a row goes back to that row
+                    if ((pC.curFlags & BTCF_Incrblob) != 0) {
+                        return decimal(f[2]) + decimal(f[3]) <= g.blobSize[decimal(f[1])];
+                    }
+                    return c == "datac" && decimal(f[2]) == 0 && decimal(f[3]) == 0;
+                }
+                # the number of rows is estimated from a leaf
+                if (c == "rowest") { return pC.eState == CURSOR_VALID && pC.pPage.unwrap().leaf; }
+                if (VALID_COMMANDS.indexOf(key) >= 0) { return pC.eState == CURSOR_VALID; }
+                if (c == "incrblob") { return pC.eState == CURSOR_VALID && pC.pKeyInfo == None; }
+                if (WRCUR_COMMANDS.indexOf(key) >= 0) {
+                    if (!writable(pC)) { return false; }
+                    if (c == "insert" && decimal(f[7]) != 0) { return pC.pKeyInfo == None && pC.iPage >= 0; }
+                    if (c == "iinsert" && decimal(f[6]) != 0) { return pC.pKeyInfo != None && pC.iPage >= 0; }
+                    if (c == "insert" || c == "fill" || c == "delrange") { return pC.pKeyInfo == None; }
+                    if (c == "iinsert" || c == "ifill" || c == "idel" || c == "idelrange") {
+                        return pC.pKeyInfo != None;
+                    }
+                    return true;
+                }
+                let inTrans = pC.pBtree.unwrap().inTrans != TRANS_NONE;
+                if (c == "seek") { return pC.pKeyInfo == None && inTrans; }
+                if (c == "iseek") { return pC.pKeyInfo != None && inTrans; }
+                # a cursor is restored when it is found to have moved
+                if (c == "restore") { return pC.eState != CURSOR_VALID && inTrans; }
+                if (ANYTIME_COMMANDS.indexOf(key) < 0) {
+                    # the cursor moves or reads: its b-tree is in a transaction
+                    return inTrans;
+                }
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+    return true;
+}
+
+# Runs one command; returns its results, without the "< ".
+# C: katBtreeCmd
+safe func run(g0: Rig, f0: list[string]): list[string] {
+    let g = g0;
+    var f = f0;
+    while (f.len() < 16) { f.push("0"); }
+    var out: list[string] = [];
+    let cmd = f[0];
+    let k = decimal(f[1]);
+    let a2 = decimal(f[2]);
+    let a3 = decimal(f[3]);
+    let a4 = decimal(f[4]);
+    let a5 = decimal(f[5]);
+    var rc = 0;
+    var ran = true;
+    if (!allowed(g, f)) {
+        out.push("skip");
+        ran = false;
+    } else if (kvEnvCommand(f, g.quiet, edits: out)) {
+        # a command about the files or the process
+    } else if (cmd == "dbflags") {
+        g.db.flags = k;
+    } else if (cmd == "dbreads") {
+        g.db.nVdbeRead = k;
+    } else if (cmd == "dbsp") {
+        g.db.nSavepoint = k;
+    } else if (cmd == "progress") {
+        # progress n k: a progress handler called every n steps, that answers 1 (interrupt) at its k-th call and
+        # 0 at the others (k 0: always 0); n 0 removes it
+        g.progress.k = a2;
+        g.progress.n = 0;
+        g.db.nProgressOps = if (k > 0) { k } else { 0 };
+        g.db.hasProgress = k > 0;
+        if (k > 0) { g.db.xProgress = progressOf(g.progress); }
+    } else if (cmd == "interrupt") {
+        # interrupt v: sets (1) or clears (0) the connection's interrupted flag
+        g.db.isInterrupted = k != 0;
+    } else if (cmd == "busy") {
+        g.busy.n = k;
+    } else if (cmd == "open") {
+        let po = BtreeOut();
+        rc = btreeOpen(g.kv, nameOf(f[2]), g.db, po, a3, a4);
+        g.bts[k] = po.p;
+        g.failed[k] = false;
+        out.push("open " + str(rc) + " " + bit(g.bts[k] != None));
+    } else if (BT_COMMANDS.indexOf(" " + cmd + " ") >= 0) {
+        rc = runBtree(g, f, g.bts[k].unwrap(), edits: out);
+    } else if (cmd == "cursor") {
+        # cursor c b root wrFlag nKeyField: a table cursor if nKeyField is 0
+        let charge = memCharge(btreeCursorSize());
+        if (charge == 0) {
+            out.push("cursor " + str(SQLITE_NOMEM));
+        } else {
+            let pC = BtCursor();
+            btreeCursorZero(pC);
+            rc = btreeCursorOpen(g.bts[a2].unwrap(), a3, a4, if (a5 != 0) { g.keys[a5] } else { None }, pC);
+            if (rc != 0) {
+                # a cursor that did not open is not on the list of its b-tree
+                memRelease(charge);
+            } else {
+                g.curs[k] = Some(pC);
+                g.curBt[k] = a2;
+                g.curCharge[k] = charge;
+            }
+            out.push("cursor " + str(rc));
+        }
+    } else if (cmd == "transfer") {
+        # transfer dest src key flags: the row of src made ready in dest's b-tree, then inserted there. A key
+        # of an index is added after the last one, as the VDBE does: the keys come in order
+        let pD = g.curs[k].unwrap();
+        let pS = g.curs[a2].unwrap();
+        var seek = 0;
+        if (pD.pKeyInfo != None) {
+            rc = btreeLast(pD, IntOut());
+            seek = -1;
+        }
+        if (rc == 0) { rc = btreeTransferRow(pD, pS, a3); }
+        if (rc == 0) {
+            let x = BtreePayload();
+            if (pD.pKeyInfo != None) {
+                # an index is given the key to seek with
+                let nKey = btreePayloadSize(pS);
+                let aKey = ByteBuf(nKey + 1);
+                rc = btreePayload(pS, 0, nKey, aKey, 0);
+                x.pKey = Some(aKey);
+                x.nKey = nKey;
+            } else {
+                x.nKey = a3;
+            }
+            if (rc == 0) { rc = btreeInsert(pD, x, BTREE_PREFORMAT | a4, seek); }
+        }
+        out.push("transfer " + str(rc));
+    } else if (CUR_COMMANDS.indexOf(" " + cmd + " ") >= 0) {
+        let pC = g.curs[k].unwrap();
+        if (cmd == "closecur") {
+            # a b-tree opened for one table closes with its last cursor
+            let pBt = pC.pBt.unwrap();
+            let bLast = (pBt.openFlags & BTREE_SINGLE) != 0 && pBt.pCursor == Some(pC) && pC.pNext == None;
+            rc = btreeCloseCursor(pC);
+            memRelease(g.curCharge[k]);
+            g.curs[k] = None;
+            if (bLast) { g.bts[g.curBt[k]] = None; }
+            out.push("closecur " + str(rc) + " " + bit(bLast));
+        } else {
+            rc = runCursor(g, f, pC, edits: out);
+        }
+    } else {
+        out.push("unknown command " + cmd);
+    }
+    # a write that failed (a commit that found the file busy can be tried again)
+    if (rc != 0 && ran && WRITE_COMMANDS.indexOf(" " + cmd + " ") >= 0) {
+        if (cmd == "putdata" && rc == 4) {
+            # the row of the cursor is gone: the statement ends, the transaction goes on
+        } else if ((cmd != "commit1" && cmd != "commit") || (rc & 0xff) != 5) {
+            let iBt = if (BT_WRITE_COMMANDS.indexOf(" " + cmd + " ") >= 0) { k } else { g.curBt[k] };
+            g.failed[iBt] = true;
+        }
+    }
+    var log = kvTakeLog();
+    for (l in log) { out.push(l); }
+    # C: kbState
+    var i = 0;
+    while (i < NBTREE) {
+        match (g.bts[i]) {
+            Some(p) => {
+                let now = btState(p);
+                let text = stateText(now, g.lastBt[i]);
+                if (text != "") { out.push("bt " + str(i) + text); }
+                g.lastBt[i] = now;
+            }
+            None => { g.lastBt[i] = []; }
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < NCUR) {
+        match (g.curs[i]) {
+            Some(pC) => {
+                let now = curState(pC);
+                let text = stateText(now, g.lastCur[i]);
+                if (text != "") { out.push("cu " + str(i) + text); }
+                g.lastCur[i] = now;
+            }
+            None => { g.lastCur[i] = []; }
+        }
+        i += 1;
+    }
+    if (memoryUsed() - g.base != g.lastMem) {
+        g.lastMem = memoryUsed() - g.base;
+        out.push("mem " + str(g.lastMem));
+    }
+    return out;
+}
+
+# Closes a b-tree, its cursors first. A b-tree opened for one table closes with its last cursor.
+# C: kbClose
+safe func closeBtree(g0: Rig, k: int): int {
+    let g = g0;
+    let p = g.bts[k].unwrap();
+    let bSingle = (p.pBt.unwrap().openFlags & BTREE_SINGLE) != 0;
+    var nClosed = 0;
+    var rc = 0;
+    var i = 0;
+    while (i < NCUR) {
+        match (g.curs[i]) {
+            Some(pC) => {
+                if (g.curBt[i] == k) {
+                    btreeCloseCursor(pC);
+                    memRelease(g.curCharge[i]);
+                    g.curs[i] = None;
+                    nClosed += 1;
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    if (!bSingle || nClosed == 0) { rc = btreeClose(p); }
+    g.bts[k] = None;
+    g.failed[k] = false;
+    return rc;
+}
+
+# The commands on a b-tree.
+safe func runBtree(g0: Rig, f: list[string], p: Btree, edits out: list[string]): int {
+    let g = g0;
+    let cmd = f[0];
+    let k = decimal(f[1]);
+    let a2 = decimal(f[2]);
+    let a3 = decimal(f[3]);
+    let a4 = decimal(f[4]);
+    var rc = 0;
+    if (cmd == "close") {
+        rc = closeBtree(g, k);
+        out.push("close " + str(rc));
+    } else if (cmd == "pagesize") {
+        # pagesize b size reserve fix
+        rc = btreeSetPageSize(p, a2, a3, a4);
+        out.push("pagesize " + str(rc) + " " + str(btreeGetPageSize(p)));
+    } else if (cmd == "info") {
+        let zJ = btreeGetJournalname(p);
+        out.push("info " + str(btreeGetPageSize(p)) + " " + str(btreeGetReserveNoMutex(p)) + " "
+                 + str(btreeGetRequestedReserve(p)) + " " + str(btreeGetAutoVacuum(p)) + " "
+                 + bit(btreeIsReadonly(p)) + " " + str(btreeTxnState(Some(p))) + " " + bit(btreeIsInBackup(p)) + " "
+                 + str(btreeSchemaLocked(p)) + " [" + textOf(btreeGetFilename(p)) + "] ["
+                 + (if (zJ.len() > 0) { textOf(zJ) } else { "~" }) + "] " + str(btreeSecureDelete(Some(p), -1)) + " "
+                 + str(headerSizeBtree()));
+    } else if (cmd == "cachesize") {
+        out.push("cachesize " + str(btreeSetCacheSize(p, a2)));
+    } else if (cmd == "spill") {
+        out.push("spill " + str(btreeSetSpillSize(p, a2)));
+    } else if (cmd == "mmap") {
+        out.push("mmap " + str(btreeSetMmapLimit(p, a2)));
+    } else if (cmd == "flags") {
+        out.push("flags " + str(btreeSetPagerFlags(p, a2)));
+    } else if (cmd == "maxpage") {
+        out.push("maxpage " + str(btreeMaxPageCount(p, a2 & 0xFFFFFFFF)));
+    } else if (cmd == "secure") {
+        out.push("secure " + str(btreeSecureDelete(Some(p), a2)));
+    } else if (cmd == "autovac") {
+        out.push("autovac " + str(btreeSetAutoVacuum(p, a2)));
+    } else if (cmd == "begin") {
+        # begin b wrflag
+        let ver = IntOut();
+        ver.v = -1;
+        rc = btreeBeginTransaction(p, a2, Some(ver));
+        out.push("begin " + str(rc) + " " + str(ver.v));
+    } else if (cmd == "commit1") {
+        let zSuper = if (f[2] == "-" || f[2] == "0") { None } else { nameOf(f[2]) };
+        rc = btreeCommitPhaseOne(p, zSuper);
+        out.push("commit1 " + str(rc));
+    } else if (cmd == "commit2") {
+        out.push("commit2 " + str(btreeCommitPhaseTwo(p, a2)));
+    } else if (cmd == "commit") {
+        rc = btreeCommit(p);
+        out.push("commit " + str(rc));
+    } else if (cmd == "rollback") {
+        # rollback b tripCode writeOnly
+        out.push("rollback " + str(btreeRollback(p, a2, a3)));
+        g.failed[k] = false;
+    } else if (cmd == "stmt") {
+        rc = btreeBeginStmt(p, a2);
+        out.push("stmt " + str(rc));
+    } else if (cmd == "sp") {
+        # sp b op iSavepoint
+        rc = btreeSavepoint(Some(p), a2, a3);
+        out.push("sp " + str(rc));
+    } else if (cmd == "incrvac") {
+        rc = btreeIncrVacuum(p);
+        out.push("incrvac " + str(rc));
+    } else if (cmd == "create") {
+        let root = IntOut();
+        rc = btreeCreateTable(p, root, a2);
+        out.push("create " + str(rc) + " " + str(root.v));
+    } else if (cmd == "drop") {
+        let moved = IntOut();
+        moved.v = -1;
+        rc = btreeDropTable(p, a2, moved);
+        out.push("drop " + str(rc) + " " + str(moved.v));
+    } else if (cmd == "clear") {
+        # clear b root wantCount
+        let n = IntOut();
+        rc = btreeClearTable(p, a2, if (a3 != 0) { Some(n) } else { None });
+        out.push("clear " + str(rc) + " " + str(n.v));
+    } else if (cmd == "meta") {
+        let v = IntOut();
+        btreeGetMeta(p, a2, v);
+        out.push("meta " + str(v.v));
+    } else if (cmd == "setmeta") {
+        rc = btreeUpdateMeta(p, a2, a3 & 0xFFFFFFFF);
+        out.push("setmeta " + str(rc));
+    } else if (cmd == "newdb") {
+        rc = btreeNewDb(p);
+        out.push("newdb " + str(rc));
+    } else if (cmd == "setversion") {
+        rc = btreeSetVersion(p, a2);
+        out.push("setversion " + str(rc));
+    } else if (cmd == "checkpoint") {
+        let nLog = IntOut();
+        let nCkpt = IntOut();
+        nLog.v = -1;
+        nCkpt.v = -1;
+        rc = btreeCheckpoint(Some(p), a2, Some(nLog), Some(nCkpt));
+        out.push("checkpoint " + str(rc) + " " + str(nLog.v) + " " + str(nCkpt.v));
+    } else if (cmd == "clearcache") {
+        btreeClearCache(p);
+    } else if (cmd == "lastpage") {
+        out.push("lastpage " + str(btreeLastPage(p)));
+    } else if (cmd == "check") {
+        # check b mxErr nRoot root...: the integrity check of the trees with these roots (a first root 0: of some
+        # of the trees only). Prints the result, the number of errors and the rows counted in each tree, then a
+        # line for each line of the message.
+        var aRoot: list[int] = [];
+        var aCnt: list[Mem] = [];
+        var i = 0;
+        while (i < a3) {
+            aRoot.push(decimal(f[4 + i]));
+            aCnt.push(Mem());
+            i += 1;
+        }
+        let nErr = IntOut();
+        let zOut = ErrMsgOut();
+        rc = btreeIntegrityCheck(g.db, p, aRoot, aCnt, 0, a3, a2, nErr, zOut);
+        var line = "check " + str(rc) + " " + str(nErr.v);
+        for (m in aCnt) { line = line + " " + str(m.i); }
+        out.push(line);
+        match (zOut.z) {
+            Some(z) => {
+                # one line for each line of the message
+                var ln: list[uint8] = [];
+                for (b in z) {
+                    if ((b as int) == 10) {
+                        out.push("ck " + textOf(ln));
+                        ln = [];
+                    } else {
+                        ln.push(b);
+                    }
+                }
+                # (as in C, an empty last line, or an empty message, prints nothing)
+                if (ln.len() > 0) { out.push("ck " + textOf(ln)); }
+            }
+            None => {}
+        }
+    } else if (cmd == "tripall") {
+        out.push("tripall " + str(btreeTripAllCursors(Some(p), a2, a3)));
+    } else if (cmd == "dump" || cmd == "dumpv") {
+        # dump b: a hash of every page of the database as the pager has it; dumpv b: one line for each page
+        let pBt = p.pBt.unwrap();
+        let pendingPage = pendingByte() / pBt.pageSize + 1;
+        var h = 0;
+        rc = 0;
+        var pg = 1;
+        while (pg <= pBt.nPage && rc == 0) {
+            if (pg != pendingPage) {
+                let po = DbPageOut();
+                rc = pagerGet(pBt.pPager, pg, po, 0);
+                if (rc != 0) { break; }
+                let pPg = po.p.unwrap();
+                let hp = kvHash(pagerGetData(pPg), 0, pBt.pageSize);
+                if (cmd == "dumpv") { out.push("pg " + str(pg) + " " + hex8(hp)); }
+                h = (h * 31 + hp) & 0xFFFFFFFF;
+                pagerUnref(Some(pPg));
+            }
+            pg += 1;
+        }
+        out.push("dump " + str(rc) + " " + str(pBt.nPage) + " " + hex8(h));
+    }
+    return rc;
+}
+
+# The commands on a cursor.
+safe func runCursor(g0: Rig, f: list[string], pC: BtCursor, edits out: list[string]): int {
+    let g = g0;
+    let cmd = f[0];
+    let a2 = decimal(f[2]);
+    let a3 = decimal(f[3]);
+    let a4 = decimal(f[4]);
+    let a5 = decimal(f[5]);
+    let a6 = decimal(f[6]);
+    let a7 = decimal(f[7]);
+    let a8 = decimal(f[8]);
+    let a9 = decimal(f[9]);
+    var rc = 0;
+    if (cmd == "first") {
+        let res = IntOut();
+        res.v = -9;
+        rc = btreeFirst(pC, res);
+        out.push("first " + str(rc) + " " + str(res.v));
+    } else if (cmd == "last") {
+        let res = IntOut();
+        res.v = -9;
+        rc = btreeLast(pC, res);
+        out.push("last " + str(rc) + " " + str(res.v));
+    } else if (cmd == "next") {
+        out.push("next " + str(btreeNext(pC, a2)));
+    } else if (cmd == "prev") {
+        out.push("prev " + str(btreePrevious(pC, a2)));
+    } else if (cmd == "eof") {
+        out.push("eof " + bit(btreeEof(pC)));
+    } else if (cmd == "seek") {
+        # seek c key bias
+        let res = IntOut();
+        res.v = -9;
+        rc = btreeTableMoveto(pC, a2, a3, res);
+        out.push("seek " + str(rc) + " " + str(res.v));
+    } else if (cmd == "iseek") {
+        # iseek c key nBlob seed defaultRc nField
+        let r = seekKey(pC, a2, a3, a4, a5, a6);
+        # only the sign of res is defined: its size can be memcmp()'s, which differs between builds
+        let res = if (r[1] == -9) { -9 } else if (r[1] > 0) { 1 } else if (r[1] < 0) { -1 } else { 0 };
+        out.push("iseek " + str(r[0]) + " " + str(res) + " " + str(r[2]));
+    } else if (cmd == "insert") {
+        # insert c key nData seed nZero flags seekResult
+        rc = insertRow(pC, a2, a3, a4, a5, a6, a7);
+        out.push("insert " + str(rc));
+    } else if (cmd == "iinsert") {
+        # iinsert c key nBlob seed flags seekResult useMem
+        rc = insertKey(pC, a2, a3, a4, a5, a6, a7 != 0);
+        out.push("iinsert " + str(rc));
+    } else if (cmd == "delete") {
+        rc = btreeDelete(pC, a2 & 255);
+        out.push("delete " + str(rc));
+    } else if (cmd == "key") {
+        out.push("key " + str(btreeIntegerKey(pC)));
+    } else if (cmd == "size") {
+        out.push("size " + str(btreePayloadSize(pC)));
+    } else if (cmd == "data" || cmd == "datac") {
+        # data c offset amt: a hash of the bytes read
+        let a = ByteBuf(a3 + 1);
+        rc = if (cmd == "datac") {
+            btreePayloadChecked(pC, a2 & 0xFFFFFFFF, a3, a, 0)
+        } else {
+            btreePayload(pC, a2 & 0xFFFFFFFF, a3, a, 0)
+        };
+        out.push(cmd + " " + str(rc) + " " + hex8(kvHash(a, 0, a3)));
+    } else if (cmd == "fetch") {
+        let amt = IntOut();
+        let a = btreePayloadFetch(pC, amt);
+        out.push("fetch " + str(amt.v) + " " + hex8(kvHash(a, btreePayloadFetchOffset(pC), amt.v)));
+    } else if (cmd == "maxrec") {
+        out.push("maxrec " + str(btreeMaxRecordSize(pC)));
+    } else if (cmd == "offset") {
+        out.push("offset " + str(btreeOffset(pC)));
+    } else if (cmd == "count") {
+        let n = IntOut();
+        n.v = -1;
+        rc = btreeCount(g.db, pC, n);
+        out.push("count " + str(rc) + " " + str(n.v));
+    } else if (cmd == "rowest") {
+        out.push("rowest " + str(btreeRowCountEst(pC)));
+    } else if (cmd == "pin") {
+        btreeCursorPin(pC);
+    } else if (cmd == "unpin") {
+        btreeCursorUnpin(pC);
+    } else if (cmd == "hints") {
+        btreeCursorHintFlags(pC, a2);
+        out.push("hints " + bit(btreeCursorHasHint(pC, a2)));
+    } else if (cmd == "hasmoved") {
+        out.push("hasmoved " + bit(btreeCursorHasMoved(pC)));
+    } else if (cmd == "restore") {
+        let diff = IntOut();
+        diff.v = -9;
+        rc = btreeCursorRestore(pC, diff);
+        out.push("restore " + str(rc) + " " + str(diff.v));
+    } else if (cmd == "clearcur") {
+        btreeClearCursor(pC);
+    } else if (cmd == "putdata") {
+        # putdata c offset amt seed
+        rc = btreePutData(pC, a2 & 0xFFFFFFFF, a3, rowData(a3, a4), 0);
+        out.push("putdata " + str(rc));
+    } else if (cmd == "incrblob") {
+        g.blobSize[decimal(f[1])] = btreePayloadSize(pC);
+        btreeIncrblobCursor(pC);
+    } else if (cmd == "cleartab") {
+        rc = btreeClearTableOfCursor(pC);
+        out.push("cleartab " + str(rc));
+    } else if (cmd == "scan" || cmd == "rscan") {
+        # scan c limit: every row from the first on (rscan: from the last back), as a count and a hash of the
+        # keys and the content
+        let bRev = cmd == "rscan";
+        let res = IntOut();
+        var nRow = 0;
+        var h = 0;
+        rc = if (bRev) { btreeLast(pC, res) } else { btreeFirst(pC, res) };
+        while (rc == 0 && res.v == 0 && (a2 == 0 || nRow < a2)) {
+            if (pC.pKeyInfo == None) { h = (h * 31 + (btreeIntegerKey(pC) & 0xFFFFFFFF)) & 0xFFFFFFFF; }
+            h = (h * 31 + btreePayloadSize(pC)) & 0xFFFFFFFF;
+            h = (h * 31 + rowHash(pC)) & 0xFFFFFFFF;
+            nRow += 1;
+            rc = if (bRev) { btreePrevious(pC, 0) } else { btreeNext(pC, 0) };
+        }
+        out.push(cmd + " " + str(rc) + " " + str(nRow) + " " + hex8(h));
+    } else if (cmd == "fill") {
+        # fill c start count step nData nVar seed flags: rows start, start+step, ...; row i has nData + (i*37 mod
+        # nVar) bytes of seed+i
+        var iKey = a2;
+        rc = 0;
+        var i = 0;
+        while (i < a3 && rc == 0) {
+            rc = insertRow(pC, iKey, a5 + (if (a6 != 0) { (i * 37) % a6 } else { 0 }), a7 + i, 0, a8, 0);
+            iKey += a4;
+            i += 1;
+        }
+        out.push("fill " + str(rc) + " " + str(i));
+    } else if (cmd == "ifill") {
+        # ifill c start count step nBlob nVar seed flags useMem: the same for an index
+        var iKey = a2;
+        rc = 0;
+        var i = 0;
+        while (i < a3 && rc == 0) {
+            rc = insertKey(pC, iKey, a5 + (if (a6 != 0) { (i * 37) % a6 } else { 0 }), a7 + i, a8, 0, a9 != 0);
+            iKey += a4;
+            i += 1;
+        }
+        out.push("ifill " + str(rc) + " " + str(i));
+    } else if (cmd == "delrange") {
+        # delrange c start count step flags: the rows start, start+step, ... that exist are deleted
+        var iKey = a2;
+        rc = 0;
+        var nDel = 0;
+        var i = 0;
+        while (i < a3 && rc == 0) {
+            let res = IntOut();
+            rc = btreeTableMoveto(pC, iKey, 0, res);
+            if (rc == 0 && res.v == 0) {
+                rc = btreeDelete(pC, a5 & 255);
+                nDel += 1;
+            }
+            iKey += a4;
+            i += 1;
+        }
+        out.push("delrange " + str(rc) + " " + str(nDel));
+    } else if (cmd == "idel") {
+        # idel c key nBlob seed flags: the key is deleted if it exists
+        let r = seekKey(pC, a2, a3, a4, 0, 0);
+        rc = r[0];
+        if (rc == 0 && r[1] == 0) { rc = btreeDelete(pC, a5 & 255); }
+        out.push("idel " + str(rc) + " " + str(r[1]));
+    } else if (cmd == "idelrange") {
+        # idelrange c start count step nBlob nVar seed flags: the keys ifill made with the same numbers are deleted
+        var iKey = a2;
+        var nDel = 0;
+        var i = 0;
+        while (i < a3 && rc == 0) {
+            let r = seekKey(pC, iKey, a5 + (if (a6 != 0) { (i * 37) % a6 } else { 0 }), a7 + i, 0, 0);
+            rc = r[0];
+            if (rc == 0 && r[1] == 0) {
+                rc = btreeDelete(pC, a8 & 255);
+                nDel += 1;
+            }
+            iKey += a4;
+            i += 1;
+        }
+        out.push("idelrange " + str(rc) + " " + str(nDel));
+    }
+    return rc;
+}
+
+# What a case left open is closed, and its settings undone.
+# C: katBtreeEnd
+safe func endCase(g0: Rig): void {
+    let g = g0;
+    var i = 0;
+    while (i < NBTREE) {
+        if (g.bts[i] != None) { closeBtree(g, i); }
+        g.failed[i] = false;
+        g.lastBt[i] = [];
+        i += 1;
+    }
+    i = 0;
+    while (i < NCUR) {
+        g.lastCur[i] = [];
+        i += 1;
+    }
+    g.busy.n = 0;
+    g.db.flags = 0;
+    g.db.nSavepoint = 0;
+    g.db.nVdbeRead = 0;
+    g.db.mallocFailed = false;
+    g.db.isInterrupted = false;
+    g.quiet = false;
+    kvTakeLog();
+    hardHeapLimit64(0);
+    softHeapLimit64(0);
+    setPendingByte(0x40000000);
+    configStmtjrnlSpill(64 * 1024);
+}
+
+# Runs the cases lo <= i < hi of tests/data/btree.kat (counted from 0) and compares their results with C's; the
+# file must hold NCASE cases.
+pub func btreeKnownAnswers(lo: int, hi: int): void {
+    # C: sqlite3_initialize() with the default configuration
+    safe {
+        pcacheShutdown();
+        mallocEnd();
+        configCoreMutex(true);
+        configPagecache(false, 0, 20);
+        pcacheInitialize();
+    }
+    var kv: Option[Sqlite3Vfs] = None;
+    safe { kv = Some(kvVfs()); }
+    let db = Sqlite3();
+    let g = Rig(kv.unwrap(), db);
+    safe {
+        db.busyHandler.xBusyHandler = busyOf(g.busy);
+        db.busyHandler.hasBusyHandler = true;
+        g.keys[1] = keyInfoAlloc(db, 1, 1);
+        g.keys[2] = keyInfoAlloc(db, 2, 0);
+        kvSetDigest(true);
+    }
+    let lines = katLines("btree.kat");
+    var pos = 0;
+    var nCase = 0;
+    var nCmd = 0;
+    var nAnswer = 0;
+    # The lines that differ from C's, a few of them: one run shows more than the first.
+    var bad: list[string] = [];
+    var quiet = false;
+    var caseName = "";
+    var ran = false;          # whether a case of the range has run
+    while (pos < lines.len() && bad.len() < 8) {
+        let line = lines[pos];
+        pos += 1;
+        if (line.startsWith("case ")) {
+            if (nCase < lo || nCase >= hi) {
+                # a case of another range: counted, not run
+                nCase += 1;
+                while (pos < lines.len() && !lines[pos].startsWith("case ")) { pos += 1; }
+                continue;
+            }
+            safe {
+                if (ran) { endCase(g); }
+                kvReset();
+                setPrngSeed(1000 + nCase);
+                g.base = memoryUsed();
+                g.lastMem = -1;
+            }
+            ran = true;
+            caseName = line;
+            nCase += 1;
+            quiet = false;
+            continue;
+        }
+        expectEq(line.startsWith("> "), true, "a command at line " + str(pos) + ": " + line);
+        if (line.startsWith("> quiet ")) {
+            # quiet 1: C prints no results for the commands that follow, until quiet 0, after which every state
+            # is printed whole
+            quiet = line == "> quiet 1";
+            safe {
+                kvSetQuiet(quiet);
+                g.quiet = quiet;
+                g.lastMem = -1;
+                g.lastBt = [[], [], [], []];
+                g.lastCur = [[], [], [], [], [], [], [], []];
+            }
+            continue;
+        }
+        var got: list[string] = [];
+        try {
+            safe { got = run(g, line[2 : line.len()].split(" ")); }
+        } catch (Exception as e) {
+            bad.push(caseName + ", in \"" + line + "\": " + e.message);
+        }
+        nCmd += 1;
+        if (quiet) { continue; }
+        var k = 0;
+        while (pos < lines.len() && lines[pos].startsWith("< ")) {
+            let want = lines[pos];
+            let have = if (k < got.len()) { "< " + got[k] } else { "(nothing)" };
+            if (have != want) {
+                bad.push(caseName + ", line " + str(pos + 1) + ", after \"" + line + "\": expected " + want
+                         + ", got " + have);
+            }
+            pos += 1;
+            k += 1;
+            nAnswer += 1;
+        }
+        if (got.len() > k) {
+            bad.push(caseName + ", line " + str(pos) + ", after \"" + line + "\": more than C gives: < " + got[k]);
+        }
+    }
+    safe {
+        if (ran) { endCase(g); }
+        kvSetDigest(false);
+    }
+    var report = "";
+    for (b in bad) { report = report + " || " + b; }
+    expectEq(report, "", "lines that differ from C");
+    expectEq(nCase, NCASE, "cases");
+}
+
+pub const NCASE: int = 1256;

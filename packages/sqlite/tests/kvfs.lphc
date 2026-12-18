@@ -16,7 +16,10 @@ from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUS
                            SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_DELETEONCLOSE,
                            SQLITE_OPEN_EXCLUSIVE, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_MMAP_SIZE,
                            SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_SYNC, SQLITE_OK_SYMLINK);
-from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize, getByte);
+from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize, getByte, putByte, textBytes);
+from sqlite.util.random import (setPrngSeed);
+from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64);
+from sqlite.pager.pager import (setPendingByte, configStmtjrnlSpill);
 from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, VfsMethods, IntOut, FloatOut, TextOut, BufOut, FcntlArg);
 
 # C: sizeof(KvHandle) in kat.c
@@ -54,6 +57,9 @@ var gFailRc: int = 0;
 var gFailPersist: bool = false;
 var gLog: list[string] = [];
 var gQuiet: bool = false;
+var gDigest: bool = false;
+var gLogCnt: int = 0;
+var gLogHash: int = 0;
 
 # ---- Text
 
@@ -110,19 +116,44 @@ pub func textOf(z: list[uint8]): string {
 
 # C: kvLog
 pub safe func kvLog(s: string): void {
-    if (!gQuiet) { gLog.push("io " + s); }
+    if (gQuiet) { return; }
+    if (gDigest) {
+        var h = gLogHash;
+        for (c in textBytes(s)) { h = (h * 31 + (c as int)) & 0xFFFFFFFF; }
+        gLogHash = (h * 31 + 10) & 0xFFFFFFFF;
+        gLogCnt += 1;
+        return;
+    }
+    gLog.push("io " + s);
+}
+
+# With the digest on, the calls are not kept: they are counted and hashed (each line and a newline), and
+# kvTakeLog gives one line "io COUNT HASH". A command of the b-tree's test makes thousands.
+# C: kvLogDigest
+pub safe func kvSetDigest(on: bool): void {
+    gDigest = on;
+    gLog = [];
+    gLogCnt = 0;
+    gLogHash = 0;
 }
 
 # While quiet, nothing is logged (C's harness prints nothing then: "quiet" in katPagerCmd).
 pub safe func kvSetQuiet(quiet: bool): void {
     gQuiet = quiet;
     gLog = [];
+    gLogCnt = 0;
+    gLogHash = 0;
 }
 
 # The lines logged since the last call.
 pub safe func kvTakeLog(): list[string] {
-    let out = gLog;
+    var out = gLog;
     gLog = [];
+    if (gLogCnt > 0) {
+        out.push("io " + str(gLogCnt) + " " + hex8(gLogHash));
+        gLogCnt = 0;
+        gLogHash = 0;
+    }
     return out;
 }
 
@@ -223,6 +254,8 @@ pub safe func kvReset(): void {
     gFailN = 0;
     gFailPersist = false;
     gLog = [];
+    gLogCnt = 0;
+    gLogHash = 0;
     gQuiet = false;
 }
 
@@ -688,4 +721,138 @@ pub safe func kvVfs(): Sqlite3Vfs {
     v.zName = [107 as uint8, 118 as uint8];
     v.hasCurrentTimeInt64 = false;
     return v;
+}
+
+# ---- The commands every harness on this VFS has
+
+# The number a command gives.
+pub func decimal(s: string): int {
+    var v = 0;
+    let neg = s.startsWith("-");
+    var i = if (neg) { 1 } else { 0 };
+    while (i < s.len()) {
+        v = v * 10 - "0123456789".indexOf(s[i : i + 1]);
+        i += 1;
+    }
+    return if (neg) { v } else { -v };
+}
+
+pub safe func fileOf(name: string): KvFile {
+    match (kvFind(name)) {
+        Some(p) => { return p; }
+        None => { return kvCreate(name); }
+    }
+}
+
+# Runs a command about the files of the kv VFS or about the process, adding its results to `out` (none when
+# quiet). Returns false if the command is not one of them.
+# C: katEnvCmd
+pub safe func kvEnvCommand(f: list[string], quiet: bool, edits out: list[string]): bool {
+    let cmd = f[0];
+    let k = decimal(f[1]);
+    if (cmd == "sector") {
+        kvSetSector(k);
+    } else if (cmd == "devchar") {
+        kvSetDevChar(k);
+    } else if (cmd == "fail") {
+        kvSetFail(f[1], decimal(f[2]), decimal(f[3]), decimal(f[4]) != 0);
+    } else if (cmd == "chmod") {
+        match (kvFind(f[1])) {
+            Some(p0) => {
+                let p = p0;
+                p.bReadonly = decimal(f[2]) != 0;
+            }
+            None => {}
+        }
+    } else if (cmd == "moved") {
+        match (kvFind(f[1])) {
+            Some(p0) => {
+                let p = p0;
+                p.eMoved = decimal(f[2]);
+            }
+            None => {}
+        }
+    } else if (cmd == "put") {
+        let p = fileOf(f[1]);
+        let off = decimal(f[2]);
+        let nb = decimal(f[3]);
+        if (off + nb > p.a.len()) { kvResize(p, off + nb); }
+        let a = p.a;
+        let seed = decimal(f[4]);
+        var i = 0;
+        while (i < nb) {
+            putByte(edits: a, off + i, seed + i);
+            i += 1;
+        }
+    } else if (cmd == "puts") {
+        let p = fileOf(f[1]);
+        let text = if (f[2] == "-") { textBytes("") } else { textBytes(f[2]) };
+        let off = p.a.len();
+        kvResize(p, off + text.len() + 1);
+        let a = p.a;
+        var i = 0;
+        while (i < text.len()) {
+            putByte(edits: a, off + i, text[i] as int);
+            i += 1;
+        }
+    } else if (cmd == "put4") {
+        let p = fileOf(f[1]);
+        let off = decimal(f[2]);
+        let v = decimal(f[3]);
+        if (off + 4 > p.a.len()) { kvResize(p, off + 4); }
+        let a = p.a;
+        putByte(edits: a, off, (v >> 24) & 255);
+        putByte(edits: a, off + 1, (v >> 16) & 255);
+        putByte(edits: a, off + 2, (v >> 8) & 255);
+        putByte(edits: a, off + 3, v & 255);
+    } else if (cmd == "cp") {
+        match (kvFind(f[1])) {
+            Some(p) => {
+                let q = fileOf(f[2]);
+                kvResize(q, 0);
+                kvResize(q, p.a.len());
+                let a = q.a;
+                copy(edits: a, 0, p.a, 0, p.a.len());
+            }
+            None => {}
+        }
+    } else if (cmd == "rm") {
+        match (kvFind(f[1])) {
+            Some(p) => { kvUnlink(p); }
+            None => {}
+        }
+    } else if (cmd == "cut") {
+        match (kvFind(f[1])) {
+            Some(p) => { kvResize(p, decimal(f[2])); }
+            None => {}
+        }
+    } else if (cmd == "files") {
+        for (p in (if (quiet) { [] } else { kvFiles() })) {
+            out.push("file " + p.zName + " " + str(p.a.len()) + " " + hex8(kvHash(p.a, 0, p.a.len())) + " "
+                     + str(p.nRef) + " " + str(p.nShared) + " " + str(p.eWriter));
+        }
+    } else if (cmd == "cat") {
+        var s = "";
+        match (kvFind(f[1])) {
+            Some(p) => {
+                let off = decimal(f[2]);
+                var nb = decimal(f[3]);
+                if (off + nb > p.a.len()) { nb = p.a.len() - off; }
+                if (nb > 0) { s = hexBytes(p.a, off, nb); }
+            }
+            None => {}
+        }
+        out.push("cat " + s + ".");
+    } else if (cmd == "seed") {
+        setPrngSeed(k);
+    } else if (cmd == "heaplimit") {
+        hardHeapLimit64(if (k > 0) { memoryUsed() + k } else { 0 });
+    } else if (cmd == "pending") {
+        setPendingByte(k);
+    } else if (cmd == "stmtspill") {
+        configStmtjrnlSpill(k);
+    } else {
+        return false;
+    }
+    return true;
 }

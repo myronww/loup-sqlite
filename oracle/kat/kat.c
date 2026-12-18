@@ -6186,9 +6186,23 @@ static int kvFailPersist = 0;
 static int kvFailFired = 0;      /* a call was made to fail since kvReset */
 static char kvLogBuf[1<<18];
 static int kvLogN = 0;
+/* With kvLogDigest set the calls are not kept: they are counted and hashed (each line without its "< io ", and a
+** newline), and printed as one line "< io COUNT HASH". A command of the b-tree harness makes thousands. */
+static int kvLogDigest = 0;
+static int kvLogCnt = 0;
+static unsigned kvLogHash = 0;
 static void kvLog(const char *zFmt, ...){
   va_list ap;
   va_start(ap, zFmt);
+  if( kvLogDigest ){
+    char z[600];
+    int i, n = vsnprintf(z, sizeof(z)-2, zFmt, ap);
+    va_end(ap);
+    z[n++] = '\n';
+    for(i=0; i<n; i++) kvLogHash = kvLogHash*31 + (unsigned char)z[i];
+    kvLogCnt++;
+    return;
+  }
   memcpy(&kvLogBuf[kvLogN], "< io ", 5); kvLogN += 5;
   kvLogN += vsnprintf(&kvLogBuf[kvLogN], sizeof(kvLogBuf)-kvLogN-2, zFmt, ap);
   kvLogBuf[kvLogN++] = '\n';
@@ -6197,8 +6211,16 @@ static void kvLog(const char *zFmt, ...){
 }
 static void kvLogFlush(void){
   if( kvLogN ) fputs(kvLogBuf, stdout);
+  if( kvLogCnt ) printf("< io %d %08x\n", kvLogCnt, kvLogHash);
   kvLogN = 0;
   kvLogBuf[0] = 0;
+  kvLogCnt = 0;
+  kvLogHash = 0;
+}
+static void kvLogDrop(void){
+  kvLogN = 0;
+  kvLogCnt = 0;
+  kvLogHash = 0;
 }
 /* The result a call is made to fail with, or 0: the kvFailN-th call of the kind kvFailOp ("*": any) from now. */
 static int kvFault(const char *zOp){
@@ -6495,7 +6517,7 @@ static void kvReset(void){
   kvFailN = 0;
   kvFailPersist = 0;
   kvFailFired = 0;
-  kvLogN = 0;
+  kvLogDrop();
 }
 
 #define KP_NPAGER 4
@@ -6644,30 +6666,11 @@ static int kpAllowed(char **a){
   }
   return 1;
 }
-static void katPagerCmd(char *zLine){
-  char *a[16];
-  char zNameBuf[256];
-  int n = 0, i, rc;
-  char *z = zLine;
-  printf("> %s\n", zLine);
-  while( *z && n<16 ){
-    a[n++] = z;
-    while( *z && *z!=' ' ) z++;
-    if( *z ){ *z = 0; z++; }
-  }
-  for(i=n; i<16; i++) a[i] = (char*)"0";
-#define KP(x) apKp[atoi(a[x])]
-#define KG(x) apKpPg[atoi(a[x])]
-  if( strcmp(a[0], "quiet")==0 ){
-    /* quiet 1: the commands that follow print no results, until quiet 0, after which every state is printed whole */
-    kpQuiet = atoi(a[1]);
-    kvLogN = 0;
-    kpLastMem = -1;
-    for(i=0; i<KP_NPAGER; i++) azKpLast[i][0] = 0;
-    return;
-  }
-  if( !kpAllowed(a) ){
-    kpPrint("< skip\n");
+/* The commands about the files of the kv VFS and about the process, which every harness on that VFS has. Returns 0
+** if the command is not one of them. */
+static int katEnvCmd(char **a){
+  int i;
+  if( 0 ){
   }else if( strcmp(a[0], "sector")==0 ){
     kvSector = atoi(a[1]);
   }else if( strcmp(a[0], "devchar")==0 ){
@@ -6744,6 +6747,37 @@ static void katPagerCmd(char *zLine){
     sqlite3PendingByte = atoi(a[1]);
   }else if( strcmp(a[0], "stmtspill")==0 ){
     sqlite3Config.nStmtSpill = atoi(a[1]);
+  }else{
+    return 0;
+  }
+  return 1;
+}
+static void katPagerCmd(char *zLine){
+  char *a[16];
+  char zNameBuf[256];
+  int n = 0, i, rc;
+  char *z = zLine;
+  printf("> %s\n", zLine);
+  while( *z && n<16 ){
+    a[n++] = z;
+    while( *z && *z!=' ' ) z++;
+    if( *z ){ *z = 0; z++; }
+  }
+  for(i=n; i<16; i++) a[i] = (char*)"0";
+#define KP(x) apKp[atoi(a[x])]
+#define KG(x) apKpPg[atoi(a[x])]
+  if( strcmp(a[0], "quiet")==0 ){
+    /* quiet 1: the commands that follow print no results, until quiet 0, after which every state is printed whole */
+    kpQuiet = atoi(a[1]);
+    kvLogN = 0;
+    kpLastMem = -1;
+    for(i=0; i<KP_NPAGER; i++) azKpLast[i][0] = 0;
+    return;
+  }
+  if( !kpAllowed(a) ){
+    kpPrint("< skip\n");
+  }else if( katEnvCmd(a) ){
+    /* a command about the files or the process */
   }else if( strcmp(a[0], "open")==0 ){
     /* open k name nExtra flags vfsFlags [memdb] */
     int k = atoi(a[1]);
@@ -6928,7 +6962,7 @@ static void katPagerCmd(char *zLine){
       aKpBackup[i].iNext = 0;
     }
   }
-  if( kpQuiet ) kvLogN = 0;
+  if( kpQuiet ) kvLogDrop();
   kvLogFlush();
   kpState();
 }
@@ -6952,6 +6986,8 @@ static void katPagerEnd(void){
   kpBase = 0;
 }
 /* Runs one case: its commands, with the line "---" replaced by a command that arms a fault (zArm), or left out. */
+static void (*katCaseCmd)(char*) = katPagerCmd;
+static void (*katCaseEnd)(void) = katPagerEnd;
 static void katPagerCase(int iCase, char **azLine, int nLine, const char *zArm){
   int i;
   printf("case %d\n", iCase);
@@ -6962,21 +6998,21 @@ static void katPagerCase(int iCase, char **azLine, int nLine, const char *zArm){
   /* what comes before the fault is the same in every run of a sweep: its results are not printed */
   if( zArm ){
     char zQuiet[16] = "quiet 1";
-    katPagerCmd(zQuiet);
+    katCaseCmd(zQuiet);
   }
   for(i=0; i<nLine; i++){
     char zCmd[1024];
     if( strcmp(azLine[i], "---")==0 ){
       char zQuiet[16] = "quiet 0";
       if( zArm==0 ) continue;
-      katPagerCmd(zQuiet);
+      katCaseCmd(zQuiet);
       snprintf(zCmd, sizeof(zCmd), "%s", zArm);
     }else{
       snprintf(zCmd, sizeof(zCmd), "%s", azLine[i]);
     }
-    katPagerCmd(zCmd);
+    katCaseCmd(zCmd);
   }
-  katPagerEnd();
+  katCaseEnd();
 }
 /* The cases are read from a file (oracle/kat/pager.cases): one command per line, a blank line between cases,
 ** "#" starting a comment. A case whose first line is a sweep is run many times, each a case of its own:
@@ -6984,7 +7020,7 @@ static void katPagerCase(int iCase, char **azLine, int nLine, const char *zArm){
 **                      2, ... until a run in which no call failed
 **   sweepmem STEP MAX  at its line "---" the heap limit is set STEP, 2*STEP, ... MAX bytes above the memory in
 **                      use */
-static void katPager(const char *zFile){
+static void katCases(const char *zFile, const char *zHeader){
   FILE *f = fopen(zFile, "r");
   static char *azLine[4096];
   char zLine[1024];
@@ -6994,9 +7030,7 @@ static void katPager(const char *zFile){
   int i;
   if( f==0 ){ fprintf(stderr, "cannot read %s\n", zFile); exit(1); }
   sqlite3_initialize();
-  printf("# pager.c on the kv and memdb VFSes (oracle/kat): \"> command\", then its results, the VFS calls it\n"
-         "# made (\"< io\"), the state of each open pager (\"< st\") and the memory in use (\"< mem\"), the last\n"
-         "# two when they changed\n");
+  printf("%s", zHeader);
   while( !bEof ){
     int n;
     if( fgets(zLine, sizeof(zLine), f)==0 ){
@@ -7039,6 +7073,831 @@ static void katPager(const char *zFile){
   }
   fclose(f);
 }
+static void katPager(const char *zFile){
+  katCases(zFile,
+         "# pager.c on the kv and memdb VFSes (oracle/kat): \"> command\", then its results, the VFS calls it\n"
+         "# made (\"< io\"), the state of each open pager (\"< st\") and the memory in use (\"< mem\"), the last\n"
+         "# two when they changed\n");
+}
+/*
+** The b-tree (btree.c) on the kv VFS: "kat btree FILE" runs the cases of FILE (oracle/kat/btree.cases). A case is a
+** list of commands on up to four b-trees and eight cursors of one connection. Each command prints its results,
+** then the calls the VFS received as a count and a hash ("< io"), the state of each open b-tree ("< bt") and of
+** each open cursor ("< cu") when it changed, and the memory in use when it changed ("< mem").
+*/
+#define KB_NBTREE 4
+#define KB_NCUR 8
+static sqlite3 *kbDb = 0;
+static Btree *apKb[KB_NBTREE];
+static BtCursor *apKbCur[KB_NCUR];
+static int aKbCurBt[KB_NCUR];              /* the b-tree of each cursor */
+static KeyInfo *apKbKey[3];                /* [n]: an index of n key fields out of 2 */
+static int kbBusyN = 0;
+static char azKbLast[KB_NBTREE][512];
+static char azKbCurLast[KB_NCUR][512];
+static u64 kbDbFlags = 0;
+static sqlite3_int64 aKbBlobSize[KB_NCUR];  /* the size of the row a cursor was made to write in */
+static int aKbFailed[KB_NBTREE];           /* a write of the b-tree failed, and it was not rolled back since */
+static int kbProgressK = 0;     /* the call of the progress handler that answers 1; 0: none */
+static int kbProgressN = 0;     /* the calls of the progress handler so far */
+static int kbProgress(void *pArg){
+  int r;
+  kbProgressN++;
+  r = kbProgressN==kbProgressK;
+  kvLog("progress %d %d", kbProgressN, r);
+  return r;
+}
+static int kbBusy(void *pArg, int n){
+  if( kbBusyN>0 ){
+    kbBusyN--;
+    kvLog("busy %d 1", n);
+    return 1;
+  }
+  kvLog("busy %d 0", n);
+  return 0;
+}
+/* Prints the fields of a state that changed since it was last printed (all of them the first time). */
+static void kbDiff(const char *zTag, int k, char *zLast, const char *zSt){
+  if( strcmp(zSt, zLast)!=0 ){
+    if( zLast[0]==0 ){
+      kpPrint("< %s %d %s\n", zTag, k, zSt);
+    }else{
+      const char *zNew = zSt;
+      const char *zOld = zLast;
+      kpPrint("< %s %d", zTag, k);
+      while( *zNew ){
+        int nNew = (int)strcspn(zNew, " ");
+        int nOld = (int)strcspn(zOld, " ");
+        if( nNew!=nOld || memcmp(zNew, zOld, nNew)!=0 ) kpPrint(" %.*s", nNew, zNew);
+        zNew += nNew + (zNew[nNew]==' ');
+        zOld += nOld + (zOld[nOld]==' ');
+      }
+      kpPrint("\n");
+    }
+    snprintf(zLast, 512, "%s", zSt);
+  }
+}
+static void kbState(void){
+  int k, i;
+  for(k=0; k<KB_NBTREE; k++){
+    Btree *p = apKb[k];
+    BtShared *pBt;
+    Pager *pPager;
+    BtCursor *pC;
+    int nCur = 0;
+    char zSt[512];
+    if( p==0 ){ azKbLast[k][0] = 0; continue; }
+    pBt = p->pBt;
+    pPager = pBt->pPager;
+    for(pC=pBt->pCursor; pC; pC=pC->pNext) nCur++;
+    snprintf(zSt, sizeof(zSt),
+        "it%d nt%d np%u fl%x ps%u us%u av%d iv%d dt%d ml%d mn%d xl%d nl%d m1%d of%x p1%d nc%d hc%d ts%d pf%d"
+        " T%d ib%d bk%d dv%u pe%d pl%d ds%u rf%lld",
+        pBt->inTransaction, pBt->nTransaction, pBt->nPage, pBt->btsFlags, pBt->pageSize, pBt->usableSize,
+        pBt->autoVacuum, pBt->incrVacuum, pBt->bDoTruncate, pBt->maxLocal, pBt->minLocal, pBt->maxLeaf,
+        pBt->minLeaf, pBt->max1bytePayload, pBt->openFlags, pBt->pPage1!=0, nCur, pBt->pHasContent!=0,
+        pBt->pTmpSpace!=0, pBt->nPreformatSize, p->inTrans, p->hasIncrblobCur, p->nBackup, p->iBDataVersion,
+        pPager->eState, pPager->eLock, pPager->dbSize, (long long)sqlite3PcacheRefCount(pPager->pPCache));
+    kbDiff("bt", k, azKbLast[k], zSt);
+  }
+  for(k=0; k<KB_NCUR; k++){
+    BtCursor *pC = apKbCur[k];
+    char zSt[512];
+    int n;
+    if( pC==0 ){ azKbCurLast[k][0] = 0; continue; }
+    n = snprintf(zSt, sizeof(zSt), "e%d f%x pf%x h%x sk%d ip%d ix%d ik%d r%u nk%lld k%d",
+        pC->eState, pC->curFlags, pC->curPagerFlags, pC->hints, pC->skipNext, pC->iPage, pC->ix, pC->curIntKey,
+        pC->pgnoRoot, (long long)pC->nKey, pC->pKey!=0);
+    if( pC->info.nSize ){
+      n += snprintf(&zSt[n], sizeof(zSt)-n, " in%u.%lld.%u.%u", pC->info.nSize, (long long)pC->info.nKey,
+                    pC->info.nPayload, pC->info.nLocal);
+    }else{
+      n += snprintf(&zSt[n], sizeof(zSt)-n, " in0");
+    }
+    n += snprintf(&zSt[n], sizeof(zSt)-n, " pg");
+    for(i=0; i<pC->iPage; i++){
+      n += snprintf(&zSt[n], sizeof(zSt)-n, "%u.%u/", pC->apPage[i]->pgno, pC->aiIdx[i]);
+    }
+    if( pC->iPage>=0 ) n += snprintf(&zSt[n], sizeof(zSt)-n, "%u", pC->pPage->pgno);
+    kbDiff("cu", k, azKbCurLast[k], zSt);
+  }
+  if( sqlite3_memory_used()-kpBase!=kpLastMem ){
+    kpLastMem = sqlite3_memory_used()-kpBase;
+    kpPrint("< mem %lld\n", (long long)kpLastMem);
+  }
+}
+/* The bytes of a row: byte i of the content of seed s. */
+static unsigned char kbByte(int s, int i){
+  return (unsigned char)(s*131 + i*7 + (i>>8)*13);
+}
+static unsigned char *kbData(int n, int seed){
+  unsigned char *a = (unsigned char*)malloc(n>0 ? n : 1);
+  int i;
+  for(i=0; i<n; i++) a[i] = kbByte(seed, i);
+  return a;
+}
+/* An index key: the record of an integer (8 bytes) and a blob of nBlob bytes of a seed. */
+static unsigned char *kbRecord(sqlite3_int64 iKey, int nBlob, int seed, int *pnRec){
+  unsigned char *a = (unsigned char*)malloc(nBlob+32);
+  int n = 0, i, nHdr;
+  nHdr = 2 + sqlite3VarintLen(12+2*(u64)nBlob);
+  a[n++] = (unsigned char)nHdr;
+  a[n++] = 6;
+  n += sqlite3PutVarint(&a[n], 12+2*(u64)nBlob);
+  for(i=0; i<8; i++) a[n++] = (unsigned char)(((u64)iKey)>>(56-8*i));
+  for(i=0; i<nBlob; i++) a[n++] = kbByte(seed, i);
+  *pnRec = n;
+  return a;
+}
+/* A hash of the whole payload of the row a cursor is on, or of its error. */
+static unsigned kbRowHash(BtCursor *pC){
+  u32 n = sqlite3BtreePayloadSize(pC);
+  unsigned char *a = (unsigned char*)malloc(n+1);
+  int rc = sqlite3BtreePayload(pC, 0, n, a);
+  unsigned h = rc ? 0xE0000000u+rc : kvHash(a, n);
+  free(a);
+  return h;
+}
+static int kbInsert(BtCursor *pC, sqlite3_int64 iKey, int nData, int seed, int nZero, int flags, int seek){
+  BtreePayload x;
+  unsigned char *a = kbData(nData, seed);
+  int rc;
+  memset(&x, 0, sizeof(x));
+  x.nKey = iKey;
+  x.pData = a;
+  x.nData = nData;
+  x.nZero = nZero;
+  rc = sqlite3BtreeInsert(pC, &x, flags, seek);
+  free(a);
+  return rc;
+}
+static int kbIndexInsert(BtCursor *pC, sqlite3_int64 iKey, int nBlob, int seed, int flags, int seek, int bMem){
+  BtreePayload x;
+  int nRec = 0;
+  unsigned char *a = kbRecord(iKey, nBlob, seed, &nRec);
+  UnpackedRecord *pR = 0;
+  int rc;
+  memset(&x, 0, sizeof(x));
+  x.pKey = a;
+  x.nKey = nRec;
+  if( bMem ){
+    pR = sqlite3VdbeAllocUnpackedRecord(pC->pKeyInfo);
+    if( pR==0 ){ free(a); return SQLITE_NOMEM; }
+    sqlite3VdbeRecordUnpack(pC->pKeyInfo, nRec, a, pR);
+    x.aMem = pR->aMem;
+    x.nMem = pR->nField;
+  }
+  rc = sqlite3BtreeInsert(pC, &x, flags, seek);
+  if( pR ) sqlite3DbFree(kbDb, pR);
+  free(a);
+  return rc;
+}
+static int kbIndexSeek(BtCursor *pC, sqlite3_int64 iKey, int nBlob, int seed, int defaultRc, int nField,
+                       int *pRes, int *pEq){
+  int nRec = 0;
+  unsigned char *a = kbRecord(iKey, nBlob, seed, &nRec);
+  UnpackedRecord *pR = sqlite3VdbeAllocUnpackedRecord(pC->pKeyInfo);
+  int rc;
+  if( pR==0 ){ free(a); return SQLITE_NOMEM; }
+  sqlite3VdbeRecordUnpack(pC->pKeyInfo, nRec, a, pR);
+  pR->default_rc = (i8)defaultRc;
+  if( nField>0 ) pR->nField = (u16)nField;
+  pR->eqSeen = 0;                  /* as OP_SeekGE does: sqlite3VdbeRecordUnpack leaves it unset */
+  rc = sqlite3BtreeIndexMoveto(pC, pR, pRes);
+  *pEq = pR->eqSeen;
+  sqlite3DbFree(kbDb, pR);
+  free(a);
+  return rc;
+}
+static int kbWritable(BtCursor *pC){
+  return pC && (pC->curFlags & BTCF_WriteFlag)!=0 && pC->pBt->inTransaction==TRANS_WRITE
+      && (pC->pBt->btsFlags & BTS_READ_ONLY)==0;
+}
+/* Whether a command may run: the b-tree's functions rely on what the VDBE guarantees (a transaction is open, a
+** cursor that is read is on a row, ...), and a case in which an earlier command failed may no longer guarantee
+** it. Such a command prints "< skip" and does nothing. The port's test has the same rule. */
+static int kbAllowed(char **a){
+  static const char zBt[] = " close pagesize info cachesize spill mmap flags maxpage secure autovac begin commit1"
+      " commit2 commit rollback stmt sp incrvac create drop clear meta setmeta newdb setversion checkpoint"
+      " clearcache lastpage tripall dump dumpv check ";
+  static const char zWr[] = " commit1 stmt sp incrvac create drop clear setmeta newdb ";
+  static const char zRd[] = " meta lastpage dump dumpv check ";
+  static const char zCur[] = " closecur first last next prev eof seek iseek insert iinsert delete key size data"
+      " datac fetch maxrec offset count rowest pin unpin hints hasmoved restore clearcur putdata incrblob cleartab"
+      " scan rscan fill ifill delrange idel idelrange ";
+  static const char zValid[] = " key size data fetch offset maxrec ";
+  static const char zRange[] = " data datac putdata ";
+  static const char zWrCur[] = " insert iinsert delete putdata cleartab fill ifill delrange idel idelrange ";
+  static const char zAfterFail[] = " rollback close closecur info ";
+  const char *c = a[0];
+  char zKey[40];
+  snprintf(zKey, sizeof(zKey), " %s ", c);
+  if( strcmp(c, "open")==0 ) return apKb[atoi(a[1])]==0;
+  /* after a write failed, the VDBE rolls back: nothing else is done with the b-tree or its cursors */
+  if( strstr(zAfterFail, zKey)==0 ){
+    if( strstr(zBt, zKey) && aKbFailed[atoi(a[1])] ) return 0;
+    if( strcmp(c, "cursor")==0 && aKbFailed[atoi(a[2])] ) return 0;
+    if( strcmp(c, "transfer")==0 && apKbCur[atoi(a[2])] && aKbFailed[aKbCurBt[atoi(a[2])]] ) return 0;
+    if( (strstr(zCur, zKey) || strcmp(c, "transfer")==0) && apKbCur[atoi(a[1])] && aKbFailed[aKbCurBt[atoi(a[1])]] ){
+      return 0;
+    }
+  }
+  if( strstr(zBt, zKey) ){
+    Btree *p = apKb[atoi(a[1])];
+    if( p==0 ) return 0;
+    /* a transaction ends with its cursors closed, unless another statement is reading (dbreads 2): then it
+    ** becomes a read transaction */
+    if( strcmp(c, "commit")==0 || strcmp(c, "commit2")==0 || strcmp(c, "rollback")==0 ){
+      BtCursor *pC;
+      int nRead = 0, nWrite = 0;       /* cursors that the command leaves usable */
+      int bOthers = kbDb->nVdbeRead>1;
+      for(pC=p->pBt->pCursor; pC; pC=pC->pNext){
+        if( pC->eState==CURSOR_FAULT ) continue;
+        if( pC->curFlags & BTCF_WriteFlag ) nWrite++; else nRead++;
+      }
+      if( strcmp(c, "rollback")==0 ){
+        /* a rollback with a trip code trips the write cursors, or every cursor; without one it has no write
+        ** cursor */
+        if( atoi(a[2])==0 ){
+          if( nWrite>0 || (nRead>0 && !bOthers) ) return 0;
+        }else if( atoi(a[3])!=0 && nRead>0 && !bOthers ){
+          return 0;
+        }
+      }else if( nRead+nWrite>0 && !bOthers && p->inTrans!=TRANS_NONE ){
+        return 0;
+      }
+    }
+    if( strcmp(c, "commit2")==0 && p->inTrans==TRANS_WRITE ){
+      /* the second phase of a commit follows a first phase that succeeded */
+      int e = p->pBt->pPager->eState;
+      return e==PAGER_WRITER_LOCKED || e==PAGER_WRITER_FINISHED;
+    }
+    if( strstr(zWr, zKey) ) return p->inTrans==TRANS_WRITE && p->pBt->inTransaction==TRANS_WRITE;
+    if( strstr(zRd, zKey) ) return p->inTrans!=TRANS_NONE;
+    /* the largest page count is asked of a pager that has read the size of its file */
+    if( strcmp(c, "maxpage")==0 ) return p->pBt->pPager->eState!=PAGER_OPEN;
+    return 1;
+  }
+  if( strcmp(c, "cursor")==0 ){
+    Btree *p = apKb[atoi(a[2])];
+    if( p==0 || apKbCur[atoi(a[1])]!=0 || p->inTrans==TRANS_NONE ) return 0;
+    if( atoi(a[4]) && (p->inTrans!=TRANS_WRITE || (p->pBt->btsFlags & BTS_READ_ONLY)!=0) ) return 0;
+    return 1;
+  }
+  if( strcmp(c, "transfer")==0 ){
+    BtCursor *pD = apKbCur[atoi(a[1])];
+    BtCursor *pS = apKbCur[atoi(a[2])];
+    return kbWritable(pD) && pS!=0 && pS->eState==CURSOR_VALID && pD->iPage>=0
+        && (pD->pKeyInfo==0)==(pS->pKeyInfo==0);
+  }
+  if( strstr(zCur, zKey) ){
+    BtCursor *pC = apKbCur[atoi(a[1])];
+    if( pC==0 ) return 0;
+    if( strcmp(c, "key")==0 && pC->pKeyInfo!=0 ) return 0;
+    /* bytes are read and written inside the row. A cursor that is not on a row is given to the checked read
+    ** and to the write when it has no row to go back to, or, the checked read, for no bytes */
+    if( strstr(zRange, zKey) ){
+      if( pC->pBtree->inTrans==TRANS_NONE ) return 0;
+      if( strcmp(c, "putdata")==0 && (!kbWritable(pC) || pC->pKeyInfo!=0 || (pC->curFlags & BTCF_Incrblob)==0) ) return 0;
+      if( pC->eState==CURSOR_VALID ) return atoll(a[2])+atoll(a[3])<=(sqlite3_int64)sqlite3BtreePayloadSize(pC);
+      if( strcmp(c, "data")==0 ) return 0;
+      if( pC->eState==CURSOR_INVALID ) return 1;
+      /* a cursor made to write in a row goes back to that row */
+      if( pC->curFlags & BTCF_Incrblob ) return atoll(a[2])+atoll(a[3])<=aKbBlobSize[atoi(a[1])];
+      return strcmp(c, "datac")==0 && atoll(a[2])==0 && atoll(a[3])==0;
+    }
+    /* the number of rows is estimated from a leaf */
+    if( strcmp(c, "rowest")==0 ) return pC->eState==CURSOR_VALID && pC->pPage->leaf;
+    if( strstr(zValid, zKey) ) return pC->eState==CURSOR_VALID;
+    if( strcmp(c, "incrblob")==0 ) return pC->eState==CURSOR_VALID && pC->pKeyInfo==0;
+    if( strstr(zWrCur, zKey) ){
+      if( !kbWritable(pC) ) return 0;
+      if( strcmp(c, "insert")==0 && atoi(a[7])!=0 ) return pC->pKeyInfo==0 && pC->iPage>=0;
+      if( strcmp(c, "iinsert")==0 && atoi(a[6])!=0 ) return pC->pKeyInfo!=0 && pC->iPage>=0;
+      if( strcmp(c, "insert")==0 || strcmp(c, "fill")==0 || strcmp(c, "delrange")==0 ) return pC->pKeyInfo==0;
+      if( strcmp(c, "iinsert")==0 || strcmp(c, "ifill")==0 || strcmp(c, "idel")==0 || strcmp(c, "idelrange")==0 ){
+        return pC->pKeyInfo!=0;
+      }
+      return 1;
+    }
+    if( strcmp(c, "seek")==0 ) return pC->pKeyInfo==0 && pC->pBtree->inTrans!=TRANS_NONE;
+    if( strcmp(c, "iseek")==0 ) return pC->pKeyInfo!=0 && pC->pBtree->inTrans!=TRANS_NONE;
+    /* a cursor is restored when it is found to have moved */
+    if( strcmp(c, "restore")==0 ) return pC->eState!=CURSOR_VALID && pC->pBtree->inTrans!=TRANS_NONE;
+    if( strcmp(c, "closecur")!=0 && strcmp(c, "eof")!=0 && strcmp(c, "pin")!=0 && strcmp(c, "unpin")!=0
+     && strcmp(c, "hints")!=0 && strcmp(c, "hasmoved")!=0 && strcmp(c, "clearcur")!=0 && strcmp(c, "incrblob")!=0 ){
+      /* the cursor moves or reads: its b-tree is in a transaction */
+      return pC->pBtree->inTrans!=TRANS_NONE;
+    }
+    return 1;
+  }
+  return 1;
+}
+/* Closes a b-tree, its cursors first. A b-tree opened for one table closes with its last cursor. */
+static int kbClose(int k){
+  int bSingle = (apKb[k]->pBt->openFlags & BTREE_SINGLE)!=0;
+  int nClosed = 0, i, rc = 0;
+  for(i=0; i<KB_NCUR; i++){
+    if( apKbCur[i] && aKbCurBt[i]==k ){
+      sqlite3BtreeCloseCursor(apKbCur[i]);
+      sqlite3_free(apKbCur[i]);
+      apKbCur[i] = 0;
+      nClosed++;
+    }
+  }
+  if( !bSingle || nClosed==0 ) rc = sqlite3BtreeClose(apKb[k]);
+  apKb[k] = 0;
+  aKbFailed[k] = 0;
+  return rc;
+}
+static void katBtreeCmd(char *zLine){
+  static const char zWrite[] = " insert iinsert delete fill ifill delrange idel idelrange create drop clear cleartab"
+      " setmeta incrvac putdata transfer newdb commit1 commit stmt sp setversion ";
+  char *a[16];
+  char zNameBuf[256];
+  char zKey[40];
+  int n = 0, i, rc = 0;
+  int iBt = -1;                    /* the b-tree of the command */
+  char *z = zLine;
+  printf("> %s\n", zLine);
+  while( *z && n<16 ){
+    a[n++] = z;
+    while( *z && *z!=' ' ) z++;
+    if( *z ){ *z = 0; z++; }
+  }
+  for(i=n; i<16; i++) a[i] = (char*)"0";
+#define KB(x) apKb[atoi(a[x])]
+#define KC(x) apKbCur[atoi(a[x])]
+  if( strcmp(a[0], "quiet")==0 ){
+    /* quiet 1: the commands that follow print no results, until quiet 0, after which every state is printed whole */
+    kpQuiet = atoi(a[1]);
+    kvLogDrop();
+    kpLastMem = -1;
+    for(i=0; i<KB_NBTREE; i++) azKbLast[i][0] = 0;
+    for(i=0; i<KB_NCUR; i++) azKbCurLast[i][0] = 0;
+    return;
+  }
+  snprintf(zKey, sizeof(zKey), " %s ", a[0]);
+  if( !kbAllowed(a) ){
+    kpPrint("< skip\n");
+    zKey[0] = 0;
+  }else if( katEnvCmd(a) ){
+    /* a command about the files or the process */
+  }else if( strcmp(a[0], "dbflags")==0 ){
+    /* dbflags n: the flags of the connection, added to its own */
+    kbDb->flags = kbDbFlags | (u64)atoll(a[1]);
+  }else if( strcmp(a[0], "dbreads")==0 ){
+    /* dbreads n: the number of statements of the connection that are reading */
+    kbDb->nVdbeRead = atoi(a[1]);
+  }else if( strcmp(a[0], "dbsp")==0 ){
+    kbDb->nSavepoint = atoi(a[1]);
+  }else if( strcmp(a[0], "progress")==0 ){
+    /* progress n k: a progress handler called every n steps, that answers 1 (interrupt) at its k-th call and 0 at
+    ** the others (k 0: always 0); n 0 removes it */
+    kbProgressK = atoi(a[2]);
+    kbProgressN = 0;
+    sqlite3_progress_handler(kbDb, atoi(a[1]), atoi(a[1])>0 ? kbProgress : 0, 0);
+  }else if( strcmp(a[0], "interrupt")==0 ){
+    /* interrupt v: sets (1) or clears (0) the connection's interrupted flag */
+    AtomicStore(&kbDb->u1.isInterrupted, atoi(a[1]));
+  }else if( strcmp(a[0], "busy")==0 ){
+    /* busy n: the busy handler answers 1 the next n times it is called, then 0 */
+    kbBusyN = atoi(a[1]);
+  }else if( strcmp(a[0], "open")==0 ){
+    /* open b name flags vfsFlags */
+    int k = atoi(a[1]);
+    rc = sqlite3BtreeOpen(&kvVfs, kpName(a[2], zNameBuf, sizeof(zNameBuf)), kbDb, &apKb[k], atoi(a[3]), atoi(a[4]));
+    kpPrint("< open %d %d\n", rc, apKb[k]!=0);
+    aKbFailed[k] = 0;
+  }else if( strcmp(a[0], "close")==0 ){
+    int k = atoi(a[1]);
+    rc = kbClose(k);
+    kpPrint("< close %d\n", rc);
+  }else if( strcmp(a[0], "pagesize")==0 ){
+    /* pagesize b size reserve fix */
+    rc = sqlite3BtreeSetPageSize(KB(1), atoi(a[2]), atoi(a[3]), atoi(a[4]));
+    kpPrint("< pagesize %d %d\n", rc, sqlite3BtreeGetPageSize(KB(1)));
+  }else if( strcmp(a[0], "info")==0 ){
+    Btree *p = KB(1);
+    const char *zJ = sqlite3BtreeGetJournalname(p);
+    kpPrint("< info %d %d %d %d %d %d %d %d [%s] [%s] %d %d\n", sqlite3BtreeGetPageSize(p),
+        sqlite3BtreeGetReserveNoMutex(p), sqlite3BtreeGetRequestedReserve(p), sqlite3BtreeGetAutoVacuum(p),
+        sqlite3BtreeIsReadonly(p), sqlite3BtreeTxnState(p), sqlite3BtreeIsInBackup(p), sqlite3BtreeSchemaLocked(p),
+        sqlite3BtreeGetFilename(p), zJ ? zJ : "~", sqlite3BtreeSecureDelete(p, -1), sqlite3HeaderSizeBtree());
+  }else if( strcmp(a[0], "cachesize")==0 ){
+    kpPrint("< cachesize %d\n", sqlite3BtreeSetCacheSize(KB(1), atoi(a[2])));
+  }else if( strcmp(a[0], "spill")==0 ){
+    kpPrint("< spill %d\n", sqlite3BtreeSetSpillSize(KB(1), atoi(a[2])));
+  }else if( strcmp(a[0], "mmap")==0 ){
+    kpPrint("< mmap %d\n", sqlite3BtreeSetMmapLimit(KB(1), atoll(a[2])));
+  }else if( strcmp(a[0], "flags")==0 ){
+    kpPrint("< flags %d\n", sqlite3BtreeSetPagerFlags(KB(1), (unsigned)atoi(a[2])));
+  }else if( strcmp(a[0], "maxpage")==0 ){
+    kpPrint("< maxpage %u\n", sqlite3BtreeMaxPageCount(KB(1), (Pgno)atoll(a[2])));
+  }else if( strcmp(a[0], "secure")==0 ){
+    kpPrint("< secure %d\n", sqlite3BtreeSecureDelete(KB(1), atoi(a[2])));
+  }else if( strcmp(a[0], "autovac")==0 ){
+    kpPrint("< autovac %d\n", sqlite3BtreeSetAutoVacuum(KB(1), atoi(a[2])));
+  }else if( strcmp(a[0], "begin")==0 ){
+    /* begin b wrflag */
+    int iVer = -1;
+    rc = sqlite3BtreeBeginTrans(KB(1), atoi(a[2]), &iVer);
+    kpPrint("< begin %d %d\n", rc, iVer);
+  }else if( strcmp(a[0], "commit1")==0 ){
+    rc = sqlite3BtreeCommitPhaseOne(KB(1), strcmp(a[2], "-")==0 || strcmp(a[2], "0")==0 ? 0 : a[2]);
+    kpPrint("< commit1 %d\n", rc);
+  }else if( strcmp(a[0], "commit2")==0 ){
+    kpPrint("< commit2 %d\n", sqlite3BtreeCommitPhaseTwo(KB(1), atoi(a[2])));
+  }else if( strcmp(a[0], "commit")==0 ){
+    rc = sqlite3BtreeCommit(KB(1));
+    kpPrint("< commit %d\n", rc);
+  }else if( strcmp(a[0], "rollback")==0 ){
+    /* rollback b tripCode writeOnly */
+    kpPrint("< rollback %d\n", sqlite3BtreeRollback(KB(1), atoi(a[2]), atoi(a[3])));
+    aKbFailed[atoi(a[1])] = 0;
+  }else if( strcmp(a[0], "stmt")==0 ){
+    rc = sqlite3BtreeBeginStmt(KB(1), atoi(a[2]));
+    kpPrint("< stmt %d\n", rc);
+  }else if( strcmp(a[0], "sp")==0 ){
+    /* sp b op iSavepoint */
+    rc = sqlite3BtreeSavepoint(KB(1), atoi(a[2]), atoi(a[3]));
+    kpPrint("< sp %d\n", rc);
+  }else if( strcmp(a[0], "incrvac")==0 ){
+    rc = sqlite3BtreeIncrVacuum(KB(1));
+    kpPrint("< incrvac %d\n", rc);
+  }else if( strcmp(a[0], "create")==0 ){
+    Pgno iRoot = 0;
+    rc = sqlite3BtreeCreateTable(KB(1), &iRoot, atoi(a[2]));
+    kpPrint("< create %d %u\n", rc, iRoot);
+  }else if( strcmp(a[0], "drop")==0 ){
+    int iMoved = -1;
+    rc = sqlite3BtreeDropTable(KB(1), atoi(a[2]), &iMoved);
+    kpPrint("< drop %d %d\n", rc, iMoved);
+  }else if( strcmp(a[0], "clear")==0 ){
+    /* clear b root wantCount */
+    i64 nChange = 0;
+    rc = sqlite3BtreeClearTable(KB(1), atoi(a[2]), atoi(a[3]) ? &nChange : 0);
+    kpPrint("< clear %d %lld\n", rc, (long long)nChange);
+  }else if( strcmp(a[0], "meta")==0 ){
+    u32 v = 0;
+    sqlite3BtreeGetMeta(KB(1), atoi(a[2]), &v);
+    kpPrint("< meta %u\n", v);
+  }else if( strcmp(a[0], "setmeta")==0 ){
+    rc = sqlite3BtreeUpdateMeta(KB(1), atoi(a[2]), (u32)atoll(a[3]));
+    kpPrint("< setmeta %d\n", rc);
+  }else if( strcmp(a[0], "newdb")==0 ){
+    rc = sqlite3BtreeNewDb(KB(1));
+    kpPrint("< newdb %d\n", rc);
+  }else if( strcmp(a[0], "setversion")==0 ){
+    rc = sqlite3BtreeSetVersion(KB(1), atoi(a[2]));
+    kpPrint("< setversion %d\n", rc);
+  }else if( strcmp(a[0], "checkpoint")==0 ){
+    int nLog = -1, nCkpt = -1;
+    rc = sqlite3BtreeCheckpoint(KB(1), atoi(a[2]), &nLog, &nCkpt);
+    kpPrint("< checkpoint %d %d %d\n", rc, nLog, nCkpt);
+  }else if( strcmp(a[0], "clearcache")==0 ){
+    sqlite3BtreeClearCache(KB(1));
+  }else if( strcmp(a[0], "lastpage")==0 ){
+    kpPrint("< lastpage %u\n", sqlite3BtreeLastPage(KB(1)));
+  }else if( strcmp(a[0], "check")==0 ){
+    /* check b mxErr nRoot root...: the integrity check of the trees with these roots (a first root 0: of some of
+    ** the trees only). Prints the result, the number of errors and the rows counted in each tree, then a line
+    ** for each line of the message. */
+    Pgno aRoot[12];
+    Mem aCnt[12];
+    int nRoot = atoi(a[3]), nErr = 0;
+    char *zOut = 0;
+    memset(aCnt, 0, sizeof(aCnt));
+    for(i=0; i<nRoot; i++){
+      aRoot[i] = (Pgno)atoi(a[4+i]);
+      aCnt[i].flags = MEM_Null;
+      aCnt[i].db = kbDb;
+    }
+    rc = sqlite3BtreeIntegrityCheck(kbDb, KB(1), aRoot, aCnt, nRoot, atoi(a[2]), &nErr, &zOut);
+    kpPrint("< check %d %d", rc, nErr);
+    for(i=0; i<nRoot; i++) kpPrint(" %lld", (long long)aCnt[i].u.i);
+    kpPrint("\n");
+    if( zOut ){
+      char *zLn = zOut;
+      while( *zLn ){
+        char *zEnd = strchr(zLn, '\n');
+        if( zEnd ) *zEnd = 0;
+        kpPrint("< ck %s\n", zLn);
+        if( zEnd==0 ) break;
+        zLn = zEnd + 1;
+      }
+      sqlite3_free(zOut);
+    }
+  }else if( strcmp(a[0], "tripall")==0 ){
+    kpPrint("< tripall %d\n", sqlite3BtreeTripAllCursors(KB(1), atoi(a[2]), atoi(a[3])));
+  }else if( strcmp(a[0], "dump")==0 || strcmp(a[0], "dumpv")==0 ){
+    /* dump b: a hash of every page of the database as the pager has it; dumpv b: one line for each page */
+    BtShared *pBt = KB(1)->pBt;
+    Pgno pg;
+    unsigned h = 0;
+    int bV = a[0][4]=='v';
+    rc = 0;
+    for(pg=1; pg<=pBt->nPage && rc==0; pg++){
+      DbPage *pPg = 0;
+      unsigned hp;
+      if( pg==PENDING_BYTE_PAGE(pBt) ) continue;
+      rc = sqlite3PagerGet(pBt->pPager, pg, &pPg, 0);
+      if( rc ) break;
+      hp = kvHash((unsigned char*)sqlite3PagerGetData(pPg), pBt->pageSize);
+      if( bV ) kpPrint("< pg %u %08x\n", pg, hp);
+      h = h*31 + hp;
+      sqlite3PagerUnref(pPg);
+    }
+    kpPrint("< dump %d %u %08x\n", rc, pBt->nPage, h);
+  }else if( strcmp(a[0], "cursor")==0 ){
+    /* cursor c b root wrFlag nKeyField: a table cursor if nKeyField is 0 */
+    int k = atoi(a[1]);
+    int nKey = atoi(a[5]);
+    BtCursor *pC = (BtCursor*)sqlite3_malloc(sqlite3BtreeCursorSize());
+    if( pC==0 ){
+      kpPrint("< cursor %d\n", SQLITE_NOMEM);
+    }else{
+      /* sqlite3BtreeCursorZero() leaves the end of the cursor as it finds it */
+      memset(pC, 0, sqlite3BtreeCursorSize());
+      sqlite3BtreeCursorZero(pC);
+      rc = sqlite3BtreeCursor(KB(2), (Pgno)atoll(a[3]), atoi(a[4]), nKey ? apKbKey[nKey] : 0, pC);
+      if( rc ){
+        /* a cursor that did not open is not on the list of its b-tree */
+        sqlite3_free(pC);
+      }else{
+        apKbCur[k] = pC;
+        aKbCurBt[k] = atoi(a[2]);
+      }
+      kpPrint("< cursor %d\n", rc);
+    }
+  }else if( strcmp(a[0], "closecur")==0 ){
+    /* a b-tree opened for one table closes with its last cursor */
+    BtShared *pBt = KC(1)->pBt;
+    int bLast = (pBt->openFlags & BTREE_SINGLE)!=0 && pBt->pCursor==KC(1) && KC(1)->pNext==0;
+    rc = sqlite3BtreeCloseCursor(KC(1));
+    sqlite3_free(KC(1));
+    KC(1) = 0;
+    if( bLast ) apKb[aKbCurBt[atoi(a[1])]] = 0;
+    kpPrint("< closecur %d %d\n", rc, bLast);
+  }else if( strcmp(a[0], "first")==0 ){
+    int res = -9;
+    rc = sqlite3BtreeFirst(KC(1), &res);
+    kpPrint("< first %d %d\n", rc, res);
+  }else if( strcmp(a[0], "last")==0 ){
+    int res = -9;
+    rc = sqlite3BtreeLast(KC(1), &res);
+    kpPrint("< last %d %d\n", rc, res);
+  }else if( strcmp(a[0], "next")==0 ){
+    kpPrint("< next %d\n", sqlite3BtreeNext(KC(1), atoi(a[2])));
+  }else if( strcmp(a[0], "prev")==0 ){
+    kpPrint("< prev %d\n", sqlite3BtreePrevious(KC(1), atoi(a[2])));
+  }else if( strcmp(a[0], "eof")==0 ){
+    kpPrint("< eof %d\n", sqlite3BtreeEof(KC(1)));
+  }else if( strcmp(a[0], "seek")==0 ){
+    /* seek c key bias */
+    int res = -9;
+    rc = sqlite3BtreeTableMoveto(KC(1), atoll(a[2]), atoi(a[3]), &res);
+    kpPrint("< seek %d %d\n", rc, res);
+  }else if( strcmp(a[0], "iseek")==0 ){
+    /* iseek c key nBlob seed defaultRc nField */
+    int res = -9, eq = 0;
+    rc = kbIndexSeek(KC(1), atoll(a[2]), atoi(a[3]), atoi(a[4]), atoi(a[5]), atoi(a[6]), &res, &eq);
+    /* only the sign of res is defined: its size can be memcmp()'s, which differs between builds */
+    if( res!=-9 ) res = (res>0) - (res<0);
+    kpPrint("< iseek %d %d %d\n", rc, res, eq);
+  }else if( strcmp(a[0], "insert")==0 ){
+    /* insert c key nData seed nZero flags seekResult */
+    rc = kbInsert(KC(1), atoll(a[2]), atoi(a[3]), atoi(a[4]), atoi(a[5]), atoi(a[6]), atoi(a[7]));
+    kpPrint("< insert %d\n", rc);
+  }else if( strcmp(a[0], "iinsert")==0 ){
+    /* iinsert c key nBlob seed flags seekResult useMem */
+    rc = kbIndexInsert(KC(1), atoll(a[2]), atoi(a[3]), atoi(a[4]), atoi(a[5]), atoi(a[6]), atoi(a[7]));
+    kpPrint("< iinsert %d\n", rc);
+  }else if( strcmp(a[0], "delete")==0 ){
+    rc = sqlite3BtreeDelete(KC(1), (u8)atoi(a[2]));
+    kpPrint("< delete %d\n", rc);
+  }else if( strcmp(a[0], "key")==0 ){
+    kpPrint("< key %lld\n", (long long)sqlite3BtreeIntegerKey(KC(1)));
+  }else if( strcmp(a[0], "size")==0 ){
+    kpPrint("< size %u\n", sqlite3BtreePayloadSize(KC(1)));
+  }else if( strcmp(a[0], "data")==0 || strcmp(a[0], "datac")==0 ){
+    /* data c offset amt: a hash of the bytes read */
+    int nb = atoi(a[3]);
+    unsigned char *aBuf = (unsigned char*)calloc(nb+1, 1);
+    if( a[0][4]=='c' ){
+      rc = sqlite3BtreePayloadChecked(KC(1), (u32)atoll(a[2]), (u32)nb, aBuf);
+    }else{
+      rc = sqlite3BtreePayload(KC(1), (u32)atoll(a[2]), (u32)nb, aBuf);
+    }
+    kpPrint("< %s %d %08x\n", a[0], rc, kvHash(aBuf, nb));
+    free(aBuf);
+  }else if( strcmp(a[0], "fetch")==0 ){
+    u32 amt = 0;
+    const unsigned char *aP = (const unsigned char*)sqlite3BtreePayloadFetch(KC(1), &amt);
+    kpPrint("< fetch %u %08x\n", amt, kvHash(aP, amt));
+  }else if( strcmp(a[0], "maxrec")==0 ){
+    kpPrint("< maxrec %lld\n", (long long)sqlite3BtreeMaxRecordSize(KC(1)));
+  }else if( strcmp(a[0], "offset")==0 ){
+    kpPrint("< offset %lld\n", (long long)sqlite3BtreeOffset(KC(1)));
+  }else if( strcmp(a[0], "count")==0 ){
+    i64 nEntry = -1;
+    rc = sqlite3BtreeCount(kbDb, KC(1), &nEntry);
+    kpPrint("< count %d %lld\n", rc, (long long)nEntry);
+  }else if( strcmp(a[0], "rowest")==0 ){
+    kpPrint("< rowest %lld\n", (long long)sqlite3BtreeRowCountEst(KC(1)));
+  }else if( strcmp(a[0], "pin")==0 ){
+    sqlite3BtreeCursorPin(KC(1));
+  }else if( strcmp(a[0], "unpin")==0 ){
+    sqlite3BtreeCursorUnpin(KC(1));
+  }else if( strcmp(a[0], "hints")==0 ){
+    sqlite3BtreeCursorHintFlags(KC(1), (unsigned)atoi(a[2]));
+    kpPrint("< hints %d\n", sqlite3BtreeCursorHasHint(KC(1), (unsigned)atoi(a[2])));
+  }else if( strcmp(a[0], "hasmoved")==0 ){
+    kpPrint("< hasmoved %d\n", sqlite3BtreeCursorHasMoved(KC(1)));
+  }else if( strcmp(a[0], "restore")==0 ){
+    int bDiff = -9;
+    rc = sqlite3BtreeCursorRestore(KC(1), &bDiff);
+    kpPrint("< restore %d %d\n", rc, bDiff);
+  }else if( strcmp(a[0], "clearcur")==0 ){
+    sqlite3BtreeClearCursor(KC(1));
+  }else if( strcmp(a[0], "putdata")==0 ){
+    /* putdata c offset amt seed */
+    unsigned char *aBuf = kbData(atoi(a[3]), atoi(a[4]));
+    rc = sqlite3BtreePutData(KC(1), (u32)atoll(a[2]), (u32)atoi(a[3]), aBuf);
+    free(aBuf);
+    kpPrint("< putdata %d\n", rc);
+  }else if( strcmp(a[0], "incrblob")==0 ){
+    aKbBlobSize[atoi(a[1])] = sqlite3BtreePayloadSize(KC(1));
+    sqlite3BtreeIncrblobCursor(KC(1));
+  }else if( strcmp(a[0], "transfer")==0 ){
+    /* transfer dest src key flags: the row of src made ready in dest's b-tree, then inserted there. A key of
+    ** an index is added after the last one, as the VDBE does: the keys come in order */
+    int seek = 0;
+    rc = 0;
+    if( KC(1)->pKeyInfo ){
+      int res = 0;
+      rc = sqlite3BtreeLast(KC(1), &res);
+      seek = -1;
+    }
+    if( rc==0 ) rc = sqlite3BtreeTransferRow(KC(1), KC(2), atoll(a[3]));
+    if( rc==0 ){
+      BtreePayload x;
+      unsigned char *aKey = 0;
+      memset(&x, 0, sizeof(x));
+      if( KC(1)->pKeyInfo ){
+        /* an index is given the key to seek with */
+        u32 nKey = sqlite3BtreePayloadSize(KC(2));
+        aKey = (unsigned char*)malloc(nKey+1);
+        rc = sqlite3BtreePayload(KC(2), 0, nKey, aKey);
+        x.pKey = aKey;
+        x.nKey = nKey;
+      }else{
+        x.nKey = atoll(a[3]);
+      }
+      if( rc==0 ) rc = sqlite3BtreeInsert(KC(1), &x, BTREE_PREFORMAT | atoi(a[4]), seek);
+      free(aKey);
+    }
+    kpPrint("< transfer %d\n", rc);
+  }else if( strcmp(a[0], "cleartab")==0 ){
+    rc = sqlite3BtreeClearTableOfCursor(KC(1));
+    kpPrint("< cleartab %d\n", rc);
+  }else if( strcmp(a[0], "scan")==0 || strcmp(a[0], "rscan")==0 ){
+    /* scan c limit: every row from the first on (rscan: from the last back), as a count and a hash of the keys
+    ** and the content */
+    BtCursor *pC = KC(1);
+    int res = 0, nRow = 0, nLimit = atoi(a[2]);
+    int bRev = a[0][0]=='r';
+    unsigned h = 0;
+    rc = bRev ? sqlite3BtreeLast(pC, &res) : sqlite3BtreeFirst(pC, &res);
+    while( rc==SQLITE_OK && res==0 && (nLimit==0 || nRow<nLimit) ){
+      if( pC->pKeyInfo==0 ) h = h*31 + (unsigned)sqlite3BtreeIntegerKey(pC);
+      h = h*31 + sqlite3BtreePayloadSize(pC);
+      h = h*31 + kbRowHash(pC);
+      nRow++;
+      rc = bRev ? sqlite3BtreePrevious(pC, 0) : sqlite3BtreeNext(pC, 0);
+    }
+    kpPrint("< %s %d %d %08x\n", a[0], rc, nRow, h);
+  }else if( strcmp(a[0], "fill")==0 ){
+    /* fill c start count step nData nVar seed flags: rows start, start+step, ...; row i has nData + (i*37 mod
+    ** nVar) bytes of seed+i */
+    sqlite3_int64 iKey = atoll(a[2]);
+    int nRow = atoi(a[3]), nVar = atoi(a[6]);
+    rc = 0;
+    for(i=0; i<nRow && rc==0; i++){
+      rc = kbInsert(KC(1), iKey, atoi(a[5]) + (nVar ? (i*37)%nVar : 0), atoi(a[7])+i, 0, atoi(a[8]), 0);
+      iKey += atoll(a[4]);
+    }
+    kpPrint("< fill %d %d\n", rc, i);
+  }else if( strcmp(a[0], "ifill")==0 ){
+    /* ifill c start count step nBlob nVar seed flags useMem: the same for an index */
+    sqlite3_int64 iKey = atoll(a[2]);
+    int nRow = atoi(a[3]), nVar = atoi(a[6]);
+    rc = 0;
+    for(i=0; i<nRow && rc==0; i++){
+      rc = kbIndexInsert(KC(1), iKey, atoi(a[5]) + (nVar ? (i*37)%nVar : 0), atoi(a[7])+i, atoi(a[8]), 0, atoi(a[9]));
+      iKey += atoll(a[4]);
+    }
+    kpPrint("< ifill %d %d\n", rc, i);
+  }else if( strcmp(a[0], "delrange")==0 ){
+    /* delrange c start count step flags: the rows start, start+step, ... that exist are deleted */
+    sqlite3_int64 iKey = atoll(a[2]);
+    int nRow = atoi(a[3]), nDel = 0;
+    rc = 0;
+    for(i=0; i<nRow && rc==0; i++){
+      int res = 0;
+      rc = sqlite3BtreeTableMoveto(KC(1), iKey, 0, &res);
+      if( rc==0 && res==0 ){
+        rc = sqlite3BtreeDelete(KC(1), (u8)atoi(a[5]));
+        nDel++;
+      }
+      iKey += atoll(a[4]);
+    }
+    kpPrint("< delrange %d %d\n", rc, nDel);
+  }else if( strcmp(a[0], "idel")==0 ){
+    /* idel c key nBlob seed flags: the key is deleted if it exists */
+    int res = -9, eq = 0;
+    rc = kbIndexSeek(KC(1), atoll(a[2]), atoi(a[3]), atoi(a[4]), 0, 0, &res, &eq);
+    if( rc==0 && res==0 ) rc = sqlite3BtreeDelete(KC(1), (u8)atoi(a[5]));
+    kpPrint("< idel %d %d\n", rc, res);
+  }else if( strcmp(a[0], "idelrange")==0 ){
+    /* idelrange c start count step nBlob nVar seed flags: the keys ifill made with the same numbers are deleted */
+    sqlite3_int64 iKey = atoll(a[2]);
+    int nRow = atoi(a[3]), nVar = atoi(a[6]), nDel = 0;
+    rc = 0;
+    for(i=0; i<nRow && rc==0; i++){
+      int res = 0, eq = 0;
+      rc = kbIndexSeek(KC(1), iKey, atoi(a[5]) + (nVar ? (i*37)%nVar : 0), atoi(a[7])+i, 0, 0, &res, &eq);
+      if( rc==0 && res==0 ){
+        rc = sqlite3BtreeDelete(KC(1), (u8)atoi(a[8]));
+        nDel++;
+      }
+      iKey += atoll(a[4]);
+    }
+    kpPrint("< idelrange %d %d\n", rc, nDel);
+  }else{
+    kpPrint("< unknown command %s\n", a[0]);
+  }
+#undef KB
+#undef KC
+  /* a write that failed (a commit that found the file busy can be tried again) */
+  if( rc!=0 && zKey[0] && strstr(zWrite, zKey) ){
+    if( strcmp(a[0], "putdata")==0 && rc==SQLITE_ABORT ){
+      /* the row of the cursor is gone: the statement ends, the transaction goes on */
+    }else if( strstr(" commit1 commit ", zKey)==0 || (rc & 0xff)!=SQLITE_BUSY ){
+      if( strstr(" create drop clear setmeta incrvac newdb commit1 commit stmt sp setversion ", zKey) ){
+        iBt = atoi(a[1]);
+      }else{
+        iBt = aKbCurBt[atoi(a[1])];
+      }
+      aKbFailed[iBt] = 1;
+    }
+  }
+  if( kpQuiet ) kvLogDrop();
+  kvLogFlush();
+  kbState();
+}
+static void katBtreeEnd(void){
+  int k;
+  /* what a case left open is closed, and its settings undone */
+  for(k=0; k<KB_NBTREE; k++){
+    if( apKb[k] ) kbClose(k);
+    azKbLast[k][0] = 0;
+    aKbFailed[k] = 0;
+  }
+  for(k=0; k<KB_NCUR; k++) azKbCurLast[k][0] = 0;
+  kbBusyN = 0;
+  kbDb->flags = kbDbFlags;
+  kbDb->nSavepoint = 0;
+  kbDb->nVdbeRead = 0;
+  kbDb->mallocFailed = 0;
+  kbDb->u1.isInterrupted = 0;
+  kvLogDrop();
+  kpQuiet = 0;
+  sqlite3_hard_heap_limit64(0);
+  sqlite3_soft_heap_limit64(0);
+  sqlite3PendingByte = 0x40000000;
+  sqlite3Config.nStmtSpill = 64*1024;
+  kpBase = 0;
+}
+static void katBtree(const char *zFile){
+  int n;
+  sqlite3_initialize();
+  sqlite3_open(":memory:", &kbDb);
+  /* no lookaside: every allocation of the connection is counted and can be made to fail */
+  sqlite3_db_config(kbDb, SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
+  sqlite3_busy_handler(kbDb, kbBusy, 0);
+  /* the b-tree's functions are called with the connection's mutex held */
+  sqlite3_mutex_enter(kbDb->mutex);
+  kbDbFlags = kbDb->flags;
+  for(n=1; n<=2; n++) apKbKey[n] = sqlite3KeyInfoAlloc(kbDb, n, 2-n);
+  kvLogDigest = 1;
+  katCaseCmd = katBtreeCmd;
+  katCaseEnd = katBtreeEnd;
+  katCases(zFile,
+         "# btree.c on the kv VFS (oracle/kat): \"> command\", then its results, the VFS calls it made as a count\n"
+         "# and a hash (\"< io\"), the state of each open b-tree (\"< bt\") and cursor (\"< cu\") and the memory in\n"
+         "# use (\"< mem\"), the last three when they changed\n");
+}
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -7069,6 +7928,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   if( strcmp(argv[1], "vfs")==0 ){ katVfs(); return 0; }
   if( strcmp(argv[1], "pager")==0 && argc>2 ){ katPager(argv[2]); return 0; }
+  if( strcmp(argv[1], "btree")==0 && argc>2 ){ katBtree(argv[2]); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;
 }

@@ -1,0 +1,540 @@
+@mode(host.native)
+
+# Port of btreeInt.h, with the constants of btree.h (SQLite 3.46.0 amalgamation): the private data of the
+# b-tree, which sqlite.btree.btree works on.
+#
+# The file format, as btreeInt.h describes it
+#
+# The database is a sequence of pages of one size, a power of two from 512 to 65536. Page 1 starts with a
+# header of 100 bytes:
+#
+#    offset  size  content
+#       0     16   "SQLite format 3" and a zero byte
+#      16      2   page size in bytes; 1 means 65536
+#      18      1   file format write version (1 rollback journal, 2 WAL)
+#      19      1   file format read version
+#      20      1   bytes of unused space at the end of each page
+#      21      1   max embedded payload fraction, must be 64
+#      22      1   min embedded payload fraction, must be 32
+#      23      1   min leaf payload fraction, must be 32
+#      24      4   file change counter
+#      28      4   size of the database in pages
+#      32      4   first freelist trunk page
+#      36      4   number of freelist pages
+#      40     60   15 4-byte meta values (the first is the schema cookie)
+#
+# All integers are big-endian. Every page that is not a freelist, overflow or pointer-map page holds a node of a
+# b-tree: a page header, an array of 2-byte cell pointers kept in key order, unallocated space, then the cell
+# content, which grows down from the end of the usable space. The page header (at offset 100 on page 1, else 0):
+#
+#    offset  size  content
+#       0      1   flags: 1 intkey, 2 zerodata, 4 leafdata, 8 leaf
+#       1      2   offset of the first freeblock
+#       3      2   number of cells on the page
+#       5      2   first byte of the cell content area
+#       7      1   number of fragmented free bytes
+#       8      4   right child (the page with keys above every cell); interior pages only
+#
+# A freeblock is at least 4 bytes: the offset of the next freeblock (0 for none) and its own size, each 2 bytes.
+# Free runs of 1 to 3 bytes are fragments, counted in the header.
+#
+# A cell is: the left child page (4 bytes, interior pages only), the number of payload bytes (a varint, absent
+# on interior pages of a table), the rowid (a varint, tables only), the payload, and, if the payload does not
+# fit, the number of the first overflow page (4 bytes). An overflow page is the number of the next overflow
+# page (4 bytes, 0 for none) and data. A freelist trunk page is the number of the next trunk page, the number
+# of leaf pointers on this page, and those page numbers, each 4 bytes; a freelist leaf page holds nothing.
+#
+# How the port differs from C is decision 0010: a pointer into a page or a cell buffer is a ByteBuf and an
+# offset; the page's two methods (xCellSize, xParseCell) are numbers naming the routine; a MemPage is found
+# again from its pager page through PageExtra.reveal; the code for shared-cache mode
+# (SQLITE_OMIT_SHARED_CACHE is defined) and C's assert()s are left out.
+
+from sqlite.db import (Sqlite3, Db, DbBtree);
+from sqlite.compile.objects import (Schema);
+from sqlite.util.bytes import (ByteBuf);
+from sqlite.util.bitvec import (Bitvec);
+from sqlite.pager.pcache import (PgHdr, PageExtra);
+from sqlite.pager.pcache1 import (PageMem);
+from sqlite.pager.pager import (Pager);
+from sqlite.vdbe.record import (KeyInfo);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# --------------------------------------------------------------------------------------------------------------
+# btree.h
+
+# The number of 4-byte "meta" values contained on the first page of each database file.
+pub const SQLITE_N_BTREE_META: int = 16;
+
+# Auto-vacuum settings.
+pub const BTREE_AUTOVACUUM_NONE: int = 0;   # Do not do auto-vacuum
+pub const BTREE_AUTOVACUUM_FULL: int = 1;   # Do full auto-vacuum
+pub const BTREE_AUTOVACUUM_INCR: int = 2;   # Incremental vacuum
+
+# The flags parameter to sqlite3BtreeOpen. They agree with the pager's flags of the same meaning.
+pub const BTREE_OMIT_JOURNAL: int = 1;   # Do not create or use a rollback journal
+pub const BTREE_MEMORY: int = 2;         # This is an in-memory DB
+pub const BTREE_SINGLE: int = 4;         # The file contains at most 1 b-tree
+pub const BTREE_UNORDERED: int = 8;      # Use of a hash implementation is OK
+
+# The flags parameter to sqlite3BtreeCreateTable.
+pub const BTREE_INTKEY: int = 1;    # Table has only 64-bit signed integer keys
+pub const BTREE_BLOBKEY: int = 2;   # Table has keys only - no data
+
+# The meta values of sqlite3BtreeGetMeta and sqlite3BtreeUpdateMeta: byte offset 36 + 4*N of the header.
+pub const BTREE_FREE_PAGE_COUNT: int = 0;
+pub const BTREE_SCHEMA_VERSION: int = 1;
+pub const BTREE_FILE_FORMAT: int = 2;
+pub const BTREE_DEFAULT_CACHE_SIZE: int = 3;
+pub const BTREE_LARGEST_ROOT_PAGE: int = 4;
+pub const BTREE_TEXT_ENCODING: int = 5;
+pub const BTREE_USER_VERSION: int = 6;
+pub const BTREE_INCR_VACUUM: int = 7;
+pub const BTREE_APPLICATION_ID: int = 8;
+pub const BTREE_DATA_VERSION: int = 15;   # A virtual meta-value
+
+# Kinds of hints that can be passed into sqlite3BtreeCursorHint (compiled only with
+# SQLITE_ENABLE_CURSOR_HINTS, which this build lacks).
+pub const BTREE_HINT_RANGE: int = 0;   # Range constraints on queries
+
+# Values that may be OR'd together to form the argument to the BTREE_HINT_FLAGS hint.
+pub const BTREE_BULKLOAD: int = 0x00000001;   # Used to full index in sorted order
+pub const BTREE_SEEK_EQ: int = 0x00000002;    # EQ seeks only - no range seeks
+
+# Flags passed as the third argument to sqlite3BtreeCursor.
+pub const BTREE_WRCSR: int = 0x00000004;       # read-write cursor
+pub const BTREE_FORDELETE: int = 0x00000008;   # Cursor is for seek/delete only
+
+# Allowed flags for sqlite3BtreeDelete and sqlite3BtreeInsert.
+pub const BTREE_SAVEPOSITION: int = 0x02;   # Leave cursor pointing at NEXT or PREV
+pub const BTREE_AUXDELETE: int = 0x04;      # not the primary delete operation
+pub const BTREE_APPEND: int = 0x08;         # Insert is likely an append
+pub const BTREE_PREFORMAT: int = 0x80;      # Inserted data is a preformated cell
+
+# An instance of the BtreePayload object describes the content of a single entry in either an index or table
+# btree. Index btrees (WITHOUT ROWID tables too) contain an arbitrary-length key and no data: pKey, nKey point to
+# the key, and aMem, nMem to its unpacked form if there is one. Table btrees (rowid tables) contain an integer
+# key (nKey) and arbitrary data (pData, nData, followed by nZero bytes of zeros).
+# C: struct BtreePayload
+pub class BtreePayload {
+    pub var pKey: Option[ByteBuf] = None;    # Key content for indexes. None for tables
+    pub var nKey: int = 0;                   # Size of pKey for indexes. PRIMARY KEY for tabs
+    pub var pData: Option[ByteBuf] = None;   # Data for tables.
+    pub var aMem: list[Mem] = [];            # The unpacked pKey (C: aMem, nMem). Might be empty
+    pub var nData: int = 0;                  # Size of pData. 0 if none.
+    pub var nZero: int = 0;                  # Extra zero data appended after pData,nData
+    pub new() {}
+}
+
+# --------------------------------------------------------------------------------------------------------------
+# btreeInt.h
+
+# The maximum cell size assuming a maximum page size give above.
+# C: MX_CELL_SIZE
+pub func MX_CELL_SIZE(pBt: BtShared): int {
+    return pBt.pageSize - 8;
+}
+
+# The maximum number of cells on a single page of the database. This assumes a minimum cell size of 6 bytes (4
+# bytes for the cell itself plus 2 bytes for the index to the cell in the page header). Such small cells will be
+# rare, but they are possible.
+# C: MX_CELL
+pub func MX_CELL(pBt: BtShared): int {
+    return (pBt.pageSize - 8) / 6;
+}
+
+# The magic string at the beginning of every SQLite database, with its zero terminator: 16 bytes.
+# C: SQLITE_FILE_HEADER
+pub const SQLITE_FILE_HEADER: string = "SQLite format 3";
+
+# Page type flags. An ORed combination of these flags appear as the first byte of on-disk image of every BTree
+# page.
+pub const PTF_INTKEY: int = 0x01;
+pub const PTF_ZERODATA: int = 0x02;
+pub const PTF_LEAFDATA: int = 0x04;
+pub const PTF_LEAF: int = 0x08;
+
+# The routine a page uses to size a cell (C: the function MemPage.xCellSize points to).
+pub const CELLSIZE_PTR: int = 0;              # cellSizePtr
+pub const CELLSIZE_PTR_IDX_LEAF: int = 1;     # cellSizePtrIdxLeaf
+pub const CELLSIZE_PTR_NO_PAYLOAD: int = 2;   # cellSizePtrNoPayload
+pub const CELLSIZE_PTR_TABLE_LEAF: int = 3;   # cellSizePtrTableLeaf
+
+# The routine a page uses to parse a cell (C: the function MemPage.xParseCell points to).
+pub const PARSECELL_PTR: int = 0;              # btreeParseCellPtr
+pub const PARSECELL_PTR_NO_PAYLOAD: int = 1;   # btreeParseCellPtrNoPayload
+pub const PARSECELL_PTR_INDEX: int = 2;        # btreeParseCellPtrIndex
+
+# An instance of this object stores information about each a single database page that has been loaded into
+# memory. The information in this object is derived from the raw on-disk page content.
+#
+# In C it is the "extra" information the pager keeps with each page, whose first 8 bytes the pager zeroes when
+# the page is allocated; here it is the PageExtra of the pager's page (None for a page that has just entered
+# the cache), created by btreePageFromDbPage. A pointer into the page is an offset into aData.
+# C: struct MemPage
+pub class MemPage implements PageExtra {
+    pub var bIsInit: bool = false;      # True if previously initialized. (C: isInit, the name of the method here)
+    pub var intKey: bool = false;       # True if table b-trees. False for index b-trees
+    pub var intKeyLeaf: bool = false;   # True if the leaf of an intKey table
+    pub var pgno: int = 0;              # Page number for this page
+    pub var leaf: bool = false;         # True if a leaf page
+    pub var hdrOffset: int = 0;         # 100 for page 1. 0 otherwise
+    pub var childPtrSize: int = 0;      # 0 if leaf==1. 4 if leaf==0
+    pub var max1bytePayload: int = 0;   # min(maxLocal,127)
+    pub var nOverflow: int = 0;         # Number of overflow cell bodies in aCell[]
+    pub var maxLocal: int = 0;          # Copy of BtShared.maxLocal or BtShared.maxLeaf
+    pub var minLocal: int = 0;          # Copy of BtShared.minLocal or BtShared.minLeaf
+    pub var cellOffset: int = 0;        # Index in aData of first cell pointer
+    pub var nFree: int = 0;             # Number of free bytes on the page. -1 for unknown
+    pub var nCell: int = 0;             # Number of cells on this page, local and ovfl
+    pub var maskPage: int = 0;          # Mask for page offset
+    # Insert the i-th overflow cell before the aiOvfl-th non-overflow cell
+    pub var aiOvfl: list[int] = [0, 0, 0, 0];
+    # The body of the overflow cells: the buffer and the offset of each (C: u8 *apOvfl[4])
+    pub var apOvfl: list[Option[ByteBuf]] = [None, None, None, None];
+    pub var apOvflOff: list[int] = [0, 0, 0, 0];
+    pub var pBt: BtShared;              # Pointer to BtShared that this page is part of
+    pub var aData: ByteBuf;             # Pointer to disk image of the page data
+    # C: aDataEnd, one byte past the end of the entire page, is pBt.pageSize as an offset into aData.
+    pub var aCellIdx: int = 0;          # The cell index area (an offset into aData)
+    pub var aDataOfst: int = 0;         # Same as aData for leaves. aData+4 for interior (an offset into aData)
+    pub var pDbPage: PgHdr;             # Pager page handle
+    pub var xCellSize: int = CELLSIZE_PTR;     # cellSizePtr method
+    pub var xParseCell: int = PARSECELL_PTR;   # btreeParseCell method
+
+    pub new(pBt: BtShared, pDbPage: PgHdr) {
+        this.pBt = pBt;
+        this.pDbPage = pDbPage;
+        this.aData = pDbPage.data;
+    }
+
+    # C: ((u8*)sqlite3PagerGetExtra(pPg))[0]!=0, which is MemPage.isInit
+    pub func isInit(): bool {
+        return this.bIsInit;
+    }
+
+    # C: ((u8*)sqlite3PagerGetExtra(pPg))[0] = 0
+    pub modifier func clearInit(): void {
+        this.bIsInit = false;
+    }
+
+    # Hands the page to memPageOf: Loup cannot turn the PageExtra of a pager page back into a MemPage. Not in C.
+    pub func reveal(): void {
+        safe { gRevealedPage = Some(this); }
+    }
+}
+
+# Not in C: see MemPage.reveal.
+var gRevealedPage: Option[MemPage] = None;
+
+# The MemPage the b-tree keeps with a page of the pager, None for a page that has just entered the cache (C: a
+# MemPage whose first 8 bytes the pager zeroed). The page hands itself over through PageExtra.reveal
+# (decision 0010).
+# C: (MemPage*)sqlite3PagerGetExtra(pDbPage)
+pub safe func memPageOf(pDbPage: PgHdr): Option[MemPage] {
+    gRevealedPage = None;
+    match (pDbPage.pExtra) {
+        Some(x) => { x.reveal(); }
+        None => {}
+    }
+    let r = gRevealedPage;
+    gRevealedPage = None;
+    return r;
+}
+
+# What C allocates for a MemPage, a Btree, a BtShared and a BtCursor on a 64-bit build (decision 0005).
+# C: sizeof(MemPage), sizeof(Btree), sizeof(BtShared), sizeof(BtCursor)
+pub const MEMPAGE_SIZE: int = 136;
+pub const BTREE_SIZE: int = 48;
+pub const BTSHARED_SIZE: int = 120;
+pub const BTCURSOR_SIZE: int = 296;
+
+# A Btree handle
+#
+# A database connection contains a pointer to an instance of this object for every database file that it has
+# open. This structure is opaque to the database connection. The database connection cannot see the internals of
+# this structure and only deals with pointers to this structure.
+#
+# For some database files, the same underlying database cache might be shared between multiple connections. In
+# that case, each connection has it own instance of this object. But each instance of this object points to the
+# same BtShared object. The database cache and the schema associated with the database file are all contained
+# within the BtShared object. (This build omits shared-cache mode: a BtShared has one Btree.)
+# C: struct Btree
+pub class Btree implements DbBtree {
+    pub var db: Sqlite3;                # The database connection holding this btree
+    pub var pBt: Option[BtShared] = None;   # Sharable content of this btree (None only while it is being opened)
+    pub var inTrans: int = TRANS_NONE;  # TRANS_NONE, TRANS_READ or TRANS_WRITE
+    pub var sharable: bool = false;     # True if we can share pBt with another db
+    pub var locked: bool = false;       # True if db currently has pBt locked
+    pub var hasIncrblobCur: bool = false;   # True if there are one or more Incrblob cursors
+    pub var wantToLock: int = 0;        # Number of nested calls to sqlite3BtreeEnter()
+    pub var nBackup: int = 0;           # Number of backup operations reading this btree
+    pub var iBDataVersion: int = 0;     # Combines with pBt->pPager->iDataVersion
+    pub var pNext: Option[Btree] = None;   # List of other sharable Btrees from the same db
+    pub var pPrev: Option[Btree] = None;   # Back pointer of the same list
+    pub var charge: int = 0;            # What the Btree is charged (decision 0005)
+
+    pub new(db: Sqlite3) {
+        this.db = db;
+    }
+
+    # Hands the Btree to btreeOfDb. Not in C.
+    pub func reveal(): void {
+        safe { gRevealedBtree = Some(this); }
+    }
+}
+
+# Not in C: see Btree.reveal.
+var gRevealedBtree: Option[Btree] = None;
+
+# The Btree of a database of a connection (C: pDb->pBt), None if it has none. A Db holds its Btree as the
+# interface DbBtree, because the module of Db cannot import this one (decision 0010).
+pub safe func btreeOfDb(pDb: Db): Option[Btree] {
+    gRevealedBtree = None;
+    match (pDb.pBt) {
+        Some(x) => { x.reveal(); }
+        None => {}
+    }
+    let r = gRevealedBtree;
+    gRevealedBtree = None;
+    return r;
+}
+
+# Btree.inTrans may take one of the following values.
+#
+# If the shared-data extension is enabled, there may be multiple users of the Btree structure. At most one of
+# these may open a write transaction, but any number may have active read transactions.
+#
+# These values must match SQLITE_TXN_NONE, SQLITE_TXN_READ, and SQLITE_TXN_WRITE
+pub const TRANS_NONE: int = 0;
+pub const TRANS_READ: int = 1;
+pub const TRANS_WRITE: int = 2;
+
+# An instance of this object represents a single database file.
+#
+# A single database file can be in use at the same time by two or more database connections. When two or more
+# connections are sharing the same database file, each connection has it own private Btree object for the file
+# and each of those Btrees points to this one BtShared object. (Not in this build.)
+# C: struct BtShared
+pub class BtShared {
+    pub var pPager: Pager;                       # The page cache
+    pub var db: Sqlite3;                         # Database connection currently using this Btree
+    pub var pCursor: Option[BtCursor] = None;    # A list of all open cursors
+    pub var pPage1: Option[MemPage] = None;      # First page of the database
+    pub var openFlags: int = 0;                  # Flags to sqlite3BtreeOpen()
+    pub var autoVacuum: bool = false;            # True if auto-vacuum is enabled
+    pub var incrVacuum: bool = false;            # True if incr-vacuum is enabled
+    pub var bDoTruncate: bool = false;           # True to truncate db on commit
+    pub var inTransaction: int = TRANS_NONE;     # Transaction state
+    pub var max1bytePayload: int = 0;            # Maximum first byte of cell for a 1-byte payload
+    pub var nReserveWanted: int = 0;             # Desired number of extra bytes per page
+    pub var btsFlags: int = 0;                   # Boolean parameters. See BTS_* macros below
+    pub var maxLocal: int = 0;                   # Maximum local payload in non-LEAFDATA tables
+    pub var minLocal: int = 0;                   # Minimum local payload in non-LEAFDATA tables
+    pub var maxLeaf: int = 0;                    # Maximum local payload in a LEAFDATA table
+    pub var minLeaf: int = 0;                    # Minimum local payload in a LEAFDATA table
+    pub var pageSize: int = 0;                   # Total number of bytes on a page
+    pub var usableSize: int = 0;                 # Number of usable bytes on each page
+    pub var nTransaction: int = 0;               # Number of open transactions (read + write)
+    pub var nPage: int = 0;                      # Number of pages in the database
+    pub var pSchema: Option[Schema] = None;      # The schema sqlite3BtreeSchema() keeps
+    pub var schemaCharge: int = 0;               # What pSchema is charged (decision 0005)
+    # Destructor for BtShared.pSchema; C's NULL is hasFreeSchema false
+    pub var xFreeSchema: fn(Schema): void = noFreeSchema;
+    pub var hasFreeSchema: bool = false;
+    pub var pHasContent: Option[Bitvec] = None;  # Set of pages moved to free-list this transaction
+    # Temp space sufficient to hold a single cell. C: pTmpSpace points 4 bytes into its allocation; here those
+    # 4 bytes are the start of the buffer and a cell built in it starts at TMPSPACE_CELL. pTmpMem is the
+    # allocation (C: pTmpSpace - 4), for sqlite3PageFree.
+    pub var pTmpSpace: Option[ByteBuf] = None;
+    pub var pTmpMem: Option[PageMem] = None;
+    pub var nPreformatSize: int = 0;             # Size of last cell written by TransferRow()
+    pub var charge: int = 0;                     # What the BtShared is charged (decision 0005)
+
+    pub new(pPager: Pager, db: Sqlite3) {
+        this.pPager = pPager;
+        this.db = db;
+    }
+}
+
+# The destructor of the schema of a BtShared that has none.
+safe func noFreeSchema(p: Schema): void {
+}
+
+# Where a cell starts in BtShared.pTmpSpace: C's pointer is 4 bytes into the allocation, so that a 4-byte left
+# child can be put in front of a cell built there.
+pub const TMPSPACE_CELL: int = 4;
+
+# Allowed values for BtShared.btsFlags
+pub const BTS_READ_ONLY: int = 0x0001;         # Underlying file is readonly
+pub const BTS_PAGESIZE_FIXED: int = 0x0002;    # Page size can no longer be changed
+pub const BTS_SECURE_DELETE: int = 0x0004;     # PRAGMA secure_delete is enabled
+pub const BTS_OVERWRITE: int = 0x0008;         # Overwrite deleted content with zeros
+pub const BTS_FAST_SECURE: int = 0x000c;       # Combination of the previous two
+pub const BTS_INITIALLY_EMPTY: int = 0x0010;   # Database was empty at trans start
+pub const BTS_NO_WAL: int = 0x0020;            # Do not open write-ahead-log files
+pub const BTS_EXCLUSIVE: int = 0x0040;         # pWriter has an exclusive lock
+pub const BTS_PENDING: int = 0x0080;           # Waiting for read-locks to clear
+
+# An instance of the following structure is used to hold information about a cell. The parseCellPtr() function
+# fills in this structure based on information extract from the raw disk page.
+# C: struct CellInfo
+pub class CellInfo {
+    pub var nKey: int = 0;       # The key for INTKEY tables, or nPayload otherwise
+    # Pointer to the start of payload: the buffer and the offset in it (C: u8 *pPayload)
+    pub var pPayload: Option[ByteBuf] = None;
+    pub var iPayload: int = 0;
+    pub var nPayload: int = 0;   # Bytes of payload
+    pub var nLocal: int = 0;     # Amount of payload held locally, not on overflow
+    pub var nSize: int = 0;      # Size of the cell content on the main b-tree page
+    pub new() {}
+}
+
+# Maximum depth of an SQLite B-Tree structure. Any B-Tree deeper than this will be declared corrupt. This value
+# is calculated based on a maximum database size of 2^31 pages a minimum fanout of 2 for a root-node and 3 for
+# all other internal nodes.
+#
+# If a tree that appears to be taller than this is encountered, it is assumed that the database is corrupt.
+pub const BTCURSOR_MAX_DEPTH: int = 20;
+
+# A cursor is a pointer to a particular entry within a particular b-tree within a database file.
+#
+# The entry is identified by its MemPage and the index in MemPage.aCell[] of the entry.
+#
+# A single database file can be shared by two more database connections, but cursors cannot be shared. Each
+# cursor is associated with a particular database connection identified BtCursor.pBtree.db.
+#
+# skipNext meaning: the meaning of skipNext depends on the value of eState:
+#
+#   eState            Meaning of skipNext
+#   VALID             skipNext is meaningless and is ignored
+#   INVALID           skipNext is meaningless and is ignored
+#   SKIPNEXT          sqlite3BtreeNext() is a no-op if skipNext>0 and sqlite3BtreePrevious() is no-op if
+#                     skipNext<0.
+#   REQUIRESEEK       restoreCursorPosition() restores the cursor to eState=SKIPNEXT if skipNext!=0
+#   FAULT             skipNext holds the cursor fault error code.
+# C: struct BtCursor
+pub class BtCursor {
+    pub var eState: int = CURSOR_VALID;   # One of the CURSOR_XXX constants (see below)
+    pub var curFlags: int = 0;            # zero or more BTCF_* flags defined below
+    pub var curPagerFlags: int = 0;       # Flags to send to sqlite3PagerGet()
+    pub var hints: int = 0;               # As configured by CursorSetHints()
+    # Prev() is noop if negative. Next() is noop if positive. Error code if eState==CURSOR_FAULT
+    pub var skipNext: int = 0;
+    pub var pBtree: Option[Btree] = None;       # The Btree to which this cursor belongs
+    pub var aOverflow: list[int] = [];          # Cache of overflow page locations
+    pub var aOverflowCharge: int = 0;           # What aOverflow is charged (decision 0005)
+    pub var pKey: Option[ByteBuf] = None;       # Saved key that was cursor last known position
+    pub var pKeyCharge: int = 0;                # What pKey is charged (decision 0005)
+    # All fields above are zeroed when the cursor is allocated. See sqlite3BtreeCursorZero(). Fields that follow
+    # must be manually initialized.
+    pub var pBt: Option[BtShared] = None;       # The BtShared this cursor points to
+    pub var pNext: Option[BtCursor] = None;     # Forms a linked list of all cursors
+    pub var info: CellInfo = CellInfo();        # A parse of the cell we are pointing at
+    pub var nKey: int = 0;                      # Size of pKey, or last integer key
+    pub var pgnoRoot: int = 0;                  # The root page of this tree
+    pub var iPage: int = 0;                     # Index of current page in apPage
+    pub var curIntKey: bool = false;            # Value of apPage[0]->intKey
+    pub var ix: int = 0;                        # Current index for apPage[iPage]
+    pub var aiIdx: list[int] = [];              # Current index in apPage[i] (BTCURSOR_MAX_DEPTH-1 of them)
+    pub var pKeyInfo: Option[KeyInfo] = None;   # Arg passed to comparison function
+    pub var pPage: Option[MemPage] = None;      # Current page
+    # Stack of parents of current page (BTCURSOR_MAX_DEPTH-1 of them)
+    pub var apPage: list[Option[MemPage]] = [];
+
+    pub new() {
+        var i = 0;
+        while (i < BTCURSOR_MAX_DEPTH - 1) {
+            this.aiIdx.push(0);
+            this.apPage.push(None);
+            i += 1;
+        }
+    }
+}
+
+# Legal values for BtCursor.curFlags
+pub const BTCF_WriteFlag: int = 0x01;   # True if a write cursor
+pub const BTCF_ValidNKey: int = 0x02;   # True if info.nKey is valid
+pub const BTCF_ValidOvfl: int = 0x04;   # True if aOverflow is valid
+pub const BTCF_AtLast: int = 0x08;      # Cursor is pointing to the last entry
+pub const BTCF_Incrblob: int = 0x10;    # True if an incremental I/O handle
+pub const BTCF_Multiple: int = 0x20;    # Maybe another cursor on the same btree
+pub const BTCF_Pinned: int = 0x40;      # Cursor is busy and cannot be moved
+
+# Potential values for BtCursor.eState.
+#
+# CURSOR_INVALID:
+#   Cursor does not point to a valid entry. This can happen (for example) because the table is empty or because
+#   BtreeCursorFirst() has not been called.
+#
+# CURSOR_VALID:
+#   Cursor points to a valid entry. getPayload() etc. may be called.
+#
+# CURSOR_SKIPNEXT:
+#   Cursor is valid except that the Cursor.skipNext field is non-zero indicating that the next
+#   sqlite3BtreeNext() or sqlite3BtreePrevious() operation should be a no-op.
+#
+# CURSOR_REQUIRESEEK:
+#   The table that this cursor was opened on still exists, but has been modified since the cursor was last
+#   used. The cursor position is saved in variables BtCursor.pKey and BtCursor.nKey. When a cursor is in this
+#   state, restoreCursorPosition() can be called to attempt to seek the cursor to the saved position.
+#
+# CURSOR_FAULT:
+#   An unrecoverable error (an I/O error or a malloc failure) has occurred on a different connection that
+#   shares the BtShared cache with this cursor. The error has left the cache in an inconsistent state. Do
+#   nothing else with this cursor. Any attempt to use the cursor should return the error code stored in
+#   BtCursor.skipNext
+pub const CURSOR_VALID: int = 0;
+pub const CURSOR_INVALID: int = 1;
+pub const CURSOR_SKIPNEXT: int = 2;
+pub const CURSOR_REQUIRESEEK: int = 3;
+pub const CURSOR_FAULT: int = 4;
+
+# These macros define the location of the pointer-map entry for a database page. The first argument to each is
+# the number of usable bytes on each page of the database (often 1024). The second is the page number to look
+# up in the pointer map.
+#
+# PTRMAP_PAGENO returns the database page number of the pointer-map page that stores the required pointer
+# (ptrmapPageno, in sqlite.btree.btree). PTRMAP_PTROFFSET returns the offset of the requested map entry.
+#
+# If the pgno argument passed to PTRMAP_PAGENO is a pointer-map page, then pgno is returned. So
+# (pgno==PTRMAP_PAGENO(pgsz, pgno)) can be used to test if pgno is a pointer-map page. PTRMAP_ISPAGE implements
+# this test.
+# C: PTRMAP_PTROFFSET
+pub func PTRMAP_PTROFFSET(pgptrmap: int, pgno: int): int {
+    return 5 * (pgno - pgptrmap - 1);
+}
+
+# The pointer map is a lookup table that identifies the parent page for each child page in the database file.
+# The parent page is the page that contains a pointer to the child. Every page in the database contains 0 or 1
+# parent pages. (In this context 'database page' refers to any page that is not part of the pointer map
+# itself.) Each pointer map entry consists of a single byte 'type' and a 4 byte parent page number. The
+# PTRMAP_XXX identifiers below are the valid types.
+#
+# The purpose of the pointer map is to facility moving pages from one position in the file to another as part
+# of autovacuum. When a page is moved, the pointer in its parent must be updated to point to the new location.
+# The pointer map is used to locate the parent page quickly.
+#
+# PTRMAP_ROOTPAGE: The database page is a root-page. The page-number is not used in this case.
+#
+# PTRMAP_FREEPAGE: The database page is an unused (free) page. The page-number is not used in this case.
+#
+# PTRMAP_OVERFLOW1: The database page is the first page in a list of overflow pages. The page number
+#                   identifies the page that contains the cell with a pointer to this overflow page.
+#
+# PTRMAP_OVERFLOW2: The database page is the second or later page in a list of overflow pages. The page-number
+#                   identifies the previous page in the overflow page list.
+#
+# PTRMAP_BTREE: The database page is a non-root btree page. The page number identifies the parent page in the
+#               btree.
+pub const PTRMAP_ROOTPAGE: int = 1;
+pub const PTRMAP_FREEPAGE: int = 2;
+pub const PTRMAP_OVERFLOW1: int = 3;
+pub const PTRMAP_OVERFLOW2: int = 4;
+pub const PTRMAP_BTREE: int = 5;
+
+# The ISAUTOVACUUM macro is used within balance_nonroot() to determine if the database supports auto-vacuum or
+# not.
+# C: ISAUTOVACUUM
+pub func ISAUTOVACUUM(pBt: BtShared): bool {
+    return pBt.autoVacuum;
+}
