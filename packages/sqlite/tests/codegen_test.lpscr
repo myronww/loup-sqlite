@@ -1,0 +1,399 @@
+@mode(host.scripted)
+
+# Tests of expression code generation (sqlite.compile.expr's sqlite3ExprCode and its family, E12 s2) and of
+# sqlite3FinishCoding. Known answers come from C SQLite 3.46.0 (tests/data/codegen.kat; oracle/kat/ast.c codegen,
+# built without SQLITE_DEBUG): for each case, C wrote a database with the case's schema, and a new connection
+# parsed each statement with sqlite3Select's hook preparing the SELECT, then coding it as a loop over the rows of
+# its tables with the expression code generators (codegenSelect below, C's katCodegenSelect), and
+# sqlite3FinishCoding's hook finishing the program. The kat gives each program, and the rows of each one that
+# can run without a table or a function call (a function's body comes with E19). A statement's mode is a set of
+# bits: 1 codes the WHERE clause with sqlite3ExprIfTrue (else sqlite3ExprIfFalse), 2 the result columns with
+# SQLITE_ECEL_FACTOR (else SQLITE_ECEL_DUP), 4 turns off the factoring of constants (SQLITE_FactorOutConst).
+#
+# As tests/resolve_test.lpscr does, the port takes the case's rows of sqlite_schema and meta values as its main
+# database; C's main database is a file, which OP_OpenEphemeral finds its VFS through (db->pVfs): here an empty
+# b-tree of the test VFS (tests/kvfs.lphc) stands for it, as the connection has no VFS of its own before E24.
+
+from sqlite.consts import (SQLITE_ROW, SQLITE_NULL, SQLITE_BLOB);
+from sqlite.db import (Sqlite3, DbBtree, newConnection, schemaToIndex, SQLITE_FactorOutConst);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.parse.context import (Parse);
+from sqlite.parse.tokenize import (runParser);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.compile.select import (setSelectCodegen);
+from sqlite.compile.build import (setCodegenMode);
+from sqlite.compile.objects import (Select, SF_Aggregate, SF_Distinct, JT_LEFT, JT_RIGHT, SQLITE_JUMPIFNULL,
+                                    SQLITE_ECEL_FACTOR, SQLITE_ECEL_DUP, isView, isVirtual, hasRowid);
+from sqlite.compile.expr import (getVdbe, codeVerifySchema, exprIfTrue, exprIfFalse, exprCodeExprList);
+from sqlite.vdbe.vdbeint import (Vdbe, VDBE_READY_STATE);
+from sqlite.vdbe.opcodes import (OP_OpenRead, OP_Rewind, OP_ResultRow, OP_Next, OP_Transaction, OP_Function,
+                                 OP_PureFunc, opcodeName);
+from sqlite.vdbe.vdbeaux import (setNumCols, addOp4Int, addOp1, addOp2, makeLabel, resolveLabel, vdbeGoto, jumpHere,
+                                 displayP4, vdbeFinalize);
+from sqlite.vdbe.vdbe import (step);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+from sqlite.vdbe.vdbeapi import (valueBlob, valueTextUtf8);
+from sqlite.btree.btree import (BtreeOut, btreeOpen, btreeClose);
+from sqlite.btree.btreeint import (dbBtree);
+from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.mem.malloc import (mallocEnd);
+from sqlite.os.os import (Sqlite3Vfs);
+from sqlite.tests.kvfs import (kvVfs);
+from sqlite.util.bytes import (fromList, getByte);
+from sqlite.util.treeview import (treeviewTake, treeviewOutS);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func hexDigit(c: string): int {
+    return "0123456789abcdef".indexOf(c);
+}
+
+func fromHex(h: string): list[uint8] {
+    var out: list[uint8] = [];
+    if (h == "-") { return out; }
+    var i = 0;
+    while (i + 1 < h.len()) {
+        out.push((hexDigit(h[i : i + 1]) * 16 + hexDigit(h[i + 1 : i + 2])) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+# A column of a row: None for "!".
+func colOf(h: string): Option[list[uint8]] {
+    if (h == "!") { return None; }
+    return Some(fromHex(h));
+}
+
+func toHex(b: list[uint8]): string {
+    if (b.len() == 0) { return "-"; }
+    let digits = "0123456789abcdef";
+    var s = "";
+    for (x in b) {
+        let v = x as int;
+        s = s + digits[v // 16 : v // 16 + 1] + digits[v % 16 : v % 16 + 1];
+    }
+    return s;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    for (i in 0..s.len()) {
+        v = v * 10 + "0123456789".indexOf(s[i : i + 1]);
+    }
+    return v;
+}
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) { out.push(line); }
+    }
+    return out;
+}
+
+# The text of ASCII bytes.
+func textOf(z: list[uint8]): string {
+    let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v >= 32 && v < 127) {
+            s = s + ascii[v - 32 : v - 31];
+        } else {
+            s = s + "?";
+        }
+    }
+    return s;
+}
+
+# The statement's mode (C: katCodegenMode).
+var gMode: int = 0;
+
+# The oracle's program for a SELECT that sqlite3SelectPrep has prepared (C: katCodegenSelect in
+# oracle/kat/ast-hooks.h): a loop over the rows of each table of its FROM clause, the outer table first, in
+# which the WHERE clause is coded with sqlite3ExprIfFalse (or sqlite3ExprIfTrue, mode bit 1) and the result
+# columns with sqlite3ExprCodeExprList, flags SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an
+# OP_ResultRow. A SELECT that is not that simple is recorded as skipped and not coded.
+safe func codegenSelect(pParse0: Parse, p: Select): void {
+    let pParse = pParse0;
+    let pEList = p.pEList.unwrap();
+    var nSrc = 0;
+    match (p.pSrc) {
+        Some(s) => { nSrc = s.a.len(); }
+        None => {}
+    }
+    if (p.pPrior != None || (p.selFlags & (SF_Aggregate | SF_Distinct)) != 0 || p.pWin != None
+        || p.pGroupBy != None || p.pHaving != None || p.pOrderBy != None || p.pLimit != None || nSrc > 64) {
+        treeviewOutS("  skip select\n");
+        return;
+    }
+    for (i in 0..nSrc) {
+        let pItem = p.pSrc.unwrap().a[i];
+        var skip = pItem.pSelect != None || pItem.pTab == None || (pItem.jointype & (JT_LEFT | JT_RIGHT)) != 0;
+        match (pItem.pTab) {
+            Some(t) => { skip = skip || isView(t) || isVirtual(t) || !hasRowid(t); }
+            None => {}
+        }
+        if (skip) {
+            treeviewOutS("  skip from " + str(i) + "\n");
+            return;
+        }
+    }
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            setNumCols(v, pEList.a.len());
+            for (i in 0..nSrc) {
+                let pItem = p.pSrc.unwrap().a[i];
+                let pTab = pItem.pTab.unwrap();
+                let iDb = schemaToIndex(pParse.db, pTab.pSchema);
+                codeVerifySchema(pParse, iDb);
+                addOp4Int(v, OP_OpenRead, pItem.iCursor, pTab.tnum, iDb, pTab.nNVCol);
+            }
+            var aTop: list[int] = [];
+            for (i in 0..nSrc) {
+                aTop.push(addOp1(v, OP_Rewind, p.pSrc.unwrap().a[i].iCursor));
+            }
+            let iCont = makeLabel(pParse);
+            if (p.pWhere != None) {
+                if ((gMode & 1) != 0) {
+                    let iRow = makeLabel(pParse);
+                    exprIfTrue(pParse, p.pWhere, iRow, 0);
+                    vdbeGoto(v, iCont);
+                    resolveLabel(pParse, v, iRow);
+                } else {
+                    exprIfFalse(pParse, p.pWhere, iCont, SQLITE_JUMPIFNULL);
+                }
+            }
+            let regResult = pParse.nMem + 1;
+            pParse.nMem += pEList.a.len();
+            exprCodeExprList(pParse, pEList, regResult, 0,
+                             if ((gMode & 2) != 0) { SQLITE_ECEL_FACTOR } else { SQLITE_ECEL_DUP });
+            addOp2(v, OP_ResultRow, regResult, pEList.a.len());
+            resolveLabel(pParse, v, iCont);
+            var i = nSrc - 1;
+            while (i >= 0) {
+                addOp2(v, OP_Next, p.pSrc.unwrap().a[i].iCursor, aTop[i] + 1);
+                jumpHere(v, aTop[i]);
+                i -= 1;
+            }
+        }
+        None => {}
+    }
+}
+
+# A connection whose main database holds the rows of sqlite_schema and the meta values of a case, not read yet,
+# with an empty b-tree of the VFS kv in the place of the main database's file.
+func openCase(rows: list[string], dbLine: string, kv: Sqlite3Vfs): Sqlite3 {
+    let db = newConnection();
+    let d = dbLine.split(" ");
+    let pDb = db.aDb[0];
+    safe {
+        pDb.hasBt = d[3] == "1";
+        var meta: list[int] = [];
+        for (i in 0..5) { meta.push(decimal(d[4 + i])); }
+        pDb.aMeta = meta;
+        pDb.mxPage = decimal(d[9]);
+        var aRow: list[list[Option[list[uint8]]]] = [];
+        for (r in rows) {
+            let f = r.split(" ");
+            aRow.push([colOf(f[2]), colOf(f[3]), colOf(f[4]), colOf(f[5]), colOf(f[6])]);
+        }
+        pDb.aSchemaRow = aRow;
+        let po = BtreeOut();
+        expectEq(btreeOpen(kv, Some(fromHex("2f63672e646200")), db, po, 0, 262), 0, "open the main b-tree");
+        match (po.p) {
+            Some(bt) => {
+                let o: Option[DbBtree] = Some(bt);
+                pDb.pBt = o;
+            }
+            None => {}
+        }
+    }
+    return db;
+}
+
+# The bytes of the value of register pM.
+func memBytes(pM: Mem): list[uint8] {
+    var z: list[uint8] = [];
+    for (i in 0..pM.n) {
+        z.push(getByte(pM.z, pM.zOff + i) as uint8);
+    }
+    return z;
+}
+
+# The kat's lines of the statement's program (C: katDumpProgram): "p" its size and state, an "o" per instruction,
+# and, for a program that is ready and reads no table and calls no function, an "x" per row and the "x end".
+# The program is then finalized.
+safe func dumpProgram(db: Sqlite3, pParse0: Parse): list[string] {
+    let pParse = pParse0;
+    var out: list[string] = [];
+    match (pParse.pVdbe) {
+        None => {
+            out.push("p none");
+            return out;
+        }
+        Some(v) => {
+            var canRun = v.eVdbeState == VDBE_READY_STATE;
+            if (canRun) {
+                out.push("p " + str(v.nOp) + " " + str(v.eVdbeState) + " " + str(v.nMem) + " " + str(v.nCursor) + " " +
+                         str(v.nVar));
+            } else {
+                out.push("p " + str(v.nOp) + " " + str(v.eVdbeState));
+            }
+            for (i in 0..v.nOp) {
+                let pOp = v.aOp[i];
+                var z = "!";
+                match (displayP4(db, pOp)) {
+                    Some(t) => { z = toHex(t); }
+                    None => {}
+                }
+                out.push("o " + opcodeName(pOp.opcode) + " " + str(pOp.p1) + " " + str(pOp.p2) + " " + str(pOp.p3) + " " +
+                         str(pOp.p5) + " " + z);
+                if (pOp.opcode == OP_OpenRead || pOp.opcode == OP_Transaction || pOp.opcode == OP_Function
+                    || pOp.opcode == OP_PureFunc) {
+                    canRun = false;
+                }
+            }
+            if (canRun) {
+                var rc = step(v);
+                while (rc == SQLITE_ROW) {
+                    var line = "x";
+                    for (i in 0..v.nResColumn) {
+                        let pM = v.aMem[v.iResultRow + i];
+                        let t = valueType(pM);
+                        line = line + " " + str(t) + " ";
+                        if (t == SQLITE_NULL) {
+                            line = line + "!";
+                        } else if (t == SQLITE_BLOB) {
+                            valueBlob(edits: pM);
+                            line = line + toHex(memBytes(pM));
+                        } else {
+                            valueTextUtf8(edits: pM);
+                            line = line + toHex(memBytes(pM));
+                        }
+                    }
+                    out.push(line);
+                    rc = step(v);
+                }
+                var msg = "!";
+                match (v.zErrMsg) {
+                    Some(m) => { msg = toHex(m); }
+                    None => {}
+                }
+                out.push("x end " + str(rc) + " " + msg);
+            }
+            vdbeFinalize(v);
+            pParse.pVdbe = None;
+        }
+    }
+    return out;
+}
+
+# Parses and codes sql on db in the mode given: the record of the calls, the outcome, and the program's lines,
+# as the kat writes them.
+func codegenRecord(db0: Sqlite3, sql: list[uint8], mode: int): (string, string, list[string]) {
+    let db = db0;
+    gMode = mode;
+    var rec = "";
+    var outcome = "";
+    var prog: list[string] = [];
+    let savedOpt = db.dbOptFlags;
+    safe {
+        if ((mode & 4) != 0) { db.dbOptFlags = db.dbOptFlags | SQLITE_FactorOutConst; }
+        db.errByteOffset = -1;
+        treeviewTake();
+        var pParse = Parse(db);
+        let nErr = runParser(pParse, fromList(sql), 0);
+        rec = toHex(treeviewTake());
+        var msg = "!";
+        match (pParse.zErrMsg) {
+            Some(m) => { msg = toHex(m); }
+            None => {}
+        }
+        outcome = str(pParse.rc) + " " + str(nErr) + " " + str(pParse.nErr) + " " + str(pParse.zTail) + " " +
+                  str(db.errByteOffset) + " " + msg;
+        prog = dumpProgram(db, pParse);
+        db.dbOptFlags = savedOpt;
+    }
+    return (rec, outcome, prog);
+}
+
+func test_codegen_kat(): void {
+    # As sqlite3_initialize does
+    safe {
+        pcacheShutdown();
+        mallocEnd();
+        configCoreMutex(true);
+        configPagecache(false, 0, 20);
+        pcacheInitialize();
+    }
+    registerBuiltinFunctions();
+    var kv: Option[Sqlite3Vfs] = None;
+    safe {
+        kv = Some(kvVfs());
+        installCompiler();
+        setSelectCodegen(true, codegenSelect);
+        setCodegenMode(true);
+    }
+    let lines = katLines("codegen.kat");
+    var nCase = 0;
+    var nStmt = 0;
+    var nRun = 0;
+    var i = 0;
+    while (i < lines.len()) {
+        expectEq(lines[i].startsWith("case "), true, "case at line " + str(i));
+        let zCase = lines[i];
+        i += 1;
+        var rows: list[string] = [];
+        while (lines[i].startsWith("row ")) {
+            rows.push(lines[i]);
+            i += 1;
+        }
+        let dbLine = lines[i];
+        expectEq(dbLine.startsWith("db 0 main "), true, zCase + ": db 0");
+        expectEq(lines[i + 1], "db 1 temp 0", zCase + ": db 1");
+        i += 2;
+        let db = openCase(rows, dbLine, kv.unwrap());
+        while (i + 3 < lines.len() && lines[i].startsWith("stmt ")) {
+            let mode = decimal(lines[i][5 : lines[i].len()]);
+            let q = lines[i + 1].split(" ");
+            let r = lines[i + 2].split(" ");
+            let e = lines[i + 3];
+            expectEq(q[0] + r[0] + e[0 : 1], "qre", "block at line " + str(i));
+            i += 4;
+            var want: list[string] = [];
+            while (i < lines.len() && (lines[i].startsWith("p ") || lines[i].startsWith("o ") || lines[i].startsWith("x "))) {
+                want.push(lines[i]);
+                i += 1;
+            }
+            let (rec, outcome, prog) = codegenRecord(db, fromHex(q[1]), mode);
+            let sql = textOf(fromHex(q[1]));
+            expectEq(outcome, e[2 : e.len()], zCase + ": outcome of " + sql);
+            expectEq(rec, r[1], zCase + ": record of " + sql);
+            var k = 0;
+            while (k < want.len() || k < prog.len()) {
+                let w = if (k < want.len()) { want[k] } else { "(none)" };
+                let g = if (k < prog.len()) { prog[k] } else { "(none)" };
+                expectEq(g, w, zCase + ": line " + str(k) + " of the program of " + sql);
+                if (g.startsWith("x end")) { nRun += 1; }
+                k += 1;
+            }
+            nStmt += 1;
+        }
+        # C closes the connection: its pages leave the page cache, which later tests measure
+        safe {
+            expectEq(btreeClose(dbBtree(db.aDb[0])), 0, zCase + ": close");
+            db.aDb[0].pBt = None;
+        }
+        nCase += 1;
+    }
+    safe {
+        setSelectCodegen(false, codegenSelect);
+        setCodegenMode(false);
+    }
+    expectEq(nCase, 1, "cases");
+    expectEq(nStmt, 140, "statements");
+    expectEq(nRun, 52, "programs run");
+}

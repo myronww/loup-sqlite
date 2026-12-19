@@ -4,8 +4,17 @@
 # expression lists, their heights and flags, parameters' numbers, the constant test, and copying parse trees
 # (sqlite3ExprDup and its family, with sqlite3WindowDup and sqlite3WindowListDup of window.c, which the copy
 # needs and which cannot live in sqlite.compile.window without an import cycle), and what name resolution and
-# sqlite3SelectPrep need (E12 s1): the affinity, data type and collating sequence of an expression. Code
-# generation for expressions comes with E12 s2.
+# sqlite3SelectPrep need (E12 s1): the affinity, data type and collating sequence of an expression. Then, in
+# expr.c's order, its code generation (E12 s2): comparisons and vectors, the IN operator, coding expressions and
+# jumps on them, and the temporary registers. With it are the functions of other C files that it calls and that
+# cannot live in their own modules without an import cycle: select.c's sqlite3GetVdbe, build.c's
+# sqlite3CodeVerifySchema and sqlite3HaltConstraint, update.c's sqlite3ColumnDefault, and vtab.c's
+# sqlite3VtabOverloadFunction (whose virtual tables come with E23).
+#
+# Not here yet: the code of subqueries (sqlite3CodeSubselect, the SELECT of IN, sqlite3FindInIndex on an existing
+# table or index) and of aggregates (AggInfo), with select.c (E15); index expressions (pIdxEpr, pIdxPartExpr),
+# which where.c sets (E16); and expr.c's analysis functions (sqlite3ExprImpliesExpr, sqlite3ExprCoveredByIndex,
+# sqlite3ExprAnalyzeAggregates, ...). Each panics where it is due.
 #
 # C frees parse trees explicitly (sqlite3ExprDelete, sqlite3ExprListDelete, ...); here ARC does, so those calls
 # are left out of the translation, as are sqlite3ParserAddCleanup and sqlite3ExprDeferredDelete. Allocation
@@ -19,14 +28,17 @@
 # A copy made with EXPRDUP_REDUCE (EP_Reduced, EP_TokenOnly) keeps C's flags; the fields C does not allocate
 # for such a node read 0 here, where C's memory holds whatever follows the node.
 
-from sqlite.consts import (SQLITE_UTF8, SQLITE_LIMIT_EXPR_DEPTH, SQLITE_LIMIT_FUNCTION_ARG,
-                           SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_COLUMN);
-from sqlite.db import (Sqlite3, SQLITE_TrustedSchema);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_CONSTRAINT_TRIGGER, SQLITE_UTF8, SQLITE_LIMIT_EXPR_DEPTH,
+                           SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_COLUMN);
+from sqlite.db import (Sqlite3, SQLITE_TrustedSchema, SQLITE_FactorOutConst);
 from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, TK_SELECT_COLUMN, TK_VECTOR,
                                  TK_REGISTER, TK_COLLATE, TK_TRUEFALSE, TK_ID, TK_COLUMN, TK_AGG_FUNCTION,
                                  TK_AGG_COLUMN, TK_IF_NULL_ROW, TK_DOT, TK_RAISE, TK_VARIABLE, TK_NULL,
                                  TK_AND, TK_ASTERISK, TK_ALL, TK_FLOAT, TK_UPLUS, TK_UMINUS, TK_STRING, TK_BLOB,
-                                 TK_TRUTH, TK_IN, TK_CAST, TK_TRIGGER, TK_CASE, TK_CONCAT);
+                                 TK_TRUTH, TK_IN, TK_CAST, TK_TRIGGER, TK_CASE, TK_CONCAT, TK_EQ, TK_NE, TK_LT,
+                                 TK_LE, TK_GT, TK_GE, TK_IS, TK_ISNOT, TK_OR, TK_PLUS, TK_STAR, TK_MINUS, TK_REM,
+                                 TK_BITAND, TK_BITOR, TK_SLASH, TK_LSHIFT, TK_RSHIFT, TK_BITNOT, TK_NOT, TK_ISNULL,
+                                 TK_NOTNULL, TK_EXISTS, TK_BETWEEN, TK_SPAN);
 from sqlite.parse.token import (Token, tokenText);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgExpr, recordErrorOffsetOfExpr);
 from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdListItem, SrcList, SrcItem, Select,
@@ -40,14 +52,39 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG, SQLITE_FUNC_DIRECT, EP_CanBeNull,
                                     FuncDef, isWindowFunc, Table, EP_IfNullRow, SQLITE_AFF_INTEGER,
                                     SQLITE_AFF_NUMERIC, SQLITE_AFF_TEXT, SQLITE_AFF_BLOB, SQLITE_AFF_REAL,
-                                    columnColl);
+                                    columnColl, Index, Column, SQLITE_AFF_NONE, SF_Aggregate, EP_VarSelect,
+                                    EP_Subrtn, EP_InfixFunc, SQLITE_FUNC_INLINE, SQLITE_FUNC_UNSAFE,
+                                    SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_LENGTH, SQLITE_FUNC_TYPEOF, OPFLAG_BYTELENARG,
+                                    OPFLAG_TYPEOFARG, OPFLAG_NOCHNG, INLINEFUNC_coalesce, INLINEFUNC_iif,
+                                    INLINEFUNC_expr_compare, INLINEFUNC_expr_implies_expr,
+                                    INLINEFUNC_implies_nonnull_row, INLINEFUNC_affinity, COLFLAG_VIRTUAL,
+                                    COLFLAG_BUSY, COLFLAG_GENERATED, COLFLAG_NOTAVAIL, XN_EXPR, OE_Abort, OE_Ignore,
+                                    SQLITE_JUMPIFNULL, SQLITE_NULLEQ, SQLITE_ECEL_DUP, SQLITE_ECEL_FACTOR,
+                                    SQLITE_ECEL_REF, SQLITE_ECEL_OMITREF, IN_INDEX_EPH, IN_INDEX_NOOP,
+                                    IN_INDEX_ROWID, IN_INDEX_NOOP_OK, IN_INDEX_MEMBERSHIP, IN_INDEX_LOOP,
+                                    affinityOfType, columnExpr, primaryKeyIndex, tableColumnToIndex,
+                                    tableColumnToStorage, isVirtual, hasRowid);
 from sqlite.collseq import (CollSeq);
 from sqlite.compile.callback import (findFunction, findCollSeq, getCollSeq, checkCollSeq);
 from sqlite.compile.walker import (Walker, RefSrcList, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
                                    WRC_Prune, WRC_Abort);
 from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
 from sqlite.util.ctype import (isQuote, isDigit, isXdigit, isSpace);
-from sqlite.util.util import (dequote, getInt32, atoi64, strICmp);
+from sqlite.util.util import (dequote, getInt32, atoi64, strICmp, strNICmp, atoF, decOrHexToI64, hexToBlob);
+from sqlite.vdbe.vdbeint import (Vdbe, P4_STATIC, P4_DYNAMIC);
+from sqlite.vdbe.record import (keyInfoAlloc);
+from sqlite.vdbe.vdbemem import (valueFromExpr);
+from sqlite.vdbe.opcodes import (OP_Halt, OP_RealAffinity, OP_Integer, OP_ElseEq, OP_ZeroOrNull, OP_NotNull, OP_Goto,
+                                 OP_Not, OP_Rewind, OP_Column, OP_Once, OP_Gosub, OP_OpenDup, OP_BeginSubrtn,
+                                 OP_OpenEphemeral, OP_MakeRecord, OP_IdxInsert, OP_NullRow, OP_Return, OP_Copy,
+                                 OP_BitAnd, OP_Eq, OP_Ne, OP_IsNull, OP_SeekRowid, OP_Affinity, OP_NotFound,
+                                 OP_Found, OP_Next, OP_Real, OP_Int64, OP_IfNullRow, OP_Rowid, OP_VColumn, OP_Move,
+                                 OP_Null, OP_Blob, OP_Variable, OP_Cast, OP_Subtract, OP_IsTrue, OP_CollSeq,
+                                 OP_AddImm, OP_ClrSubtype, OP_Param, OP_SCopy, OP_If, OP_IfNot);
+from sqlite.vdbe.vdbeaux import (vdbeCreate, addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4Coll,
+                                 addOp4Int64, addOp4Real, addFunctionCall, makeLabel, resolveLabel, jumpHere,
+                                 currentAddr, changeP5, changeToNoop, changeP4KeyInfo, appendP4Mem, getLastOp,
+                                 vdbeGoto, loadString, typeofColumn, mayAbort);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.util.vlist import (vlistAdd, vlistNumToName, vlistNameToNum);
 
@@ -621,35 +658,6 @@ pub func exprTruthValue(pExpr0: Expr): int {
 pub func tableColumnAffinity(pTab: Table, iCol: int): int {
     if (iCol < 0 || iCol >= pTab.aCol.len()) { return SQLITE_AFF_INTEGER; }
     return pTab.aCol[iCol].affinity;
-}
-
-# The affinity of a declared type, as sqlite3AffinityType computes it with no column to size.
-# C: sqlite3AffinityType with pCol NULL (build.c, which imports this module: a local copy of its loop)
-func affinityOfType(zIn: list[uint8]): int {
-    var h: int = 0;
-    var aff = SQLITE_AFF_NUMERIC;
-    var k = 0;
-    while (k < zIn.len() && zIn[k] != 0) {
-        var x = zIn[k] as int;
-        if (x >= 0x41 && x <= 0x5A) { x = x + 0x20; }
-        h = ((h << 8) + x) & 0xFFFFFFFF;
-        k += 1;
-        if (h == 0x63686172 || h == 0x636c6f62 || h == 0x74657874) {
-            # CHAR, CLOB, TEXT
-            aff = SQLITE_AFF_TEXT;
-        } else if (h == 0x626c6f62 && (aff == SQLITE_AFF_NUMERIC || aff == SQLITE_AFF_REAL)) {
-            # BLOB
-            aff = SQLITE_AFF_BLOB;
-        } else if ((h == 0x7265616c || h == 0x666c6f61 || h == 0x646f7562) && aff == SQLITE_AFF_NUMERIC) {
-            # REAL, FLOA, DOUB
-            aff = SQLITE_AFF_REAL;
-        } else if ((h & 0x00FFFFFF) == 0x696e74) {
-            # INT
-            aff = SQLITE_AFF_INTEGER;
-            break;
-        }
-    }
-    return aff;
 }
 
 # The affinity of an expression: its column's, its subquery's first result's, its CAST type's, or its own
@@ -1765,4 +1773,1992 @@ pub safe func referencesSrcList(pParse: Parse, pExpr: Expr, pSrcList: Option[Src
         return 0;
     }
     return -1;
+}
+
+# ==== Code generation (E12 s2) ====
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+
+# A byte buffer of z with C's terminating NUL after it.
+func terminatedBuf(z: list[uint8]): ByteBuf {
+    var t: list[uint8] = [];
+    for (k in 0..z.len()) { t.push(z[k]); }
+    t.push(0);
+    return fromList(t);
+}
+
+# C: ExprAlwaysTrue, ExprAlwaysFalse
+func exprAlwaysTrue(e: Expr): bool {
+    return (e.flags & (EP_OuterON | EP_IsTrue)) == EP_IsTrue;
+}
+func exprAlwaysFalse(e: Expr): bool {
+    return (e.flags & (EP_OuterON | EP_IsFalse)) == EP_IsFalse;
+}
+
+# C: sqlite3IsNumericAffinity
+func isNumericAffinity(aff: int): bool {
+    return aff >= SQLITE_AFF_NUMERIC;
+}
+
+# The Parse of the main program: pParse itself, or the Parse a trigger's program is coded for.
+# C: sqlite3ParseToplevel
+pub func parseToplevel(pParse: Parse): Parse {
+    match (pParse.pToplevel) {
+        Some(t) => { return t; }
+        None => {}
+    }
+    return pParse;
+}
+
+# ---- The program (select.c's sqlite3GetVdbe and build.c's helpers, which code below calls) ----
+
+# The program of pParse, made if it has none. A top-level program is made with constant factoring on unless
+# the optimization is turned off.
+# C: sqlite3GetVdbe (select.c)
+pub safe func getVdbe(pParse0: Parse): Option[Vdbe] {
+    let pParse = pParse0;
+    match (pParse.pVdbe) {
+        Some(v) => { return Some(v); }
+        None => {}
+    }
+    if (pParse.pToplevel == None && (pParse.db.dbOptFlags & SQLITE_FactorOutConst) == 0) {
+        pParse.okConstFactor = 1;
+    }
+    return vdbeCreate(pParse);
+}
+
+# Notes that the program reads database iDb, so that sqlite3FinishCoding starts a transaction on it and checks
+# its schema cookie.
+# C: sqlite3CodeVerifySchema, sqlite3CodeVerifySchemaAtToplevel (build.c)
+pub safe func codeVerifySchema(pParse: Parse, iDb: int): void {
+    let pToplevel = parseToplevel(pParse);
+    let bit = 1 << iDb;
+    if ((pToplevel.cookieMask & bit) == 0) {
+        pToplevel.cookieMask = pToplevel.cookieMask | bit;
+        if (iDb == 1) {
+            panic("expr: codeVerifySchema: opening the temp database (sqlite3OpenTempDatabase) comes with E13");
+        }
+    }
+}
+
+# Codes an OP_Halt that ends the statement with the constraint error errCode, handled as onError says, with the
+# message p4 (p4type: 0 to copy it, or P4_STATIC).
+# C: sqlite3HaltConstraint (build.c)
+pub safe func haltConstraint(pParse: Parse, errCode: int, onError: int, p4: Option[list[uint8]], p4type: int,
+                             p5Errmsg: int): void {
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            if (onError == OE_Abort) {
+                mayAbort(pParse);
+            }
+            addOp4(v, OP_Halt, errCode, onError, 0, p4, p4type);
+            changeP5(v, p5Errmsg);
+        }
+        None => {}
+    }
+}
+
+# Codes the value of column i of pTab, after an OP_Column that reads it into iReg, when the row may be too short
+# to hold it: its DEFAULT value as the OP_Column's P4, and an OP_RealAffinity for a REAL column.
+# C: sqlite3ColumnDefault (update.c, which comes with E17)
+pub safe func columnDefault(v: Vdbe, pTab: Table, i: int, iReg: int): void {
+    let pCol = pTab.aCol[i];
+    if (pCol.iDflt != 0) {
+        let db = v.db;
+        let r = valueFromExpr(db, columnExpr(pTab, pCol), db.enc, pCol.affinity);
+        match (r.1) {
+            Some(pValue) => { appendP4Mem(v, pValue); }
+            None => {}
+        }
+    }
+    if (pCol.affinity == SQLITE_AFF_REAL && !isVirtual(pTab)) {
+        addOp1(v, OP_RealAffinity, iReg);
+    }
+}
+
+# The function pDef, unless its argument pExpr is a column of a virtual table, whose module may overload it.
+# C: sqlite3VtabOverloadFunction (vtab.c, E23: until then a virtual table's column panics here)
+safe func vtabOverloadFunction(pDef: FuncDef, nArg: int, pExpr: Option[Expr]): FuncDef {
+    match (pExpr) {
+        Some(e) => {
+            if (e.op != TK_COLUMN) { return pDef; }
+            match (e.pTab) {
+                Some(t) => {
+                    if (!isVirtual(t)) { return pDef; }
+                    panic("expr: sqlite3VtabOverloadFunction on a virtual table comes with E23");
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return pDef;
+}
+
+# ---- Comparison ----
+
+# The collating sequence of pExpr, or the default one (BINARY) if it has none.
+# C: sqlite3ExprNNCollSeq
+pub safe func exprNNCollSeq(pParse: Parse, pExpr: Expr): Option[CollSeq] {
+    let p = exprCollSeq(pParse, pExpr);
+    if (p == None) { return pParse.db.pDfltColl; }
+    return p;
+}
+
+# True if the two expressions have equivalent collating sequences.
+# C: sqlite3ExprCollSeqMatch
+pub safe func exprCollSeqMatch(pParse: Parse, pE1: Expr, pE2: Expr): bool {
+    var z1: list[uint8] = [];
+    var z2: list[uint8] = [];
+    match (exprNNCollSeq(pParse, pE1)) {
+        Some(c) => { z1 = c.zName; }
+        None => {}
+    }
+    match (exprNNCollSeq(pParse, pE2)) {
+        Some(c) => { z2 = c.zName; }
+        None => {}
+    }
+    return strICmp(z1, z2) == 0;
+}
+
+# pExpr is an operand of a comparison operator and aff2 the type affinity of the other operand: the type
+# affinity the comparison uses.
+# C: sqlite3CompareAffinity
+pub func compareAffinity(pExpr: Expr, aff2: int): int {
+    let aff1 = exprAffinity(pExpr);
+    if (aff1 > SQLITE_AFF_NONE && aff2 > SQLITE_AFF_NONE) {
+        # Both sides of the comparison are columns. If one has numeric affinity, use that. Otherwise use no
+        # affinity.
+        if (isNumericAffinity(aff1) || isNumericAffinity(aff2)) {
+            return SQLITE_AFF_NUMERIC;
+        }
+        return SQLITE_AFF_BLOB;
+    }
+    # One side is a column, the other is not. Use the columns affinity.
+    return (if (aff1 <= SQLITE_AFF_NONE) { aff2 } else { aff1 }) | SQLITE_AFF_NONE;
+}
+
+# pExpr is a comparison operator: the type affinity to apply to both operands before comparing them.
+# C: comparisonAffinity
+func comparisonAffinity(pExpr: Expr): int {
+    var aff = exprAffinity(pExpr.pLeft.unwrap());
+    match (pExpr.pRight) {
+        Some(r) => { aff = compareAffinity(r, aff); }
+        None => {
+            if ((pExpr.flags & EP_xIsSelect) != 0) {
+                aff = compareAffinity(pExpr.pSelect.unwrap().pEList.unwrap().a[0].pExpr.unwrap(), aff);
+            } else if (aff == 0) {
+                aff = SQLITE_AFF_BLOB;
+            }
+        }
+    }
+    return aff;
+}
+
+# True if an index on a column of affinity idx_affinity may be used for the comparison pExpr.
+# C: sqlite3IndexAffinityOk
+pub func indexAffinityOk(pExpr: Expr, idx_affinity: int): bool {
+    let aff = comparisonAffinity(pExpr);
+    if (aff < SQLITE_AFF_TEXT) {
+        return true;
+    }
+    if (aff == SQLITE_AFF_TEXT) {
+        return idx_affinity == SQLITE_AFF_TEXT;
+    }
+    return isNumericAffinity(idx_affinity);
+}
+
+# The P5 of a comparison opcode (OP_Eq, OP_Ge, ...) that compares pExpr1 and pExpr2.
+# C: binaryCompareP5
+func binaryCompareP5(pExpr1: Expr, pExpr2: Expr, jumpIfNull: int): int {
+    let aff = exprAffinity(pExpr2);
+    return (compareAffinity(pExpr1, aff) | jumpIfNull) & 0xFF;
+}
+
+# The collating sequence a comparison of pLeft and pRight uses: pLeft's if it has one (or a COLLATE), else
+# pRight's, else None (BINARY). pRight may be None.
+# C: sqlite3BinaryCompareCollSeq
+pub safe func binaryCompareCollSeq(pParse: Parse, pLeft: Expr, pRight: Option[Expr]): Option[CollSeq] {
+    if ((pLeft.flags & EP_Collate) != 0) {
+        return exprCollSeq(pParse, pLeft);
+    }
+    match (pRight) {
+        Some(r) => {
+            if ((r.flags & EP_Collate) != 0) {
+                return exprCollSeq(pParse, r);
+            }
+        }
+        None => {}
+    }
+    let pColl = exprCollSeq(pParse, pLeft);
+    if (pColl == None) {
+        match (pRight) {
+            Some(r) => { return exprCollSeq(pParse, r); }
+            None => {}
+        }
+    }
+    return pColl;
+}
+
+# The collating sequence of the comparison p, its operands taken in their original order if it was commuted.
+# C: sqlite3ExprCompareCollSeq
+pub safe func exprCompareCollSeq(pParse: Parse, p: Expr): Option[CollSeq] {
+    if ((p.flags & EP_Commuted) != 0) {
+        return binaryCompareCollSeq(pParse, p.pRight.unwrap(), p.pLeft);
+    }
+    return binaryCompareCollSeq(pParse, p.pLeft.unwrap(), p.pRight);
+}
+
+# Codes a comparison of registers in1 and in2, the values of pLeft and pRight: a jump to dest if it holds.
+# C: codeCompare
+safe func codeCompare(pParse: Parse, pLeft: Expr, pRight: Expr, opcode: int, in1: int, in2: int, dest: int,
+                      jumpIfNull: int, isCommuted: bool): int {
+    if (pParse.nErr != 0) { return 0; }
+    var p4: Option[CollSeq] = None;
+    if (isCommuted) {
+        p4 = binaryCompareCollSeq(pParse, pRight, Some(pLeft));
+    } else {
+        p4 = binaryCompareCollSeq(pParse, pLeft, Some(pRight));
+    }
+    let p5 = binaryCompareP5(pLeft, pRight, jumpIfNull);
+    let v = pParse.pVdbe.unwrap();
+    let addr = addOp4Coll(v, opcode, in2, dest, in1, p4);
+    changeP5(v, p5);
+    return addr;
+}
+
+# True if pExpr is a vector: a TK_VECTOR, or a subquery of two or more result columns.
+# C: sqlite3ExprIsVector
+pub func exprIsVector(pExpr: Expr): bool {
+    return exprVectorSize(pExpr) > 1;
+}
+
+# Field i of the vector pVector (numbered from 0); pVector itself if it is a scalar.
+# C: sqlite3VectorFieldSubexpr
+pub func vectorFieldSubexpr(pVector: Expr, i: int): Expr {
+    if (exprIsVector(pVector)) {
+        if (pVector.op == TK_SELECT || pVector.op2 == TK_SELECT) {
+            return pVector.pSelect.unwrap().pEList.unwrap().a[i].pExpr.unwrap();
+        }
+        return pVector.pList.unwrap().a[i].pExpr.unwrap();
+    }
+    return pVector;
+}
+
+# Codes a TK_SELECT: the register of its result (its first result column's); 0 for any other expression.
+# C: exprCodeSubselect
+safe func exprCodeSubselect(pParse: Parse, pExpr: Expr): int {
+    if (pExpr.op == TK_SELECT) {
+        return codeSubselect(pParse, pExpr);
+    }
+    return 0;
+}
+
+# The register that holds field iField of the vector pVector (a TK_VECTOR, a TK_SELECT coded into registers from
+# regSelect, or a TK_REGISTER), coding a TK_VECTOR's field: (register, the field's expression, a temporary
+# register for the caller to release or 0). The expression is None for a TK_ERROR (C leaves *ppExpr unset).
+# C: exprVectorRegister
+safe func exprVectorRegister(pParse: Parse, pVector: Expr, iField: int, regSelect: int): (int, Option[Expr], int) {
+    let op = pVector.op;
+    if (op == TK_REGISTER) {
+        let e: Option[Expr] = Some(vectorFieldSubexpr(pVector, iField));
+        return (pVector.iTable + iField, e, 0);
+    }
+    if (op == TK_SELECT) {
+        return (regSelect + iField, pVector.pSelect.unwrap().pEList.unwrap().a[iField].pExpr, 0);
+    }
+    if (op == TK_VECTOR) {
+        let e = pVector.pList.unwrap().a[iField].pExpr;
+        let r = exprCodeTemp(pParse, e);
+        return (r.0, e, r.1);
+    }
+    return (0, None, 0);
+}
+
+# Codes the comparison pExpr of two vectors: its result (1, 0 or NULL) into register dest. op and p5 are
+# TK_EQ and SQLITE_NULLEQ for IS, TK_NE and SQLITE_NULLEQ for IS NOT, else pExpr's op and 0.
+# C: codeVectorCompare
+safe func codeVectorCompare(pParse0: Parse, pExpr: Expr, dest: int, op: int, p5: int): void {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let pLeft = pExpr.pLeft.unwrap();
+    let pRight = pExpr.pRight.unwrap();
+    let nLeft = exprVectorSize(pLeft);
+    var opx = op;
+    var addrCmp = 0;
+    let addrDone = makeLabel(pParse);
+    let isCommuted = (pExpr.flags & EP_Commuted) != 0;
+
+    if (pParse.nErr != 0) { return; }
+    if (nLeft != exprVectorSize(pRight)) {
+        errorMsg(pParse, "row value misused", []);
+        return;
+    }
+    if (op == TK_LE) { opx = TK_LT; }
+    if (op == TK_GE) { opx = TK_GT; }
+    if (op == TK_NE) { opx = TK_EQ; }
+
+    let regLeft = exprCodeSubselect(pParse, pLeft);
+    let regRight = exprCodeSubselect(pParse, pRight);
+
+    addOp2(v, OP_Integer, 1, dest);
+    var i = 0;
+    while (true) {
+        if (addrCmp != 0) { jumpHere(v, addrCmp); }
+        let rL = exprVectorRegister(pParse, pLeft, i, regLeft);
+        let rR = exprVectorRegister(pParse, pRight, i, regRight);
+        let r1 = rL.0;
+        let r2 = rR.0;
+        addrCmp = currentAddr(v);
+        match (rL.1) {
+            Some(pL) => {
+                match (rR.1) {
+                    Some(pR) => { codeCompare(pParse, pL, pR, opx, r1, r2, addrDone, p5, isCommuted); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        releaseTempReg(pParse, rL.2);
+        releaseTempReg(pParse, rR.2);
+        if ((opx == TK_LT || opx == TK_GT) && i < nLeft - 1) {
+            addrCmp = addOp0(v, OP_ElseEq);
+        }
+        if (p5 == SQLITE_NULLEQ) {
+            addOp2(v, OP_Integer, 0, dest);
+        } else {
+            addOp3(v, OP_ZeroOrNull, r1, dest, r2);
+        }
+        if (i == nLeft - 1) {
+            break;
+        }
+        if (opx == TK_EQ) {
+            addOp2(v, OP_NotNull, dest, addrDone);
+        } else {
+            addOp2(v, OP_Goto, 0, addrDone);
+            if (i == nLeft - 2) { opx = op; }
+        }
+        i += 1;
+    }
+    jumpHere(v, addrCmp);
+    resolveLabel(pParse, v, addrDone);
+    if (op == TK_NE) {
+        addOp2(v, OP_Not, dest, dest);
+    }
+}
+
+# pExpr with each AND or OR whose operand is always true or always false replaced by the operand that decides
+# it: (the simplified expression, whether it differs from pExpr).
+#     (x<10) AND true                =>   (x<10)
+#     (x<10) AND false               =>   false
+#     (x<10) AND (y=22 OR false)     =>   (x<10) AND (y=22)
+#     (x<10) AND (y=22 OR true)      =>   (x<10)
+#     (y=22) OR true                 =>   true
+# C: sqlite3ExprSimplifiedAndOr (whose caller compares the result with pExpr)
+pub func exprSimplifiedAndOr(pExpr: Expr): (Expr, bool) {
+    if (pExpr.op == TK_AND || pExpr.op == TK_OR) {
+        let pRight = exprSimplifiedAndOr(pExpr.pRight.unwrap()).0;
+        let pLeft = exprSimplifiedAndOr(pExpr.pLeft.unwrap()).0;
+        if (exprAlwaysTrue(pLeft) || exprAlwaysFalse(pRight)) {
+            return (if (pExpr.op == TK_AND) { pRight } else { pLeft }, true);
+        } else if (exprAlwaysTrue(pRight) || exprAlwaysFalse(pLeft)) {
+            return (if (pExpr.op == TK_AND) { pLeft } else { pRight }, true);
+        }
+    }
+    return (pExpr, false);
+}
+
+# True if p is constant, not from the ON or USING clause of a join, and has no column that constant propagation
+# fixed: it can then be coded once, when the statement starts (sqlite3ExprCodeRunJustOnce).
+# C: sqlite3ExprIsConstantNotJoin
+safe func exprIsConstantNotJoin(pParse: Parse, p: Option[Expr]): bool {
+    return exprIsConst(Some(pParse), p, 2) != 0;
+}
+
+# ---- IN ----
+
+# The SELECT of "x IN (SELECT ...)" if an existing table or index could be searched for x instead of an
+# ephemeral table made from the SELECT's rows: a simple, not correlated, query of the columns of one table.
+# C: isCandidateForInOpt
+func isCandidateForInOpt(pX: Expr): Option[Select] {
+    if ((pX.flags & EP_xIsSelect) == 0) { return None; }
+    if ((pX.flags & EP_VarSelect) != 0) { return None; }
+    let p = pX.pSelect.unwrap();
+    if (p.pPrior != None) { return None; }
+    if ((p.selFlags & (SF_Distinct | SF_Aggregate)) != 0) { return None; }
+    if (p.pLimit != None) { return None; }
+    if (p.pWhere != None) { return None; }
+    let pSrc = p.pSrc.unwrap();
+    if (pSrc.a.len() != 1) { return None; }
+    if (pSrc.a[0].pSelect != None) { return None; }
+    let pTab = pSrc.a[0].pTab.unwrap();
+    if (isVirtual(pTab)) { return None; }
+    let pEList = p.pEList.unwrap();
+    for (i in 0..pEList.a.len()) {
+        if (pEList.a[i].pExpr.unwrap().op != TK_COLUMN) { return None; }
+    }
+    return pX.pSelect;
+}
+
+# Codes a test of whether the first entry of the index b-tree iCur is NULL: register regHasNull is then
+# non-zero.
+# C: sqlite3SetHasNullFlag
+safe func setHasNullFlag(v: Vdbe, iCur: int, regHasNull: int): void {
+    addOp2(v, OP_Integer, 0, regHasNull);
+    let addr1 = addOp1(v, OP_Rewind, iCur);
+    addOp3(v, OP_Column, iCur, 0, regHasNull);
+    changeP5(v, OPFLAG_TYPEOFARG);
+    jumpHere(v, addr1);
+}
+
+# True if the list on the right of the IN operator pIn is constant.
+# C: sqlite3InRhsIsConstant
+safe func inRhsIsConstant(pParse: Parse, pIn0: Expr): bool {
+    let pIn = pIn0;
+    let pLHS: Option[Expr] = pIn.pLeft;
+    pIn.pLeft = None;
+    let res = exprIsConstant(Some(pParse), Some(pIn));
+    pIn.pLeft = pLHS;
+    return res;
+}
+
+# Chooses how to search the right side of the IN operator pX: a list compared one value at a time
+# (IN_INDEX_NOOP, allowed by IN_INDEX_NOOP_OK), or an ephemeral b-tree coded here (IN_INDEX_EPH); an existing
+# table or index comes with E15. (eType, cursor or -1, rRhsHasNull, aiMap): with wantRhsHasNull, rRhsHasNull is
+# a register that is non-zero if the right side may hold a NULL, else 0; aiMap maps the fields of the left side
+# to the columns of the b-tree.
+# C: sqlite3FindInIndex (prRhsHasNull NULL for !wantRhsHasNull)
+pub safe func findInIndex(pParse0: Parse, pX: Expr, inFlags: int, wantRhsHasNull: bool): (int, int, int, list[int]) {
+    let pParse = pParse0;
+    getVdbe(pParse);
+    let v = pParse.pVdbe.unwrap();
+    var eType = 0;
+    var iTab = pParse.nTab;
+    pParse.nTab += 1;
+    var prRhsHasNull = wantRhsHasNull;
+    var rRhsHasNull = 0;
+
+    # If the RHS of this IN(...) operator is a SELECT, and if it matters whether or not the SELECT result
+    # contains NULL values, check whether or not NULL is actually possible (it may not be, for example, due to
+    # NOT NULL constraints in the schema). If no NULL values are possible, set prRhsHasNull to 0 before
+    # continuing.
+    if (prRhsHasNull && (pX.flags & EP_xIsSelect) != 0) {
+        let pEList = pX.pSelect.unwrap().pEList.unwrap();
+        var i = 0;
+        while (i < pEList.a.len()) {
+            if (exprCanBeNull(pEList.a[i].pExpr.unwrap())) { break; }
+            i += 1;
+        }
+        if (i == pEList.a.len()) {
+            prRhsHasNull = false;
+        }
+    }
+
+    # Check to see if an existing table or index can be used to satisfy the query. This is preferable to
+    # generating a new ephemeral table.
+    if (pParse.nErr == 0 && isCandidateForInOpt(pX) != None) {
+        panic("expr: sqlite3FindInIndex on a table or index for IN (SELECT ...) comes with E15");
+    }
+
+    # If no preexisting index is available for the IN clause and IN_INDEX_NOOP is an allowed reply and the RHS
+    # of the IN operator is a list, not a subquery and the RHS is not constant or has two or fewer terms, then
+    # it is not worth creating an ephemeral table to evaluate the IN operator so return IN_INDEX_NOOP.
+    if (eType == 0 && (inFlags & IN_INDEX_NOOP_OK) != 0 && (pX.flags & EP_xIsSelect) == 0
+        && (!inRhsIsConstant(pParse, pX) || pX.pList.unwrap().a.len() <= 2)) {
+        pParse.nTab -= 1;
+        iTab = -1;
+        eType = IN_INDEX_NOOP;
+    }
+
+    if (eType == 0) {
+        # Could not find an existing table or index to use as the RHS b-tree. We will have to generate an
+        # ephemeral table to do the job.
+        let savedNQueryLoop = pParse.nQueryLoop;
+        var rMayHaveNull = 0;
+        eType = IN_INDEX_EPH;
+        if ((inFlags & IN_INDEX_LOOP) != 0) {
+            pParse.nQueryLoop = 0;
+        } else if (prRhsHasNull) {
+            pParse.nMem += 1;
+            rMayHaveNull = pParse.nMem;
+            rRhsHasNull = rMayHaveNull;
+        }
+        codeRhsOfIN(pParse, pX, iTab);
+        if (rMayHaveNull != 0) {
+            setHasNullFlag(v, iTab, rMayHaveNull);
+        }
+        pParse.nQueryLoop = savedNQueryLoop;
+    }
+
+    var aiMap: list[int] = [];
+    let n = exprVectorSize(pX.pLeft.unwrap());
+    for (i in 0..n) { aiMap.push(i); }
+    return (eType, iTab, rRhsHasNull, aiMap);
+}
+
+# The affinities the comparisons of the IN operator pExpr use, one per field of its left side (C allocates it
+# with a NUL after it; it is a temporary, which is not charged, decision 0005).
+# C: exprINAffinity
+safe func exprINAffinity(pParse: Parse, pExpr: Expr): list[uint8] {
+    let pLeft = pExpr.pLeft.unwrap();
+    let nVal = exprVectorSize(pLeft);
+    var zRet: list[uint8] = [];
+    for (i in 0..nVal) {
+        let pA = vectorFieldSubexpr(pLeft, i);
+        let a = exprAffinity(pA);
+        if ((pExpr.flags & EP_xIsSelect) != 0) {
+            zRet.push(compareAffinity(pExpr.pSelect.unwrap().pEList.unwrap().a[i].pExpr.unwrap(), a) as uint8);
+        } else {
+            zRet.push(a as uint8);
+        }
+    }
+    return zRet;
+}
+
+# The error of a subquery of nActual columns where nExpect were expected.
+# C: sqlite3SubselectError
+pub safe func subselectError(pParse: Parse, nActual: int, nExpect: int): void {
+    if (pParse.nErr == 0) {
+        errorMsg(pParse, "sub-select returns %d columns - expected %d", [PrintfArg.Int(nActual), PrintfArg.Int(nExpect)]);
+    }
+}
+
+# The error of a vector, or a subquery of several columns, where a scalar was expected.
+# C: sqlite3VectorErrorMsg
+pub safe func vectorErrorMsg(pParse: Parse, pExpr: Expr): void {
+    if ((pExpr.flags & EP_xIsSelect) != 0) {
+        subselectError(pParse, pExpr.pSelect.unwrap().pEList.unwrap().a.len(), 1);
+    } else {
+        errorMsg(pParse, "row value misused", []);
+    }
+}
+
+# Codes the right side of the IN operator pExpr into an ephemeral index b-tree on cursor iTab: once, as a
+# subroutine, unless it must be evaluated each time (a correlated subquery, a list with a non-constant term, or
+# a trigger's program). The SELECT of "x IN (SELECT ...)" comes with E15.
+# C: sqlite3CodeRhsOfIN
+pub safe func codeRhsOfIN(pParse0: Parse, pExpr0: Expr, iTab: int): void {
+    let pParse = pParse0;
+    let pExpr = pExpr0;
+    let v = pParse.pVdbe.unwrap();
+    var addrOnce = 0;
+
+    # The evaluation of the IN must be repeated every time it is encountered if any of the following is true:
+    #    *  The right-hand side is a correlated subquery
+    #    *  The right-hand side is an expression list containing variables
+    #    *  We are inside a trigger
+    # If all of the above are false, then we can compute the RHS just once and reuse it many names.
+    if ((pExpr.flags & EP_VarSelect) == 0 && pParse.iSelfTab == 0) {
+        # Reuse of the RHS is allowed. If this routine has already been coded, but the previous code might not
+        # have been invoked yet, so invoke it now as a subroutine.
+        if ((pExpr.flags & EP_Subrtn) != 0) {
+            addrOnce = addOp0(v, OP_Once);
+            addOp2(v, OP_Gosub, pExpr.subRegReturn, pExpr.subAddr);
+            addOp2(v, OP_OpenDup, iTab, pExpr.iTable);
+            jumpHere(v, addrOnce);
+            return;
+        }
+
+        # Begin coding the subroutine
+        pExpr.flags = pExpr.flags | EP_Subrtn;
+        pParse.nMem += 1;
+        pExpr.subRegReturn = pParse.nMem;
+        pExpr.subAddr = addOp2(v, OP_BeginSubrtn, 0, pExpr.subRegReturn) + 1;
+        addrOnce = addOp0(v, OP_Once);
+    }
+
+    # Check to see if this is a vector IN operator
+    let pLeft = pExpr.pLeft.unwrap();
+    let nVal = exprVectorSize(pLeft);
+
+    # Construct the ephemeral table that will contain the content of RHS of the IN operator.
+    pExpr.iTable = iTab;
+    let addr = addOp2(v, OP_OpenEphemeral, pExpr.iTable, nVal);
+    let pKeyInfo = keyInfoAlloc(pParse.db, nVal, 1);
+
+    if ((pExpr.flags & EP_xIsSelect) != 0) {
+        panic("expr: sqlite3CodeRhsOfIN for IN (SELECT ...) comes with E15");
+    } else if (pExpr.pList != None) {
+        # Case 2:     expr IN (exprlist)
+        #
+        # For each expression, build an index key from the evaluation and store it in the temporary table. If
+        # <expr> is a column, then use that columns affinity when building index keys. If <expr> is not a
+        # column, use numeric affinity.
+        let pList = pExpr.pList.unwrap();
+        var affinity = exprAffinity(pLeft);
+        if (affinity <= SQLITE_AFF_NONE) {
+            affinity = SQLITE_AFF_BLOB;
+        } else if (affinity == SQLITE_AFF_REAL) {
+            affinity = SQLITE_AFF_NUMERIC;
+        }
+        match (pKeyInfo) {
+            Some(k0) => {
+                let k = k0;
+                k.aColl[0] = exprCollSeq(pParse, pLeft);
+            }
+            None => {}
+        }
+
+        # Loop through each expression in <exprlist>.
+        let r1 = getTempReg(pParse);
+        let r2 = getTempReg(pParse);
+        for (i in 0..pList.a.len()) {
+            let pE2 = pList.a[i].pExpr;
+
+            # If the expression is not constant then we will need to disable the test that was generated above
+            # that makes sure this code only executes once. Because for a non-constant expression we need to
+            # rerun this code each time.
+            if (addrOnce != 0 && !exprIsConstant(Some(pParse), pE2)) {
+                changeToNoop(v, addrOnce - 1);
+                changeToNoop(v, addrOnce);
+                pExpr.flags = pExpr.flags & bnot EP_Subrtn;
+                addrOnce = 0;
+            }
+
+            # Evaluate the expression and insert it into the temp table
+            exprCode(pParse, pE2, r1);
+            addOp4(v, OP_MakeRecord, r1, 1, r2, Some([affinity as uint8]), 1);
+            addOp4Int(v, OP_IdxInsert, iTab, r2, r1, 1);
+        }
+        releaseTempReg(pParse, r1);
+        releaseTempReg(pParse, r2);
+    }
+    if (pKeyInfo != None) {
+        changeP4KeyInfo(v, addr, pKeyInfo);
+    }
+    if (addrOnce != 0) {
+        addOp1(v, OP_NullRow, iTab);
+        jumpHere(v, addrOnce);
+        # Subroutine return
+        addOp3(v, OP_Return, pExpr.subRegReturn, pExpr.subAddr, 1);
+        clearTempRegCache(pParse);
+    }
+}
+
+# Codes a scalar subquery or EXISTS: the register of its result. Subquery code generation comes with E15.
+# C: sqlite3CodeSubselect
+pub safe func codeSubselect(pParse: Parse, pExpr: Expr): int {
+    if (pParse.nErr != 0) { return 0; }
+    panic("expr: sqlite3CodeSubselect (subquery code generation) comes with E15");
+}
+
+# Checks that the IN operator pIn has as many fields on its left as columns on its right: 1, with an error in
+# pParse, if not.
+# C: sqlite3ExprCheckIN
+pub safe func exprCheckIN(pParse: Parse, pIn: Expr): int {
+    let nVector = exprVectorSize(pIn.pLeft.unwrap());
+    if ((pIn.flags & EP_xIsSelect) != 0 && !pParse.db.mallocFailed) {
+        let n = pIn.pSelect.unwrap().pEList.unwrap().a.len();
+        if (nVector != n) {
+            subselectError(pParse, n, nVector);
+            return 1;
+        }
+    } else if (nVector != 1) {
+        vectorErrorMsg(pParse, pIn.pLeft.unwrap());
+        return 1;
+    }
+    return 0;
+}
+
+# Codes the IN operator pExpr: a jump to destIfFalse if its left side is not in its right side, to destIfNull if
+# the result is NULL; it falls through if it is.
+# C: sqlite3ExprCodeIN
+safe func exprCodeIN(pParse0: Parse, pExpr: Expr, destIfFalse: int, destIfNull: int): void {
+    let pParse = pParse0;
+    let okConstFactor = pParse.okConstFactor;
+    let pLeft = pExpr.pLeft.unwrap();
+    if (exprCheckIN(pParse, pExpr) != 0) { return; }
+    let zAff = exprINAffinity(pParse, pExpr);
+    let nVector = exprVectorSize(pLeft);
+    if (pParse.db.mallocFailed) { return; }
+
+    # Attempt to compute the RHS. After this step, if anything other than IN_INDEX_NOOP is returned, the table
+    # opened with cursor iTab contains the values that make up the RHS. If IN_INDEX_NOOP is returned, the RHS
+    # has not yet been coded.
+    let v = pParse.pVdbe.unwrap();
+    let fi = findInIndex(pParse, pExpr, IN_INDEX_MEMBERSHIP | IN_INDEX_NOOP_OK, destIfFalse != destIfNull);
+    let eType = fi.0;
+    let iTab = fi.1;
+    let rRhsHasNull = fi.2;
+    let aiMap = fi.3;
+
+    # Code the LHS, the <expr> from "<expr> IN (...)". If the LHS is a vector, then it is stored in an array of
+    # nVector registers starting at r1.
+    #
+    # sqlite3FindInIndex() might have reordered the fields of the LHS vector so that the fields are in the same
+    # order as an existing index. The aiMap[] array contains a mapping from the original LHS field order to the
+    # field order that matches the RHS index.
+    #
+    # Avoid factoring the LHS of the IN(...) expression out of the loop, even if it is constant, as OP_Affinity
+    # may be used on the register by code generated below.
+    pParse.okConstFactor = 0;
+    let rLhsOrig = exprCodeVector(pParse, pLeft).0;
+    pParse.okConstFactor = okConstFactor;
+    var i = 0;
+    while (i < nVector && aiMap[i] == i) { i += 1; }
+    var rLhs = rLhsOrig;
+    if (i != nVector) {
+        # Need to reorder the LHS fields according to aiMap
+        rLhs = getTempRange(pParse, nVector);
+        for (k in 0..nVector) {
+            addOp3(v, OP_Copy, rLhsOrig + k, rLhs + aiMap[k], 0);
+        }
+    }
+
+    # If sqlite3FindInIndex() did not find or create an index that is suitable for evaluating the IN operator,
+    # then evaluate using a sequence of comparisons.
+    #
+    # This is step (1) in the in-operator.md optimized algorithm.
+    if (eType == IN_INDEX_NOOP) {
+        let labelOk = makeLabel(pParse);
+        var regCkNull = 0;
+        let pList = pExpr.pList.unwrap();
+        let pColl = exprCollSeq(pParse, pLeft);
+        if (destIfNull != destIfFalse) {
+            regCkNull = getTempReg(pParse);
+            addOp3(v, OP_BitAnd, rLhs, rLhs, regCkNull);
+        }
+        for (ii in 0..pList.a.len()) {
+            let pE = pList.a[ii].pExpr;
+            let rt = exprCodeTemp(pParse, pE);
+            let r2 = rt.0;
+            if (regCkNull != 0 && exprCanBeNull(pE.unwrap())) {
+                addOp3(v, OP_BitAnd, regCkNull, r2, regCkNull);
+            }
+            releaseTempReg(pParse, rt.1);
+            if (ii < pList.a.len() - 1 || destIfNull != destIfFalse) {
+                let op = if (rLhs != r2) { OP_Eq } else { OP_NotNull };
+                addOp4Coll(v, op, rLhs, labelOk, r2, pColl);
+                changeP5(v, zAff[0] as int);
+            } else {
+                let op = if (rLhs != r2) { OP_Ne } else { OP_IsNull };
+                addOp4Coll(v, op, rLhs, destIfFalse, r2, pColl);
+                changeP5(v, (zAff[0] as int) | SQLITE_JUMPIFNULL);
+            }
+        }
+        if (regCkNull != 0) {
+            addOp2(v, OP_IsNull, regCkNull, destIfNull);
+            vdbeGoto(v, destIfFalse);
+        }
+        resolveLabel(pParse, v, labelOk);
+        releaseTempReg(pParse, regCkNull);
+        if (rLhs != rLhsOrig) { releaseTempReg(pParse, rLhs); }
+        return;
+    }
+
+    # Step 2: Check to see if the LHS contains any NULL columns. If the LHS does contain NULLs then the result
+    # must be either FALSE or NULL. We will then skip the binary search of the RHS.
+    var destStep2 = destIfFalse;
+    var destStep6 = 0;
+    if (destIfNull != destIfFalse) {
+        destStep6 = makeLabel(pParse);
+        destStep2 = destStep6;
+    }
+    for (k in 0..nVector) {
+        let p = vectorFieldSubexpr(pLeft, k);
+        if (pParse.nErr != 0) { return; }
+        if (exprCanBeNull(p)) {
+            addOp2(v, OP_IsNull, rLhs + k, destStep2);
+        }
+    }
+
+    # Step 3. The LHS is now known to be non-NULL. Do the binary search of the RHS using the LHS as a probe. If
+    # found, the result is true.
+    var addrTruthOp = 0;
+    if (eType == IN_INDEX_ROWID) {
+        # In this case, the RHS is the ROWID of table b-tree and so we also know that the RHS is non-NULL. Hence,
+        # we combine steps 3 and 4 into a single opcode.
+        addOp3(v, OP_SeekRowid, iTab, destIfFalse, rLhs);
+        addrTruthOp = addOp0(v, OP_Goto);
+    } else {
+        addOp4(v, OP_Affinity, rLhs, nVector, 0, Some(zAff), nVector);
+        if (destIfFalse == destIfNull) {
+            # Combine Step 3 and Step 5 into a single opcode
+            addOp4Int(v, OP_NotFound, iTab, destIfFalse, rLhs, nVector);
+            if (rLhs != rLhsOrig) { releaseTempReg(pParse, rLhs); }
+            return;
+        }
+        # Ordinary Step 3, for the case where FALSE and NULL are distinct
+        addrTruthOp = addOp4Int(v, OP_Found, iTab, 0, rLhs, nVector);
+    }
+
+    # Step 4. If the RHS is known to be non-NULL and we did not find an match on the search above, then the
+    # result must be FALSE.
+    if (rRhsHasNull != 0 && nVector == 1) {
+        addOp2(v, OP_NotNull, rRhsHasNull, destIfFalse);
+    }
+
+    # Step 5. If we do not care about the difference between NULL and FALSE, then just return false.
+    if (destIfFalse == destIfNull) { vdbeGoto(v, destIfFalse); }
+
+    # Step 6: Loop through rows of the RHS. Compare each row to the LHS. If any comparison is NULL, then the
+    # result is NULL. If all comparisons are FALSE then the final result is FALSE.
+    #
+    # For a scalar LHS, it is sufficient to check just the first row of the RHS.
+    if (destStep6 != 0) { resolveLabel(pParse, v, destStep6); }
+    let addrTop = addOp2(v, OP_Rewind, iTab, destIfFalse);
+    var destNotNull = destIfFalse;
+    if (nVector > 1) {
+        destNotNull = makeLabel(pParse);
+    }
+    for (k in 0..nVector) {
+        let r3 = getTempReg(pParse);
+        let p = vectorFieldSubexpr(pLeft, k);
+        let pColl = exprCollSeq(pParse, p);
+        addOp3(v, OP_Column, iTab, k, r3);
+        addOp4Coll(v, OP_Ne, rLhs + k, destNotNull, r3, pColl);
+        releaseTempReg(pParse, r3);
+    }
+    addOp2(v, OP_Goto, 0, destIfNull);
+    if (nVector > 1) {
+        resolveLabel(pParse, v, destNotNull);
+        addOp2(v, OP_Next, iTab, addrTop + 1);
+
+        # Step 7: If we reach this point, we know that the result must be false.
+        addOp2(v, OP_Goto, 0, destIfFalse);
+    }
+
+    # Jumps here in order to return true.
+    jumpHere(v, addrTruthOp);
+    if (rLhs != rLhsOrig) { releaseTempReg(pParse, rLhs); }
+}
+
+# ---- Coding expressions ----
+
+# Codes the floating point literal z (negated if negateFlag) into register iMem.
+# C: codeReal
+safe func codeReal(v: Vdbe, z: list[uint8], negateFlag: bool, iMem: int): void {
+    let r = atoF(fromList(z), 0, z.len(), SQLITE_UTF8);
+    var value = r.1;
+    if (negateFlag) { value = -value; }
+    addOp4Real(v, OP_Real, 0, iMem, 0, value);
+}
+
+# Codes the integer literal pExpr (negated if negFlag) into register iMem: as a real if it is too large for a
+# 64-bit integer, an error if it is a hexadecimal one.
+# C: codeInteger
+safe func codeInteger(pParse: Parse, pExpr: Expr, negFlag: bool, iMem: int): void {
+    let v = pParse.pVdbe.unwrap();
+    if ((pExpr.flags & EP_IntValue) != 0) {
+        var i = pExpr.iValue;
+        if (negFlag) { i = -i; }
+        addOp2(v, OP_Integer, i, iMem);
+    } else {
+        let z = pExpr.zToken.unwrap();
+        let r = decOrHexToI64(terminatedBuf(z), 0, z.len());
+        let c = r.0;
+        var value = r.1;
+        if ((c == 3 && !negFlag) || c == 2 || (negFlag && value == SMALLEST_INT64)) {
+            if (strNICmp(z, textBytes("0x"), 2) == 0) {
+                errorMsgExpr(pParse, "hex literal too big: %s%s",
+                             [PrintfArg.Text(textBytes(if (negFlag) { "-" } else { "" })), PrintfArg.Text(z)], pExpr);
+            } else {
+                codeReal(v, z, negFlag, iMem);
+            }
+        } else {
+            if (negFlag) { value = if (c == 3) { SMALLEST_INT64 } else { -value }; }
+            addOp4Int64(v, OP_Int64, 0, iMem, 0, value);
+        }
+    }
+}
+
+# Codes the value of column iIdxCol of index pIdx, for the row of table cursor iTabCur, into register regOut.
+# C: sqlite3ExprCodeLoadIndexColumn
+pub safe func exprCodeLoadIndexColumn(pParse0: Parse, pIdx: Index, iTabCur: int, iIdxCol: int, regOut: int): void {
+    let pParse = pParse0;
+    let iTabCol = pIdx.aiColumn[iIdxCol];
+    if (iTabCol == XN_EXPR) {
+        pParse.iSelfTab = iTabCur + 1;
+        exprCodeCopy(pParse, pIdx.aColExpr.unwrap().a[iIdxCol].pExpr, regOut);
+        pParse.iSelfTab = 0;
+    } else {
+        match (pIdx.pTable) {
+            Some(t) => { exprCodeGetColumnOfTable(pParse, t, iTabCur, iTabCol, regOut); }
+            None => {}
+        }
+    }
+}
+
+# Codes the value of the generated column pCol of pTab into register regOut (pParse.iSelfTab says where the
+# row is).
+# C: sqlite3ExprCodeGeneratedColumn
+pub safe func exprCodeGeneratedColumn(pParse: Parse, pTab: Table, pCol: Column, regOut: int): void {
+    let v = pParse.pVdbe.unwrap();
+    let nErr = pParse.nErr;
+    var iAddr = 0;
+    if (pParse.iSelfTab > 0) {
+        iAddr = addOp3(v, OP_IfNullRow, pParse.iSelfTab - 1, 0, regOut);
+    }
+    exprCodeCopy(pParse, columnExpr(pTab, pCol), regOut);
+    if (pCol.affinity >= SQLITE_AFF_TEXT) {
+        addOp4(v, OP_Affinity, regOut, 1, 0, Some([pCol.affinity as uint8]), 1);
+    }
+    if (iAddr != 0) { jumpHere(v, iAddr); }
+    if (pParse.nErr > nErr) {
+        let db = pParse.db;
+        db.errByteOffset = -1;
+    }
+}
+
+# Codes the value of column iCol of pTab, for the row of cursor iTabCur, into register regOut: the rowid for a
+# negative iCol or the INTEGER PRIMARY KEY, a VIRTUAL column computed, else read from the row. C reaches the
+# Parse through the Vdbe (sqlite3VdbeParser); here the Vdbe does not refer back (see sqlite.vdbe.vdbeint), so it
+# takes the Parse, whose program it codes.
+# C: sqlite3ExprCodeGetColumnOfTable
+pub safe func exprCodeGetColumnOfTable(pParse0: Parse, pTab: Table, iTabCur: int, iCol: int, regOut: int): void {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    if (iCol < 0 || iCol == pTab.iPKey) {
+        addOp2(v, OP_Rowid, iTabCur, regOut);
+        return;
+    }
+    var op = OP_Column;
+    var x = iCol;
+    if (isVirtual(pTab)) {
+        op = OP_VColumn;
+        x = iCol;
+    } else if ((pTab.aCol[iCol].colFlags & COLFLAG_VIRTUAL) != 0) {
+        let pCol = pTab.aCol[iCol];
+        if ((pCol.colFlags & COLFLAG_BUSY) != 0) {
+            errorMsg(pParse, "generated column loop on \"%s\"", [PrintfArg.Text(pCol.zCnName)]);
+        } else {
+            let savedSelfTab = pParse.iSelfTab;
+            pCol.colFlags = pCol.colFlags | COLFLAG_BUSY;
+            pParse.iSelfTab = iTabCur + 1;
+            exprCodeGeneratedColumn(pParse, pTab, pCol, regOut);
+            pParse.iSelfTab = savedSelfTab;
+            pCol.colFlags = pCol.colFlags & bnot COLFLAG_BUSY;
+        }
+        return;
+    } else if (!hasRowid(pTab)) {
+        match (primaryKeyIndex(pTab)) {
+            Some(pPk) => { x = tableColumnToIndex(pPk, iCol); }
+            None => {}
+        }
+    } else {
+        x = tableColumnToStorage(pTab, iCol);
+    }
+    addOp3(v, op, iTabCur, x, regOut);
+    columnDefault(v, pTab, iCol, regOut);
+}
+
+# Codes the value of column iColumn of pTab, for the row of cursor iTable, into register iReg, with p5 the P5 of
+# the OP_Column (OPFLAG_LENGTHARG, ...): iReg.
+# C: sqlite3ExprCodeGetColumn
+pub safe func exprCodeGetColumn(pParse: Parse, pTab: Table, iColumn: int, iTable: int, iReg: int, p5: int): int {
+    exprCodeGetColumnOfTable(pParse, pTab, iTable, iColumn, iReg);
+    if (p5 != 0) {
+        let pOp = getLastOp(pParse.pVdbe.unwrap());
+        if (pOp.opcode == OP_Column) { pOp.p5 = p5; }
+        if (pOp.opcode == OP_VColumn) { pOp.p5 = p5 & OPFLAG_NOCHNG; }
+    }
+    return iReg;
+}
+
+# Codes a move of nReg registers from iFrom to iTo.
+# C: sqlite3ExprCodeMove
+pub safe func exprCodeMove(pParse: Parse, iFrom: int, iTo: int, nReg: int): void {
+    addOp3(pParse.pVdbe.unwrap(), OP_Move, iFrom, iTo, nReg);
+}
+
+# Makes pExpr (below its COLLATEs and likely()s) a TK_REGISTER of register iReg, which holds its value.
+# C: exprToRegister
+safe func exprToRegister(pExpr: Expr, iReg: int): void {
+    match (exprSkipCollateAndLikely(Some(pExpr))) {
+        Some(p0) => {
+            let p = p0;
+            p.op2 = p.op;
+            p.op = TK_REGISTER;
+            p.iTable = iReg;
+            p.flags = p.flags & bnot EP_Skip;
+        }
+        None => {}
+    }
+}
+
+# Codes the scalar or vector p: (the register of its value, or of its first field; a temporary register for the
+# caller to release, or 0).
+# C: exprCodeVector
+safe func exprCodeVector(pParse0: Parse, p: Expr): (int, int) {
+    let pParse = pParse0;
+    let nResult = exprVectorSize(p);
+    if (nResult == 1) {
+        return exprCodeTemp(pParse, Some(p));
+    }
+    if (p.op == TK_SELECT) {
+        return (codeSubselect(pParse, p), 0);
+    }
+    let iResult = pParse.nMem + 1;
+    pParse.nMem += nResult;
+    let pList = p.pList.unwrap();
+    for (i in 0..nResult) {
+        exprCodeFactorable(pParse, pList.a[i].pExpr, i + iResult);
+    }
+    return (iResult, 0);
+}
+
+# Tags the last instruction, if it is an OP_Copy, as one that another OP_Copy may not be merged into.
+# C: setDoNotMergeFlagOnCopy
+safe func setDoNotMergeFlagOnCopy(v: Vdbe): void {
+    if (getLastOp(v).opcode == OP_Copy) {
+        changeP5(v, 1);  # Tag trailing OP_Copy as not mergeable
+    }
+}
+
+# Codes the in-line function iFuncId (INLINEFUNC_*) of the arguments pFarg: the register of its value.
+# C: exprCodeInlineFunction
+safe func exprCodeInlineFunction(pParse: Parse, pFarg: ExprList, iFuncId: int, target0: int): int {
+    let v = pParse.pVdbe.unwrap();
+    let nFarg = pFarg.a.len();
+    var target = target0;
+    if (iFuncId == INLINEFUNC_coalesce) {
+        # Attempt a direct implementation of the built-in COALESCE() and IFNULL() functions. This avoids
+        # unnecessary evaluation of arguments past the first non-NULL argument.
+        let endCoalesce = makeLabel(pParse);
+        exprCode(pParse, pFarg.a[0].pExpr, target);
+        for (i in 1..nFarg) {
+            addOp2(v, OP_NotNull, target, endCoalesce);
+            exprCode(pParse, pFarg.a[i].pExpr, target);
+        }
+        setDoNotMergeFlagOnCopy(v);
+        resolveLabel(pParse, v, endCoalesce);
+    } else if (iFuncId == INLINEFUNC_iif) {
+        let caseExpr = Expr(TK_CASE);
+        let pList: Option[ExprList] = Some(pFarg);
+        caseExpr.pList = pList;
+        return exprCodeTarget(pParse, Some(caseExpr), target);
+    } else if (iFuncId == INLINEFUNC_expr_compare) {
+        # Compare two expressions using sqlite3ExprCompare()
+        addOp2(v, OP_Integer, exprCompare(None, pFarg.a[0].pExpr, pFarg.a[1].pExpr, -1), target);
+    } else if (iFuncId == INLINEFUNC_expr_implies_expr || iFuncId == INLINEFUNC_implies_nonnull_row) {
+        panic("expr: the test functions expr_implies_expr() and implies_nonnull_row() come with expr.c's analysis");
+    } else if (iFuncId == INLINEFUNC_affinity) {
+        # The AFFINITY() function evaluates to a string that describes the type affinity of the argument. This
+        # is used for testing of the SQLite type logic.
+        let azAff = ["blob", "text", "numeric", "integer", "real", "flexnum"];
+        let aff = exprAffinity(pFarg.a[0].pExpr.unwrap());
+        loadString(v, target, textBytes(if (aff <= SQLITE_AFF_NONE) { "none" } else { azAff[aff - SQLITE_AFF_BLOB] }));
+    } else {
+        # The UNLIKELY() function is a no-op. The result is the value of the first argument. (sqlite_offset()
+        # comes here too: SQLITE_ENABLE_OFFSET_SQL_FUNC is off.)
+        target = exprCodeTarget(pParse, pFarg.a[0].pExpr, target);
+    }
+    return target;
+}
+
+# Codes pExpr (None: NULL): the register that holds its value, which is target unless the value is in another
+# register already (a column of the row being built, a TK_REGISTER, a constant factored out). The value in
+# another register must not be changed.
+#
+# C looks up an expression of an index (pParse->pIdxEpr, pIdxPartExpr) first: the where.c that sets them comes
+# with E16. The aggregate's registers (pAggInfo) come with E15: until then pAggInfo is NULL.
+# C: sqlite3ExprCodeTarget
+pub safe func exprCodeTarget(pParse0: Parse, pExpr0: Option[Expr], target: int): int {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    var pExprOpt = pExpr0;
+    var inReg = target;
+    var regFree1 = 0;
+    var regFree2 = 0;
+    var p5 = 0;
+    while (true) {   # expr_code_doover
+        if (pExprOpt == None) {
+            addOp2(v, OP_Null, 0, target);
+            return target;
+        }
+        let pExpr = pExprOpt.unwrap();
+        var op = pExpr.op;
+        if (op == TK_AGG_COLUMN) {
+            panic("expr: coding a TK_AGG_COLUMN (AggInfo) comes with E15");
+        } else if (op == TK_COLUMN) {
+            var iTab = pExpr.iTable;
+            if ((pExpr.flags & EP_FixedCol) != 0) {
+                # This COLUMN expression is really a constant due to WHERE clause constraints, and that
+                # constant is coded by the pExpr->pLeft expression. However, make sure the constant has the
+                # correct datatype by applying the Affinity of the table column to the constant.
+                let iReg = exprCodeTarget(pParse, pExpr.pLeft, target);
+                let aff = tableColumnAffinity(pExpr.pTab.unwrap(), pExpr.iColumn);
+                if (aff > SQLITE_AFF_BLOB) {
+                    addOp4(v, OP_Affinity, iReg, 1, 0, Some([aff as uint8]), P4_STATIC);
+                }
+                return iReg;
+            }
+            if (iTab < 0) {
+                if (pParse.iSelfTab < 0) {
+                    # Other columns in the same row for CHECK constraints or generated columns or for inserting
+                    # into partial index. The row is unpacked into registers beginning at 0-(pParse->iSelfTab).
+                    # The rowid (if any) is in a register immediately prior to the first column.
+                    let iCol = pExpr.iColumn;
+                    let pTab = pExpr.pTab.unwrap();
+                    if (iCol < 0) {
+                        return -1 - pParse.iSelfTab;
+                    }
+                    let pCol = pTab.aCol[iCol];
+                    let iSrc = tableColumnToStorage(pTab, iCol) - pParse.iSelfTab;
+                    if ((pCol.colFlags & COLFLAG_GENERATED) != 0) {
+                        if ((pCol.colFlags & COLFLAG_BUSY) != 0) {
+                            errorMsg(pParse, "generated column loop on \"%s\"", [PrintfArg.Text(pCol.zCnName)]);
+                            return 0;
+                        }
+                        pCol.colFlags = pCol.colFlags | COLFLAG_BUSY;
+                        if ((pCol.colFlags & COLFLAG_NOTAVAIL) != 0) {
+                            exprCodeGeneratedColumn(pParse, pTab, pCol, iSrc);
+                        }
+                        pCol.colFlags = pCol.colFlags & bnot (COLFLAG_BUSY | COLFLAG_NOTAVAIL);
+                        return iSrc;
+                    } else if (pCol.affinity == SQLITE_AFF_REAL) {
+                        addOp2(v, OP_SCopy, iSrc, target);
+                        addOp1(v, OP_RealAffinity, target);
+                        return target;
+                    }
+                    return iSrc;
+                }
+                # Coding an expression that is part of an index where column names in the index refer to the
+                # table to which the index belongs
+                iTab = pParse.iSelfTab - 1;
+            }
+            return exprCodeGetColumn(pParse, pExpr.pTab.unwrap(), pExpr.iColumn, iTab, target, pExpr.op2);
+        } else if (op == TK_INTEGER) {
+            codeInteger(pParse, pExpr, false, target);
+            return target;
+        } else if (op == TK_TRUEFALSE) {
+            addOp2(v, OP_Integer, exprTruthValue(pExpr), target);
+            return target;
+        } else if (op == TK_FLOAT) {
+            codeReal(v, pExpr.zToken.unwrap(), false, target);
+            return target;
+        } else if (op == TK_STRING) {
+            loadString(v, target, pExpr.zToken.unwrap());
+            return target;
+        } else if (op == TK_BLOB) {
+            let z = pExpr.zToken.unwrap();
+            let n = z.len() - 3;
+            let zBlob = hexToBlob(fromList(z), 2, n);
+            addOp4(v, OP_Blob, n / 2, target, 0, Some(zBlob), P4_DYNAMIC);
+            return target;
+        } else if (op == TK_VARIABLE) {
+            addOp2(v, OP_Variable, pExpr.iColumn, target);
+            return target;
+        } else if (op == TK_REGISTER) {
+            return pExpr.iTable;
+        } else if (op == TK_CAST) {
+            # Expressions of the form: CAST(pLeft AS token)
+            exprCode(pParse, pExpr.pLeft, target);
+            addOp2(v, OP_Cast, target, affinityOfType(pExpr.zToken.unwrap()));
+            return inReg;
+        } else if (op == TK_IS || op == TK_ISNOT || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE
+                   || op == TK_NE || op == TK_EQ) {
+            if (op == TK_IS || op == TK_ISNOT) {
+                op = if (op == TK_IS) { TK_EQ } else { TK_NE };
+                p5 = SQLITE_NULLEQ;
+            }
+            let pLeft = pExpr.pLeft.unwrap();
+            if (exprIsVector(pLeft)) {
+                codeVectorCompare(pParse, pExpr, target, op, p5);
+            } else {
+                let pRight = pExpr.pRight.unwrap();
+                let a = exprCodeTemp(pParse, pExpr.pLeft);
+                regFree1 = a.1;
+                let b = exprCodeTemp(pParse, pExpr.pRight);
+                regFree2 = b.1;
+                addOp2(v, OP_Integer, 1, inReg);
+                codeCompare(pParse, pLeft, pRight, op, a.0, b.0, currentAddr(v) + 2, p5,
+                            (pExpr.flags & EP_Commuted) != 0);
+                if (p5 == SQLITE_NULLEQ) {
+                    addOp2(v, OP_Integer, 0, inReg);
+                } else {
+                    addOp3(v, OP_ZeroOrNull, a.0, inReg, b.0);
+                }
+            }
+            break;
+        } else if (op == TK_AND || op == TK_OR || op == TK_PLUS || op == TK_STAR || op == TK_MINUS || op == TK_REM
+                   || op == TK_BITAND || op == TK_BITOR || op == TK_SLASH || op == TK_LSHIFT || op == TK_RSHIFT
+                   || op == TK_CONCAT) {
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            let b = exprCodeTemp(pParse, pExpr.pRight);
+            regFree2 = b.1;
+            addOp3(v, op, b.0, a.0, target);
+            break;
+        } else if (op == TK_UMINUS) {
+            let pLeft = pExpr.pLeft.unwrap();
+            if (pLeft.op == TK_INTEGER) {
+                codeInteger(pParse, pLeft, true, target);
+                return target;
+            } else if (pLeft.op == TK_FLOAT) {
+                codeReal(v, pLeft.zToken.unwrap(), true, target);
+                return target;
+            }
+            let tempX = Expr(TK_INTEGER);
+            tempX.flags = EP_IntValue | EP_TokenOnly;
+            tempX.iValue = 0;
+            let a = exprCodeTemp(pParse, Some(tempX));
+            regFree1 = a.1;
+            let b = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree2 = b.1;
+            addOp3(v, OP_Subtract, b.0, a.0, target);
+            break;
+        } else if (op == TK_BITNOT || op == TK_NOT) {
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            addOp2(v, op, a.0, inReg);
+            break;
+        } else if (op == TK_TRUTH) {
+            # IS TRUE, IS FALSE, IS NOT TRUE, IS NOT FALSE
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            let isTrue = exprTruthValue(pExpr.pRight.unwrap());
+            let bNormal = if (pExpr.op2 == TK_IS) { 1 } else { 0 };
+            addOp4Int(v, OP_IsTrue, a.0, inReg, 1 - isTrue, isTrue ^ bNormal);
+            break;
+        } else if (op == TK_ISNULL || op == TK_NOTNULL) {
+            addOp2(v, OP_Integer, 1, target);
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            let addr = addOp1(v, op, a.0);
+            addOp2(v, OP_Integer, 0, target);
+            jumpHere(v, addr);
+            break;
+        } else if (op == TK_AGG_FUNCTION) {
+            # pAggInfo is NULL until E15
+            errorMsgExpr(pParse, "misuse of aggregate: %s()", [PrintfArg.Text(pExpr.zToken.unwrap())], pExpr);
+            break;
+        } else if (op == TK_FUNCTION) {
+            if ((pExpr.flags & EP_WinFunc) != 0) {
+                return pExpr.pWin.unwrap().regResult;
+            }
+            if (pParse.okConstFactor != 0 && exprIsConstantNotJoin(pParse, Some(pExpr))) {
+                # SQL functions can be expensive. So try to avoid running them multiple times if we know they
+                # always give the same result
+                return exprCodeRunJustOnce(pParse, pExpr, -1);
+            }
+            let db = pParse.db;
+            let enc = db.enc;
+            let pFarg = pExpr.pList;
+            var nFarg = 0;
+            match (pFarg) {
+                Some(l) => { nFarg = l.a.len(); }
+                None => {}
+            }
+            let zId = pExpr.zToken.unwrap();
+            var pDefOk: Option[FuncDef] = None;
+            match (findFunction(db, zId, nFarg, enc, false)) {
+                Some(d) => {
+                    if (d.xFinalize == "") { pDefOk = Some(d); }
+                }
+                None => {}
+            }
+            match (pDefOk) {
+                None => {
+                    errorMsgExpr(pParse, "unknown function: %s()", [PrintfArg.Text(zId)], pExpr);
+                }
+                Some(pDef0) => {
+                    var pDef = pDef0;
+                    if ((pDef.funcFlags & SQLITE_FUNC_INLINE) != 0 && pFarg != None) {
+                        return exprCodeInlineFunction(pParse, pFarg.unwrap(), pDef.pUserData, target);
+                    } else if ((pDef.funcFlags & (SQLITE_FUNC_DIRECT | SQLITE_FUNC_UNSAFE)) != 0) {
+                        exprFunctionUsable(pParse, pExpr, pDef);
+                    }
+                    var constMask = 0;
+                    var pColl: Option[CollSeq] = None;
+                    for (i in 0..nFarg) {
+                        let pA = pFarg.unwrap().a[i].pExpr;
+                        if (i < 32 && exprIsConstant(Some(pParse), pA)) {
+                            constMask = constMask | (1 << i);
+                        }
+                        if ((pDef.funcFlags & SQLITE_FUNC_NEEDCOLL) != 0 && pColl == None) {
+                            pColl = exprCollSeq(pParse, pA.unwrap());
+                        }
+                    }
+                    var r1 = 0;
+                    match (pFarg) {
+                        Some(pList) => {
+                            if (constMask != 0) {
+                                r1 = pParse.nMem + 1;
+                                pParse.nMem += nFarg;
+                            } else {
+                                r1 = getTempRange(pParse, nFarg);
+                            }
+
+                            # For length() and typeof() and octet_length() functions, set the P5 parameter
+                            # to the OP_Column opcode so that OP_Column can avoid unnecessary work when the
+                            # column value is not used.
+                            if ((pDef.funcFlags & (SQLITE_FUNC_LENGTH | SQLITE_FUNC_TYPEOF)) != 0) {
+                                let pA0 = pList.a[0].pExpr.unwrap();
+                                let exprOp = pA0.op;
+                                if (exprOp == TK_COLUMN || exprOp == TK_AGG_COLUMN) {
+                                    pA0.op2 = pDef.funcFlags & OPFLAG_BYTELENARG;
+                                }
+                            }
+                            exprCodeExprList(pParse, pList, r1, 0, SQLITE_ECEL_FACTOR);
+                        }
+                        None => {}
+                    }
+                    # Possibly overload the function if the first argument is a virtual table column.
+                    #
+                    # For infix functions (LIKE, GLOB, REGEXP, and MATCH) use the second argument, not the
+                    # first, as the argument to test to see if the function is overloaded.
+                    if (nFarg >= 2 && (pExpr.flags & EP_InfixFunc) != 0) {
+                        pDef = vtabOverloadFunction(pDef, nFarg, pFarg.unwrap().a[1].pExpr);
+                    } else if (nFarg > 0) {
+                        pDef = vtabOverloadFunction(pDef, nFarg, pFarg.unwrap().a[0].pExpr);
+                    }
+                    if ((pDef.funcFlags & SQLITE_FUNC_NEEDCOLL) != 0) {
+                        if (pColl == None) { pColl = db.pDfltColl; }
+                        addOp4Coll(v, OP_CollSeq, 0, 0, 0, pColl);
+                    }
+                    addFunctionCall(pParse, constMask, r1, target, nFarg, pDef, pExpr.op2);
+                    if (nFarg != 0 && constMask == 0) {
+                        releaseTempRange(pParse, r1, nFarg);
+                    }
+                    return target;
+                }
+            }
+            break;
+        } else if (op == TK_EXISTS || op == TK_SELECT) {
+            if (pParse.db.mallocFailed) {
+                return 0;
+            }
+            if (op == TK_SELECT) {
+                let nCol = pExpr.pSelect.unwrap().pEList.unwrap().a.len();
+                if (nCol != 1) {
+                    subselectError(pParse, nCol, 1);
+                    break;
+                }
+            }
+            return codeSubselect(pParse, pExpr);
+        } else if (op == TK_SELECT_COLUMN) {
+            let pLeft = pExpr.pLeft.unwrap();
+            if (pLeft.iTable == 0 || pParse.withinRJSubrtn > pLeft.op2) {
+                pLeft.iTable = codeSubselect(pParse, pLeft);
+                pLeft.op2 = pParse.withinRJSubrtn;
+            }
+            let n = exprVectorSize(pLeft);
+            if (pExpr.iTable != n) {
+                errorMsg(pParse, "%d columns assigned %d values", [PrintfArg.Int(pExpr.iTable), PrintfArg.Int(n)]);
+            }
+            return pLeft.iTable + pExpr.iColumn;
+        } else if (op == TK_IN) {
+            let destIfFalse = makeLabel(pParse);
+            let destIfNull = makeLabel(pParse);
+            addOp2(v, OP_Null, 0, target);
+            exprCodeIN(pParse, pExpr, destIfFalse, destIfNull);
+            addOp2(v, OP_Integer, 1, target);
+            resolveLabel(pParse, v, destIfFalse);
+            addOp2(v, OP_AddImm, target, 0);
+            resolveLabel(pParse, v, destIfNull);
+            return target;
+        } else if (op == TK_BETWEEN) {
+            #    x BETWEEN y AND z
+            # This is equivalent to
+            #    x>=y AND x<=z
+            # X is stored in pExpr->pLeft. Y is stored in pExpr->pList->a[0].pExpr. Z is stored in
+            # pExpr->pList->a[1].pExpr.
+            exprCodeBetween(pParse, pExpr, target, 0, 0);
+            return target;
+        } else if (op == TK_COLLATE) {
+            if ((pExpr.flags & EP_Collate) == 0) {
+                # A TK_COLLATE Expr node without the EP_Collate tag is a so-called "SOFT-COLLATE" that is added
+                # by the column-cache-defeating rule of the query flattener: it clears the subtype
+                exprCode(pParse, pExpr.pLeft, target);
+                addOp1(v, OP_ClrSubtype, target);
+                return target;
+            }
+            pExprOpt = pExpr.pLeft;
+            continue;
+        } else if (op == TK_SPAN || op == TK_UPLUS) {
+            pExprOpt = pExpr.pLeft;
+            continue;
+        } else if (op == TK_TRIGGER) {
+            # If the opcode is TK_TRIGGER, then the expression is a reference to a column in the new.* or old.*
+            # pseudo-tables available to trigger programs. In this case Expr.iTable is set to 1 for the new.*
+            # pseudo-table, or 0 for the old.* pseudo-table. Expr.iColumn is set to the column of the
+            # pseudo-table to read, or to -1 to read the rowid field.
+            let pTab = pExpr.pTab.unwrap();
+            let iCol = pExpr.iColumn;
+            let p1 = pExpr.iTable * (pTab.aCol.len() + 1) + 1 + tableColumnToStorage(pTab, iCol);
+            addOp2(v, OP_Param, p1, target);
+            # If the column has REAL affinity, it may currently be stored as an integer. Use OP_RealAffinity
+            # to make sure it is converted to a real.
+            if (iCol >= 0 && pTab.aCol[iCol].affinity == SQLITE_AFF_REAL) {
+                addOp1(v, OP_RealAffinity, target);
+            }
+            break;
+        } else if (op == TK_VECTOR) {
+            errorMsg(pParse, "row value misused", []);
+            break;
+        } else if (op == TK_IF_NULL_ROW) {
+            # TK_IF_NULL_ROW Expr nodes are inserted ahead of expressions that are the result set of a subquery
+            # that is the right operand of a LEFT JOIN that is flattened: they are NULL on a NULL row. (With an
+            # AggInfo, E15, its register or sorter column instead.)
+            let okConstFactor = pParse.okConstFactor;
+            let addrINR = addOp3(v, OP_IfNullRow, pExpr.iTable, 0, target);
+            # The OP_IfNullRow opcode above can overwrite the result register with NULL. So we have to ensure
+            # that the result register is not a value that is suppose to be a constant. Two defenses are needed:
+            #   (1)  Temporarily disable factoring of constant expressions
+            #   (2)  Make sure the computed value really is stored in register "target" and not someplace else.
+            pParse.okConstFactor = 0;   # note (1) above
+            exprCode(pParse, pExpr.pLeft, target);
+            pParse.okConstFactor = okConstFactor;
+            jumpHere(v, addrINR);
+            break;
+        } else if (op == TK_CASE) {
+            # Form A:
+            #   CASE x WHEN e1 THEN r1 WHEN e2 THEN r2 ... WHEN eN THEN rN ELSE y END
+            # Form B:
+            #   CASE WHEN e1 THEN r1 WHEN e2 THEN r2 ... WHEN eN THEN rN ELSE y END
+            # Form A is can be transformed into the equivalent form B as follows:
+            #   CASE WHEN x=e1 THEN r1 WHEN x=e2 THEN r2 ... WHEN x=eN THEN rN ELSE y END
+            # X (if it exists) is in pExpr->pLeft. Y is in the last element of pExpr->x.pList if
+            # pExpr->x.pList->nExpr is odd. The Ei and Ri values are in pExpr->x.pList->a[i].pExpr.
+            let db = pParse.db;
+            let pEList = pExpr.pList.unwrap();
+            let nExpr = pEList.a.len();
+            let endLabel = makeLabel(pParse);
+            let opCompare = Expr(TK_EQ);
+            var pTest: Option[Expr] = None;
+            var hasX = false;
+            if (pExpr.pLeft != None) {
+                let pDel = exprDup(db, pExpr.pLeft, 0);
+                if (db.mallocFailed) {
+                    break;
+                }
+                hasX = true;
+                let pDelE = pDel.unwrap();
+                exprToRegister(pDelE, exprCodeVector(pParse, pDelE).0);
+                opCompare.pLeft = pDel;
+                let t: Option[Expr] = Some(opCompare);
+                pTest = t;
+                # Ticket b351d95f9cd5ef17e9d9dbae18f5ca8611190001: The value in regFree1 might get SCopy-ed
+                # into a register that is later freed (C sets regFree1 to 0: it is never released)
+                regFree1 = 0;
+            }
+            var i = 0;
+            while (i < nExpr - 1) {
+                if (hasX) {
+                    opCompare.pRight = pEList.a[i].pExpr;
+                } else {
+                    pTest = pEList.a[i].pExpr;
+                }
+                let nextCase = makeLabel(pParse);
+                exprIfFalse(pParse, pTest, nextCase, SQLITE_JUMPIFNULL);
+                exprCode(pParse, pEList.a[i + 1].pExpr, target);
+                vdbeGoto(v, endLabel);
+                resolveLabel(pParse, v, nextCase);
+                i += 2;
+            }
+            if ((nExpr & 1) != 0) {
+                exprCode(pParse, pEList.a[nExpr - 1].pExpr, target);
+            } else {
+                addOp2(v, OP_Null, 0, target);
+            }
+            setDoNotMergeFlagOnCopy(v);
+            resolveLabel(pParse, v, endLabel);
+            break;
+        } else if (op == TK_RAISE) {
+            if (pParse.pTriggerTab == None && pParse.nested == 0) {
+                errorMsg(pParse, "RAISE() may only be used within a trigger-program", []);
+                return 0;
+            }
+            if (pExpr.affExpr == OE_Abort) {
+                mayAbort(pParse);
+            }
+            if (pExpr.affExpr == OE_Ignore) {
+                addOp4(v, OP_Halt, SQLITE_OK, OE_Ignore, 0, pExpr.zToken, 0);
+            } else {
+                haltConstraint(pParse, if (pParse.pTriggerTab != None) { SQLITE_CONSTRAINT_TRIGGER } else { SQLITE_ERROR },
+                               pExpr.affExpr, pExpr.zToken, 0, 0);
+            }
+            break;
+        }
+        # default:
+        addOp2(v, OP_Null, 0, target);
+        return target;
+    }
+    releaseTempReg(pParse, regFree1);
+    releaseTempReg(pParse, regFree2);
+    return inReg;
+}
+
+# Codes pExpr once, at the start of the program (or, if it calls a function, under an OP_Once), into register
+# regDest, or a new register if regDest is negative, where an equal expression coded before may be reused: the
+# register.
+# C: sqlite3ExprCodeRunJustOnce
+pub safe func exprCodeRunJustOnce(pParse0: Parse, pExpr0: Expr, regDest0: int): int {
+    let pParse = pParse0;
+    var regDest = regDest0;
+    let p = pParse.pConstExpr;
+    if (regDest < 0) {
+        match (p) {
+            Some(l) => {
+                for (i in 0..l.a.len()) {
+                    let pItem = l.a[i];
+                    if (pItem.reusable && exprCompare(None, pItem.pExpr, Some(pExpr0), -1) == 0) {
+                        return pItem.iConstExprReg;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    let pExpr = exprDup(pParse.db, Some(pExpr0), 0);
+    var hasFunc = false;
+    match (pExpr) {
+        Some(e) => { hasFunc = (e.flags & EP_HasFunc) != 0; }
+        None => {}
+    }
+    if (hasFunc) {
+        let v = pParse.pVdbe.unwrap();
+        let addr = addOp0(v, OP_Once);
+        pParse.okConstFactor = 0;
+        if (!pParse.db.mallocFailed) {
+            if (regDest < 0) {
+                pParse.nMem += 1;
+                regDest = pParse.nMem;
+            }
+            exprCode(pParse, pExpr, regDest);
+        }
+        pParse.okConstFactor = 1;
+        jumpHere(v, addr);
+    } else {
+        let pl = exprListAppend(pParse, p, pExpr);
+        match (pl) {
+            Some(l) => {
+                let pItem = l.a[l.a.len() - 1];
+                pItem.reusable = regDest < 0;
+                if (regDest < 0) {
+                    pParse.nMem += 1;
+                    regDest = pParse.nMem;
+                }
+                pItem.iConstExprReg = regDest;
+            }
+            None => {}
+        }
+        pParse.pConstExpr = pl;
+    }
+    return regDest;
+}
+
+# Codes pExpr into a temporary register, or finds the register that holds it already: (the register, the
+# temporary register for the caller to release, or 0).
+# C: sqlite3ExprCodeTemp
+pub safe func exprCodeTemp(pParse: Parse, pExpr0: Option[Expr]): (int, int) {
+    let pExpr = exprSkipCollateAndLikely(pExpr0);
+    if (pParse.okConstFactor != 0) {
+        match (pExpr) {
+            Some(e) => {
+                if (e.op != TK_REGISTER && exprIsConstantNotJoin(pParse, pExpr)) {
+                    return (exprCodeRunJustOnce(pParse, e, -1), 0);
+                }
+            }
+            None => {}
+        }
+    }
+    let r1 = getTempReg(pParse);
+    let r2 = exprCodeTarget(pParse, pExpr, r1);
+    if (r2 == r1) {
+        return (r2, r1);
+    }
+    releaseTempReg(pParse, r1);
+    return (r2, 0);
+}
+
+# Codes pExpr into register target, with a copy if its value is in another register.
+# C: sqlite3ExprCode
+pub safe func exprCode(pParse: Parse, pExpr: Option[Expr], target: int): void {
+    match (pParse.pVdbe) {
+        Some(v) => {
+            let inReg = exprCodeTarget(pParse, pExpr, target);
+            if (inReg != target) {
+                var op = OP_SCopy;
+                match (exprSkipCollateAndLikely(pExpr)) {
+                    Some(pX) => {
+                        if ((pX.flags & EP_Subquery) != 0 || pX.op == TK_REGISTER) {
+                            op = OP_Copy;
+                        }
+                    }
+                    None => {}
+                }
+                addOp2(v, op, inReg, target);
+            }
+        }
+        None => {}
+    }
+}
+
+# Codes a copy of pExpr into register target: the code may change the tree it codes (TK_REGISTER), and the
+# copy keeps pExpr as it is.
+# C: sqlite3ExprCodeCopy
+pub safe func exprCodeCopy(pParse: Parse, pExpr: Option[Expr], target: int): void {
+    let db = pParse.db;
+    let p = exprDup(db, pExpr, 0);
+    if (!db.mallocFailed) { exprCode(pParse, p, target); }
+}
+
+# Codes pExpr into register target: once, at the start of the program, if it is constant and factoring is on.
+# C: sqlite3ExprCodeFactorable
+pub safe func exprCodeFactorable(pParse: Parse, pExpr: Option[Expr], target: int): void {
+    if (pParse.okConstFactor != 0 && exprIsConstantNotJoin(pParse, pExpr)) {
+        exprCodeRunJustOnce(pParse, pExpr.unwrap(), target);
+    } else {
+        exprCodeCopy(pParse, pExpr, target);
+    }
+}
+
+# Codes the expressions of pList into registers from target: the number of registers written. flags
+# (SQLITE_ECEL_*): DUP for deep copies of values in other registers (OP_Copy, else OP_SCopy), FACTOR to code
+# constants once at the start, REF to copy a term that is an ORDER BY term from register srcReg+j-1, OMITREF to
+# leave such a term out.
+# C: sqlite3ExprCodeExprList (SQLITE_ENABLE_SORTER_REFERENCES is off)
+pub safe func exprCodeExprList(pParse: Parse, pList: ExprList, target: int, srcReg: int, flags0: int): int {
+    var flags = flags0;
+    let copyOp = if ((flags & SQLITE_ECEL_DUP) != 0) { OP_Copy } else { OP_SCopy };
+    let v = pParse.pVdbe.unwrap();
+    var n = pList.a.len();
+    if (pParse.okConstFactor == 0) { flags = flags & bnot SQLITE_ECEL_FACTOR; }
+    var i = 0;
+    var k = 0;
+    while (i < n) {
+        let pItem = pList.a[k];
+        let pExpr = pItem.pExpr;
+        let j = pItem.iOrderByCol;
+        if ((flags & SQLITE_ECEL_REF) != 0 && j > 0) {
+            if ((flags & SQLITE_ECEL_OMITREF) != 0) {
+                i -= 1;
+                n -= 1;
+            } else {
+                addOp2(v, copyOp, j + srcReg - 1, target + i);
+            }
+        } else if ((flags & SQLITE_ECEL_FACTOR) != 0 && exprIsConstantNotJoin(pParse, pExpr)) {
+            exprCodeRunJustOnce(pParse, pExpr.unwrap(), target + i);
+        } else {
+            let inReg = exprCodeTarget(pParse, pExpr, target + i);
+            if (inReg != target + i) {
+                var merged = false;
+                if (copyOp == OP_Copy) {
+                    let pOp = getLastOp(v);
+                    if (pOp.opcode == OP_Copy && pOp.p1 + pOp.p3 + 1 == inReg && pOp.p2 + pOp.p3 + 1 == target + i
+                        && pOp.p5 == 0) {   # The do-not-merge flag must be clear
+                        pOp.p3 += 1;
+                        merged = true;
+                    }
+                }
+                if (!merged) {
+                    addOp2(v, copyOp, inReg, target + i);
+                }
+            }
+        }
+        i += 1;
+        k += 1;
+    }
+    return n;
+}
+
+# Codes x BETWEEN y AND z, the expression pExpr, as x>=y AND x<=z with x coded once: its value into register
+# dest (xJump 0), or a jump to dest if it is true (xJump 1, sqlite3ExprIfTrue) or false (2, sqlite3ExprIfFalse).
+# C: exprCodeBetween (xJump a function pointer)
+safe func exprCodeBetween(pParse: Parse, pExpr: Expr, dest: int, xJump: int, jumpIfNull: int): void {
+    let db = pParse.db;
+    let exprAnd = Expr(TK_AND);
+    let compLeft = Expr(TK_GE);
+    let compRight = Expr(TK_LE);
+    let pDel = exprDup(db, pExpr.pLeft, 0);
+    if (!db.mallocFailed) {
+        let pList = pExpr.pList.unwrap();
+        let pl: Option[Expr] = Some(compLeft);
+        let pr: Option[Expr] = Some(compRight);
+        exprAnd.pLeft = pl;
+        exprAnd.pRight = pr;
+        compLeft.pLeft = pDel;
+        compLeft.pRight = pList.a[0].pExpr;
+        compRight.pLeft = pDel;
+        compRight.pRight = pList.a[1].pExpr;
+        let pDelE = pDel.unwrap();
+        let cv = exprCodeVector(pParse, pDelE);
+        exprToRegister(pDelE, cv.0);
+        if (xJump == 1) {
+            exprIfTrue(pParse, Some(exprAnd), dest, jumpIfNull);
+        } else if (xJump == 2) {
+            exprIfFalse(pParse, Some(exprAnd), dest, jumpIfNull);
+        } else {
+            # Mark the expression is being from the ON or USING clause of a join so that it is not
+            # disabled by constant factoring
+            pDelE.flags = pDelE.flags | EP_OuterON;
+            exprCodeTarget(pParse, Some(exprAnd), dest);
+        }
+        releaseTempReg(pParse, cv.1);
+    }
+}
+
+# Codes a jump to dest if pExpr is true; it falls through if it is false, and also if it is NULL unless
+# jumpIfNull is SQLITE_JUMPIFNULL.
+# C: sqlite3ExprIfTrue
+pub safe func exprIfTrue(pParse: Parse, pExpr0: Option[Expr], dest: int, jumpIfNull0: int): void {
+    if (pParse.pVdbe == None) { return; }
+    if (pExpr0 == None) { return; }
+    let v = pParse.pVdbe.unwrap();
+    let pExpr = pExpr0.unwrap();
+    var jumpIfNull = jumpIfNull0;
+    var regFree1 = 0;
+    var regFree2 = 0;
+    var op = pExpr.op;
+    var useDefault = false;
+    if (op == TK_AND || op == TK_OR) {
+        let alt = exprSimplifiedAndOr(pExpr);
+        if (alt.1) {
+            exprIfTrue(pParse, Some(alt.0), dest, jumpIfNull);
+        } else if (op == TK_AND) {
+            let d2 = makeLabel(pParse);
+            exprIfFalse(pParse, pExpr.pLeft, d2, jumpIfNull ^ SQLITE_JUMPIFNULL);
+            exprIfTrue(pParse, pExpr.pRight, dest, jumpIfNull);
+            resolveLabel(pParse, v, d2);
+        } else {
+            exprIfTrue(pParse, pExpr.pLeft, dest, jumpIfNull);
+            exprIfTrue(pParse, pExpr.pRight, dest, jumpIfNull);
+        }
+    } else if (op == TK_NOT) {
+        exprIfFalse(pParse, pExpr.pLeft, dest, jumpIfNull);
+    } else if (op == TK_TRUTH) {
+        let isNot = pExpr.op2 == TK_ISNOT;
+        let isTrue = exprTruthValue(pExpr.pRight.unwrap()) != 0;
+        if (isTrue != isNot) {
+            exprIfTrue(pParse, pExpr.pLeft, dest, if (isNot) { SQLITE_JUMPIFNULL } else { 0 });
+        } else {
+            exprIfFalse(pParse, pExpr.pLeft, dest, if (isNot) { SQLITE_JUMPIFNULL } else { 0 });
+        }
+    } else if (op == TK_IS || op == TK_ISNOT || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE
+               || op == TK_NE || op == TK_EQ) {
+        if (op == TK_IS || op == TK_ISNOT) {
+            op = if (op == TK_IS) { TK_EQ } else { TK_NE };
+            jumpIfNull = SQLITE_NULLEQ;
+        }
+        if (exprIsVector(pExpr.pLeft.unwrap())) {
+            useDefault = true;
+        } else {
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            let b = exprCodeTemp(pParse, pExpr.pRight);
+            regFree2 = b.1;
+            codeCompare(pParse, pExpr.pLeft.unwrap(), pExpr.pRight.unwrap(), op, a.0, b.0, dest, jumpIfNull,
+                        (pExpr.flags & EP_Commuted) != 0);
+        }
+    } else if (op == TK_ISNULL || op == TK_NOTNULL) {
+        let a = exprCodeTemp(pParse, pExpr.pLeft);
+        regFree1 = a.1;
+        typeofColumn(v, a.0);
+        addOp2(v, op, a.0, dest);
+    } else if (op == TK_BETWEEN) {
+        exprCodeBetween(pParse, pExpr, dest, 1, jumpIfNull);
+    } else if (op == TK_IN) {
+        let destIfFalse = makeLabel(pParse);
+        let destIfNull = if (jumpIfNull != 0) { dest } else { destIfFalse };
+        exprCodeIN(pParse, pExpr, destIfFalse, destIfNull);
+        vdbeGoto(v, dest);
+        resolveLabel(pParse, v, destIfFalse);
+    } else {
+        useDefault = true;
+    }
+    if (useDefault) {
+        if (exprAlwaysTrue(pExpr)) {
+            vdbeGoto(v, dest);
+        } else if (exprAlwaysFalse(pExpr)) {
+            # No-op
+        } else {
+            let a = exprCodeTemp(pParse, Some(pExpr));
+            regFree1 = a.1;
+            addOp3(v, OP_If, a.0, dest, if (jumpIfNull != 0) { 1 } else { 0 });
+        }
+    }
+    releaseTempReg(pParse, regFree1);
+    releaseTempReg(pParse, regFree2);
+}
+
+# Codes a jump to dest if pExpr is false; it falls through if it is true, and also if it is NULL unless
+# jumpIfNull is SQLITE_JUMPIFNULL.
+# C: sqlite3ExprIfFalse
+pub safe func exprIfFalse(pParse: Parse, pExpr0: Option[Expr], dest: int, jumpIfNull0: int): void {
+    if (pParse.pVdbe == None) { return; }
+    if (pExpr0 == None) { return; }
+    let v = pParse.pVdbe.unwrap();
+    let pExpr = pExpr0.unwrap();
+    var jumpIfNull = jumpIfNull0;
+    var regFree1 = 0;
+    var regFree2 = 0;
+
+    # The value of pExpr->op and op are related as follows:
+    #       pExpr->op            op
+    #       ---------          ----------
+    #       TK_ISNULL          OP_NotNull
+    #       TK_NOTNULL         OP_IsNull
+    #       TK_NE              OP_Eq
+    #       TK_EQ              OP_Ne
+    #       TK_GT              OP_Le
+    #       TK_LE              OP_Gt
+    #       TK_GE              OP_Lt
+    #       TK_LT              OP_Ge
+    # For other values of pExpr->op, op is undefined and unused.
+    var op = ((pExpr.op + (TK_ISNULL & 1)) ^ 1) - (TK_ISNULL & 1);
+    let eop = pExpr.op;
+    var useDefault = false;
+    if (eop == TK_AND || eop == TK_OR) {
+        let alt = exprSimplifiedAndOr(pExpr);
+        if (alt.1) {
+            exprIfFalse(pParse, Some(alt.0), dest, jumpIfNull);
+        } else if (eop == TK_AND) {
+            exprIfFalse(pParse, pExpr.pLeft, dest, jumpIfNull);
+            exprIfFalse(pParse, pExpr.pRight, dest, jumpIfNull);
+        } else {
+            let d2 = makeLabel(pParse);
+            exprIfTrue(pParse, pExpr.pLeft, d2, jumpIfNull ^ SQLITE_JUMPIFNULL);
+            exprIfFalse(pParse, pExpr.pRight, dest, jumpIfNull);
+            resolveLabel(pParse, v, d2);
+        }
+    } else if (eop == TK_NOT) {
+        exprIfTrue(pParse, pExpr.pLeft, dest, jumpIfNull);
+    } else if (eop == TK_TRUTH) {
+        let isNot = pExpr.op2 == TK_ISNOT;
+        let isTrue = exprTruthValue(pExpr.pRight.unwrap()) != 0;
+        if (isTrue != isNot) {
+            # IS TRUE and IS NOT FALSE
+            exprIfFalse(pParse, pExpr.pLeft, dest, if (isNot) { 0 } else { SQLITE_JUMPIFNULL });
+        } else {
+            # IS FALSE and IS NOT TRUE
+            exprIfTrue(pParse, pExpr.pLeft, dest, if (isNot) { 0 } else { SQLITE_JUMPIFNULL });
+        }
+    } else if (eop == TK_IS || eop == TK_ISNOT || eop == TK_LT || eop == TK_LE || eop == TK_GT || eop == TK_GE
+               || eop == TK_NE || eop == TK_EQ) {
+        if (eop == TK_IS || eop == TK_ISNOT) {
+            op = if (eop == TK_IS) { TK_NE } else { TK_EQ };
+            jumpIfNull = SQLITE_NULLEQ;
+        }
+        if (exprIsVector(pExpr.pLeft.unwrap())) {
+            useDefault = true;
+        } else {
+            let a = exprCodeTemp(pParse, pExpr.pLeft);
+            regFree1 = a.1;
+            let b = exprCodeTemp(pParse, pExpr.pRight);
+            regFree2 = b.1;
+            codeCompare(pParse, pExpr.pLeft.unwrap(), pExpr.pRight.unwrap(), op, a.0, b.0, dest, jumpIfNull,
+                        (pExpr.flags & EP_Commuted) != 0);
+        }
+    } else if (eop == TK_ISNULL || eop == TK_NOTNULL) {
+        let a = exprCodeTemp(pParse, pExpr.pLeft);
+        regFree1 = a.1;
+        typeofColumn(v, a.0);
+        addOp2(v, op, a.0, dest);
+    } else if (eop == TK_BETWEEN) {
+        exprCodeBetween(pParse, pExpr, dest, 2, jumpIfNull);
+    } else if (eop == TK_IN) {
+        if (jumpIfNull != 0) {
+            exprCodeIN(pParse, pExpr, dest, dest);
+        } else {
+            let destIfNull = makeLabel(pParse);
+            exprCodeIN(pParse, pExpr, dest, destIfNull);
+            resolveLabel(pParse, v, destIfNull);
+        }
+    } else {
+        useDefault = true;
+    }
+    if (useDefault) {
+        if (exprAlwaysFalse(pExpr)) {
+            vdbeGoto(v, dest);
+        } else if (exprAlwaysTrue(pExpr)) {
+            # no-op
+        } else {
+            let a = exprCodeTemp(pParse, Some(pExpr));
+            regFree1 = a.1;
+            addOp3(v, OP_IfNot, a.0, dest, if (jumpIfNull != 0) { 1 } else { 0 });
+        }
+    }
+    releaseTempReg(pParse, regFree1);
+    releaseTempReg(pParse, regFree2);
+}
+
+# sqlite3ExprIfFalse on a copy of pExpr, which it may change.
+# C: sqlite3ExprIfFalseDup
+pub safe func exprIfFalseDup(pParse: Parse, pExpr: Option[Expr], dest: int, jumpIfNull: int): void {
+    let db = pParse.db;
+    let pCopy = exprDup(db, pExpr, 0);
+    if (!db.mallocFailed) {
+        exprIfFalse(pParse, pCopy, dest, jumpIfNull);
+    }
+}
+
+# sqlite3ExprCompare of pA and pB below their COLLATE operators.
+# C: sqlite3ExprCompareSkip
+pub safe func exprCompareSkip(pA: Option[Expr], pB: Option[Expr], iTab: int): int {
+    return exprCompare(None, exprSkipCollate(pA), exprSkipCollate(pB), iTab);
+}
+
+# ---- Registers ----
+
+# A register for temporary use: one released before, or a new one. C's sqlite3VdbeReleaseRegisters, which
+# the release functions call, is a check of debug builds.
+# C: sqlite3GetTempReg
+pub safe func getTempReg(pParse0: Parse): int {
+    let pParse = pParse0;
+    if (pParse.nTempReg == 0) {
+        pParse.nMem += 1;
+        return pParse.nMem;
+    }
+    pParse.nTempReg -= 1;
+    return pParse.aTempReg[pParse.nTempReg];
+}
+
+# Gives back register iReg (0: none) for reuse.
+# C: sqlite3ReleaseTempReg
+pub safe func releaseTempReg(pParse0: Parse, iReg: int): void {
+    let pParse = pParse0;
+    if (iReg != 0) {
+        if (pParse.nTempReg < pParse.aTempReg.len()) {
+            pParse.aTempReg[pParse.nTempReg] = iReg;
+            pParse.nTempReg += 1;
+        }
+    }
+}
+
+# nReg consecutive registers for temporary use.
+# C: sqlite3GetTempRange
+pub safe func getTempRange(pParse0: Parse, nReg: int): int {
+    let pParse = pParse0;
+    if (nReg == 1) { return getTempReg(pParse); }
+    var i = pParse.iRangeReg;
+    let n = pParse.nRangeReg;
+    if (nReg <= n) {
+        pParse.iRangeReg += nReg;
+        pParse.nRangeReg -= nReg;
+    } else {
+        i = pParse.nMem + 1;
+        pParse.nMem += nReg;
+    }
+    return i;
+}
+
+# Gives back the nReg registers from iReg for reuse.
+# C: sqlite3ReleaseTempRange
+pub safe func releaseTempRange(pParse0: Parse, iReg: int, nReg: int): void {
+    let pParse = pParse0;
+    if (nReg == 1) {
+        releaseTempReg(pParse, iReg);
+        return;
+    }
+    if (nReg > pParse.nRangeReg) {
+        pParse.nRangeReg = nReg;
+        pParse.iRangeReg = iReg;
+    }
+}
+
+# Forgets the registers given back for reuse.
+# C: sqlite3ClearTempRegCache
+pub safe func clearTempRegCache(pParse0: Parse): void {
+    let pParse = pParse0;
+    pParse.nTempReg = 0;
+    pParse.nRangeReg = 0;
+}
+
+# Makes sure the program has at least iReg registers.
+# C: sqlite3TouchRegister
+pub safe func touchRegister(pParse0: Parse, iReg: int): void {
+    let pParse = pParse0;
+    if (pParse.nMem < iReg) { pParse.nMem = iReg; }
 }

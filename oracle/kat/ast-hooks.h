@@ -13,6 +13,22 @@
 ** While katPass is set, or while the schema is read from sqlite_schema (db->init.busy), a hook calls the code
 ** generator it stands for: the schema oracle (ast.c) creates and reloads real schemas that way. */
 
+#ifndef SQLITE_DEBUG
+/* The codegen oracle (build/ast-cg) is built without SQLITE_DEBUG, which changes the code generated (OP_ReleaseReg,
+** OP_Noop comments, ...). That build has no sqlite3TreeView, and its record holds no trees. */
+#define sqlite3TreeViewExpr(...) ((void)0)
+#define sqlite3TreeViewExprList(...) ((void)0)
+#define sqlite3TreeViewIdList(...) ((void)0)
+#define sqlite3TreeViewLine(...) ((void)0)
+#define sqlite3TreeViewPop(...) ((void)0)
+#define sqlite3TreeViewPush(...) ((void)0)
+#define sqlite3TreeViewSelect(...) ((void)0)
+#define sqlite3TreeViewSrcList(...) ((void)0)
+#define sqlite3TreeViewUpsert(...) ((void)0)
+#define sqlite3TreeViewWith(...) ((void)0)
+#define sqlite3TreeView(...) ((void)0)
+#endif
+
 /* ---- %p: objects in the order they were first printed ---- */
 static u64 katPtrs[4096];
 static int nKatPtrs = 0;
@@ -118,9 +134,14 @@ static void recTriggerSteps(const char *zName, const TriggerStep *p){
 ** code generator instead, so that statements build a real schema (the schema oracle, ast.c). */
 static int katPass = 0;
 #define KAT_PASS(pParse) (katPass || (pParse)->db->init.busy)
+/* The codegen oracle (ast.c codegen): while katCodegen is set, the hook of sqlite3Select codes the SELECT it
+** has prepared (katCodegenSelect, below), and the hook of sqlite3FinishCoding records its call, then finishes
+** the program with the real sqlite3FinishCoding. */
+static int katCodegen = 0;
 static void katFinishCoding(Parse *pParse){
   if( KAT_PASS(pParse) ){ sqlite3FinishCoding(pParse); return; }
   recCall("sqlite3FinishCoding");
+  if( katCodegen ){ sqlite3FinishCoding(pParse); return; }
   /* Of what sqlite3FinishCoding does, the result code that ends the statement */
   if( pParse->nested ) return;
   if( pParse->nErr ) return;
@@ -299,12 +320,77 @@ static int katAuth(void *pArg, int code, const char *z1, const char *z2, const c
   return rc;
 }
 
+/* The codegen oracle's program for a SELECT that sqlite3SelectPrep has prepared: a loop over the rows of each
+** table of its FROM clause, the outer table first, in which the WHERE clause is coded with sqlite3ExprIfFalse
+** (or sqlite3ExprIfTrue, katCodegenMode bit 1) and the result columns with sqlite3ExprCodeExprList, flags
+** SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an OP_ResultRow. A SELECT that is not that simple (a
+** compound, an aggregate, a window, GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, a FROM term that is not a table
+** with a rowid, an outer join) is recorded as skipped and not coded. */
+static int katCodegenMode = 0;
+static void katCodegenSelect(Parse *pParse, Select *p){
+  Vdbe *v;
+  SrcList *pSrc = p->pSrc;
+  ExprList *pEList = p->pEList;
+  int i, nSrc, iCont, regResult;
+  int aTop[64];
+  nSrc = pSrc ? pSrc->nSrc : 0;
+  if( p->pPrior || (p->selFlags & (SF_Aggregate|SF_Distinct)) || p->pWin || p->pGroupBy || p->pHaving
+   || p->pOrderBy || p->pLimit || nSrc>64 ){
+    printf("  skip select\n");
+    return;
+  }
+  for(i=0; i<nSrc; i++){
+    SrcItem *pItem = &pSrc->a[i];
+    if( pItem->pSelect || pItem->pTab==0 || IsView(pItem->pTab) || IsVirtual(pItem->pTab) || !HasRowid(pItem->pTab)
+     || (pItem->fg.jointype & (JT_LEFT|JT_RIGHT))!=0 ){
+      printf("  skip from %d\n", i);
+      return;
+    }
+  }
+  v = sqlite3GetVdbe(pParse);
+  if( v==0 ) return;
+  sqlite3VdbeSetNumCols(v, pEList->nExpr);
+  for(i=0; i<nSrc; i++){
+    SrcItem *pItem = &pSrc->a[i];
+    Table *pTab = pItem->pTab;
+    int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
+    sqlite3CodeVerifySchema(pParse, iDb);
+    sqlite3VdbeAddOp4Int(v, OP_OpenRead, pItem->iCursor, pTab->tnum, iDb, pTab->nNVCol);
+  }
+  for(i=0; i<nSrc; i++){
+    aTop[i] = sqlite3VdbeAddOp1(v, OP_Rewind, pSrc->a[i].iCursor);
+  }
+  iCont = sqlite3VdbeMakeLabel(pParse);
+  if( p->pWhere ){
+    if( katCodegenMode & 1 ){
+      int iRow = sqlite3VdbeMakeLabel(pParse);
+      sqlite3ExprIfTrue(pParse, p->pWhere, iRow, 0);
+      sqlite3VdbeGoto(v, iCont);
+      sqlite3VdbeResolveLabel(v, iRow);
+    }else{
+      sqlite3ExprIfFalse(pParse, p->pWhere, iCont, SQLITE_JUMPIFNULL);
+    }
+  }
+  regResult = pParse->nMem+1;
+  pParse->nMem += pEList->nExpr;
+  sqlite3ExprCodeExprList(pParse, pEList, regResult, 0, (katCodegenMode & 2) ? SQLITE_ECEL_FACTOR : SQLITE_ECEL_DUP);
+  sqlite3VdbeAddOp2(v, OP_ResultRow, regResult, pEList->nExpr);
+  sqlite3VdbeResolveLabel(v, iCont);
+  for(i=nSrc-1; i>=0; i--){
+    sqlite3VdbeAddOp2(v, OP_Next, pSrc->a[i].iCursor, aTop[i]+1);
+    sqlite3VdbeJumpHere(v, aTop[i]);
+  }
+}
+
 static int katSelect(Parse *pParse, Select *p, SelectDest *pDest){
   if( KAT_PASS(pParse) ) return sqlite3Select(pParse, p, pDest);
   recCall("sqlite3Select");
-  if( katResolve && p!=0 && pParse->nErr==0 && sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0)==SQLITE_OK ){
+  if( (katResolve || katCodegen) && p!=0 && pParse->nErr==0
+   && sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0)==SQLITE_OK ){
     sqlite3SelectPrep(pParse, p, 0);
+    if( katCodegen && pParse->nErr==0 ) katCodegenSelect(pParse, p);
   }
+  if( katCodegen ) return 0;
   recSelect("p", p);
   recInt("eDest", pDest->eDest);
   return 0;

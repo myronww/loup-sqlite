@@ -27,7 +27,7 @@
 # - pointer values (sqlite3VdbeMemSetPointer) and sqlite3ValueIsOfClass: the API and JSON (E24, E20);
 #   sqlite3_free and sqlite3RCStrUnref destructors, which sqlite3VdbeMemZeroTerminateIfAble recognises;
 # - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset: the b-tree (E08);
-# - sqlite3ValueFromExpr and the STAT4 functions: expressions (E12, E16);
+# - the STAT4 functions (valueFromFunction, sqlite3Stat4*): SQLITE_ENABLE_STAT4 is off;
 # - sqlite3VdbeMemAboutToChange, sqlite3VdbeCheckMemInvariants and sqlite3VdbeMemValidStrRep: debug builds only.
 # sqlite3ErrorToParser has no parser to tell yet: a too-big string returns SQLITE_TOOBIG.
 
@@ -37,12 +37,14 @@ from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, 
 from sqlite.db import (Sqlite3, SQLITE_MAX_LENGTH);
 from sqlite.collseq import (CollSeq);
 from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree);
-from sqlite.util.bytes import (ByteBuf, getByte, putByte, copy, move, fill, compare, resize, putList);
-from sqlite.util.util import (atoF, atoi64, int64ToText, realToI64);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, move, fill, compare, resize, putList);
+from sqlite.util.util import (atoF, atoi64, int64ToText, realToI64, decOrHexToI64, hexToBlob);
 from sqlite.util.utf import (readUtf8, writeUtf8, writeUtf16le, writeUtf16be);
 from sqlite.util.printf import (snprintf, PrintfArg);
 from sqlite.util.rowset import (RowSet);
-from sqlite.compile.objects import (FuncDef);
+from sqlite.compile.objects import (FuncDef, Expr, EP_IntValue, affinityOfType);
+from sqlite.parse.tokens import (TK_UPLUS, TK_SPAN, TK_REGISTER, TK_CAST, TK_UMINUS, TK_INTEGER, TK_FLOAT, TK_STRING,
+                                 TK_NULL, TK_BLOB, TK_TRUEFALSE);
 
 # The representations a Mem holds.
 # C: MEM_Undefined, ..., MEM_AffMask
@@ -891,6 +893,187 @@ pub safe func valueNew(db: Option[Sqlite3]): Option[Mem] {
     let p = memInit(db, MEM_Null);
     p.selfCharge = charge;
     return Some(p);
+}
+
+# Byte i of a token's text, 0 past its end (C reads the token's terminator).
+func tokAt(z: list[uint8], i: int): int {
+    if (i < z.len()) { return z[i] as int; }
+    return 0;
+}
+
+# The value of the expression pExpr if it is a constant C can compute without running it: a literal, NULL,
+# TRUE or FALSE, a negated number, or a CAST of one; with affinity applied and in encoding enc. (rc, value):
+# the value is None for any other expression, and rc is SQLITE_NOMEM if an allocation failed. The function
+# values of SQLITE_ENABLE_STAT4 are left out: it is off.
+# C: valueFromExpr (pCtx NULL)
+safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int): (int, Option[Mem]) {
+    var pExpr = pExpr0;
+    var op = pExpr.op;
+    while (op == TK_UPLUS || op == TK_SPAN) {
+        pExpr = pExpr.pLeft.unwrap();
+        op = pExpr.op;
+    }
+    if (op == TK_REGISTER) { op = pExpr.op2; }
+
+    if (op == TK_CAST) {
+        let aff = affinityOfType(pExpr.zToken.unwrap());
+        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, aff);
+        match (r.1) {
+            Some(v) => {
+                # zero-blobs only come from functions, not literal values, and functions only under STAT4
+                memCast(edits: v, aff, enc);
+                valueApplyAffinity(edits: v, affinity, enc);
+            }
+            None => {}
+        }
+        return r;
+    }
+
+    # Handle negative integers in a single step. This is needed in the case when the value is
+    # -9223372036854775808. Except - do not do this for hexadecimal literals.
+    var negInt = 1;
+    var zNeg: list[uint8] = [];
+    if (op == TK_UMINUS) {
+        let pLeft = pExpr.pLeft.unwrap();
+        if (pLeft.op == TK_INTEGER || pLeft.op == TK_FLOAT) {
+            var notHex = (pLeft.flags & EP_IntValue) != 0;
+            if (!notHex) {
+                let z = pLeft.zToken.unwrap();
+                notHex = tokAt(z, 0) != 0x30 || (tokAt(z, 1) & bnot 0x20) != 0x58;
+            }
+            if (notHex) {
+                pExpr = pLeft;
+                op = pExpr.op;
+                negInt = -1;
+                zNeg = [0x2D];
+            }
+        }
+    }
+
+    if (op == TK_STRING || op == TK_FLOAT || op == TK_INTEGER) {
+        match (valueNew(Some(db))) {
+            Some(v) => {
+                if ((pExpr.flags & EP_IntValue) != 0) {
+                    memSetInt64(edits: v, pExpr.iValue * negInt);
+                } else {
+                    let z = pExpr.zToken.unwrap();
+                    var isInt = false;
+                    if (op == TK_INTEGER) {
+                        var zt: list[uint8] = [];
+                        for (k in 0..z.len()) { zt.push(z[k]); }
+                        zt.push(0);
+                        let r = decOrHexToI64(fromList(zt), 0, z.len());
+                        if (r.0 == 0) {
+                            memSetInt64(edits: v, r.1 * negInt);
+                            isInt = true;
+                        }
+                    }
+                    if (!isInt) {
+                        # C: sqlite3MPrintf(db, "%s%s", zNeg, zToken), handed to the value as SQLITE_DYNAMIC
+                        var zVal: list[uint8] = [];
+                        for (k in 0..zNeg.len()) { zVal.push(zNeg[k]); }
+                        for (k in 0..z.len()) { zVal.push(z[k]); }
+                        let charge = dbMallocRaw(Some(db), zVal.len() + 1);
+                        if (charge == 0) {
+                            valueFree(edits: v);
+                            return (SQLITE_NOMEM, None);
+                        }
+                        zVal.push(0);
+                        valueSetStr(edits: v, -1, Some(fromList(zVal)), 0, SQLITE_UTF8, xdelDynamic(charge));
+                    }
+                }
+                if (affinity == SQLITE_AFF_BLOB) {
+                    if (op == TK_FLOAT) {
+                        let r = atoF(v.z, v.zOff, v.n, SQLITE_UTF8);
+                        v.r = r.1;
+                        v.flags = MEM_Real;
+                    } else if (op == TK_INTEGER) {
+                        # This case is required by -9223372036854775808 and other strings that look like
+                        # integers but cannot be handled by the sqlite3DecOrHexToI64() call above.
+                        valueApplyAffinity(edits: v, SQLITE_AFF_NUMERIC, SQLITE_UTF8);
+                    }
+                } else {
+                    valueApplyAffinity(edits: v, affinity, SQLITE_UTF8);
+                }
+                if ((v.flags & (MEM_Int | MEM_IntReal | MEM_Real)) != 0) {
+                    v.flags = v.flags & bnot MEM_Str;
+                }
+                var rc = SQLITE_OK;
+                if (enc != SQLITE_UTF8) {
+                    rc = changeEncoding(edits: v, enc);
+                }
+                return (rc, Some(v));
+            }
+            None => { return (SQLITE_NOMEM, None); }
+        }
+    } else if (op == TK_UMINUS) {
+        # This branch happens for multiple negative signs. Ex: -(-5)
+        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, affinity);
+        if (r.0 == SQLITE_OK) {
+            match (r.1) {
+                Some(v) => {
+                    memNumerify(edits: v);
+                    if ((v.flags & MEM_Real) != 0) {
+                        v.r = -v.r;
+                    } else if (v.i == SMALLEST_INT64) {
+                        v.r = -(SMALLEST_INT64 as float);
+                        memSetTypeFlag(edits: v, MEM_Real);
+                    } else {
+                        v.i = -v.i;
+                    }
+                    valueApplyAffinity(edits: v, affinity, enc);
+                }
+                None => {}
+            }
+        }
+        # C returns its own rc, still SQLITE_OK, with whatever value the operand gave
+        return (SQLITE_OK, r.1);
+    } else if (op == TK_NULL) {
+        match (valueNew(Some(db))) {
+            Some(v) => {
+                memSetNull(edits: v);
+                return (SQLITE_OK, Some(v));
+            }
+            None => { return (SQLITE_NOMEM, None); }
+        }
+    } else if (op == TK_BLOB) {
+        match (valueNew(Some(db))) {
+            Some(v) => {
+                let z = pExpr.zToken.unwrap();
+                let nVal = z.len() - 3;
+                # C: sqlite3HexToBlob allocates nVal/2+1 bytes; a NULL buffer makes the value NULL
+                let charge = dbMallocRaw(Some(db), nVal / 2 + 1);
+                if (charge == 0) {
+                    memSetStr(edits: v, None, 0, nVal / 2, 0, xdelDynamic(0));
+                } else {
+                    memSetStr(edits: v, Some(fromList(hexToBlob(fromList(z), 2, nVal))), 0, nVal / 2, 0,
+                              xdelDynamic(charge));
+                }
+                return (SQLITE_OK, Some(v));
+            }
+            None => { return (SQLITE_NOMEM, None); }
+        }
+    } else if (op == TK_TRUEFALSE) {
+        match (valueNew(Some(db))) {
+            Some(v) => {
+                v.flags = MEM_Int;
+                v.i = if (tokAt(pExpr.zToken.unwrap(), 4) == 0) { 1 } else { 0 };
+                valueApplyAffinity(edits: v, affinity, enc);
+                return (SQLITE_OK, Some(v));
+            }
+            None => {}
+        }
+    }
+    return (SQLITE_OK, None);
+}
+
+# The value of a constant expression (see valueFromExprInner), or None; (rc, value).
+# C: sqlite3ValueFromExpr
+pub safe func valueFromExpr(db: Sqlite3, pExpr: Option[Expr], enc: int, affinity: int): (int, Option[Mem]) {
+    match (pExpr) {
+        Some(e) => { return valueFromExprInner(db, e, enc, affinity); }
+        None => { return (SQLITE_OK, None); }
+    }
 }
 
 # Changes the string value of v.

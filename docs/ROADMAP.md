@@ -59,6 +59,7 @@
 2. **Storage engine, Jan–Mar:** E03 VFS → E05 page cache → E06 pager → E08 b-tree, with E09 records and E07 WAL. E04 concurrency follows the Loup thread primitives.
 3. **Compiler and VM, Jan–May:** E11 parser → E12 resolve/expr → E10 VDBE → E13 DDL, E14 DML, E15 SELECT → E16 planner, with E19 functions, E17 windows, E18 triggers/FK.
    E12 s1 also takes on the schema loading of E13 s1 (prepare.c's sqlite3Init and the table, index and foreign-key builders of build.c, while the schema is read) and attach.c's fixer: creating an index resolves its columns, and name resolution needs schema tables to test against. The code generation of DDL stays in E13. E12 s1 also took the parts of select.c that prepare a SELECT for resolution (sqlite3SelectPrep with the expander, the joins' ON and USING clauses, common table expressions and the column types of subqueries, from E15 s1), and auth.c.
+   E12 s2 also takes sqlite3FinishCoding and the small helpers the expression coders call (sqlite3GetVdbe, sqlite3CodeVerifySchema, sqlite3HaltConstraint, sqlite3ColumnDefault, sqlite3ValueFromExpr). Coding subqueries and aggregates (sqlite3CodeSubselect, AggInfo) stays in E15, and index expressions in E16.
    E10 runs ahead of the storage engine, which waits for E03's file handles: its program assembler, statement
    lifecycle and the opcodes that touch no cursor are ported and verified against C first. What calls the
    b-tree, the pager or the sorter's files (the commit and rollback of sqlite3VdbeHalt on a real b-tree, the

@@ -11,7 +11,7 @@
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C maps tokens to the objects made from them; that mode comes
 # with alter.c and is never set until then, so those branches are left out.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_NOMEM, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
                            SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB, SQLITE_INSERT, SQLITE_CREATE_TABLE,
                            SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW,
                            SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX);
@@ -39,7 +39,9 @@ from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem,
                                     SQLITE_AFF_NONE, DB_UnresetViews, COLFLAG_NOINSERT);
 from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, exprListAppend, exprListSetName,
                                  exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
-                                 exprIsConstantOrFunction, pExpr);
+                                 exprIsConstantOrFunction, pExpr, getVdbe, exprCode);
+from sqlite.vdbe.opcodes import (OP_Halt, OP_Transaction);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
 from sqlite.compile.resolve import (resolveSelfReference);
@@ -374,12 +376,106 @@ func spanText(pParse: Parse, zStart: int, zEnd: int): list[uint8] {
     return pParse.zSql.d[zStart : zEnd];
 }
 
-# C: sqlite3FinishCoding (E16). Of what it does, the stub keeps the result code that ends the statement: SQLITE_DONE
-# once a statement without errors is coded, which stops the parser after it (the oracle's hook does the same).
-# While the schema is read, C generates no code, and the call is not recorded.
+# Whether finishCoding finishes the program (setCodegenMode): the codegen oracle's hook does.
+var gCodegenMode: bool = false;
+
+# Makes the stub of sqlite3FinishCoding finish the statement's program as C does (codeFinish), after it
+# records its call, or keep only the result code (the default).
+pub safe func setCodegenMode(bOn: bool): void {
+    gCodegenMode = bOn;
+}
+
+# Finishes the statement's program: its OP_Halt, the OP_Transaction of each database it uses (at the top, which
+# OP_Init jumps to), the constants factored out of its loops, and a jump back to its start; then makes it ready
+# to run. A statement with errors gets no program: SQLITE_ERROR.
+#
+# Not here yet: RETURNING (E17), the virtual tables' OP_VBegin (E23), AUTOINCREMENT (E17), and the table locks
+# of shared-cache mode, which a connection that is not shared never takes.
+# C: sqlite3FinishCoding
+safe func codeFinish(pParse0: Parse): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (pParse.nested != 0) { return; }
+    if (pParse.nErr != 0) {
+        if (db.mallocFailed) { pParse.rc = SQLITE_NOMEM; }
+        return;
+    }
+
+    # Begin by generating some termination code at the end of the vdbe program
+    var vOpt = pParse.pVdbe;
+    if (vOpt == None) {
+        if (db.initBusy != 0) {
+            pParse.rc = SQLITE_DONE;
+            return;
+        }
+        vOpt = getVdbe(pParse);
+        if (vOpt == None) { pParse.rc = SQLITE_ERROR; }
+    }
+    match (vOpt) {
+        Some(v) => {
+            if (pParse.bReturning) {
+                panic("build: sqlite3FinishCoding of a RETURNING clause comes with E17");
+            }
+            addOp0(v, OP_Halt);
+
+            # The cookie mask contains one bit for each database file open. (Bit 0 is for main, bit 1 is for
+            # temp, and so forth.) Bits are set for each database that is used. Generate code to start a
+            # transaction on each used database and to verify the schema cookie on each used database.
+            jumpHere(v, 0);
+            var iDb = 0;
+            while (iDb < db.aDb.len()) {
+                if ((pParse.cookieMask & (1 << iDb)) != 0) {
+                    usesBtree(v, iDb);
+                    let pSchema = db.aDb[iDb].pSchema;
+                    addOp4Int(v, OP_Transaction, iDb, if ((pParse.writeMask & (1 << iDb)) != 0) { 1 } else { 0 },
+                              pSchema.schema_cookie, pSchema.iGeneration);
+                    if (db.initBusy == 0) { changeP5(v, 1); }
+                }
+                iDb += 1;
+            }
+
+            # Code constant expressions that were factored out of inner loops.
+            match (pParse.pConstExpr) {
+                Some(pEL) => {
+                    pParse.okConstFactor = 0;
+                    for (i in 0..pEL.a.len()) {
+                        exprCode(pParse, pEL.a[i].pExpr, pEL.a[i].iConstExprReg);
+                    }
+                }
+                None => {}
+            }
+
+            # Finally, jump back to the beginning of the executable code.
+            vdbeGoto(v, 1);
+        }
+        None => {}
+    }
+
+    # Get the VDBE program ready for execution
+    if (pParse.nErr == 0) {
+        match (vOpt) {
+            Some(v) => { makeReady(v, pParse); }
+            None => {}
+        }
+        pParse.rc = SQLITE_DONE;
+    } else {
+        pParse.rc = SQLITE_ERROR;
+    }
+}
+
+# C: sqlite3FinishCoding. Until E16 codes statements, the stub records its call and, unless setCodegenMode is
+# on, keeps of what it does the result code that ends the statement: SQLITE_DONE once a statement without errors
+# is coded, which stops the parser after it (the oracle's hook does the same). While the schema is read, C
+# generates no code, and the call is not recorded.
 pub safe func finishCoding(pParse0: Parse): void {
     let pParse = pParse0;
-    if (pParse.db.initBusy == 0) { recCall("sqlite3FinishCoding"); }
+    if (pParse.db.initBusy == 0) {
+        recCall("sqlite3FinishCoding");
+        if (gCodegenMode) {
+            codeFinish(pParse);
+            return;
+        }
+    }
     if (pParse.nested != 0) { return; }
     if (pParse.nErr != 0) { return; }
     pParse.rc = SQLITE_DONE;

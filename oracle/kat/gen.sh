@@ -50,3 +50,12 @@ echo "wrote tests/data/ast.kat ($(wc -l < "$OUT/ast.kat") lines)"
 echo "wrote tests/data/schema.kat ($(wc -l < "$OUT/schema.kat") lines)"
 "$AST_BIN" resolve "$ORACLE/build/resolve-case.db" > "$OUT/resolve.kat"
 echo "wrote tests/data/resolve.kat ($(wc -l < "$OUT/resolve.kat") lines)"
+# The codegen oracle is the same program built without SQLITE_DEBUG, whose code generators emit the debug-only
+# OP_ReleaseReg and comments, as release builds (and the port) do not.
+CG_BIN="$ORACLE/build/ast-cg"
+if [[ ! -x "$CG_BIN" || "$AST_SRC" -nt "$CG_BIN" || "$DIR/ast.c" -nt "$CG_BIN" || "$DIR/ast-hooks.h" -nt "$CG_BIN" ||
+      "$0" -nt "$CG_BIN" ]]; then
+    "${CC:-gcc}" -O1 -w -I"$DIR" -I"$ORACLE/build" "${OPTS[@]}" -o "$CG_BIN" "$DIR/ast.c" -lm -lpthread
+fi
+"$CG_BIN" codegen "$ORACLE/build/codegen-case.db" > "$OUT/codegen.kat"
+echo "wrote tests/data/codegen.kat ($(wc -l < "$OUT/codegen.kat") lines)"

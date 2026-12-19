@@ -10,6 +10,9 @@
 **   e <rc> <nErr> <pParse.nErr> <tail> <errByteOffset> <hex message|!>
 ** Built with -DSQLITE_DEBUG, for sqlite3TreeView. Usage: ast > packages/sqlite/tests/data/ast.kat
 **
+** "ast-cg codegen" is the codegen oracle (codegen.kat): see codegenCase. It is this file built without
+** SQLITE_DEBUG (build/ast-cg), which would change the code generated.
+**
 ** "ast schema" is the schema oracle (schema.kat): see schemaCase below. "ast resolve" is the resolve oracle
 ** (resolve.kat): see resolveCase. */
 #include "sqlite3-ast.c"
@@ -267,6 +270,68 @@ static void hexBytes(const char *z, size_t n){
   for(i=0; i<n; i++) printf("%02x", (unsigned char)z[i]);
 }
 
+/* The codegen oracle's dump of a statement's program (see codegenCase), then, for a program that is ready and
+** neither opens a table nor calls a function (their implementations come with E19 in the port), its rows. */
+static void katDumpProgram(sqlite3 *db, Parse *pParse){
+  Vdbe *v = pParse->pVdbe;
+  int i, canRun;
+  if( v==0 ){
+    printf("p none\n");
+    return;
+  }
+  canRun = v->eVdbeState==VDBE_READY_STATE;
+  if( canRun ){
+    printf("p %d %d %d %d %d\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar);
+  }else{
+    printf("p %d %d\n", v->nOp, (int)v->eVdbeState);
+  }
+  for(i=0; i<v->nOp; i++){
+    Op *pOp = &v->aOp[i];
+    char *z = sqlite3VdbeDisplayP4(db, pOp);
+    printf("o %s %d %d %d %d ", sqlite3OpcodeName(pOp->opcode), pOp->p1, pOp->p2, pOp->p3, (int)pOp->p5);
+    if( z ){
+      hexBytes(z, strlen(z));
+    }else{
+      printf("!");
+    }
+    printf("\n");
+    sqlite3DbFree(db, z);
+    if( pOp->opcode==OP_OpenRead || pOp->opcode==OP_Transaction || pOp->opcode==OP_Function
+     || pOp->opcode==OP_PureFunc ){
+      canRun = 0;
+    }
+  }
+  if( canRun ){
+    int rc;
+    while( (rc = sqlite3_step((sqlite3_stmt*)v))==SQLITE_ROW ){
+      printf("x");
+      for(i=0; i<v->nResColumn; i++){
+        Mem *pM = &v->pResultRow[i];
+        int t = sqlite3_value_type(pM);
+        printf(" %d ", t);
+        if( t==SQLITE_NULL ){
+          printf("!");
+        }else if( t==SQLITE_BLOB ){
+          hexBytes((const char*)sqlite3_value_blob(pM), (size_t)sqlite3_value_bytes(pM));
+        }else{
+          const char *z = (const char*)sqlite3_value_text(pM);
+          hexBytes(z, (size_t)sqlite3_value_bytes(pM));
+        }
+      }
+      printf("\n");
+    }
+    printf("x end %d ", rc);
+    if( v->zErrMsg ){
+      hexBytes(v->zErrMsg, strlen(v->zErrMsg));
+    }else{
+      printf("!");
+    }
+    printf("\n");
+  }
+  sqlite3VdbeFinalize(v);
+  pParse->pVdbe = 0;
+}
+
 static void runOne(sqlite3 *db, const char *zSql){
   Parse sParse;
   char *zRec = 0;
@@ -294,6 +359,7 @@ static void runOne(sqlite3 *db, const char *zSql){
   }
   printf("\n");
   free(zRec);
+  if( katCodegen ) katDumpProgram(db, &sParse);
   sqlite3ParseObjectReset(&sParse);
 }
 
@@ -871,9 +937,259 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
   remove(zFile);
 }
 
+/* ---- The codegen oracle (E12 s2): "ast codegen" ----
+** Each case is a schema and SELECT statements, built and read as in the resolve oracle. Each statement is parsed
+** with katCodegen set: the hook of sqlite3Select prepares the SELECT and codes it (katCodegenSelect in
+** ast-hooks.h), and the hook of sqlite3FinishCoding finishes the program. After the q, r and e lines of the
+** statement come its program and, when it can run, its rows (katDumpProgram):
+**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar>, for a program that is ready] ("p none": no program)
+**   o <opcode> <p1> <p2> <p3> <p5> <hex P4|!>         (one per instruction, P4 as sqlite3VdbeDisplayP4 has it)
+**   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
+**   x end <rc> <hex message|!>
+** The characters that start a statement are its mode: '>' codes the WHERE clause with sqlite3ExprIfTrue, '+'
+** codes the result columns with SQLITE_ECEL_FACTOR, '-' turns off the SQLITE_FactorOutConst optimization. */
+static const ResolveCase aCodegenCase[] = {
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
+    " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
+    " j DEFAULT -2.5, k DEFAULT CURRENT_TIMESTAMP, l INT DEFAULT '12', m REAL DEFAULT 3, n DEFAULT NULL,"
+    " o DEFAULT +4, p TEXT DEFAULT 5);"
+    "CREATE TABLE t2(x INT, y TEXT, z ANY, w REAL);"
+    "CREATE TABLE g(a INT, b AS (a*2), c TEXT AS (a||'x') STORED, d REAL AS (a/2.0), e AS (b+1));"
+    "CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+    "CREATE VIEW v1 AS SELECT a, b FROM t1;"
+    "CREATE INDEX t1b ON t1(b);"
+    "CREATE TABLE t4(a DEFAULT (-(-5)), b DEFAULT (-(-2.5)), c DEFAULT (-(-9223372036854775808)), d DEFAULT (-(-'7')))",
+    {
+      /* literals */
+      "select 1, -1, 0, 2147483647, 2147483648, -2147483648, -2147483649",
+      "select 9223372036854775807, -9223372036854775808, 9223372036854775808, -9223372036854775809",
+      "select 0x7fffffffffffffff, 0xffffffffffffffff, -0x1, 0x8000000000000000",
+      "select 0x10000000000000000",
+      "select -0x10000000000000000",
+      "select 1.5, -1.5e10, .5, 1e400, -1e400, 2.0, 1e-400",
+      "select 'abc', '', x'0aff', x'', NULL, true, false",
+      "select ?1, :a, @b, $c, ?",
+      /* operators */
+      "select 1+2, 3-4, 5*6, 7/2, 7%3, 1<<3, 256>>2, 6&3, 6|3, 'a'||'b', ~5",
+      "select -(1+2), +3, -'4', -x'01', not 1, not 0, not null, - -5",
+      "select 1=1, 1<2, 2<=1, 'a'>'b', 1>=1, 1<>2, null=1",
+      "select null is null, 1 is not null, 1 is 1, null is not 1, 1 isnull, null notnull",
+      "select 1 is true, 0 is false, null is not true, 2 is not false, 0 is true, 1 is not true",
+      "select 1 and 0, 1 or null, null and 0, 1 and 1 and 1, 0 or 0 or 1, (1 and null) or 0",
+      "select 2 between 1 and 3, 5 between 1 and 3, null between 1 and 2, 2 not between 1 and 3",
+      "select 1 in (1,2,3), 4 in (1,2,3), null in (1,2,3), 1 in (null,2,3), 3 not in (1,2,4), 5 not in (1,null,3)",
+      "select 1 in (1), 1 in (2,null), 2 not in (1,2), 1 in (), 1 not in (), null in (1,2)",
+      "select case 1 when 1 then 'one' when 2 then 'two' else 'many' end, case when 0 then 1 end,"
+      " case 2 when 1 then 'x' end, case when null then 1 when 1 then 2 end",
+      "select cast('12' as integer), cast(3.7 as int), cast(1 as text), cast('1e3' as real), cast(x'41' as text),"
+      " cast(5 as blob), cast('9' as numeric), cast(null as text)",
+      "select 'a' = 'A' collate nocase, 'a' < 'B' collate nocase, 'x ' = 'x' collate rtrim, 'b' collate binary > 'B'",
+      "select (1,2) = (1,2), (1,2) < (1,3), (1,2) is (1,null), (1,2) <> (1,2), (1,null) = (1,2)",
+      "select (1,2,3) >= (1,2,3), (1,2) > (1,1), (1,2,3) <= (1,2,4), (1,2) is not (1,2), (null,1) < (1,1)",
+      "select (1,2) = (1,2,3)",
+      "select (1,2)",
+      "select (1,2) + 1",
+      "select coalesce(null, null, 3), ifnull(null, 'x'), iif(0, 1, 2), likely(5), unlikely(6), likelihood(7, 0.25)",
+      "select coalesce(1, 2), iif(null, 1, 2), coalesce(null, null)",
+      "select abs(-1), nullif(1, 2), random(), length('abc'), instr('abc', 'b'), min(1, 2), max('a', 'b' collate nocase)",
+      "select upper('x') || lower('Y'), abs(1) + abs(1), random() + random()",
+      "select raise(ignore)",
+      "select raise(abort, 'no')",
+      /* WHERE without a FROM clause */
+      "select 1 where 0",
+      "select 2 where 1",
+      "select 3 where null",
+      "select 4 where 1 between 0 and 2",
+      "select 5 where 2 in (1,2,3)",
+      "select 6 where 7 not in (1,2,3)",
+      "select 7 where 1 and (0 or 1)",
+      "select 8 where (1,2) < (1,3)",
+      "select 9 where null is null and 1 is not false",
+      ">select 1 where 0",
+      ">select 2 where 1",
+      ">select 3 where null",
+      ">select 4 where 1 between 0 and 2",
+      ">select 5 where 2 in (1,2,3)",
+      ">select 6 where 7 not in (1,2,3)",
+      ">select 7 where 1 and (0 or 1)",
+      ">select 8 where (1,2) < (1,3)",
+      ">select 9 where null is null and 1 is not false",
+      "+select 1, 'two', 3.5, x'04', 2+3, -6",
+      "-select 1, 'two', 3.5, x'04', 2+3, -6",
+      "-select 5 where 2 in (1,2,3)",
+      /* tables and columns */
+      "select * from t1",
+      "select a, rowid, oid, _rowid_, t1.a from t1",
+      "select * from t2",
+      "select * from g",
+      "select b, e, d from g where a > 1",
+      "select x from t2 where x > 1",
+      ">select x from t2 where x > 1",
+      "select t1.a, t2.x from t1, t2 where t1.a = t2.x",
+      "select p.a, q.x, r.b from t1 as p, t2 as q, t1 as r where p.a = r.a and q.y = r.b",
+      "select length(b), typeof(c), octet_length(d), length(a), typeof(t1.rowid), length(x || y) from t1, t2",
+      "select b = 'x', b = 1, x = '1', y < x, z = 1, w = 1, c > 1, b collate nocase = 'x', h = 'X', h < b from t1, t2",
+      "select x = y, y = x, x < z, z < x, w = y, y = w, z = w, x is y, x is not w from t2",
+      "select a in (b, c, 1), b in ('a', 'b', 'c'), c in (1.5, 2.5, 3.5), a in (1, 2), x in (y, z) from t1, t2",
+      "select b not in ('a', 'b', 'c'), a not in (1, 2), x not in (1, null, 3), h in ('a', 'B', 'c') from t1, t2",
+      "select a from t1 where b in ('a', 'b', 'c')",
+      "select a from t1 where b not in ('a', 'b', 'c')",
+      ">select a from t1 where b in ('a', 'b', 'c')",
+      ">select a from t1 where b not in ('a', 'b', 'c')",
+      "select a from t1 where a in (1, 2)",
+      ">select a from t1 where a in (1, 2)",
+      "select a from t1 where a in (b, c, d)",
+      "select x from t2 where x in (1, null, 3)",
+      "select x from t2 where (x in (1, 2, 3)) is not false",
+      "select x from t2 where x in (1, 2, 3) and y in (x, z)",
+      "select x from t2 where x is true",
+      "select x from t2 where x is not false",
+      "select x from t2 where x is false or y is not true",
+      ">select x from t2 where x is true",
+      ">select x from t2 where x is not false",
+      ">select x from t2 where x is false or y is not true",
+      "select x from t2 where not x",
+      "select x from t2 where x isnull or y notnull",
+      ">select x from t2 where x isnull or y notnull",
+      "select x from t2 where x and y",
+      "select x from t2 where x or y",
+      ">select x from t2 where x and y",
+      ">select x from t2 where x or y",
+      "select x from t2 where x and 0",
+      "select x from t2 where x or 1",
+      "select x from t2 where 1 and x",
+      "select x from t2 where 0 or x",
+      ">select x from t2 where x and 0",
+      ">select x from t2 where x or 1",
+      "select x from t2 where x",
+      ">select x from t2 where x",
+      "select x from t2 where x is y and y is not z",
+      ">select x from t2 where x is y and y is not z",
+      "select x between y and z, x not between 1 and 2, w between 1 and x from t2",
+      "select x from t2 where x between 1 and 2",
+      "select x from t2 where x not between y and 2",
+      ">select x from t2 where x between 1 and 2",
+      ">select x from t2 where x not between y and 2",
+      "select x from t2 where (x, y) = (1, 'a')",
+      "select x from t2 where (x, y) < (z, w)",
+      ">select x from t2 where (x, y) is (1, 'a')",
+      "select (x, y) = (1, 2), (x, y) <= (z, w), (x, y, z) is not (1, 2, 3) from t2",
+      "select case b when 'x' then 1 when 'y' then 2 end, case when a > 1 then b else c end from t1",
+      "select case x when y then z else w end, case when x then 1 when y then 2 else 3 end from t2",
+      "select coalesce(b, c, d), ifnull(e, 0), iif(a > 1, b, c), likely(a), unlikely(b) from t1",
+      "select abs(a), abs(1), upper('x'), random(), abs(a) + abs(1) from t1",
+      "-select abs(a), abs(1), upper('x'), random(), abs(a) + abs(1) from t1",
+      /* functions of SQLITE_FUNC_SLOCHNG are constants, each coded under its own OP_Once */
+      "select sqlite_version(), sqlite_source_id(), sqlite_version(), sqlite_source_id()",
+      /* defaults of nested minus signs (sqlite3ValueFromExpr) */
+      "select * from t4",
+      /* AND and OR with a constant side (sqlite3ExprSimplifiedAndOr) */
+      "select a from t1 where a = 2 or 0",
+      ">select a from t1 where a = 2 or 1",
+      ">select a from t1 where a = 2 and 1",
+      "+select 1, abs(2), 'x', a, a + 1, 3 * 4 from t1",
+      "select a + 1 from t1 where a + 1 > 0 and 1 + 1 = 2 and b = 'x' || 'y'",
+      "-select a + 1 from t1 where a + 1 > 0 and 1 + 1 = 2 and b = 'x' || 'y'",
+      "select max(a, b), min(b, h), max(h, b), max(b collate nocase, c) from t1",
+      "select glob('a*', b), b glob 'a*', b like 'x', b like 'x' escape '!', b not like 'y' from t1",
+      "select * from t1 where b = ?1 and c = :x and d = ?",
+      "select cast(a as text), cast(b as integer), cast(c as blob), cast(x as real) from t1, t2",
+      "select b collate nocase, b collate nocase < 'x', 'x' < b collate nocase from t1",
+      "select ~a, -a, +a, not a, - -a, -(-a), -b, - 1 from t1",
+      "select a & b, a | b, a << 2, b >> a, a % 3, a / b, a * b, a - b, a + b, a || b from t1",
+      "select x isnull, x notnull, x is null, y is not null, z is true, w is not false from t2",
+      "select new.a from t1",
+      "select raise(ignore) from t1",
+      /* FROM terms and SELECTs the oracle does not code */
+      "select * from wr",
+      "select * from v1",
+      "select count(*) from t1",
+      "select a from t1 order by 1",
+      "select a from t1 limit 1",
+      "select distinct a from t1",
+      "select 1 union select 2",
+      "select * from t1 left join t2 on 1",
+      "select a from t1 group by b",
+      0
+    }
+  },
+};
+
+static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
+  sqlite3 *db;
+  char *zErr = 0;
+  int iDb, k;
+  remove(zFile);
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  katPass = 1;
+  if( sqlite3_exec(db, pCase->zSchema, 0, 0, &zErr)!=SQLITE_OK ){
+    fprintf(stderr, "ast codegen: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  printf("case %d\n", n);
+  iDb = 0;
+  if( sqlite3_exec(db, "SELECT*FROM\"main\".sqlite_master ORDER BY rowid", schemaRow, &iDb, &zErr)!=SQLITE_OK ){
+    fprintf(stderr, "ast codegen: case %d: %s\n", n, zErr);
+    exit(1);
+  }
+  katPass = 0;
+  sqlite3_close(db);
+  /* A new connection, which has not read the schema */
+  if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  sqlite3_mutex_enter(db->mutex);
+  for(iDb=0; iDb<2; iDb++){
+    Btree *pBt = db->aDb[iDb].pBt;
+    printf("db %d %s %d", iDb, db->aDb[iDb].zDbSName, pBt!=0);
+    if( pBt ){
+      u32 m;
+      int i;
+      sqlite3BtreeEnter(pBt);
+      sqlite3BtreeBeginTrans(pBt, 0, 0);
+      for(i=1; i<=5; i++){
+        sqlite3BtreeGetMeta(pBt, i, &m);
+        printf(" %u", m);
+      }
+      printf(" %u", sqlite3BtreeLastPage(pBt));
+      sqlite3BtreeCommit(pBt);
+      sqlite3BtreeLeave(pBt);
+    }
+    printf("\n");
+  }
+  katCodegen = 1;
+  for(k=0; pCase->azSql[k]; k++){
+    const char *zSql = pCase->azSql[k];
+    u32 savedOpt = db->dbOptFlags;
+    int mode = 0;
+    for(;;){
+      if( zSql[0]=='>' ){ mode |= 1; zSql++; continue; }
+      if( zSql[0]=='+' ){ mode |= 2; zSql++; continue; }
+      if( zSql[0]=='-' ){ mode |= 4; zSql++; continue; }
+      break;
+    }
+    katCodegenMode = mode;
+    if( mode & 4 ) db->dbOptFlags |= SQLITE_FactorOutConst;
+    printf("stmt %d\n", mode);
+    runOne(db, zSql);
+    db->dbOptFlags = savedOpt;
+  }
+  katCodegen = 0;
+  katCodegenMode = 0;
+  sqlite3_mutex_leave(db->mutex);
+  sqlite3_close(db);
+  remove(zFile);
+}
+
 int main(int argc, char **argv){
   sqlite3 *db;
   size_t i;
+  if( argc>1 && strcmp(argv[1], "codegen")==0 ){
+    printf("# SELECTs prepared and coded against a schema (oracle/kat/ast.c codegen): per case, the rows and meta"
+           " of the schema, then per statement its mode, q hex sql, r hex record, e outcome, p and o its program,"
+           " x its rows\n");
+    const char *zFile = argc>2 ? argv[2] : "codegen-case.db";
+    for(i=0; i<sizeof(aCodegenCase)/sizeof(aCodegenCase[0]); i++) codegenCase((int)i, &aCodegenCase[i], zFile);
+    return 0;
+  }
   if( argc>1 && strcmp(argv[1], "resolve")==0 ){
     printf("# SELECTs prepared against a schema (oracle/kat/ast.c resolve): per case, the rows and meta of the"
            " schema, then per statement the authorizer's mode, q hex sql, r hex record, e outcome\n");
