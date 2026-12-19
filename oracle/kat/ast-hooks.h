@@ -635,6 +635,43 @@ static void katWherePlan(Parse *pParse, Select *p){
   v->lockMask = 0;
 }
 
+/* The whole query through the code generator of where.c (mode 256, "^" or "^{hex,n}"): sqlite3WhereBegin with
+** the flags and iAuxArg katWherePlan gives it, the result columns coded with sqlite3ExprCodeExprList (flags
+** SQLITE_ECEL_DUP) into an OP_ResultRow, then sqlite3WhereEnd; the program is kept. With an ORDER BY, GROUP BY
+** or DISTINCT the rows are as the loops give them: what sorts them or groups them is select.c's (E15). */
+static void katWhereCode(Parse *pParse, Select *p){
+  Vdbe *v = sqlite3GetVdbe(pParse);
+  ExprList *pOrderBy = p->pOrderBy;
+  ExprList *pEList = p->pEList;
+  u16 wctrlFlags = (u16)katWherePlanFlags;
+  int iAuxArg = 0, regResult;
+  WhereInfo *pWInfo;
+  if( v==0 ) return;
+  if( p->pGroupBy ){
+    pOrderBy = p->pGroupBy;
+    wctrlFlags |= WHERE_GROUPBY;
+    if( p->pOrderBy ) wctrlFlags |= WHERE_SORTBYGROUP;
+  }
+  if( p->selFlags & SF_Distinct ) wctrlFlags |= WHERE_WANT_DISTINCT;
+  if( p->pLimit ){
+    int n;
+    if( sqlite3ExprIsInteger(p->pLimit->pLeft, &n) && n>0 ){
+      wctrlFlags |= WHERE_USE_LIMIT;
+      iAuxArg = sqlite3LogEst((u64)n);
+    }
+  }
+  if( wctrlFlags & WHERE_ONEPASS_DESIRED ) iAuxArg = pParse->nTab;
+  sqlite3VdbeSetNumCols(v, pEList->nExpr);
+  pParse->nQueryLoop = (LogEst)katWherePlanNQ;
+  pWInfo = sqlite3WhereBegin(pParse, p->pSrc, p->pWhere, pOrderBy, pEList, p, wctrlFlags, iAuxArg);
+  if( pWInfo==0 ) return;
+  regResult = pParse->nMem+1;
+  pParse->nMem += pEList->nExpr;
+  sqlite3ExprCodeExprList(pParse, pEList, regResult, 0, SQLITE_ECEL_DUP);
+  sqlite3VdbeAddOp2(v, OP_ResultRow, regResult, pEList->nExpr);
+  sqlite3WhereEnd(pWInfo);
+}
+
 static void katCodegenSelect(Parse *pParse, Select *p){
   Vdbe *v;
   SrcList *pSrc = p->pSrc;
@@ -652,6 +689,10 @@ static void katCodegenSelect(Parse *pParse, Select *p){
   }
   if( katCodegenMode & 128 ){
     katWherePlan(pParse, p);
+    return;
+  }
+  if( katCodegenMode & 256 ){
+    katWhereCode(pParse, p);
     return;
   }
   if( p->pPrior || (p->selFlags & (SF_Aggregate|SF_Distinct)) || p->pWin || p->pGroupBy || p->pHaving

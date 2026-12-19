@@ -5,8 +5,8 @@
 # (whereLoopAddAll: full scans, index and rowid lookups, automatic indexes, OR terms), and the solver
 # (wherePathSolver) chooses the cheapest nest of loops, one per table, taking the ORDER BY, GROUP BY or
 # DISTINCT clause into account. This module (E16 s2) is that planning: whereBeginPlan does the part of
-# sqlite3WhereBegin before the tables are opened, and the code of the loops (wherecode.c, sqlite3WhereEnd,
-# automatic indexes and Bloom filters) comes with E16 s3.
+# sqlite3WhereBegin before the tables are opened. The rest of sqlite3WhereBegin, sqlite3WhereEnd, automatic
+# indexes, Bloom filters and the code of the loops (wherecode.c) are in sqlite.compile.wherecode (E16 s3).
 #
 # Not yet here: virtual tables (whereLoopAddVirtual waits for E23) and the use of sqlite_stat4 samples
 # (whereKeyStats and the estimates built on it), which needs analyze.c (E16 s3) to load them: until then no
@@ -27,7 +27,7 @@ from sqlite.compile.objects import (Expr, ExprList, SrcList, SrcItem, Select, In
                                     JT_CROSS, XN_ROWID, XN_EXPR, KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL,
                                     OE_Replace, SQLITE_IDXTYPE_IPK, SQLITE_IDXTYPE_PRIMARYKEY, SQLITE_AFF_TEXT,
                                     TF_Ephemeral, TF_HasStat1, TF_HasStat4, TF_MaybeReanalyze, SF_MultiValue,
-                                    M10d_Yes, isUniqueIndex, isVirtual, isView, hasRowid);
+                                    M10d_Yes, OPFLAG_FORDELETE, isUniqueIndex, isVirtual, isView, hasRowid);
 from sqlite.collseq import (CollSeq, isBinary);
 from sqlite.compile.walker import (Walker, WRC_Continue, WRC_Prune, WRC_Abort, walkExpr, walkSelect,
                                    selectWalkFail, selectWalkNoop);
@@ -545,7 +545,7 @@ func constraintCompatibleWithOuterJoin(pTerm: WhereTerm, pSrc: SrcItem): bool {
 
 # True if pTerm could be used with an index on pSrc, were there one.
 # C: termCanDriveIndex
-func termCanDriveIndex(pTerm: WhereTerm, pSrc: SrcItem, notReady: uint64): bool {
+pub func termCanDriveIndex(pTerm: WhereTerm, pSrc: SrcItem, notReady: uint64): bool {
     if (pTerm.leftCursor != pSrc.iCursor) {
         return false;
     }
@@ -1444,7 +1444,8 @@ safe func whereIsCoveringIndex(pWInfo: WhereInfo, pIdx: Index, iTabCur: int): in
 
 # For partial index pIdx and its WHERE clause pPart: the columns its terms "col = <constant>" (BINARY
 # collation, an affinity of TEXT or more) hold to a constant, cleared from mask, for they need not be read.
-# C's other use, with pItem, which records them for code generation, comes with E16 s3.
+# C's other use, with pItem, which records them for code generation, is wherePartIdxExpr in
+# sqlite.compile.wherecode.
 # C: wherePartIdxExpr (pMask)
 safe func wherePartIdxMask(pParse: Parse, pIdx: Index, pPart0: Expr, mask0: uint64): uint64 {
     var mask = mask0;
@@ -1492,7 +1493,7 @@ safe func whereLoopAddBtree(pBuilder0: WhereLoopBuilder, mPrereq: uint64): int {
     var iSortIdx = 1;
     var pProbeo: Option[Index] = None;
     # The fake index of the rowid. Declared here, not in the branch that uses it: natively, an object made
-    # in a block and kept only in an outer Option local is freed when the block ends (Loup B15)
+    # in a block and kept only in an outer Option local is freed when the block ends (loup#3430)
     let sPk = Index();
 
     if (pSrc.isIndexedBy) {
@@ -2790,12 +2791,13 @@ safe func whereReverseScanOrder(pWInfo0: WhereInfo): void {
 # pOrderBy (an ORDER BY, or GROUP BY with WHERE_GROUPBY) and DISTINCT on pResultSet into account, then omits
 # the tables that do not matter and decides on Bloom filters and the one-pass optimization. wctrlFlags are
 # WHERE_*; iAuxArg is the LIMIT with WHERE_USE_LIMIT, the index cursor with WHERE_OR_SUBCLAUSE, the first
-# index cursor with WHERE_ONEPASS_DESIRED. Returns None after an error. Code generation (E16 s3) carries on
-# from here.
+# index cursor with WHERE_ONEPASS_DESIRED. Returns (the plan, None after an error; the tables not ready
+# before the loops, less those omitted; OPFLAG_FORDELETE when a one-pass DELETE reads only the table), which
+# whereBegin (sqlite.compile.wherecode) carries on from to code the loops.
 # C: sqlite3WhereBegin
 pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[Expr], pOrderBy0: Option[ExprList],
                              pResultSet: Option[ExprList], pSelect: Option[Select], wctrlFlags0: int,
-                             iAuxArg: int): Option[WhereInfo] {
+                             iAuxArg: int): (Option[WhereInfo], uint64, int) {
     let pParse = pParse0;
     let db = pParse.db;
     var pOrderBy = pOrderBy0;
@@ -2815,7 +2817,7 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
     # A bit of a Bitmask for each table
     if (pTabList.a.len() > BMS) {
         errorMsg(pParse, "at most %d tables in a join", [PrintfArg.Int(BMS)]);
-        return None;
+        return (None, 0, 0);
     }
 
     # Only the first table with WHERE_OR_SUBCLAUSE
@@ -2885,7 +2887,7 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
         None => {}
     }
     if (pParse.nErr != 0) {
-        return whereBeginError(pParse, pWInfo);
+        return (whereBeginError(pParse, pWInfo), 0, 0);
     }
 
     # The False-WHERE-Term-Bypass: a term that uses none of the tables (and is not in the ON clause of the
@@ -2924,25 +2926,25 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
     if (nTabList != 1 || !whereShortCut(sWLB)) {
         var rc = whereLoopAddAll(sWLB);
         if (rc != 0) {
-            return whereBeginError(pParse, pWInfo);
+            return (whereBeginError(pParse, pWInfo), 0, 0);
         }
         if ((sWLB.bldFlags2 & SQLITE_BLDF2_2NDPASS) != 0) {
             # STAT4 changed truthProb values the loops were built with: build them again
             pWInfo.pLoops = [];
             rc = whereLoopAddAll(sWLB);
             if (rc != 0) {
-                return whereBeginError(pParse, pWInfo);
+                return (whereBeginError(pParse, pWInfo), 0, 0);
             }
         }
         wherePathSolver(pWInfo, 0);
         if (db.mallocFailed) {
-            return whereBeginError(pParse, pWInfo);
+            return (whereBeginError(pParse, pWInfo), 0, 0);
         }
         if (pWInfo.pOrderBy != None) {
             whereInterstageHeuristic(pWInfo);
             wherePathSolver(pWInfo, pWInfo.nRowOut + 1);
             if (db.mallocFailed) {
-                return whereBeginError(pParse, pWInfo);
+                return (whereBeginError(pParse, pWInfo), 0, 0);
             }
         }
         # DISTINCT on a subquery divides its rows by 8
@@ -2954,7 +2956,7 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
         whereReverseScanOrder(pWInfo);
     }
     if (pParse.nErr != 0) {
-        return whereBeginError(pParse, pWInfo);
+        return (whereBeginError(pParse, pWInfo), 0, 0);
     }
 
     # Tables of the join that do not affect the result
@@ -2971,6 +2973,9 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
         whereCheckIfBloomFilterIsUseful(pWInfo);
     }
     pParse.nQueryLoop += pWInfo.nRowOut;
+
+    # OPFLAG_FORDELETE or zero, as appropriate (C: bFordelete)
+    var bFordelete = 0;
 
     # The one-pass algorithm of an UPDATE or DELETE that asks for it: if the scan visits at most one row, or
     # if it may visit several, is not of a virtual table, and uses no OR optimization unless a DELETE
@@ -2991,19 +2996,21 @@ pub safe func whereBeginPlan(pParse0: Parse, pTabList: SrcList, pWhere: Option[E
                 pWInfo.eOnePass = ONEPASS_MULTI;
             }
             if (hasRowid(pTab0) && (wsFlags & WHERE_IDX_ONLY) != 0) {
-                # C sets bFordelete (OPFLAG_FORDELETE) here for WHERE_ONEPASS_MULTIROW, which code generation
-                # (E16 s3) reads from the flags again
+                if ((wctrlFlags & WHERE_ONEPASS_MULTIROW) != 0) {
+                    bFordelete = OPFLAG_FORDELETE;
+                }
                 let pLoop = pLoop0;
                 pLoop.wsFlags = wsFlags & bnot WHERE_IDX_ONLY;
             }
         }
     }
-    return Some(pWInfo);
+    let pResult: Option[WhereInfo] = Some(pWInfo);
+    return (pResult, notReady, bFordelete);
 }
 
 # The error exit of sqlite3WhereBegin: restores pParse.nQueryLoop and frees the plan.
 # C: whereBeginError in sqlite3WhereBegin
-safe func whereBeginError(pParse0: Parse, pWInfo: WhereInfo): Option[WhereInfo] {
+pub safe func whereBeginError(pParse0: Parse, pWInfo: WhereInfo): Option[WhereInfo] {
     let pParse = pParse0;
     pParse.nQueryLoop = pWInfo.savedNQueryLoop;
     whereInfoFree(pWInfo);

@@ -1211,7 +1211,7 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
-  /* The query planner (E16 s2): plans, mode 128 */
+  /* The query planner (E16 s2): plans, mode 128; and the code of its loops (E16 s3), mode 256 */
   { "CREATE TABLE p1(a INTEGER PRIMARY KEY, b INT, c TEXT, d REAL, e INT, f);"
     "CREATE INDEX p1b ON p1(b);"
     "CREATE INDEX p1cd ON p1(c, d);"
@@ -1231,7 +1231,12 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE p7(a, b);"
     "CREATE INDEX p7a1 ON p7(a);"
     "CREATE INDEX p7a2 ON p7(a);"
-    "CREATE VIEW pv AS SELECT b, c FROM p1 WHERE d>0",
+    "CREATE VIEW pv AS SELECT b, c FROM p1 WHERE d>0;"
+    "CREATE TABLE p8(q TEXT COLLATE BINARY, r, s TEXT);"
+    "CREATE INDEX p8q ON p8(q);"
+    "CREATE INDEX p8rs ON p8(r COLLATE binary, s);"
+    "CREATE TABLE p9(u INT, v TEXT, w);"
+    "CREATE INDEX p9u ON p9(u) WHERE v='k' AND w IS 3;",
     {
       "*select * from p1",
       "*select * from p1 where a=5",
@@ -1344,6 +1349,83 @@ static const ResolveCase aCodegenCase[] = {
       "*{c}select * from p1 where b>5",
       "*{1c}select * from p1 where b=1 or e=2",
       "*{1}select b from p1 order by b",
+      /* The code of the loops (E16 s3): sqlite3WhereBegin and sqlite3WhereEnd, mode 256 */
+      "^select * from p1",
+      "^select * from p1 where a=5",
+      "^select * from p1 where a>10 and a<20",
+      "^select * from p1 where a>=?1",
+      "^select * from p1 where a in (1,2)",
+      "^select * from p1 where e=7",
+      "^select b from p1 where b=3",
+      "^select * from p1 where b>3 and b<10",
+      "^select * from p1 where b between ?1 and ?2",
+      "^select * from p1 where b<=4",
+      "^select * from p1 where b in (1,2,3)",
+      "^select b from p1 where b in (?1,?2)",
+      "^select * from p1 where b is null",
+      "^select * from p1 where b is not null",
+      "^select * from p1 where c='x' and d>1.5",
+      "^select * from p1 where c='x' and d=2 and b=1",
+      "^select * from p1 where b=1 or c='x'",
+      "^select * from p1 where b=1 or b=2 or e=3",
+      "^select * from p1 where a=1 or a=2",
+      "^select * from p1 where b=1 or f=2",
+      "^select * from p1 order by b desc",
+      "^select * from p1 order by a desc",
+      "^select * from p1 where b>0 order by e limit 10",
+      "^select distinct b from p1",
+      "^select distinct c, d from p1 where c='x'",
+      "^select b from p1 group by b",
+      "^select * from p1, p2 where p1.b=p2.z",
+      "^select * from p1, p2 where p1.b=p2.x and p2.y='q'",
+      "^select * from p1 join p4 on p1.b=p4.m",
+      "^select * from p1 left join p5 on p5.id=p1.b",
+      "^select p1.a from p1 left join p5 on p5.id=p1.b",
+      "^select * from p1 left join p2 on p2.x=p1.b where p2.z=3",
+      "^select * from p1 left join p6 on p6.g=p1.b",
+      "^select * from p1 right join p2 on p1.b=p2.x",
+      "^select * from p1 full join p5 on p5.id=p1.b",
+      "^select * from p2 where z=5",
+      "^select * from p2 where w=1 order by w desc, z desc",
+      "^select * from p2 where x=1 and y='Q'",
+      "^select * from p2 where x in (1,2) and y='a'",
+      "^select * from p2 where y like 'ab%'",
+      "^select * from p1 where c like 'ab%'",
+      "^select * from p1 where c glob 'ab*'",
+      "^select * from p3 where k='a'",
+      "^select * from p3 where v=1",
+      "^select * from p3 order by k",
+      "^select * from p4 where m+n=5",
+      "^select m+n from p4 order by m+n",
+      "^select * from p1 where (c,d) > ('a',1)",
+      "^select * from p1 where (c,d) = ('a',1)",
+      "^select * from p1 where 0 and b=1",
+      "^select * from p1 where random()>0 and b=1",
+      "^select * from p5 where r=1 and s=2",
+      "^select * from p5 where r=1 order by s",
+      "^select * from p5 where r=1 order by s desc",
+      "^select * from p6 x, p6 y where x.g=y.h",
+      "^select * from p1, p6 where p1.b=p6.g and p6.h=1",
+      "^select * from p1 x, p1 y where x.b=y.e",
+      "^select * from p1 where a=b and b=5",
+      "^select * from p7 where a=1",
+      "^select * from p1, p2, p5 where p1.b=p2.x and p2.z=p5.r and p5.s=1",
+      "^{4}select * from p1 where a=5",
+      "^{c}select * from p1 where b>5",
+      "^{0,30}select * from p1, p2 where p1.b=p2.z",
+      "^explain query plan select * from p1 where b=1",
+      "^explain query plan select * from p1, p2 where p1.b=p2.z and p2.y>'a'",
+      "^explain query plan select * from p1 where b=1 or c='x'",
+      "^explain query plan select * from p6 x, p6 y where x.g=y.h",
+      "^explain query plan select * from p1 where (c,d) > ('a',1) and a<9",
+      "^select * from p8 where q='a'",
+      "^select * from p8 where r=1 and s>'b'",
+      "^select * from p8 x, p6 y where x.s=y.g",
+      "^select u, v, w from p9 where u=1 and v='k' and w is 3",
+      "^select v from p9 left join p6 on p9.u=p6.g and p9.v='k' and p9.w is 3",
+      "^select * from p6 x cross join p6 y where x.g=y.g and y.g=5",
+      "^explain query plan select * from p6 x, p6 y where x.g=y.h and y.g>5 and x.g>5",
+      "^explain query plan select * from p1 right join p2 on p1.b=p2.x",
       0
     }
   },
@@ -1403,9 +1485,9 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='=' ){ mode |= 16; zSql++; continue; }
       if( zSql[0]=='&' ){ mode |= 32; zSql++; continue; }
       if( zSql[0]=='~' ){ mode |= 64; zSql++; continue; }
-      if( zSql[0]=='*' ){
+      if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
-        mode |= 128;
+        mode |= zSql[0]=='*' ? 128 : 256;
         zSql++;
         if( zSql[0]=='{' ){
           katWherePlanFlags = (unsigned)strtoul(zSql+1, &zEnd, 16);
@@ -1419,7 +1501,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     katCodegenMode = mode;
     if( mode & 4 ) db->dbOptFlags |= SQLITE_FactorOutConst;
     if( mode & 32 ) db->mDbFlags |= DBFLAG_InternalFunc;
-    if( mode & 128 ){
+    if( mode & (128|256) ){
       printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
     }else{
       printf("stmt %d\n", mode);

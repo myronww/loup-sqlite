@@ -1,0 +1,2784 @@
+@mode(host.native)
+
+# sqlite.compile.wherecode: wherecode.c (SQLite 3.46.0), the code of each loop of the nest the planner
+# (sqlite.compile.where) chose: sqlite3WhereCodeOneLoopStart codes the start of a loop (a full scan, a rowid
+# lookup or range, an index scan with its IN loops, skip-scan, LIKE ranges and Bloom filters, the OR
+# optimization's sub-loops, a co-routine), then the terms of the WHERE clause the loop can test, and
+# sqlite3WhereRightJoinLoop the unmatched rows of a RIGHT JOIN; with them the EXPLAIN QUERY PLAN text of a loop
+# (sqlite3WhereExplainOneScan).
+#
+# With them is the code generation of where.c: sqlite3WhereBegin, which plans with whereBeginPlan
+# (sqlite.compile.where) and then opens the tables and indexes and codes the loops, automatic indexes and Bloom
+# filters, and sqlite3WhereEnd, which ends the loops. They are here, not in sqlite.compile.where, because the
+# OR optimization and the RIGHT JOIN code nested WHERE loops with them, and the code of the loops uses the
+# planner's functions: Loup rejects import cycles.
+#
+# Not here: virtual tables (case 1 of sqlite3WhereCodeOneLoopStart) wait for E23; the code of subqueries
+# (IN (SELECT ...), a vector compared with a subquery) panics in sqlite.compile.expr until E15. Compiled out in
+# this configuration, so not here: cursor hints (SQLITE_ENABLE_CURSOR_HINTS), sqlite3WhereAddScanStatus
+# (SQLITE_ENABLE_STMT_SCANSTATUS), and the comments of VdbeComment.
+#
+# C changes the affinity strings it copies in place and returns them through pointers; here they are lists,
+# which Loup copies, and the functions that change one return it. C's memcpy of a SrcItem is srcItemCopy, its
+# struct copy of an Expr exprNodeCopy.
+
+from sqlite.consts import (SQLITE_LIMIT_LENGTH, SQLITE_RESULT_SUBTYPE, SQLITE_STMTSTATUS_FULLSCAN_STEP,
+                           SQLITE_STMTSTATUS_AUTOINDEX);
+from sqlite.db import (Sqlite3, SQLITE_BloomFilter, SQLITE_BloomPulldown, SQLITE_IndexedExpr, schemaToIndex);
+from sqlite.parse.tokens import (TK_EQ, TK_IS, TK_ISNULL, TK_IN, TK_GT, TK_LE, TK_LT, TK_GE, TK_AND, TK_REGISTER,
+                                 TK_SELECT, TK_FUNCTION, TK_COLUMN);
+from sqlite.parse.context import (Parse);
+from sqlite.collseq import (isBinary);
+from sqlite.compile.objects import (setIdxColl);
+from sqlite.compile.objects import (Expr, ExprList, SrcList, SrcItem, Select, Index, Table, IndexedExpr, EP_OuterON,
+                                    EP_InnerON, EP_xIsSelect, EP_Subrtn, EP_Subquery, JT_LEFT, JT_RIGHT, JT_LTORJ,
+                                    XN_ROWID, XN_EXPR, SQLITE_AFF_BLOB, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC,
+                                    SQLITE_JUMPIFNULL, SQLITE_SO_ASC, SQLITE_SO_DESC, IN_INDEX_LOOP,
+                                    IN_INDEX_ROWID, IN_INDEX_INDEX_DESC, IN_INDEX_NOOP, SF_NestedFrom,
+                                    SF_MultiValue, COLFLAG_VIRTUAL, TF_Ephemeral, TF_HasGenerated, TF_WithoutRowid,
+                                    OPFLAG_USESEEKRESULT, OPFLAG_SEEKEQ, hasRowid, isView, isVirtual,
+                                    isPrimaryKeyIndex, primaryKeyIndex, tableColumnToIndex, tableColumnToStorage,
+                                    storageColumnToTable, columnExpr);
+from sqlite.compile.walker import (Walker, WRC_Continue, WRC_Prune, walkExpr);
+from sqlite.compile.callback import (findFunction);
+from sqlite.compile.expr import (exprCode, exprCodeTarget, exprCodeTemp, exprIfFalse, exprDup, exprAnd, pExpr,
+                                 exprListAppend, exprIsVector, vectorFieldSubexpr, exprCanBeNull,
+                                 exprNeedsNoAffinityChange, compareAffinity, exprAffinity, exprCompare,
+                                 exprCompareCollSeq, exprIsConstant, exprIsSingleTableConstraint,
+                                 exprCoveredByIndex, exprCodeGetColumnOfTable, exprCodeLoadIndexColumn,
+                                 findInIndex, codeSubselect, codeVerifySchema, getTempReg, releaseTempReg,
+                                 getTempRange, releaseTempRange, parseToplevel);
+from sqlite.compile.build import (allocateIndexObject, setP4KeyInfo, tableLock);
+from sqlite.compile.indexkey import (openTable, indexAffinityStr, generateIndexKey);
+from sqlite.compile.whereint import (WhereTerm, WhereClause, WhereInfo, WhereLoop, WhereLevel, InLoop,
+                                     WhereRightJoin, BMS, ALLBITS, maskBit, whereGetMask, TERM_VIRTUAL,
+                                     TERM_CODED, TERM_LIKECOND, TERM_LIKEOPT, TERM_LIKE, TERM_IS, TERM_VARSELECT,
+                                     TERM_VNULL, TERM_SLICE, WO_IN, WO_EQ, WO_IS, WO_ISNULL, WO_LE, WO_GE, WO_AND,
+                                     WO_EQUIV, WO_ALL, WO_ROWVAL, WHERE_COLUMN_EQ, WHERE_COLUMN_IN,
+                                     WHERE_COLUMN_RANGE, WHERE_CONSTRAINT, WHERE_TOP_LIMIT, WHERE_BTM_LIMIT,
+                                     WHERE_BOTH_LIMIT, WHERE_IDX_ONLY, WHERE_IPK, WHERE_INDEXED,
+                                     WHERE_VIRTUALTABLE, WHERE_IN_ABLE, WHERE_ONEROW, WHERE_MULTI_OR,
+                                     WHERE_AUTO_INDEX, WHERE_SKIPSCAN, WHERE_UNQ_WANTED, WHERE_PARTIALIDX,
+                                     WHERE_IN_EARLYOUT, WHERE_BIGNULL_SORT, WHERE_IN_SEEKSCAN, WHERE_TRANSCONS,
+                                     WHERE_BLOOMFILTER, WHERE_ORDERBY_MIN, WHERE_ORDERBY_MAX, WHERE_OR_SUBCLAUSE,
+                                     WHERE_RIGHT_JOIN, WHERE_DUPLICATES_OK, WHERE_DISTINCT_ORDERED,
+                                     WHERE_DISTINCT_UNORDERED, ONEPASS_OFF);
+from sqlite.compile.where import (whereBeginPlan, whereBeginError, whereInfoFree, whereFindTerm, termCanDriveIndex);
+from core.math import (minInt, maxInt);
+from sqlite.vdbe.opcodes import (OP_Explain, OP_Affinity, OP_Null, OP_Last, OP_Rewind, OP_Rowid, OP_Column,
+                                 OP_IsNull, OP_Next, OP_Prev, OP_Noop, OP_SeekHit, OP_Goto, OP_SeekLT, OP_SeekGT,
+                                 OP_SeekLE, OP_SeekGE, OP_Copy, OP_DeferredSeek, OP_MustBeInt, OP_Filter,
+                                 OP_Integer, OP_InitCoroutine, OP_Yield, OP_SeekRowid, OP_Le, OP_Ge, OP_Lt, OP_Gt,
+                                 OP_IdxGE, OP_IdxGT, OP_IdxLE, OP_IdxLT, OP_NullRow, OP_SeekScan, OP_IfNot, OP_If,
+                                 OP_NotFound, OP_Return, OP_OpenEphemeral, OP_RowSetTest, OP_Found, OP_MakeRecord,
+                                 OP_IdxInsert, OP_Gosub, OP_FilterAdd, OP_BeginSubrtn, OP_Sequence, OP_Once,
+                                 OP_OpenAutoindex, OP_Blob, OP_OpenRead, OP_OpenWrite, OP_ReopenIdx,
+                                 OP_DecrJumpZero, OP_IfNotOpen, OP_IfNoHope, OP_IfPos, OP_IdxRowid, OP_IfNullRow);
+from sqlite.vdbe.vdbeint import (Vdbe, P4_DYNAMIC);
+from sqlite.vdbe.record import (keyInfoAlloc);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, makeLabel, resolveLabel,
+                                 currentAddr, jumpHere, changeP1, changeP2, changeP5, changeP4Int,
+                                 changeP4IntArray, appendP4KeyInfo, getOp, getLastOp, vdbeGoto, vdbeExplain,
+                                 explainPop);
+from sqlite.util.util import (logEstToInt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg, StrAccum, SQLITE_PRINTF_INTERNAL);
+
+# The loop of level pLevel.
+func levelLoop(pLevel: WhereLevel): WhereLoop {
+    return pLevel.pWLoop.unwrap();
+}
+
+# Term i of loop p's constraints.
+func loopTerm(p: WhereLoop, i: int): WhereTerm {
+    return p.aLTerm[i].unwrap();
+}
+
+# A copy of the FROM clause entry p, sharing what it refers to.
+# C: memcpy of a SrcItem
+safe func srcItemCopy(p: SrcItem): SrcItem {
+    let q = SrcItem();
+    q.zDatabase = p.zDatabase;
+    q.zName = p.zName;
+    q.zAlias = p.zAlias;
+    q.pSelect = p.pSelect;
+    q.addrFillSub = p.addrFillSub;
+    q.regReturn = p.regReturn;
+    q.regResult = p.regResult;
+    q.jointype = p.jointype;
+    q.notIndexed = p.notIndexed;
+    q.isIndexedBy = p.isIndexedBy;
+    q.isTabFunc = p.isTabFunc;
+    q.isCorrelated = p.isCorrelated;
+    q.isMaterialized = p.isMaterialized;
+    q.viaCoroutine = p.viaCoroutine;
+    q.isRecursive = p.isRecursive;
+    q.fromDDL = p.fromDDL;
+    q.isCte = p.isCte;
+    q.notCte = p.notCte;
+    q.isUsing = p.isUsing;
+    q.isOn = p.isOn;
+    q.isSynthUsing = p.isSynthUsing;
+    q.isNestedFrom = p.isNestedFrom;
+    q.rowidUsed = p.rowidUsed;
+    q.iCursor = p.iCursor;
+    q.pOn = p.pOn;
+    q.pUsing = p.pUsing;
+    q.colUsed = p.colUsed;
+    q.zIndexedBy = p.zIndexedBy;
+    q.pFuncArg = p.pFuncArg;
+    q.nRow = p.nRow;
+    q.pTab = p.pTab;
+    q.pSchema = p.pSchema;
+    q.pIBIndex = p.pIBIndex;
+    q.pCteUse = p.pCteUse;
+    return q;
+}
+
+# A copy of the node p, sharing its subtrees.
+# C: a struct copy of an Expr
+safe func exprNodeCopy(p: Expr): Expr {
+    let q = Expr(p.op);
+    q.affExpr = p.affExpr;
+    q.op2 = p.op2;
+    q.vvaFlags = p.vvaFlags;
+    q.flags = p.flags;
+    q.zToken = p.zToken;
+    q.iValue = p.iValue;
+    q.pLeft = p.pLeft;
+    q.pRight = p.pRight;
+    q.pList = p.pList;
+    q.pSelect = p.pSelect;
+    q.nHeight = p.nHeight;
+    q.iTable = p.iTable;
+    q.iColumn = p.iColumn;
+    q.iAgg = p.iAgg;
+    q.w = p.w;
+    q.pWin = p.pWin;
+    q.subAddr = p.subAddr;
+    q.subRegReturn = p.subRegReturn;
+    q.pTab = p.pTab;
+    return q;
+}
+
+# The name of a FROM clause entry in EXPLAIN QUERY PLAN: its alias, or its name with its database, or the
+# subquery's.
+# C: %S of printf.c (etSRCITEM without the "!" flag)
+safe func srcItemLabel(pItem: SrcItem): list[uint8] {
+    match (pItem.zAlias) {
+        Some(a) => {
+            return a;
+        }
+        None => {}
+    }
+    match (pItem.zName) {
+        Some(n) => {
+            match (pItem.zDatabase) {
+                Some(d) => {
+                    var r = d;
+                    r.push(0x2E as uint8);
+                    for (i in 0..n.len()) {
+                        r.push(n[i]);
+                    }
+                    return r;
+                }
+                None => {
+                    return n;
+                }
+            }
+        }
+        None => {}
+    }
+    let pSel = pItem.pSelect.unwrap();
+    let acc = StrAccum(100, 0);
+    if ((pSel.selFlags & SF_NestedFrom) != 0) {
+        acc.appendf("(join-%u)", [PrintfArg.Int(pSel.selId)]);
+    } else if ((pSel.selFlags & SF_MultiValue) != 0) {
+        acc.appendf("%u-ROW VALUES CLAUSE", [PrintfArg.Int(pItem.nRow)]);
+    } else {
+        acc.appendf("(subquery-%u)", [PrintfArg.Int(pSel.selId)]);
+    }
+    return acc.text;
+}
+
+# The name of column i of index pIdx in EXPLAIN QUERY PLAN.
+# C: explainIndexColumnName
+func explainIndexColumnName(pIdx: Index, i0: int): list[uint8] {
+    let i = pIdx.aiColumn[i0];
+    if (i == XN_EXPR) {
+        return textBytes("<expr>");
+    }
+    if (i == XN_ROWID) {
+        return textBytes("rowid");
+    }
+    return pIdx.pTable.unwrap().aCol[i].zCnName;
+}
+
+# Appends the nTerm terms from iTerm of a range constraint on index pIdx, compared by zOp, to pStr, with " AND "
+# before them when bAnd: "(a,b)>(?,?)", or "a>?" for one term.
+# C: explainAppendTerm
+safe func explainAppendTerm(pStr0: StrAccum, pIdx: Index, nTerm: int, iTerm: int, bAnd: bool, zOp: string): void {
+    let pStr = pStr0;
+    if (bAnd) {
+        pStr.appendAll(textBytes(" AND "));
+    }
+    if (nTerm > 1) {
+        pStr.appendAll(textBytes("("));
+    }
+    for (i in 0..nTerm) {
+        if (i != 0) {
+            pStr.appendAll(textBytes(","));
+        }
+        pStr.appendAll(explainIndexColumnName(pIdx, iTerm + i));
+    }
+    if (nTerm > 1) {
+        pStr.appendAll(textBytes(")"));
+    }
+    pStr.appendAll(textBytes(zOp));
+    if (nTerm > 1) {
+        pStr.appendAll(textBytes("("));
+    }
+    for (i in 0..nTerm) {
+        if (i != 0) {
+            pStr.appendAll(textBytes(","));
+        }
+        pStr.appendAll(textBytes("?"));
+    }
+    if (nTerm > 1) {
+        pStr.appendAll(textBytes(")"));
+    }
+}
+
+# Appends the constraints of the index loop pLoop to pStr: " (a=? AND b>?)", nothing without constraints.
+# C: explainIndexRange
+safe func explainIndexRange(pStr0: StrAccum, pLoop: WhereLoop): void {
+    let pStr = pStr0;
+    let pIndex = pLoop.pIndex.unwrap();
+    let nEq = pLoop.nEq;
+    let nSkip = pLoop.nSkip;
+    if (nEq == 0 && (pLoop.wsFlags & (WHERE_BTM_LIMIT | WHERE_TOP_LIMIT)) == 0) {
+        return;
+    }
+    pStr.appendAll(textBytes(" ("));
+    var i = 0;
+    while (i < nEq) {
+        let z = explainIndexColumnName(pIndex, i);
+        if (i != 0) {
+            pStr.appendAll(textBytes(" AND "));
+        }
+        if (i >= nSkip) {
+            pStr.appendf("%s=?", [PrintfArg.Text(z)]);
+        } else {
+            pStr.appendf("ANY(%s)", [PrintfArg.Text(z)]);
+        }
+        i += 1;
+    }
+    let j = i;
+    if ((pLoop.wsFlags & WHERE_BTM_LIMIT) != 0) {
+        explainAppendTerm(pStr, pIndex, pLoop.nBtm, j, i != 0, ">");
+        i = 1;
+    }
+    if ((pLoop.wsFlags & WHERE_TOP_LIMIT) != 0) {
+        explainAppendTerm(pStr, pIndex, pLoop.nTop, j, i != 0, "<");
+    }
+    pStr.appendAll(textBytes(")"));
+}
+
+# Under EXPLAIN QUERY PLAN, codes the OP_Explain that describes the loop of pLevel ("SCAN t1", "SEARCH t1 USING
+# INDEX i1 (a=?)") and returns its address, else 0. A WHERE_MULTI_OR loop, and the loops of its sub-clauses, have
+# none.
+# C: sqlite3WhereExplainOneScan
+pub safe func whereExplainOneScan(pParse: Parse, pTabList: SrcList, pLevel: WhereLevel, wctrlFlags: int): int {
+    if (parseToplevel(pParse).explain != 2) {
+        return 0;
+    }
+    let pItem = pTabList.a[pLevel.iFrom];
+    let v = pParse.pVdbe.unwrap();
+    let pLoop = levelLoop(pLevel);
+    let flags = pLoop.wsFlags;
+    if ((flags & WHERE_MULTI_OR) != 0 || (wctrlFlags & WHERE_OR_SUBCLAUSE) != 0) {
+        return 0;
+    }
+    let isSearch = (flags & (WHERE_BTM_LIMIT | WHERE_TOP_LIMIT)) != 0
+        || ((flags & WHERE_VIRTUALTABLE) == 0 && pLoop.nEq > 0)
+        || (wctrlFlags & (WHERE_ORDERBY_MIN | WHERE_ORDERBY_MAX)) != 0;
+    let str = StrAccum(100, pParse.db.aLimit[SQLITE_LIMIT_LENGTH]);
+    str.printfFlags = SQLITE_PRINTF_INTERNAL;
+    str.appendAll(textBytes(if (isSearch) { "SEARCH " } else { "SCAN " }));
+    str.appendAll(srcItemLabel(pItem));
+    if ((flags & (WHERE_IPK | WHERE_VIRTUALTABLE)) == 0) {
+        let pIdx = pLoop.pIndex.unwrap();
+        var zFmt = "";
+        if (!hasRowid(pItem.pTab.unwrap()) && isPrimaryKeyIndex(pIdx)) {
+            if (isSearch) {
+                zFmt = "PRIMARY KEY";
+            }
+        } else if ((flags & WHERE_PARTIALIDX) != 0) {
+            zFmt = "AUTOMATIC PARTIAL COVERING INDEX";
+        } else if ((flags & WHERE_AUTO_INDEX) != 0) {
+            zFmt = "AUTOMATIC COVERING INDEX";
+        } else if ((flags & WHERE_IDX_ONLY) != 0) {
+            zFmt = "COVERING INDEX %s";
+        } else {
+            zFmt = "INDEX %s";
+        }
+        if (zFmt != "") {
+            str.appendAll(textBytes(" USING "));
+            str.appendf(zFmt, [PrintfArg.Text(pIdx.zName)]);
+            explainIndexRange(str, pLoop);
+        }
+    } else if ((flags & WHERE_IPK) != 0 && (flags & WHERE_CONSTRAINT) != 0) {
+        str.appendAll(textBytes(" USING INTEGER PRIMARY KEY (rowid"));
+        var cRangeOp = "";
+        if ((flags & (WHERE_COLUMN_EQ | WHERE_COLUMN_IN)) != 0) {
+            cRangeOp = "=";
+        } else if ((flags & WHERE_BOTH_LIMIT) == WHERE_BOTH_LIMIT) {
+            str.appendAll(textBytes(">? AND rowid"));
+            cRangeOp = "<";
+        } else if ((flags & WHERE_BTM_LIMIT) != 0) {
+            cRangeOp = ">";
+        } else {
+            cRangeOp = "<";
+        }
+        str.appendAll(textBytes(cRangeOp));
+        str.appendAll(textBytes("?)"));
+    } else if ((flags & WHERE_VIRTUALTABLE) != 0) {
+        panic("wherecode: EXPLAIN of a virtual table loop comes with E23");
+    }
+    if ((pItem.jointype & JT_LEFT) != 0) {
+        str.appendAll(textBytes(" LEFT-JOIN"));
+    }
+    let zMsg = str.finish();
+    return addOp4(v, OP_Explain, currentAddr(v), pParse.addrExplain, 0, zMsg, P4_DYNAMIC);
+}
+
+# Codes the OP_Explain of the Bloom filter of pLevel, "BLOOM FILTER ON t1 (a=?)", and returns its address: in
+# every program, as C codes it, not only under EXPLAIN QUERY PLAN.
+# C: sqlite3WhereExplainBloomFilter
+pub safe func whereExplainBloomFilter(pParse: Parse, pWInfo: WhereInfo, pLevel: WhereLevel): int {
+    let pItem = pWInfo.pTabList.unwrap().a[pLevel.iFrom];
+    let v = pParse.pVdbe.unwrap();
+    let str = StrAccum(100, pParse.db.aLimit[SQLITE_LIMIT_LENGTH]);
+    str.printfFlags = SQLITE_PRINTF_INTERNAL;
+    str.appendAll(textBytes("BLOOM FILTER ON "));
+    str.appendAll(srcItemLabel(pItem));
+    str.appendAll(textBytes(" ("));
+    let pLoop = levelLoop(pLevel);
+    if ((pLoop.wsFlags & WHERE_IPK) != 0) {
+        let pTab = pItem.pTab.unwrap();
+        if (pTab.iPKey >= 0) {
+            str.appendf("%s=?", [PrintfArg.Text(pTab.aCol[pTab.iPKey].zCnName)]);
+        } else {
+            str.appendAll(textBytes("rowid=?"));
+        }
+    } else {
+        var i = pLoop.nSkip;
+        while (i < pLoop.nEq) {
+            let z = explainIndexColumnName(pLoop.pIndex.unwrap(), i);
+            if (i > pLoop.nSkip) {
+                str.appendAll(textBytes(" AND "));
+            }
+            str.appendf("%s=?", [PrintfArg.Text(z)]);
+            i += 1;
+        }
+    }
+    str.appendAll(textBytes(")"));
+    let zMsg = str.finish();
+    return addOp4(v, OP_Explain, currentAddr(v), pParse.addrExplain, 0, zMsg, P4_DYNAMIC);
+}
+
+# Marks term pTerm coded, when it is sure to be true in the loop of pLevel, so that it is not tested again. A
+# term the LIKE optimization made (a child) also marks its parent when all of the parent's children are
+# coded: TERM_LIKECOND for a LIKE, which is still tested on the pass over BLOBs, else TERM_CODED.
+# C: disableTerm
+safe func disableTerm(pLevel: WhereLevel, pTerm0: WhereTerm): void {
+    var pTerm = pTerm0;
+    var nLoop = 0;
+    while ((pTerm.wtFlags & TERM_CODED) == 0
+           && (pLevel.iLeftJoin == 0 || (pTerm.pExpr.unwrap().flags & EP_OuterON) != 0)
+           && (pLevel.notReady & pTerm.prereqAll) == 0) {
+        if (nLoop != 0 && (pTerm.wtFlags & TERM_LIKE) != 0) {
+            pTerm.wtFlags = pTerm.wtFlags | TERM_LIKECOND;
+        } else {
+            pTerm.wtFlags = pTerm.wtFlags | TERM_CODED;
+        }
+        if (pTerm.iParent < 0) {
+            break;
+        }
+        pTerm = pTerm.pWC.unwrap().a[pTerm.iParent];
+        pTerm.nChild -= 1;
+        if (pTerm.nChild != 0) {
+            break;
+        }
+        nLoop += 1;
+    }
+}
+
+# Character i of the affinity string z; C's string ends with a NUL, which is below every affinity.
+func affAt(z: list[uint8], i: int): int {
+    if (i < z.len()) {
+        return z[i] as int;
+    }
+    return 0;
+}
+
+# Codes an OP_Affinity applying the affinities from zAff[off] to the n registers from base, leaving out the
+# BLOB (no-op) affinities at both ends; no code if all are BLOB.
+# C: codeApplyAffinity (zAff+off)
+safe func codeApplyAffinity(pParse: Parse, base0: int, n0: int, zAff: list[uint8], off0: int): void {
+    let v = pParse.pVdbe.unwrap();
+    var base = base0;
+    var n = n0;
+    var off = off0;
+    # Adjust base and n to skip over SQLITE_AFF_BLOB and SQLITE_AFF_NONE entries at the beginning and end of
+    # the affinity string.
+    while (n > 0 && affAt(zAff, off) <= SQLITE_AFF_BLOB) {
+        n -= 1;
+        base += 1;
+        off += 1;
+    }
+    while (n > 1 && affAt(zAff, off + n - 1) <= SQLITE_AFF_BLOB) {
+        n -= 1;
+    }
+    # Code the OP_Affinity opcode if there is anything left to do.
+    if (n > 0) {
+        var z: list[uint8] = [];
+        for (i in 0..n) {
+            z.push(affAt(zAff, off + i) as uint8);
+        }
+        addOp4(v, OP_Affinity, base, n, 0, Some(z), n);
+    }
+}
+
+# zAff from off, the affinities applied to the n values of pRight (a vector, or a scalar when n is 1) before a
+# comparison, with BLOB where the comparison uses no affinity or where the affinity cannot change the value.
+# C: updateRangeAffinityStr (zAff+off)
+safe func updateRangeAffinityStr(pRight: Expr, n: int, zAff0: list[uint8], off: int): list[uint8] {
+    var zAff = zAff0;
+    for (i in 0..n) {
+        let p = vectorFieldSubexpr(pRight, i);
+        let aff = affAt(zAff, off + i);
+        if (compareAffinity(p, aff) == SQLITE_AFF_BLOB || exprNeedsNoAffinityChange(p, aff)) {
+            zAff[off + i] = SQLITE_AFF_BLOB as uint8;
+        }
+    }
+    return zAff;
+}
+
+# pX is (vector) IN (SELECT ...) whose left side holds terms the index cannot use, or not in the index's
+# order: a copy of it whose left side, and the SELECT's result set, keep only the terms of loop pLoop from
+# iEq, in that order. The original pX is still tested on each row.
+# C: removeUnindexableInClauseTerms
+safe func removeUnindexableInClauseTerms(pParse: Parse, iEq: int, pLoop: WhereLoop, pX: Option[Expr]): Expr {
+    let db = pParse.db;
+    let pNew = exprDup(db, pX, 0).unwrap();
+    var pSelectOpt = pNew.pSelect;
+    while (pSelectOpt != None) {
+        let pSelect = pSelectOpt.unwrap();
+        pSelectOpt = pSelect.pPrior;
+        let pOrigRhs = pSelect.pEList.unwrap();
+        var pOrigLhsOpt: Option[ExprList] = None;
+        var pRhs: Option[ExprList] = None;
+        var pLhs: Option[ExprList] = None;
+        let pFirst = pNew.pSelect.unwrap();
+        if (pSelect == pFirst) {
+            pOrigLhsOpt = pNew.pLeft.unwrap().pList;
+        }
+        for (i in iEq..pLoop.nLTerm) {
+            let t = loopTerm(pLoop, i);
+            if (t.pExpr == pX) {
+                let iField = t.iField - 1;
+                if (pOrigRhs.a[iField].pExpr == None) {
+                    # Duplicate PK column
+                    continue;
+                }
+                pRhs = exprListAppend(pParse, pRhs, pOrigRhs.a[iField].pExpr);
+                pOrigRhs.a[iField].pExpr = None;
+                match (pOrigLhsOpt) {
+                    Some(pOrigLhs0) => {
+                        let pOrigLhs = pOrigLhs0;
+                        pLhs = exprListAppend(pParse, pLhs, pOrigLhs.a[iField].pExpr);
+                        pOrigLhs.a[iField].pExpr = None;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (pOrigLhsOpt != None) {
+            let pLeft = pNew.pLeft.unwrap();
+            pLeft.pList = pLhs;
+        }
+        pSelect.pEList = pRhs;
+        match (pLhs) {
+            Some(l) => {
+                if (l.a.len() == 1) {
+                    # Take care here not to generate a TK_VECTOR containing only a single value. Since the
+                    # parser never creates such a vector, some of the subroutines do not handle this case.
+                    let p = l.a[0].pExpr;
+                    pNew.pLeft = p;
+                }
+            }
+            None => {}
+        }
+        match (pSelect.pOrderBy) {
+            Some(pOrderBy) => {
+                # If the SELECT statement has an ORDER BY clause, zero the iOrderByCol variables. These are set
+                # to non-zero when an ORDER BY term exactly matches one of the terms of the result-set. Since
+                # the result-set of the SELECT statement may have been modified or reordered, these variables
+                # are no longer set correctly.
+                for (i in 0..pOrderBy.a.len()) {
+                    pOrderBy.a[i].iOrderByCol = 0;
+                }
+            }
+            None => {}
+        }
+    }
+    return pNew;
+}
+
+# Codes equality term pTerm, the iEq-th constraint of the loop of pLevel, and returns the register that holds
+# its value, iTarget for IS NULL and IN. X=expr codes expr; X IN (...) opens a loop over the values of the
+# list or subquery (an "IN loop", ended by sqlite3WhereEnd). The term is then disabled, unless it is a
+# transitive constraint the loop needs.
+# C: codeEqualityTerm
+safe func codeEqualityTerm(pParse0: Parse, pTerm: WhereTerm, pLevel0: WhereLevel, iEq: int, bRev0: int,
+                           iTarget: int): int {
+    let pParse = pParse0;
+    let pLevel = pLevel0;
+    let pX = pTerm.pExpr.unwrap();
+    # The IN expression whose terms are coded (C: pX after its reduction)
+    var pXo: Option[Expr] = pTerm.pExpr;
+    let v = pParse.pVdbe.unwrap();
+    var iReg = 0;
+    var bRev = bRev0;
+    if (pX.op == TK_EQ || pX.op == TK_IS) {
+        iReg = exprCodeTarget(pParse, pX.pRight, iTarget);
+    } else if (pX.op == TK_ISNULL) {
+        iReg = iTarget;
+        addOp2(v, OP_Null, 0, iReg);
+    } else {
+        var eType = IN_INDEX_NOOP;
+        var iTab = 0;
+        let pLoop = levelLoop(pLevel);
+        var nEq = 0;
+        var aiMap: list[int] = [];
+        var bMap = false;
+        if ((pLoop.wsFlags & WHERE_VIRTUALTABLE) == 0 && pLoop.pIndex != None
+            && pLoop.pIndex.unwrap().aSortOrder[iEq] != 0) {
+            bRev = 1 - bRev;
+        }
+        iReg = iTarget;
+        for (i in 0..iEq) {
+            match (pLoop.aLTerm[i]) {
+                Some(t) => {
+                    if (t.pExpr == pXo) {
+                        disableTerm(pLevel, pTerm);
+                        return iTarget;
+                    }
+                }
+                None => {}
+            }
+        }
+        for (i in iEq..pLoop.nLTerm) {
+            if (loopTerm(pLoop, i).pExpr == pXo) {
+                nEq += 1;
+            }
+        }
+        if ((pX.flags & EP_xIsSelect) == 0 || pX.pSelect.unwrap().pEList.unwrap().a.len() == 1) {
+            let r = findInIndex(pParse, pX, IN_INDEX_LOOP, false);
+            eType = r.0;
+            iTab = r.1;
+        } else {
+            let pExpr0 = pTerm.pExpr.unwrap();
+            if (pExpr0.iTable == 0 || (pExpr0.flags & EP_Subrtn) == 0) {
+                let pReduced = removeUnindexableInClauseTerms(pParse, iEq, pLoop, pXo);
+                let r = findInIndex(pParse, pReduced, IN_INDEX_LOOP, false);
+                eType = r.0;
+                iTab = r.1;
+                aiMap = r.3;
+                bMap = true;
+                let pExpr = pExpr0;
+                pExpr.iTable = iTab;
+            } else {
+                let r = findInIndex(pParse, pX, IN_INDEX_LOOP, false);
+                eType = r.0;
+                iTab = r.1;
+                aiMap = r.3;
+                bMap = true;
+            }
+            pXo = pTerm.pExpr;
+        }
+        if (eType == IN_INDEX_INDEX_DESC) {
+            bRev = 1 - bRev;
+        }
+        addOp2(v, if (bRev != 0) { OP_Last } else { OP_Rewind }, iTab, 0);
+        pLoop.wsFlags = pLoop.wsFlags | WHERE_IN_ABLE;
+        if (pLevel.nIn == 0) {
+            pLevel.addrNxt = makeLabel(pParse);
+        }
+        if (iEq > 0 && (pLoop.wsFlags & WHERE_IN_SEEKSCAN) == 0) {
+            pLoop.wsFlags = pLoop.wsFlags | WHERE_IN_EARLYOUT;
+        }
+        var iIn = pLevel.nIn;
+        pLevel.nIn += nEq;
+        for (k in 0..nEq) {
+            pLevel.aInLoop.push(InLoop());
+        }
+        var iMap = 0;
+        for (i in iEq..pLoop.nLTerm) {
+            if (loopTerm(pLoop, i).pExpr == pXo) {
+                let pIn = pLevel.aInLoop[iIn];
+                let iOut = iReg + i - iEq;
+                if (eType == IN_INDEX_ROWID) {
+                    pIn.addrInTop = addOp2(v, OP_Rowid, iTab, iOut);
+                } else {
+                    var iCol = 0;
+                    if (bMap) {
+                        iCol = aiMap[iMap];
+                        iMap += 1;
+                    }
+                    pIn.addrInTop = addOp3(v, OP_Column, iTab, iCol, iOut);
+                }
+                addOp1(v, OP_IsNull, iOut);
+                if (i == iEq) {
+                    pIn.iCur = iTab;
+                    pIn.eEndLoopOp = if (bRev != 0) { OP_Prev } else { OP_Next };
+                    if (iEq > 0) {
+                        pIn.iBase = iReg - i;
+                        pIn.nPrefix = i;
+                    } else {
+                        pIn.nPrefix = 0;
+                    }
+                } else {
+                    pIn.eEndLoopOp = OP_Noop;
+                }
+                iIn += 1;
+            }
+        }
+        if (iEq > 0 && (pLoop.wsFlags & (WHERE_IN_SEEKSCAN | WHERE_VIRTUALTABLE)) == 0) {
+            addOp3(v, OP_SeekHit, pLevel.iIdxCur, 0, iEq);
+        }
+    }
+
+    # As an optimization, try to disable the WHERE clause term that is driving the index as it will always be
+    # true. But do not disable the term unless we are certain that the term is not a transitive constraint.
+    # For an example of where that does not work, see https://sqlite.org/forum/forumpost/eb8613976a
+    # (2021-05-04)
+    if ((levelLoop(pLevel).wsFlags & WHERE_TRANSCONS) == 0 || (pTerm.eOperator & WO_EQUIV) == 0) {
+        disableTerm(pLevel, pTerm);
+    }
+    return iReg;
+}
+
+# Codes the == and IN constraints of the index loop of pLevel into consecutive registers, after a skip-scan's
+# first nSkip columns, and returns (the first register, the affinity string of the index with BLOB for each
+# equality whose comparison needs no affinity). nExtraReg more registers follow them for an inequality.
+# C: codeAllEqualityTerms (*pzAff is the second value)
+safe func codeAllEqualityTerms(pParse0: Parse, pLevel0: WhereLevel, bRev: int,
+                               nExtraReg: int): (int, list[uint8]) {
+    let pParse = pParse0;
+    let pLevel = pLevel0;
+    let v = pParse.pVdbe.unwrap();
+    let pLoop = levelLoop(pLevel);
+    let nEq = pLoop.nEq;
+    let nSkip = pLoop.nSkip;
+    let pIdx = pLoop.pIndex.unwrap();
+
+    # Figure out how many memory cells we will need then allocate them.
+    var regBase = pParse.nMem + 1;
+    let nReg = nEq + nExtraReg;
+    pParse.nMem += nReg;
+
+    var zAff = indexAffinityStr(pIdx);
+
+    if (nSkip != 0) {
+        let iIdxCur = pLevel.iIdxCur;
+        addOp3(v, OP_Null, 0, regBase, regBase + nSkip - 1);
+        addOp1(v, if (bRev != 0) { OP_Last } else { OP_Rewind }, iIdxCur);
+        let j = addOp0(v, OP_Goto);
+        pLevel.addrSkip = addOp4Int(v, if (bRev != 0) { OP_SeekLT } else { OP_SeekGT }, iIdxCur, 0, regBase,
+                                    nSkip);
+        jumpHere(v, j);
+        for (k in 0..nSkip) {
+            addOp3(v, OP_Column, iIdxCur, k, regBase + k);
+        }
+    }
+
+    # Evaluate the equality constraints
+    var j = nSkip;
+    while (j < nEq) {
+        let pTerm = loopTerm(pLoop, j);
+        let r1 = codeEqualityTerm(pParse, pTerm, pLevel, j, bRev, regBase + j);
+        if (r1 != regBase + j) {
+            if (nReg == 1) {
+                releaseTempReg(pParse, regBase);
+                regBase = r1;
+            } else {
+                addOp2(v, OP_Copy, r1, regBase + j);
+            }
+        }
+        if ((pTerm.eOperator & WO_IN) != 0) {
+            if ((pTerm.pExpr.unwrap().flags & EP_xIsSelect) != 0) {
+                # No affinity ever needs to be (or should be) applied to a value from the RHS of an "? IN
+                # (SELECT ...)" expression. The sqlite3FindInIndex() routine has already ensured that the
+                # affinity of the comparison has been applied to the value.
+                zAff[j] = SQLITE_AFF_BLOB as uint8;
+            }
+        } else if ((pTerm.eOperator & WO_ISNULL) == 0) {
+            let pRight = pTerm.pExpr.unwrap().pRight.unwrap();
+            if ((pTerm.wtFlags & TERM_IS) == 0 && exprCanBeNull(pRight)) {
+                addOp2(v, OP_IsNull, regBase + j, pLevel.addrBrk);
+            }
+            if (pParse.nErr == 0) {
+                if (compareAffinity(pRight, affAt(zAff, j)) == SQLITE_AFF_BLOB) {
+                    zAff[j] = SQLITE_AFF_BLOB as uint8;
+                }
+                if (exprNeedsNoAffinityChange(pRight, affAt(zAff, j))) {
+                    zAff[j] = SQLITE_AFF_BLOB as uint8;
+                }
+            }
+        }
+        j += 1;
+    }
+    return (regBase, zAff);
+}
+
+# If pTerm, the bound just coded, comes from the LIKE optimization, makes its OP_String8 a BLOB on the second
+# pass of the loop (the counter iLikeRepCntr), when the range scans BLOBs instead of strings.
+# C: whereLikeOptimizationStringFixup
+safe func whereLikeOptimizationStringFixup(v: Vdbe, pLevel: WhereLevel, pTerm: WhereTerm): void {
+    if ((pTerm.wtFlags & TERM_LIKEOPT) != 0) {
+        let pOp = getLastOp(v);
+        pOp.p3 = pLevel.iLikeRepCntr >> 1;
+        pOp.p5 = pLevel.iLikeRepCntr & 1;
+    }
+}
+
+# Codes the deferred seek of table cursor iCur to the rowid of index cursor iIdxCur. In a branch of an OR loop
+# or a RIGHT JOIN of a statement that writes nothing, P4 maps the table's columns to the index's, so that
+# OP_Column can read the index instead of seeking.
+# C: codeDeferredSeek
+safe func codeDeferredSeek(pWInfo0: WhereInfo, pIdx: Index, iCur: int, iIdxCur: int): void {
+    let pWInfo = pWInfo0;
+    let pParse = pWInfo.pParse;
+    let v = pParse.pVdbe.unwrap();
+    pWInfo.bDeferredSeek = 1;
+    addOp3(v, OP_DeferredSeek, iIdxCur, 0, iCur);
+    if ((pWInfo.wctrlFlags & (WHERE_OR_SUBCLAUSE | WHERE_RIGHT_JOIN)) != 0
+        && parseToplevel(pParse).writeMask == 0) {
+        let pTab = pIdx.pTable.unwrap();
+        let nCol = pTab.aCol.len();
+        var ai: list[int] = [];
+        for (i in 0..nCol + 1) {
+            ai.push(0);
+        }
+        ai[0] = nCol;
+        for (i in 0..pIdx.nColumn - 1) {
+            let x1 = pIdx.aiColumn[i];
+            let x2 = tableColumnToStorage(pTab, x1);
+            if (x1 >= 0) {
+                ai[x2 + 1] = i + 1;
+            }
+        }
+        changeP4IntArray(v, -1, ai);
+    }
+}
+
+# Codes the first nReg values of the vector p into the registers from iReg, or the value of the scalar p (nReg
+# is then 1) into iReg.
+# C: codeExprOrVector
+safe func codeExprOrVector(pParse: Parse, p: Option[Expr], iReg: int, nReg: int): void {
+    match (p) {
+        Some(e) => {
+            if (exprIsVector(e)) {
+                if ((e.flags & EP_xIsSelect) != 0) {
+                    let v = pParse.pVdbe.unwrap();
+                    let iSelect = codeSubselect(pParse, e);
+                    addOp3(v, OP_Copy, iSelect, iReg, nReg - 1);
+                } else {
+                    let pList = e.pList.unwrap();
+                    for (i in 0..nReg) {
+                        exprCode(pParse, pList.a[i].pExpr, iReg + i);
+                    }
+                }
+                return;
+            }
+        }
+        None => {}
+    }
+    exprCode(pParse, p, iReg);
+}
+
+# Marks TERM_CODED the terms of pWC that the WHERE clause pTruth of the partial index driving the loop makes
+# true.
+# C: whereApplyPartialIndexConstraints
+safe func whereApplyPartialIndexConstraints(pTruth0: Expr, iTabCur: int, pWC: WhereClause): void {
+    var pTruth = pTruth0;
+    while (pTruth.op == TK_AND) {
+        whereApplyPartialIndexConstraints(pTruth.pLeft.unwrap(), iTabCur, pWC);
+        pTruth = pTruth.pRight.unwrap();
+    }
+    for (i in 0..pWC.nTerm) {
+        let pTerm = pWC.a[i];
+        if ((pTerm.wtFlags & TERM_CODED) != 0) {
+            continue;
+        }
+        if (exprCompare(None, pTerm.pExpr, Some(pTruth), iTabCur) == 0) {
+            pTerm.wtFlags = pTerm.wtFlags | TERM_CODED;
+        }
+    }
+}
+
+# Right after the OP_Filter of level iLevel, codes the Bloom filters of the inner loops that are ready, before
+# the index lookup: a filter is much faster than a lookup. Each one coded is cleared from its level, so that
+# it is not tested again there.
+# C: filterPullDown
+safe func filterPullDown(pParse: Parse, pWInfo: WhereInfo, iLevel0: int, addrNxt: int, notReady: uint64): void {
+    var iLevel = iLevel0 + 1;
+    while (iLevel < pWInfo.nLevel) {
+        let pLevel = pWInfo.a[iLevel];
+        iLevel += 1;
+        let pLoop = levelLoop(pLevel);
+        if (pLevel.regFilter == 0) {
+            continue;
+        }
+        if (pLoop.nSkip != 0) {
+            continue;
+        }
+        if ((pLoop.prereq & notReady) != 0) {
+            continue;
+        }
+        pLevel.addrBrk = addrNxt;
+        let v = pParse.pVdbe.unwrap();
+        if ((pLoop.wsFlags & WHERE_IPK) != 0) {
+            let pTerm = loopTerm(pLoop, 0);
+            var regRowid = getTempReg(pParse);
+            regRowid = codeEqualityTerm(pParse, pTerm, pLevel, 0, 0, regRowid);
+            addOp2(v, OP_MustBeInt, regRowid, addrNxt);
+            addOp4Int(v, OP_Filter, pLevel.regFilter, addrNxt, regRowid, 1);
+        } else {
+            let nEq = pLoop.nEq;
+            let r = codeAllEqualityTerms(pParse, pLevel, 0, 0);
+            let r1 = r.0;
+            codeApplyAffinity(pParse, r1, nEq, r.1, 0);
+            addOp4Int(v, OP_Filter, pLevel.regFilter, addrNxt, r1, nEq);
+        }
+        pLevel.regFilter = 0;
+        pLevel.addrBrk = 0;
+    }
+}
+
+# True if the index loop pLoop, which uses an IN operator, visits at most one row for each key: its index is
+# UNIQUE, and every column of the key has an == constraint (IS and IS NULL can match several NULLs).
+# C: whereLoopIsOneRow
+func whereLoopIsOneRow(pLoop: WhereLoop): bool {
+    let pIdx = pLoop.pIndex.unwrap();
+    if (pIdx.onError != 0 && pLoop.nSkip == 0 && pLoop.nEq == pIdx.nKeyCol) {
+        for (ii in 0..pLoop.nEq) {
+            if ((loopTerm(pLoop, ii).eOperator & (WO_IS | WO_ISNULL)) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+# The opcodes that start an index scan, by (start constrained, start inclusive, reverse), and that end it, by
+# (reverse, end inclusive).
+# C: aStartOp and aEndOp of sqlite3WhereCodeOneLoopStart
+func startOp(i: int): int {
+    if (i == 2) {
+        return OP_Rewind;
+    } else if (i == 3) {
+        return OP_Last;
+    } else if (i == 4) {
+        return OP_SeekGT;
+    } else if (i == 5) {
+        return OP_SeekLT;
+    } else if (i == 6) {
+        return OP_SeekGE;
+    } else if (i == 7) {
+        return OP_SeekLE;
+    }
+    return 0;
+}
+
+func endOp(i: int): int {
+    if (i == 0) {
+        return OP_IdxGE;
+    } else if (i == 1) {
+        return OP_IdxGT;
+    } else if (i == 2) {
+        return OP_IdxLE;
+    }
+    return OP_IdxLT;
+}
+
+# The seek opcode of a rowid range, by the comparison TK_GT, TK_LE, TK_LT, TK_GE (in that order from TK_GT).
+# C: aMoveOp of sqlite3WhereCodeOneLoopStart
+func moveOp(i: int): int {
+    if (i == 0) {
+        return OP_SeekGT;
+    } else if (i == 1) {
+        return OP_SeekLE;
+    } else if (i == 2) {
+        return OP_SeekLT;
+    }
+    return OP_SeekGE;
+}
+
+# Codes the start of the loop of level iLevel (pLevel), and returns the tables ready after it: notReady less
+# the table of the loop. The loop is one of: a co-routine's rows; a virtual table (E23); a rowid looked up
+# (case 2) or a range of rowids (case 3); an index scan with == or IN constraints on its first columns and
+# perhaps a range on the next (case 4); the OR optimization, a loop per term of an OR, each coded by a nested
+# sqlite3WhereBegin (case 5); a full scan (case 6). Then come the tests of the terms of the WHERE clause the
+# loop can evaluate, those an index covers first; the transitive constraints; and the records of the matches
+# of a RIGHT or LEFT JOIN, whose WHERE terms are tested after them.
+# C: sqlite3WhereCodeOneLoopStart
+pub safe func whereCodeOneLoopStart(pParse0: Parse, v: Vdbe, pWInfo0: WhereInfo, iLevel: int, pLevel0: WhereLevel,
+                                    notReady: uint64): uint64 {
+    let pParse = pParse0;
+    let pWInfo = pWInfo0;
+    let pLevel = pLevel0;
+    let pWC = pWInfo.sWC;
+    let db = pParse.db;
+    let pLoop = levelLoop(pLevel);
+    let pTabList = pWInfo.pTabList.unwrap();
+    let pTabItem = pTabList.a[pLevel.iFrom];
+    let iCur = pTabItem.iCursor;
+    pLevel.notReady = notReady & bnot whereGetMask(pWInfo.sMaskSet, iCur);
+    let bRev = ((pWInfo.revMask >> (iLevel as uint64)) & 1) as int;
+    var iRowidReg = 0;
+    var iReleaseReg = 0;
+    var pIdx: Option[Index] = None;
+
+    # Create labels for the "break" and "continue" instructions for the current loop. Jump to addrBrk to break
+    # out of a loop. Jump to cont to go immediately to the next iteration of the loop.
+    #
+    # When there is an IN operator, we also have a "addrNxt" label that means to continue with the next IN
+    # value combination. When there are no IN operators in the constraints, the "addrNxt" label is the same as
+    # "addrBrk".
+    let addrBrk = makeLabel(pParse);
+    pLevel.addrBrk = addrBrk;
+    pLevel.addrNxt = addrBrk;
+    let addrCont = makeLabel(pParse);
+    pLevel.addrCont = addrCont;
+
+    # If this is the right table of a LEFT OUTER JOIN, allocate and initialize a memory cell that records if
+    # this table matches any row of the left table of the join.
+    if (pLevel.iFrom > 0 && (pTabItem.jointype & JT_LEFT) != 0) {
+        pParse.nMem += 1;
+        pLevel.iLeftJoin = pParse.nMem;
+        addOp2(v, OP_Integer, 0, pLevel.iLeftJoin);
+    }
+
+    # Compute a safe address to jump to if we discover that the table for this loop is empty and can never
+    # contribute content.
+    var jh = iLevel;
+    while (jh > 0) {
+        if (pWInfo.a[jh].iLeftJoin != 0) {
+            break;
+        }
+        if (pWInfo.a[jh].pRJ != None) {
+            break;
+        }
+        jh -= 1;
+    }
+    let addrHalt = pWInfo.a[jh].addrBrk;
+
+    if (pTabItem.viaCoroutine) {
+        # Special case of a FROM clause subquery implemented as a co-routine
+        let regYield = pTabItem.regReturn;
+        addOp3(v, OP_InitCoroutine, regYield, 0, pTabItem.addrFillSub);
+        pLevel.p2 = addOp2(v, OP_Yield, regYield, addrBrk);
+        pLevel.op = OP_Goto;
+    } else if ((pLoop.wsFlags & WHERE_VIRTUALTABLE) != 0) {
+        # Case 1: The table is a virtual-table. Use the VFilter and VNext to access the data.
+        panic("wherecode: the loop of a virtual table comes with E23");
+    } else if ((pLoop.wsFlags & WHERE_IPK) != 0 && (pLoop.wsFlags & (WHERE_COLUMN_IN | WHERE_COLUMN_EQ)) != 0) {
+        # Case 2: We can directly reference a single row using an equality comparison against the ROWID
+        # field. Or we reference multiple rows using a "rowid IN (...)" construct.
+        let pTerm = loopTerm(pLoop, 0);
+        pParse.nMem += 1;
+        iReleaseReg = pParse.nMem;
+        iRowidReg = codeEqualityTerm(pParse, pTerm, pLevel, 0, bRev, iReleaseReg);
+        if (iRowidReg != iReleaseReg) {
+            releaseTempReg(pParse, iReleaseReg);
+        }
+        let addrNxt = pLevel.addrNxt;
+        if (pLevel.regFilter != 0) {
+            addOp2(v, OP_MustBeInt, iRowidReg, addrNxt);
+            addOp4Int(v, OP_Filter, pLevel.regFilter, addrNxt, iRowidReg, 1);
+            filterPullDown(pParse, pWInfo, iLevel, addrNxt, notReady);
+        }
+        addOp3(v, OP_SeekRowid, iCur, addrNxt, iRowidReg);
+        pLevel.op = OP_Noop;
+    } else if ((pLoop.wsFlags & WHERE_IPK) != 0 && (pLoop.wsFlags & WHERE_COLUMN_RANGE) != 0) {
+        # Case 3: We have an inequality comparison against the ROWID field.
+        var testOp = OP_Noop;
+        var memEndValue = 0;
+        var k = 0;
+        var pStart: Option[WhereTerm] = None;
+        var pEnd: Option[WhereTerm] = None;
+        if ((pLoop.wsFlags & WHERE_BTM_LIMIT) != 0) {
+            pStart = pLoop.aLTerm[k];
+            k += 1;
+        }
+        if ((pLoop.wsFlags & WHERE_TOP_LIMIT) != 0) {
+            pEnd = pLoop.aLTerm[k];
+            k += 1;
+        }
+        if (bRev != 0) {
+            let pSwap: Option[WhereTerm] = pStart;
+            pStart = pEnd;
+            pEnd = pSwap;
+        }
+        match (pStart) {
+            Some(ps) => {
+                let pX = ps.pExpr.unwrap();
+                var r1 = 0;
+                var rTemp = 0;
+                var op = 0;
+                if (exprIsVector(pX.pRight.unwrap())) {
+                    rTemp = getTempReg(pParse);
+                    r1 = rTemp;
+                    codeExprOrVector(pParse, pX.pRight, r1, 1);
+                    op = moveOp(((pX.op - TK_GT - 1) & 0x3) | 0x1);
+                } else {
+                    let rt = exprCodeTemp(pParse, pX.pRight);
+                    r1 = rt.0;
+                    rTemp = rt.1;
+                    disableTerm(pLevel, ps);
+                    op = moveOp(pX.op - TK_GT);
+                }
+                addOp3(v, op, iCur, addrBrk, r1);
+                releaseTempReg(pParse, rTemp);
+            }
+            None => {
+                addOp2(v, if (bRev != 0) { OP_Last } else { OP_Rewind }, iCur, addrHalt);
+            }
+        }
+        match (pEnd) {
+            Some(pe) => {
+                let pX = pe.pExpr.unwrap();
+                pParse.nMem += 1;
+                memEndValue = pParse.nMem;
+                codeExprOrVector(pParse, pX.pRight, memEndValue, 1);
+                let bVector = exprIsVector(pX.pRight.unwrap());
+                if (!bVector && (pX.op == TK_LT || pX.op == TK_GT)) {
+                    testOp = if (bRev != 0) { OP_Le } else { OP_Ge };
+                } else {
+                    testOp = if (bRev != 0) { OP_Lt } else { OP_Gt };
+                }
+                if (!bVector) {
+                    disableTerm(pLevel, pe);
+                }
+            }
+            None => {}
+        }
+        let start = currentAddr(v);
+        pLevel.op = if (bRev != 0) { OP_Prev } else { OP_Next };
+        pLevel.p1 = iCur;
+        pLevel.p2 = start;
+        if (testOp != OP_Noop) {
+            pParse.nMem += 1;
+            iRowidReg = pParse.nMem;
+            addOp2(v, OP_Rowid, iCur, iRowidReg);
+            addOp3(v, testOp, memEndValue, addrBrk, iRowidReg);
+            changeP5(v, SQLITE_AFF_NUMERIC | SQLITE_JUMPIFNULL);
+        }
+    } else if ((pLoop.wsFlags & WHERE_INDEXED) != 0) {
+        # Case 4: A scan using an index.
+        #
+        #         The WHERE clause may contain zero or more equality terms ("==" or "IN" operators) that refer
+        #         to the N left-most columns of the index. It may also contain inequality constraints (>, <,
+        #         >= or <=) on the indexed column that immediately follows the N equalities. Only the
+        #         right-most column can be an inequality - the rest must use the "==" and "IN" operators.
+        #
+        #         This case is also used when there are no WHERE clause constraints but an index is selected
+        #         anyway, in order to force the output order to conform to an ORDER BY.
+        let pIx = pLoop.pIndex.unwrap();
+        pIdx = pLoop.pIndex;
+        let nEq = pLoop.nEq;
+        var nBtm = pLoop.nBtm;
+        var nTop = pLoop.nTop;
+        var pRangeStart: Option[WhereTerm] = None;
+        var pRangeEnd: Option[WhereTerm] = None;
+        let iIdxCur = pLevel.iIdxCur;
+        var nExtraReg = 0;
+        var zEndAff: list[uint8] = [];
+        var bSeekPastNull = 0;
+        var bStopAtNull = 0;
+        var regBignull = 0;
+        var addrSeekScan = 0;
+
+        # Find any inequality constraint terms for the start and end of the range.
+        var k = nEq;
+        if ((pLoop.wsFlags & WHERE_BTM_LIMIT) != 0) {
+            pRangeStart = pLoop.aLTerm[k];
+            k += 1;
+            nExtraReg = maxInt(nExtraReg, pLoop.nBtm);
+        }
+        if ((pLoop.wsFlags & WHERE_TOP_LIMIT) != 0) {
+            pRangeEnd = pLoop.aLTerm[k];
+            k += 1;
+            nExtraReg = maxInt(nExtraReg, pLoop.nTop);
+            if ((loopTerm(pLoop, k - 1).wtFlags & TERM_LIKEOPT) != 0) {
+                # LIKE opt constraints occur in pairs
+                pParse.nMem += 1;
+                pLevel.iLikeRepCntr = pParse.nMem;
+                addOp2(v, OP_Integer, 1, pLevel.iLikeRepCntr);
+                pLevel.addrLikeRep = currentAddr(v);
+                # iLikeRepCntr actually stores 2x the counter register number. The bottom bit indicates whether
+                # the search order is ASC or DESC.
+                pLevel.iLikeRepCntr = pLevel.iLikeRepCntr << 1;
+                let bDesc = if (pIx.aSortOrder[nEq] == SQLITE_SO_DESC) { 1 } else { 0 };
+                pLevel.iLikeRepCntr = pLevel.iLikeRepCntr | (bRev ^ bDesc);
+            }
+            if (pRangeStart == None) {
+                let jc = pIx.aiColumn[nEq];
+                if ((jc >= 0 && pIx.pTable.unwrap().aCol[jc].notNull == 0) || jc == XN_EXPR) {
+                    bSeekPastNull = 1;
+                }
+            }
+        }
+
+        # If the WHERE_BIGNULL_SORT flag is set, then index column nEq uses a non-default "big-null" sort
+        # (either ASC NULLS LAST or DESC NULLS FIRST). In both cases separate ordered scans are made of those
+        # index entries for which the column is null and for those for which it is not. For an ASC sort, the
+        # non-NULL entries are scanned first. For DESC, NULL entries are scanned first.
+        if ((pLoop.wsFlags & (WHERE_TOP_LIMIT | WHERE_BTM_LIMIT)) == 0
+            && (pLoop.wsFlags & WHERE_BIGNULL_SORT) != 0) {
+            nExtraReg = 1;
+            bSeekPastNull = 1;
+            pParse.nMem += 1;
+            regBignull = pParse.nMem;
+            pLevel.regBignull = regBignull;
+            if (pLevel.iLeftJoin != 0) {
+                addOp2(v, OP_Integer, 0, regBignull);
+            }
+            pLevel.addrBignull = makeLabel(pParse);
+        }
+
+        # If we are doing a reverse order scan on an ascending index, or a forward order scan on a descending
+        # index, interchange the start and end terms (pRangeStart and pRangeEnd).
+        if (nEq < pIx.nColumn && bRev == (if (pIx.aSortOrder[nEq] == SQLITE_SO_ASC) { 1 } else { 0 })) {
+            let pSwap: Option[WhereTerm] = pRangeEnd;
+            pRangeEnd = pRangeStart;
+            pRangeStart = pSwap;
+            let bSwap = bSeekPastNull;
+            bSeekPastNull = bStopAtNull;
+            bStopAtNull = bSwap;
+            let nSwap = nBtm;
+            nBtm = nTop;
+            nTop = nSwap;
+        }
+
+        if (iLevel > 0 && (pLoop.wsFlags & WHERE_IN_SEEKSCAN) != 0) {
+            # In case OP_SeekScan is used, ensure that the index cursor does not point to a valid row for the
+            # first iteration of this loop.
+            addOp1(v, OP_NullRow, iIdxCur);
+        }
+
+        # Generate code to evaluate all constraint terms using == or IN and store the values of those terms in
+        # an array of registers starting at regBase.
+        let rb = codeAllEqualityTerms(pParse, pLevel, bRev, nExtraReg);
+        let regBase = rb.0;
+        var zStartAff = rb.1;
+        if (nTop != 0) {
+            var kk = nEq;
+            while (kk < zStartAff.len()) {
+                zEndAff.push(zStartAff[kk]);
+                kk += 1;
+            }
+        }
+        let addrNxt = if (regBignull != 0) { pLevel.addrBignull } else { pLevel.addrNxt };
+
+        var startEq = 1;
+        var endEq = 1;
+        match (pRangeStart) {
+            Some(t) => {
+                startEq = if ((t.eOperator & (WO_LE | WO_GE)) != 0) { 1 } else { 0 };
+            }
+            None => {}
+        }
+        match (pRangeEnd) {
+            Some(t) => {
+                endEq = if ((t.eOperator & (WO_LE | WO_GE)) != 0) { 1 } else { 0 };
+            }
+            None => {}
+        }
+        var start_constraints = if (pRangeStart != None || nEq > 0) { 1 } else { 0 };
+
+        # Seek the index cursor to the start of the range.
+        var nConstraint = nEq;
+        match (pRangeStart) {
+            Some(prs) => {
+                let pRight = prs.pExpr.unwrap().pRight;
+                codeExprOrVector(pParse, pRight, regBase + nEq, nBtm);
+                whereLikeOptimizationStringFixup(v, pLevel, prs);
+                if ((prs.wtFlags & TERM_VNULL) == 0 && exprCanBeNull(pRight.unwrap())) {
+                    addOp2(v, OP_IsNull, regBase + nEq, addrNxt);
+                }
+                zStartAff = updateRangeAffinityStr(pRight.unwrap(), nBtm, zStartAff, nEq);
+                nConstraint += nBtm;
+                if (!exprIsVector(pRight.unwrap())) {
+                    disableTerm(pLevel, prs);
+                } else {
+                    startEq = 1;
+                }
+                bSeekPastNull = 0;
+            }
+            None => {
+                if (bSeekPastNull != 0) {
+                    startEq = 0;
+                    addOp2(v, OP_Null, 0, regBase + nEq);
+                    start_constraints = 1;
+                    nConstraint += 1;
+                } else if (regBignull != 0) {
+                    addOp2(v, OP_Null, 0, regBase + nEq);
+                    start_constraints = 1;
+                    nConstraint += 1;
+                }
+            }
+        }
+        codeApplyAffinity(pParse, regBase, nConstraint - bSeekPastNull, zStartAff, 0);
+        if (pLoop.nSkip > 0 && nConstraint == pLoop.nSkip) {
+            # The skip-scan logic inside the call to codeAllEqualityConstraints() above has already left the
+            # cursor sitting on the correct row, so no further seeking is needed
+        } else {
+            if (regBignull != 0) {
+                addOp2(v, OP_Integer, 1, regBignull);
+            }
+            if (pLevel.regFilter != 0) {
+                addOp4Int(v, OP_Filter, pLevel.regFilter, addrNxt, regBase, nEq);
+                filterPullDown(pParse, pWInfo, iLevel, addrNxt, notReady);
+            }
+            var op = startOp((start_constraints << 2) + (startEq << 1) + bRev);
+            if ((pLoop.wsFlags & WHERE_IN_SEEKSCAN) != 0 && op == OP_SeekGE) {
+                # TUNING: The OP_SeekScan opcode seeks to reduce the number of expensive seek operations by
+                # replacing a single seek with 1 or more step operations. The cost of a seek is proportional to
+                # the logarithm of the of the number of entries in the tree, so basing the number of steps to
+                # try on the estimated number of rows in the btree seems like a good guess.
+                addrSeekScan = addOp1(v, OP_SeekScan, (pIx.aiRowLogEst[0] + 9) / 10);
+                if (pRangeStart != None || pRangeEnd != None) {
+                    changeP5(v, 1);
+                    changeP2(v, addrSeekScan, currentAddr(v) + 1);
+                    addrSeekScan = 0;
+                }
+            }
+            addOp4Int(v, op, iIdxCur, addrNxt, regBase, nConstraint);
+            if (regBignull != 0) {
+                addOp2(v, OP_Goto, 0, currentAddr(v) + 2);
+                op = startOp((if (nConstraint > 1) { 1 } else { 0 }) * 4 + 2 + bRev);
+                addOp4Int(v, op, iIdxCur, addrNxt, regBase, nConstraint - startEq);
+            }
+        }
+
+        # Load the value for the inequality constraint at the end of the range (if any).
+        nConstraint = nEq;
+        match (pRangeEnd) {
+            Some(pre) => {
+                let pRight = pre.pExpr.unwrap().pRight;
+                codeExprOrVector(pParse, pRight, regBase + nEq, nTop);
+                whereLikeOptimizationStringFixup(v, pLevel, pre);
+                if ((pre.wtFlags & TERM_VNULL) == 0 && exprCanBeNull(pRight.unwrap())) {
+                    addOp2(v, OP_IsNull, regBase + nEq, addrNxt);
+                }
+                zEndAff = updateRangeAffinityStr(pRight.unwrap(), nTop, zEndAff, 0);
+                codeApplyAffinity(pParse, regBase + nEq, nTop, zEndAff, 0);
+                nConstraint += nTop;
+                if (!exprIsVector(pRight.unwrap())) {
+                    disableTerm(pLevel, pre);
+                } else {
+                    endEq = 1;
+                }
+            }
+            None => {
+                if (bStopAtNull != 0) {
+                    if (regBignull == 0) {
+                        addOp2(v, OP_Null, 0, regBase + nEq);
+                        endEq = 0;
+                    }
+                    nConstraint += 1;
+                }
+            }
+        }
+
+        # Top of the loop body
+        pLevel.p2 = currentAddr(v);
+
+        # Check if the index cursor is past the end of the range.
+        if (nConstraint != 0) {
+            if (regBignull != 0) {
+                # Except, skip the end-of-range check while doing the NULL-scan
+                addOp2(v, OP_IfNot, regBignull, currentAddr(v) + 3);
+            }
+            addOp4Int(v, endOp(bRev * 2 + endEq), iIdxCur, addrNxt, regBase, nConstraint);
+            if (addrSeekScan != 0) {
+                jumpHere(v, addrSeekScan);
+            }
+        }
+        if (regBignull != 0) {
+            # During a NULL-scan, check to see if we have reached the end of the NULLs
+            addOp2(v, OP_If, regBignull, currentAddr(v) + 2);
+            addOp4Int(v, endOp(bRev * 2 + bSeekPastNull), iIdxCur, addrNxt, regBase, nConstraint + bSeekPastNull);
+        }
+
+        if ((pLoop.wsFlags & WHERE_IN_EARLYOUT) != 0) {
+            addOp3(v, OP_SeekHit, iIdxCur, nEq, nEq);
+        }
+
+        # Seek the table cursor, if required
+        let omitTable = (pLoop.wsFlags & WHERE_IDX_ONLY) != 0
+            && (pWInfo.wctrlFlags & (WHERE_OR_SUBCLAUSE | WHERE_RIGHT_JOIN)) == 0;
+        if (omitTable) {
+            # pIdx is a covering index. No need to access the main table.
+        } else if (hasRowid(pIx.pTable.unwrap())) {
+            codeDeferredSeek(pWInfo, pIx, iCur, iIdxCur);
+        } else if (iCur != iIdxCur) {
+            let pPk = primaryKeyIndex(pIx.pTable.unwrap()).unwrap();
+            iRowidReg = getTempRange(pParse, pPk.nKeyCol);
+            for (jj in 0..pPk.nKeyCol) {
+                let kc = tableColumnToIndex(pIx, pPk.aiColumn[jj]);
+                addOp3(v, OP_Column, iIdxCur, kc, iRowidReg + jj);
+            }
+            addOp4Int(v, OP_NotFound, iCur, addrCont, iRowidReg, pPk.nKeyCol);
+        }
+
+        if (pLevel.iLeftJoin == 0) {
+            # If a partial index is driving the loop, try to eliminate WHERE clause terms from the query that
+            # must be true due to the WHERE clause of the partial index.
+            #
+            # 2019-11-02 ticket 623eff57e76d45f6: This optimization does not work for a LEFT JOIN.
+            match (pIx.pPartIdxWhere) {
+                Some(w) => {
+                    whereApplyPartialIndexConstraints(w, iCur, pWC);
+                }
+                None => {}
+            }
+        }
+
+        # Record the instruction used to terminate the loop.
+        if ((pLoop.wsFlags & WHERE_ONEROW) != 0
+            || (pLevel.nIn != 0 && regBignull == 0 && whereLoopIsOneRow(pLoop))) {
+            pLevel.op = OP_Noop;
+        } else if (bRev != 0) {
+            pLevel.op = OP_Prev;
+        } else {
+            pLevel.op = OP_Next;
+        }
+        pLevel.p1 = iIdxCur;
+        pLevel.p3 = if ((pLoop.wsFlags & WHERE_UNQ_WANTED) != 0) { 1 } else { 0 };
+        if ((pLoop.wsFlags & WHERE_CONSTRAINT) == 0) {
+            pLevel.p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;
+        }
+        if (omitTable) {
+            pIdx = None;
+        }
+    } else if ((pLoop.wsFlags & WHERE_MULTI_OR) != 0) {
+        # Case 5: Two or more separately indexed terms connected by OR. Each term is a sub-WHERE loop coded
+        # by sqlite3WhereBegin, whose body records the rowid (or PRIMARY KEY) in a RowSet (or ephemeral index),
+        # skips the rows already seen, and calls the main loop body as a subroutine (OP_Gosub to iLoopBody).
+        let iCovCur = pParse.nTab;
+        pParse.nTab += 1;
+        pParse.nMem += 1;
+        let regReturn = pParse.nMem;
+        var regRowset = 0;
+        var regRowid = 0;
+        let iLoopBody = makeLabel(pParse);
+        var untestedTerms = 0;
+        var pAndExpr: Option[Expr] = None;
+        let pTab = pTabItem.pTab.unwrap();
+        var pCov: Option[Index] = None;
+        let pTerm = loopTerm(pLoop, 0);
+        let pOrWc = pTerm.pOrInfo.unwrap().wc;
+        pLevel.op = OP_Return;
+        pLevel.p1 = regReturn;
+
+        # Set up a new SrcList in pOrTab containing the table being scanned by this loop in the a[0] slot and
+        # all notReady tables in a[1..] slots. This becomes the SrcList in the recursive call to
+        # sqlite3WhereBegin().
+        var pOrTab = pTabList;
+        if (pWInfo.nLevel > 1) {
+            let nNotReady = pWInfo.nLevel - iLevel - 1;
+            let pNewTab = SrcList();
+            pNewTab.nAlloc = nNotReady + 1;
+            pNewTab.a.push(srcItemCopy(pTabItem));
+            for (k in 1..nNotReady + 1) {
+                pNewTab.a.push(srcItemCopy(pTabList.a[pWInfo.a[iLevel + k].iFrom]));
+            }
+            pOrTab = pNewTab;
+        }
+
+        # Initialize the rowset register to contain NULL. An SQL NULL is equivalent to an empty rowset. Or,
+        # create an ephemeral index capable of holding primary keys in the case of a WITHOUT ROWID.
+        #
+        # Also initialize regReturn to contain the address of the instruction immediately following the
+        # OP_Return at the bottom of the loop. This is required in a few obscure LEFT JOIN cases where control
+        # jumps over the top of the loop into the body of it.
+        if ((pWInfo.wctrlFlags & WHERE_DUPLICATES_OK) == 0) {
+            if (hasRowid(pTab)) {
+                pParse.nMem += 1;
+                regRowset = pParse.nMem;
+                addOp2(v, OP_Null, 0, regRowset);
+            } else {
+                let pPk = primaryKeyIndex(pTab).unwrap();
+                regRowset = pParse.nTab;
+                pParse.nTab += 1;
+                addOp2(v, OP_OpenEphemeral, regRowset, pPk.nKeyCol);
+                setP4KeyInfo(pParse, pPk);
+            }
+            pParse.nMem += 1;
+            regRowid = pParse.nMem;
+        }
+        let iRetInit = addOp2(v, OP_Integer, 0, regReturn);
+
+        # If the original WHERE clause is z of the form: (x1 OR x2 OR ...) AND y, then for every term xN,
+        # evaluate as the subexpression: xN AND y. That way, terms in y that are factored into the disjunction
+        # will be picked up by the recursive calls to sqlite3WhereBegin() below. Only the "interesting" terms
+        # are used: not from the ON or USING clause of a LEFT JOIN, usable as indices, not slices of a vector
+        # (2022-02-04), and with no subquery (2022-03-03, tag-20220303a).
+        if (pWC.nTerm > 1) {
+            for (iTerm in 0..pWC.nTerm) {
+                let pT = pWC.a[iTerm];
+                if (pT == pTerm) {
+                    continue;
+                }
+                if ((pT.wtFlags & (TERM_VIRTUAL | TERM_CODED | TERM_SLICE)) != 0) {
+                    continue;
+                }
+                if ((pT.eOperator & WO_ALL) == 0) {
+                    continue;
+                }
+                if ((pT.pExpr.unwrap().flags & EP_Subquery) != 0) {
+                    continue;
+                }
+                pAndExpr = exprAnd(pParse, pAndExpr, exprDup(db, pT.pExpr, 0));
+            }
+            if (pAndExpr != None) {
+                # The extra 0x10000 bit on the opcode is masked off and does not become part of the new
+                # Expr.op. However, it does make the op==TK_AND comparison inside of sqlite3PExpr() false, and
+                # this prevents sqlite3PExpr() from applying the AND short-circuit optimization, which we do
+                # not want here.
+                pAndExpr = pExpr(pParse, TK_AND | 0x10000, None, pAndExpr);
+            }
+        }
+
+        # Run a separate WHERE clause for each term of the OR clause. After eliminating duplicates from other
+        # WHERE clauses, the action for each sub-WHERE clause is to to invoke the main loop body as a
+        # subroutine.
+        vdbeExplain(pParse, true, "MULTI-INDEX OR", []);
+        for (ii in 0..pOrWc.nTerm) {
+            let pOrTerm = pOrWc.a[ii];
+            if (pOrTerm.leftCursor == iCur || (pOrTerm.eOperator & WO_AND) != 0) {
+                var jmp1 = 0;
+                let pDelete: Option[Expr] = exprDup(db, pOrTerm.pExpr, 0);
+                var pOrExpr: Option[Expr] = pDelete;
+                match (pAndExpr) {
+                    Some(a0) => {
+                        let a = a0;
+                        a.pLeft = pDelete;
+                        pOrExpr = pAndExpr;
+                    }
+                    None => {}
+                }
+                # Loop through table entries that match term pOrTerm.
+                vdbeExplain(pParse, true, "INDEX %d", [PrintfArg.Int(ii + 1)]);
+                let pSubWInfoOpt = whereBegin(pParse, pOrTab, pOrExpr, None, None, None, WHERE_OR_SUBCLAUSE,
+                                              iCovCur);
+                match (pSubWInfoOpt) {
+                    Some(pSubWInfo) => {
+                        let pSubLevel = pSubWInfo.a[0];
+                        whereExplainOneScan(pParse, pOrTab, pSubLevel, 0);
+
+                        # This is the sub-WHERE clause body. First skip over duplicate rows from prior sub-WHERE
+                        # clauses, and record the rowid (or PRIMARY KEY) for the current row so that the same
+                        # row will be skipped in subsequent sub-WHERE clauses.
+                        if ((pWInfo.wctrlFlags & WHERE_DUPLICATES_OK) == 0) {
+                            let iSet = if (ii == pOrWc.nTerm - 1) { -1 } else { ii };
+                            if (hasRowid(pTab)) {
+                                exprCodeGetColumnOfTable(pParse, pTab, iCur, -1, regRowid);
+                                jmp1 = addOp4Int(v, OP_RowSetTest, regRowset, 0, regRowid, iSet);
+                            } else {
+                                let pPk = primaryKeyIndex(pTab).unwrap();
+                                let nPk = pPk.nKeyCol;
+
+                                # Read the PK into an array of temp registers.
+                                let r = getTempRange(pParse, nPk);
+                                for (iPk in 0..nPk) {
+                                    exprCodeGetColumnOfTable(pParse, pTab, iCur, pPk.aiColumn[iPk], r + iPk);
+                                }
+
+                                # Check if the temp table already contains this key. If so, the row has
+                                # already been included in the result set and can be ignored (by jumping past
+                                # the Gosub below). Otherwise, insert the key into the temp table and proceed
+                                # with processing the row. If iSet is zero, assume that the key cannot already
+                                # be present in the temp table. And if iSet is -1, assume that there is no
+                                # need to insert the key into the temp table, as it will never be tested for.
+                                if (iSet != 0) {
+                                    jmp1 = addOp4Int(v, OP_Found, regRowset, 0, r, nPk);
+                                }
+                                if (iSet >= 0) {
+                                    addOp3(v, OP_MakeRecord, r, nPk, regRowid);
+                                    addOp4Int(v, OP_IdxInsert, regRowset, regRowid, r, nPk);
+                                    if (iSet != 0) {
+                                        changeP5(v, OPFLAG_USESEEKRESULT);
+                                    }
+                                }
+
+                                # Release the array of temp registers
+                                releaseTempRange(pParse, r, nPk);
+                            }
+                        }
+
+                        # Invoke the main loop body as a subroutine
+                        addOp2(v, OP_Gosub, regReturn, iLoopBody);
+
+                        # Jump here (skipping the main loop body subroutine) if the current sub-WHERE row is a
+                        # duplicate from prior sub-WHEREs.
+                        if (jmp1 != 0) {
+                            jumpHere(v, jmp1);
+                        }
+
+                        # The pSubWInfo->untestedTerms flag means that this OR term contained one or more AND
+                        # term from a notReady table. The terms from the notReady table could not be tested
+                        # and will need to be tested later.
+                        if (pSubWInfo.untestedTerms != 0) {
+                            untestedTerms = 1;
+                        }
+
+                        # If all of the OR-connected terms are optimized using the same index, and the index
+                        # is opened using the same cursor number by each call to sqlite3WhereBegin() made by
+                        # this loop, it may be possible to use that index as a covering index.
+                        let pSubLoop = levelLoop(pSubLevel);
+                        if ((pSubLoop.wsFlags & WHERE_INDEXED) != 0
+                            && (ii == 0 || pSubLoop.pIndex == pCov)
+                            && (hasRowid(pTab) || !isPrimaryKeyIndex(pSubLoop.pIndex.unwrap()))) {
+                            pCov = pSubLoop.pIndex;
+                        } else {
+                            pCov = None;
+                        }
+                        if (pSubWInfo.bDeferredSeek != 0) {
+                            pWInfo.bDeferredSeek = 1;
+                        }
+
+                        # Finish the loop through table entries that match term pOrTerm.
+                        whereEnd(pSubWInfo);
+                        explainPop(pParse);
+                    }
+                    None => {}
+                }
+            }
+        }
+        explainPop(pParse);
+        pLevel.pCoveringIdx = pCov;
+        if (pCov != None) {
+            pLevel.iIdxCur = iCovCur;
+        }
+        match (pAndExpr) {
+            Some(a0) => {
+                let a = a0;
+                a.pLeft = None;
+            }
+            None => {}
+        }
+        changeP1(v, iRetInit, currentAddr(v));
+        vdbeGoto(v, pLevel.addrBrk);
+        resolveLabel(pParse, v, iLoopBody);
+
+        # Set the P2 operand of the OP_Return opcode that will end the current loop to point to this spot,
+        # which is the top of the next containing loop. The byte-code formatter will use that P2 value as a
+        # hint to indent everything in between the this point and the final OP_Return. See tag-20220407a in
+        # vdbe.c and shell.c
+        pLevel.p2 = currentAddr(v);
+        if (untestedTerms == 0) {
+            disableTerm(pLevel, pTerm);
+        }
+    } else {
+        # Case 6: There is no usable index. We must do a complete scan of the entire table.
+        if (pTabItem.isRecursive) {
+            # Tables marked isRecursive have only a single row that is stored in a pseudo-cursor. No need to
+            # Rewind or Next such cursors.
+            pLevel.op = OP_Noop;
+        } else {
+            pLevel.op = if (bRev != 0) { OP_Prev } else { OP_Next };
+            pLevel.p1 = iCur;
+            pLevel.p2 = 1 + addOp2(v, if (bRev != 0) { OP_Last } else { OP_Rewind }, iCur, addrHalt);
+            pLevel.p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;
+        }
+    }
+
+    # Insert code to test every subexpression that can be completely computed using the current set of
+    # tables. This loop may run between one and three times: iLoop 1 codes only the expressions an index pIdx
+    # covers, 2 the remaining ones without correlated subqueries, 3 all the rest (the "MySQL push-down").
+    var iLoop = if (pIdx != None) { 1 } else { 2 };
+    while (true) {
+        var iNext = 0;
+        for (jt in 0..pWC.nTerm) {
+            let pTerm = pWC.a[jt];
+            var skipLikeAddr = 0;
+            if ((pTerm.wtFlags & (TERM_VIRTUAL | TERM_CODED)) != 0) {
+                continue;
+            }
+            if ((pTerm.prereqAll & pLevel.notReady) != 0) {
+                pWInfo.untestedTerms = 1;
+                continue;
+            }
+            let pE = pTerm.pExpr.unwrap();
+            if ((pTabItem.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0) {
+                if ((pE.flags & (EP_OuterON | EP_InnerON)) == 0) {
+                    # Defer processing WHERE clause constraints until after outer join processing.
+                    # tag-20220513a
+                    continue;
+                } else if ((pTabItem.jointype & JT_LEFT) == JT_LEFT && (pE.flags & EP_OuterON) == 0) {
+                    continue;
+                } else {
+                    let m = whereGetMask(pWInfo.sMaskSet, pE.w);
+                    if ((m & pLevel.notReady) != 0) {
+                        # An ON clause that is not ripe
+                        continue;
+                    }
+                }
+            }
+            if (iLoop == 1 && !exprCoveredByIndex(pTerm.pExpr, pLevel.iTabCur, pIdx.unwrap())) {
+                iNext = 2;
+                continue;
+            }
+            if (iLoop < 3 && (pTerm.wtFlags & TERM_VARSELECT) != 0) {
+                if (iNext == 0) {
+                    iNext = 3;
+                }
+                continue;
+            }
+            if ((pTerm.wtFlags & TERM_LIKECOND) != 0) {
+                # If the TERM_LIKECOND flag is set, that means that the range search is sufficient to guarantee
+                # that the LIKE operator is true, so we can skip the call to the like(A,B) function. But this
+                # only works for strings. So do not skip the call to the function on the pass that compares
+                # BLOBs.
+                let x = pLevel.iLikeRepCntr;
+                if (x > 0) {
+                    skipLikeAddr = addOp1(v, if ((x & 1) != 0) { OP_IfNot } else { OP_If }, x >> 1);
+                }
+            }
+            exprIfFalse(pParse, pTerm.pExpr, addrCont, SQLITE_JUMPIFNULL);
+            if (skipLikeAddr != 0) {
+                jumpHere(v, skipLikeAddr);
+            }
+            pTerm.wtFlags = pTerm.wtFlags | TERM_CODED;
+        }
+        iLoop = iNext;
+        if (iLoop <= 0) {
+            break;
+        }
+    }
+
+    # Insert code to test for implied constraints based on transitivity of the "==" operator.
+    #
+    # Example: If the WHERE clause contains "t1.a=t2.b" and "t2.b=123" and we are coding the t1 loop and the
+    # t2 loop has not yet coded, then we cannot use the "t1.a=t2.b" constraint, but we can code the implied
+    # "t1.a=123" constraint.
+    for (jt in 0..pWC.nBase) {
+        let pTerm = pWC.a[jt];
+        if ((pTerm.wtFlags & (TERM_VIRTUAL | TERM_CODED)) != 0) {
+            continue;
+        }
+        if ((pTerm.eOperator & (WO_EQ | WO_IS)) == 0) {
+            continue;
+        }
+        if ((pTerm.eOperator & WO_EQUIV) == 0) {
+            continue;
+        }
+        if (pTerm.leftCursor != iCur) {
+            continue;
+        }
+        if ((pTabItem.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0) {
+            continue;
+        }
+        let pE = pTerm.pExpr.unwrap();
+        match (whereFindTerm(pWC, iCur, pTerm.leftColumn, notReady, WO_EQ | WO_IN | WO_IS, None)) {
+            Some(pAlt) => {
+                if ((pAlt.wtFlags & TERM_CODED) != 0) {
+                    continue;
+                }
+                let pAltE = pAlt.pExpr.unwrap();
+                if ((pAlt.eOperator & WO_IN) != 0 && (pAltE.flags & EP_xIsSelect) != 0
+                    && pAltE.pSelect.unwrap().pEList.unwrap().a.len() > 1) {
+                    continue;
+                }
+                let sEAlt = exprNodeCopy(pAltE);
+                sEAlt.pLeft = pE.pLeft;
+                let pEAlt: Option[Expr] = Some(sEAlt);
+                exprIfFalse(pParse, pEAlt, addrCont, SQLITE_JUMPIFNULL);
+                pAlt.wtFlags = pAlt.wtFlags | TERM_CODED;
+            }
+            None => {}
+        }
+    }
+
+    # For a RIGHT OUTER JOIN, record the fact that the current row has been matched at least once.
+    match (pLevel.pRJ) {
+        Some(pRJ) => {
+            # pTab is the right-hand table of the RIGHT JOIN. Generate code that will record that the current
+            # row of that table has been matched at least once. This is accomplished by storing the PK for the
+            # row in both the iMatch index and the regBloom Bloom filter.
+            let pTab = pTabItem.pTab.unwrap();
+            var r = 0;
+            var nPk = 0;
+            if (hasRowid(pTab)) {
+                r = getTempRange(pParse, 2);
+                exprCodeGetColumnOfTable(pParse, pTab, pLevel.iTabCur, -1, r + 1);
+                nPk = 1;
+            } else {
+                let pPk = primaryKeyIndex(pTab).unwrap();
+                nPk = pPk.nKeyCol;
+                r = getTempRange(pParse, nPk + 1);
+                for (iPk in 0..nPk) {
+                    exprCodeGetColumnOfTable(pParse, pTab, iCur, pPk.aiColumn[iPk], r + 1 + iPk);
+                }
+            }
+            let jmp1 = addOp4Int(v, OP_Found, pRJ.iMatch, 0, r + 1, nPk);
+            addOp3(v, OP_MakeRecord, r + 1, nPk, r);
+            addOp4Int(v, OP_IdxInsert, pRJ.iMatch, r, r + 1, nPk);
+            addOp4Int(v, OP_FilterAdd, pRJ.regBloom, 0, r + 1, nPk);
+            changeP5(v, OPFLAG_USESEEKRESULT);
+            jumpHere(v, jmp1);
+            releaseTempRange(pParse, r, nPk + 1);
+        }
+        None => {}
+    }
+
+    # For a LEFT OUTER JOIN, generate code that will record the fact that at least one row of the right table
+    # has matched the left table.
+    var bOuterConstraints = false;
+    if (pLevel.iLeftJoin != 0) {
+        pLevel.addrFirst = currentAddr(v);
+        addOp2(v, OP_Integer, 1, pLevel.iLeftJoin);
+        if (pLevel.pRJ == None) {
+            # WHERE clause constraints (C: goto code_outer_join_constraints)
+            bOuterConstraints = true;
+        }
+    }
+
+    match (pLevel.pRJ) {
+        Some(pRJ0) => {
+            # Create a subroutine used to process all interior loops and code of the RIGHT JOIN. During normal
+            # operation, the subroutine will be in-line with the rest of the code. But at the end, a separate
+            # loop will run that invokes this subroutine for unmatched rows of pTab, with all tables to left
+            # begin set to NULL.
+            let pRJ = pRJ0;
+            addOp2(v, OP_BeginSubrtn, 0, pRJ.regReturn);
+            pRJ.addrSubrtn = currentAddr(v);
+            pParse.withinRJSubrtn += 1;
+
+            # WHERE clause constraints must be deferred until after outer join row elimination has completed,
+            # since WHERE clause constraints apply to the results of the OUTER JOIN. The following loop
+            # generates the appropriate WHERE clause constraint checks. tag-20220513a.
+            bOuterConstraints = true;
+        }
+        None => {}
+    }
+    if (bOuterConstraints) {
+        # code_outer_join_constraints:
+        for (jt in 0..pWC.nBase) {
+            let pTerm = pWC.a[jt];
+            if ((pTerm.wtFlags & (TERM_VIRTUAL | TERM_CODED)) != 0) {
+                continue;
+            }
+            if ((pTerm.prereqAll & pLevel.notReady) != 0) {
+                continue;
+            }
+            if ((pTabItem.jointype & JT_LTORJ) != 0) {
+                continue;
+            }
+            exprIfFalse(pParse, pTerm.pExpr, addrCont, SQLITE_JUMPIFNULL);
+            pTerm.wtFlags = pTerm.wtFlags | TERM_CODED;
+        }
+    }
+    return pLevel.notReady;
+}
+
+# Codes the loop that outputs the rows of the right table of the RIGHT JOIN of level iLevel that matched no row:
+# the tables to its left set to NULL rows, a sub-WHERE loop over the table with the WHERE terms that use only
+# it and the tables to its left (not from an ON clause), and for each row not in the iMatch index, a call of
+# the interior subroutine.
+# C: sqlite3WhereRightJoinLoop
+pub safe func whereRightJoinLoop(pWInfo: WhereInfo, iLevel: int, pLevel: WhereLevel): void {
+    let pParse = pWInfo.pParse;
+    let v = pParse.pVdbe.unwrap();
+    let pRJ = pLevel.pRJ.unwrap();
+    var pSubWhere: Option[Expr] = None;
+    let pWC = pWInfo.sWC;
+    let pLoop = levelLoop(pLevel);
+    let pTabList = pWInfo.pTabList.unwrap();
+    let pTabItem = pTabList.a[pLevel.iFrom];
+    var mAll: uint64 = 0;
+
+    vdbeExplain(pParse, true, "RIGHT-JOIN %s", [PrintfArg.Text(pTabItem.pTab.unwrap().zName)]);
+    for (k in 0..iLevel) {
+        let pRight = pTabList.a[pWInfo.a[k].iFrom];
+        mAll = mAll | levelLoop(pWInfo.a[k]).maskSelf;
+        if (pRight.viaCoroutine) {
+            addOp3(v, OP_Null, 0, pRight.regResult,
+                   pRight.regResult + pRight.pSelect.unwrap().pEList.unwrap().a.len() - 1);
+        }
+        addOp1(v, OP_NullRow, pWInfo.a[k].iTabCur);
+        let iIdxCur = pWInfo.a[k].iIdxCur;
+        if (iIdxCur != 0) {
+            addOp1(v, OP_NullRow, iIdxCur);
+        }
+    }
+    if ((pTabItem.jointype & JT_LTORJ) == 0) {
+        mAll = mAll | pLoop.maskSelf;
+        for (k in 0..pWC.nTerm) {
+            let pTerm = pWC.a[k];
+            if ((pTerm.wtFlags & (TERM_VIRTUAL | TERM_SLICE)) != 0 && pTerm.eOperator != WO_ROWVAL) {
+                break;
+            }
+            if ((pTerm.prereqAll & bnot mAll) != 0) {
+                continue;
+            }
+            if ((pTerm.pExpr.unwrap().flags & (EP_OuterON | EP_InnerON)) != 0) {
+                continue;
+            }
+            pSubWhere = exprAnd(pParse, pSubWhere, exprDup(pParse.db, pTerm.pExpr, 0));
+        }
+    }
+    let sFrom = SrcList();
+    sFrom.nAlloc = 1;
+    let pFromItem = srcItemCopy(pTabItem);
+    pFromItem.jointype = 0;
+    sFrom.a.push(pFromItem);
+    pParse.withinRJSubrtn += 1;
+    let pSubWInfoOpt = whereBegin(pParse, sFrom, pSubWhere, None, None, None, WHERE_RIGHT_JOIN, 0);
+    match (pSubWInfoOpt) {
+        Some(pSubWInfo) => {
+            let iCur = pLevel.iTabCur;
+            pParse.nMem += 1;
+            let r = pParse.nMem;
+            var nPk = 0;
+            let addrCont = pSubWInfo.iContinue;
+            let pTab = pTabItem.pTab.unwrap();
+            if (hasRowid(pTab)) {
+                exprCodeGetColumnOfTable(pParse, pTab, iCur, -1, r);
+                nPk = 1;
+            } else {
+                let pPk = primaryKeyIndex(pTab).unwrap();
+                nPk = pPk.nKeyCol;
+                pParse.nMem += nPk - 1;
+                for (iPk in 0..nPk) {
+                    exprCodeGetColumnOfTable(pParse, pTab, iCur, pPk.aiColumn[iPk], r + iPk);
+                }
+            }
+            let jmp = addOp4Int(v, OP_Filter, pRJ.regBloom, 0, r, nPk);
+            addOp4Int(v, OP_Found, pRJ.iMatch, addrCont, r, nPk);
+            jumpHere(v, jmp);
+            addOp2(v, OP_Gosub, pRJ.regReturn, pRJ.addrSubrtn);
+            whereEnd(pSubWInfo);
+        }
+        None => {}
+    }
+    explainPop(pParse);
+    pParse.withinRJSubrtn -= 1;
+}
+
+# ==== where.c: opening the tables, automatic indexes, Bloom filters, sqlite3WhereBegin and sqlite3WhereEnd ====
+
+# C: OptimizationEnabled
+func optEnabled(db: Sqlite3, mask: int): bool {
+    return (db.dbOptFlags & mask) == 0;
+}
+
+# The label to jump to for the next row with the ORDER BY LIMIT optimization: the next of the inner loop's IN
+# values (addrNxt) when the loops are ordered, else the continue label.
+# C: sqlite3WhereOrderByLimitOptLabel
+pub func whereOrderByLimitOptLabel(pWInfo: WhereInfo): int {
+    if (pWInfo.bOrderedInnerLoop == 0) {
+        # The ORDER BY LIMIT optimization does not apply. Jump to the continuation of the inner-most loop.
+        return pWInfo.iContinue;
+    }
+    let pInner = pWInfo.a[pWInfo.nLevel - 1];
+    return if (pInner.pRJ != None) { pWInfo.iContinue } else { pInner.addrNxt };
+}
+
+# After the step of min() or max() with the min/max optimization, codes a jump out of the loops when the order
+# of the rows makes the answer known: to the next IN value of the innermost IN loop, or to the end.
+# C: sqlite3WhereMinMaxOptEarlyOut
+pub safe func whereMinMaxOptEarlyOut(v: Vdbe, pWInfo: WhereInfo): void {
+    if (pWInfo.bOrderedInnerLoop == 0) {
+        return;
+    }
+    if (pWInfo.nOBSat == 0) {
+        return;
+    }
+    var i = pWInfo.nLevel - 1;
+    while (i >= 0) {
+        let pInner = pWInfo.a[i];
+        if ((levelLoop(pInner).wsFlags & WHERE_COLUMN_IN) != 0) {
+            vdbeGoto(v, pInner.addrNxt);
+            return;
+        }
+        i -= 1;
+    }
+    vdbeGoto(v, pWInfo.iBreak);
+}
+
+# Converts the OP_Column opcodes of cursor iTabCur from iStart to the end of the program into OP_Copy of the
+# co-routine's registers from iRegister (clearing the subtype), and its OP_Rowid into OP_Sequence of the
+# automatic index iAutoidxCur.
+# C: translateColumnToCopy
+safe func translateColumnToCopy(pParse: Parse, iStart: int, iTabCur: int, iRegister: int, iAutoidxCur: int): void {
+    let v = pParse.pVdbe.unwrap();
+    let iEnd = currentAddr(v);
+    for (k in iStart..iEnd) {
+        let pOp = getOp(v, k);
+        if (pOp.p1 != iTabCur) {
+            continue;
+        }
+        if (pOp.opcode == OP_Column) {
+            pOp.opcode = OP_Copy;
+            pOp.p1 = pOp.p2 + iRegister;
+            pOp.p2 = pOp.p3;
+            pOp.p3 = 0;
+            # Cause the MEM_Subtype flag to be cleared
+            pOp.p5 = 2;
+        } else if (pOp.opcode == OP_Rowid) {
+            pOp.opcode = OP_Sequence;
+            pOp.p1 = iAutoidxCur;
+        }
+    }
+}
+
+# Codes the automatic index of the loop of pLevel, filled once (OP_Once) from the table: a covering index on
+# the columns of the == terms that can drive it, then the other columns the query uses, then the rowid; a
+# partial index when terms of the WHERE clause constrain the table alone; with a Bloom filter when a key column
+# may hold numbers. The loop becomes an index loop on it. C logs a warning (sqlite3_log, not ported).
+# C: constructAutomaticIndex
+safe func constructAutomaticIndex(pParse0: Parse, pWC: WhereClause, notReady: uint64, pLevel0: WhereLevel): void {
+    let pParse = pParse0;
+    let pLevel = pLevel0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+
+    # Generate code to skip over the creation and initialization of the transient index on 2nd and subsequent
+    # iterations of the loop.
+    let addrInit = addOp0(v, OP_Once);
+
+    # Count the number of columns that will be added to the index and used to match WHERE clause constraints
+    var nKeyCol = 0;
+    let pWInfo = pWC.pWInfo.unwrap();
+    let pTabList = pWInfo.pTabList.unwrap();
+    let pSrc = pTabList.a[pLevel.iFrom];
+    let pTable = pSrc.pTab.unwrap();
+    let pLoop = levelLoop(pLevel);
+    var idxCols: uint64 = 0;
+    var pPartial: Option[Expr] = None;
+    var useBloomFilter = false;
+    for (it in 0..pWC.nTerm) {
+        let pTerm = pWC.a[it];
+        # Make the automatic index a partial index if there are terms in the WHERE clause (or the ON clause of
+        # a LEFT join) that constrain which rows of the target table (pSrc) that can be used.
+        if ((pTerm.wtFlags & TERM_VIRTUAL) == 0
+            && exprIsSingleTableConstraint(pTerm.pExpr.unwrap(), pTabList, pLevel.iFrom, false)) {
+            pPartial = exprAnd(pParse, pPartial, exprDup(db, pTerm.pExpr, 0));
+        }
+        if (termCanDriveIndex(pTerm, pSrc, notReady)) {
+            let iCol = pTerm.leftColumn;
+            let cMask = if (iCol >= BMS) { maskBit(BMS - 1) } else { maskBit(iCol) };
+            if ((idxCols & cMask) == 0) {
+                let oTerm: Option[WhereTerm] = Some(pTerm);
+                while (pLoop.aLTerm.len() <= nKeyCol) {
+                    pLoop.aLTerm.push(None);
+                }
+                pLoop.aLTerm[nKeyCol] = oTerm;
+                nKeyCol += 1;
+                idxCols = idxCols | cMask;
+            }
+        }
+    }
+    pLoop.nEq = nKeyCol;
+    pLoop.nLTerm = nKeyCol;
+    pLoop.wsFlags = WHERE_COLUMN_EQ | WHERE_IDX_ONLY | WHERE_INDEXED | WHERE_AUTO_INDEX;
+
+    # Count the number of additional columns needed to create a covering index. Automatic indices must be a
+    # covering index because the index will not be updated if the original table changes and the index and
+    # table cannot both be used if they go out of sync.
+    var extraCols: uint64 = 0;
+    if (isView(pTable)) {
+        extraCols = ALLBITS & bnot idxCols;
+    } else {
+        extraCols = pSrc.colUsed & (bnot idxCols | maskBit(BMS - 1));
+    }
+    let nCol = pTable.aCol.len();
+    let mxBitCol = minInt(BMS - 1, nCol);
+    for (i in 0..mxBitCol) {
+        if ((extraCols & maskBit(i)) != 0) {
+            nKeyCol += 1;
+        }
+    }
+    if ((pSrc.colUsed & maskBit(BMS - 1)) != 0) {
+        nKeyCol += nCol - BMS + 1;
+    }
+
+    # Construct the Index object to describe this index
+    let pIdx = allocateIndexObject(nKeyCol + 1);
+    let oIdx: Option[Index] = Some(pIdx);
+    pLoop.pIndex = oIdx;
+    pIdx.zName = textBytes("auto-index");
+    pIdx.pTable = pSrc.pTab;
+    var n = 0;
+    idxCols = 0;
+    for (it in 0..pWC.nTerm) {
+        let pTerm = pWC.a[it];
+        if (termCanDriveIndex(pTerm, pSrc, notReady)) {
+            let iCol = pTerm.leftColumn;
+            let cMask = if (iCol >= BMS) { maskBit(BMS - 1) } else { maskBit(iCol) };
+            if ((idxCols & cMask) == 0) {
+                let pX = pTerm.pExpr.unwrap();
+                idxCols = idxCols | cMask;
+                pIdx.aiColumn[n] = pTerm.leftColumn;
+                match (exprCompareCollSeq(pParse, pX)) {
+                    Some(pColl) => {
+                        setIdxColl(pIdx, n, pColl.zName, true);
+                    }
+                    None => {
+                        pIdx.azColl[n] = textBytes("BINARY");
+                    }
+                }
+                n += 1;
+                if (pX.pLeft != None && exprAffinity(pX.pLeft.unwrap()) != SQLITE_AFF_TEXT) {
+                    # TUNING: only use a Bloom filter on an automatic index if one or more key columns has the
+                    # ability to hold numeric values, since strings all have the same hash in the Bloom filter
+                    # implementation and hence a Bloom filter on a text column is not usually helpful.
+                    useBloomFilter = true;
+                }
+            }
+        }
+    }
+
+    # Add additional columns needed to make the automatic index into a covering index
+    for (i in 0..mxBitCol) {
+        if ((extraCols & maskBit(i)) != 0) {
+            pIdx.aiColumn[n] = i;
+            pIdx.azColl[n] = textBytes("BINARY");
+            n += 1;
+        }
+    }
+    if ((pSrc.colUsed & maskBit(BMS - 1)) != 0) {
+        for (i in BMS - 1..nCol) {
+            pIdx.aiColumn[n] = i;
+            pIdx.azColl[n] = textBytes("BINARY");
+            n += 1;
+        }
+    }
+    pIdx.aiColumn[n] = XN_ROWID;
+    pIdx.azColl[n] = textBytes("BINARY");
+
+    # Create the automatic index (C's explainAutomaticIndex needs SQLITE_ENABLE_STMT_SCANSTATUS)
+    pLevel.iIdxCur = pParse.nTab;
+    pParse.nTab += 1;
+    addOp2(v, OP_OpenAutoindex, pLevel.iIdxCur, nKeyCol + 1);
+    setP4KeyInfo(pParse, pIdx);
+    if (optEnabled(db, SQLITE_BloomFilter) && useBloomFilter) {
+        whereExplainBloomFilter(pParse, pWInfo, pLevel);
+        pParse.nMem += 1;
+        pLevel.regFilter = pParse.nMem;
+        addOp2(v, OP_Blob, 10000, pLevel.regFilter);
+    }
+
+    # Fill the automatic index with content
+    var addrTop = 0;
+    var addrCounter = 0;
+    if (pSrc.viaCoroutine) {
+        let regYield = pSrc.regReturn;
+        addrCounter = addOp2(v, OP_Integer, 0, 0);
+        addOp3(v, OP_InitCoroutine, regYield, 0, pSrc.addrFillSub);
+        addrTop = addOp1(v, OP_Yield, regYield);
+    } else {
+        addrTop = addOp1(v, OP_Rewind, pLevel.iTabCur);
+    }
+    var iContinue = 0;
+    if (pPartial != None) {
+        iContinue = makeLabel(pParse);
+        exprIfFalse(pParse, pPartial, iContinue, SQLITE_JUMPIFNULL);
+        pLoop.wsFlags = pLoop.wsFlags | WHERE_PARTIALIDX;
+    }
+    let regRecord = getTempReg(pParse);
+    let rk = generateIndexKey(pParse, pIdx, pLevel.iTabCur, regRecord, false, false, None, 0);
+    let regBase = rk.0;
+    if (pLevel.regFilter != 0) {
+        addOp4Int(v, OP_FilterAdd, pLevel.regFilter, 0, regBase, pLoop.nEq);
+    }
+    addOp2(v, OP_IdxInsert, pLevel.iIdxCur, regRecord);
+    changeP5(v, OPFLAG_USESEEKRESULT);
+    if (pPartial != None) {
+        resolveLabel(pParse, v, iContinue);
+    }
+    if (pSrc.viaCoroutine) {
+        changeP2(v, addrCounter, regBase + n);
+        translateColumnToCopy(pParse, addrTop, pLevel.iTabCur, pSrc.regResult, pLevel.iIdxCur);
+        vdbeGoto(v, addrTop);
+        pSrc.viaCoroutine = false;
+    } else {
+        addOp2(v, OP_Next, pLevel.iTabCur, addrTop + 1);
+        changeP5(v, SQLITE_STMTSTATUS_AUTOINDEX);
+    }
+    jumpHere(v, addrTop);
+    releaseTempReg(pParse, regRecord);
+
+    # Jump here when skipping the initialization
+    jumpHere(v, addrInit);
+}
+
+# Codes the Bloom filter of the loop of pLevel, filled once from the table's rows that pass the terms on it
+# alone, with the rowid or the == columns of its index; and, unless SQLITE_BloomPulldown is off, those of the
+# inner loops that are ready, have no IN and are not right of a LEFT JOIN. Each loop loses WHERE_BLOOMFILTER
+# and keeps the filter's register in regFilter, which sqlite3WhereCodeOneLoopStart tests.
+# C: sqlite3ConstructBloomFilter
+safe func constructBloomFilter(pWInfo: WhereInfo, iLevel0: int, pLevel0: WhereLevel, notReady: uint64): void {
+    let pParse = pWInfo.pParse;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    let saved_pIdxEpr: Option[IndexedExpr] = pParse.pIdxEpr;
+    let saved_pIdxPartExpr: Option[IndexedExpr] = pParse.pIdxPartExpr;
+    pParse.pIdxEpr = None;
+    pParse.pIdxPartExpr = None;
+    let pTabList = pWInfo.pTabList.unwrap();
+    var iLevel = iLevel0;
+    var pLevel = pLevel0;
+    var pLoop = levelLoop(pLevel);
+
+    let addrOnce = addOp0(v, OP_Once);
+    while (true) {
+        whereExplainBloomFilter(pParse, pWInfo, pLevel);
+        let addrCont = makeLabel(pParse);
+        let iCur = pLevel.iTabCur;
+        pParse.nMem += 1;
+        pLevel.regFilter = pParse.nMem;
+
+        # The Bloom filter is a Blob held in a register. Initialize it to zero-filled blob of at least 80K
+        # bits, but maybe more if the estimated size of the table is larger. By basing the blob size on the
+        # value in the sqlite_stat1 table, testing is much easier.
+        let iSrc = pLevel.iFrom;
+        let pItem = pTabList.a[iSrc];
+        let pTab = pItem.pTab.unwrap();
+        var sz = logEstToInt(pTab.nRowLogEst);
+        if (sz < 10000) {
+            sz = 10000;
+        } else if (sz > 10000000) {
+            sz = 10000000;
+        }
+        addOp2(v, OP_Blob, sz as int, pLevel.regFilter);
+
+        let addrTop = addOp1(v, OP_Rewind, iCur);
+        for (it in 0..pWInfo.sWC.nTerm) {
+            let pTerm = pWInfo.sWC.a[it];
+            if ((pTerm.wtFlags & TERM_VIRTUAL) == 0
+                && exprIsSingleTableConstraint(pTerm.pExpr.unwrap(), pTabList, iSrc, false)) {
+                exprIfFalse(pParse, pTerm.pExpr, addrCont, SQLITE_JUMPIFNULL);
+            }
+        }
+        if ((pLoop.wsFlags & WHERE_IPK) != 0) {
+            let r1 = getTempReg(pParse);
+            addOp2(v, OP_Rowid, iCur, r1);
+            addOp4Int(v, OP_FilterAdd, pLevel.regFilter, 0, r1, 1);
+            releaseTempReg(pParse, r1);
+        } else {
+            let pIdx = pLoop.pIndex.unwrap();
+            let n = pLoop.nEq;
+            let r1 = getTempRange(pParse, n);
+            for (jj in 0..n) {
+                exprCodeLoadIndexColumn(pParse, pIdx, iCur, jj, r1 + jj);
+            }
+            addOp4Int(v, OP_FilterAdd, pLevel.regFilter, 0, r1, n);
+            releaseTempRange(pParse, r1, n);
+        }
+        resolveLabel(pParse, v, addrCont);
+        addOp2(v, OP_Next, pLevel.iTabCur, addrTop + 1);
+        jumpHere(v, addrTop);
+        pLoop.wsFlags = pLoop.wsFlags & bnot WHERE_BLOOMFILTER;
+        if (!optEnabled(db, SQLITE_BloomPulldown)) {
+            break;
+        }
+        iLevel += 1;
+        while (iLevel < pWInfo.nLevel) {
+            pLevel = pWInfo.a[iLevel];
+            let pTabItem = pTabList.a[pLevel.iFrom];
+            if ((pTabItem.jointype & (JT_LEFT | JT_LTORJ)) != 0) {
+                iLevel += 1;
+                continue;
+            }
+            pLoop = levelLoop(pLevel);
+            if ((pLoop.prereq & notReady) != 0) {
+                iLevel += 1;
+                continue;
+            }
+            if ((pLoop.wsFlags & (WHERE_BLOOMFILTER | WHERE_COLUMN_IN)) == WHERE_BLOOMFILTER) {
+                # This is a candidate for bloom-filter pull-down (early evaluation). The test that
+                # WHERE_COLUMN_IN is omitted is important, as we are not able to do early evaluation of bloom
+                # filters that make use of the IN operator
+                break;
+            }
+            iLevel += 1;
+        }
+        if (iLevel >= pWInfo.nLevel) {
+            break;
+        }
+    }
+    jumpHere(v, addrOnce);
+    pParse.pIdxEpr = saved_pIdxEpr;
+    pParse.pIdxPartExpr = saved_pIdxPartExpr;
+}
+
+# Stops the walk at a function that may return a subtype (or is unknown); prunes at any other node that is
+# not a function call.
+# C: exprNodeCanReturnSubtype
+safe func exprNodeCanReturnSubtype(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if (pExpr.op != TK_FUNCTION) {
+        return WRC_Prune;
+    }
+    let db = pWalker.pParse.unwrap().db;
+    var n = 0;
+    match (pExpr.pList) {
+        Some(l) => {
+            n = l.a.len();
+        }
+        None => {}
+    }
+    match (findFunction(db, pExpr.zToken.unwrap(), n, db.enc, false)) {
+        Some(pDef) => {
+            if ((pDef.funcFlags & SQLITE_RESULT_SUBTYPE) != 0) {
+                pWalker.eCode = 1;
+                return WRC_Prune;
+            }
+        }
+        None => {
+            pWalker.eCode = 1;
+            return WRC_Prune;
+        }
+    }
+    return WRC_Continue;
+}
+
+# True if pExpr may return a subtype: a function call that may set one, or pass through one of an argument.
+# C: sqlite3ExprCanReturnSubtype
+safe func exprCanReturnSubtype(pParse: Parse, pExpr: Expr): bool {
+    let w = Walker();
+    let op: Option[Parse] = Some(pParse);
+    w.pParse = op;
+    w.xExprCallback = exprNodeCanReturnSubtype;
+    let e: Option[Expr] = Some(pExpr);
+    walkExpr(w, e);
+    return w.eCode != 0;
+}
+
+# Adds to pParse.pIdxEpr the expressions of index pIdx (opened on cursor iIdxCur for the table of pTabItem),
+# and its VIRTUAL generated columns, that are not constant, so that their code reads them from the index. A
+# function that may return a subtype is left out, as the index has no subtype.
+# C: whereAddIndexedExpr
+safe func whereAddIndexedExpr(pParse0: Parse, pIdx: Index, iIdxCur: int, pTabItem: SrcItem): void {
+    let pParse = pParse0;
+    let pTab = pIdx.pTable.unwrap();
+    for (i in 0..pIdx.nColumn) {
+        var pExpr: Option[Expr] = None;
+        let j = pIdx.aiColumn[i];
+        if (j == XN_EXPR) {
+            pExpr = pIdx.aColExpr.unwrap().a[i].pExpr;
+        } else if (j >= 0 && (pTab.aCol[j].colFlags & COLFLAG_VIRTUAL) != 0) {
+            pExpr = columnExpr(pTab, pTab.aCol[j]);
+        } else {
+            continue;
+        }
+        if (exprIsConstant(None, pExpr)) {
+            continue;
+        }
+        let pE = pExpr.unwrap();
+        if (pE.op == TK_FUNCTION && exprCanReturnSubtype(pParse, pE)) {
+            # Functions that might set a subtype should not be replaced by the value taken from an expression
+            # index since the index omits the subtype. https://sqlite.org/forum/forumpost/68d284c86b082c3e
+            continue;
+        }
+        let p = IndexedExpr();
+        p.pIENext = pParse.pIdxEpr;
+        p.pExpr = exprDup(pParse.db, pExpr, 0);
+        p.iDataCur = pTabItem.iCursor;
+        p.iIdxCur = iIdxCur;
+        p.iIdxCol = i;
+        p.bMaybeNullRow = if ((pTabItem.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0) { 1 } else { 0 };
+        p.aff = affAt(indexAffinityStr(pIdx), i);
+        let op: Option[IndexedExpr] = Some(p);
+        pParse.pIdxEpr = op;
+    }
+}
+
+# For partial index pIdx, opened on cursor iIdxCur for the table of pItem, and its WHERE clause pPart: adds to
+# pParse.pIdxPartExpr the columns its terms "col = <constant>" (BINARY collation, an affinity of TEXT or more)
+# hold to a constant, so that their code is the constant. (Its other use, with a mask, is wherePartIdxMask in
+# sqlite.compile.where.)
+# C: wherePartIdxExpr (pItem)
+safe func wherePartIdxExpr(pParse0: Parse, pIdx: Index, pPart0: Expr, iIdxCur: int, pItem: SrcItem): void {
+    let pParse = pParse0;
+    var pPart = pPart0;
+    if (pPart.op == TK_AND) {
+        wherePartIdxExpr(pParse, pIdx, pPart.pRight.unwrap(), iIdxCur, pItem);
+        pPart = pPart.pLeft.unwrap();
+    }
+    if (pPart.op == TK_EQ || pPart.op == TK_IS) {
+        let pLeft = pPart.pLeft.unwrap();
+        if (pLeft.op != TK_COLUMN) {
+            return;
+        }
+        if (!exprIsConstant(None, pPart.pRight)) {
+            return;
+        }
+        if (!isBinary(exprCompareCollSeq(pParse, pPart))) {
+            return;
+        }
+        if (pLeft.iColumn < 0) {
+            return;
+        }
+        let aff = pIdx.pTable.unwrap().aCol[pLeft.iColumn].affinity;
+        if (aff >= SQLITE_AFF_TEXT) {
+            let p = IndexedExpr();
+            p.pExpr = exprDup(pParse.db, pPart.pRight, 0);
+            p.iDataCur = pItem.iCursor;
+            p.iIdxCur = iIdxCur;
+            p.iIdxCol = pLeft.iColumn;
+            p.bMaybeNullRow = if ((pItem.jointype & (JT_LEFT | JT_LTORJ)) != 0) { 1 } else { 0 };
+            p.pIENext = pParse.pIdxPartExpr;
+            p.aff = aff;
+            let op: Option[IndexedExpr] = Some(p);
+            pParse.pIdxPartExpr = op;
+        }
+    }
+}
+
+# Begins a WHERE loop over the tables of pTabList: plans it (whereBeginPlan, see sqlite.compile.where), then
+# opens each table and the index its loop uses (OP_OpenWrite for the one-pass algorithm, else OP_OpenRead,
+# with the column count the query needs), and codes each loop in turn, after its automatic index or Bloom
+# filter, outermost first. The code between this and whereEnd is the body run for each row. None after an
+# error.
+# C: sqlite3WhereBegin
+pub safe func whereBegin(pParse0: Parse, pTabList: SrcList, pWhere: Option[Expr], pOrderBy: Option[ExprList],
+                         pResultSet: Option[ExprList], pSelect: Option[Select], wctrlFlags: int,
+                         iAuxArg: int): Option[WhereInfo] {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let planned = whereBeginPlan(pParse, pTabList, pWhere, pOrderBy, pResultSet, pSelect, wctrlFlags, iAuxArg);
+    let pWInfoOpt: Option[WhereInfo] = planned.0;
+    if (pWInfoOpt == None) {
+        return None;
+    }
+    let pWInfo = pWInfoOpt.unwrap();
+    var notReady = planned.1;
+    let bFordelete = planned.2;
+    let v = pParse.pVdbe.unwrap();
+    let nTabList = pWInfo.nLevel;
+
+    # Open all tables in the pTabList and any indices selected for searching those tables.
+    for (ii in 0..nTabList) {
+        let pLevel = pWInfo.a[ii];
+        let pTabItem = pTabList.a[pLevel.iFrom];
+        let pTab = pTabItem.pTab.unwrap();
+        let iDb = schemaToIndex(db, pTab.pSchema);
+        let pLoop = levelLoop(pLevel);
+        if ((pTab.tabFlags & TF_Ephemeral) != 0 || isView(pTab)) {
+            # Do nothing
+        } else if ((pLoop.wsFlags & WHERE_VIRTUALTABLE) != 0) {
+            panic("wherecode: opening a virtual table (OP_VOpen) comes with E23");
+        } else if (isVirtual(pTab)) {
+            # noop
+        } else if (((pLoop.wsFlags & WHERE_IDX_ONLY) == 0 && (wctrlFlags & WHERE_OR_SUBCLAUSE) == 0)
+                   || (pTabItem.jointype & (JT_LTORJ | JT_RIGHT)) != 0) {
+            var op = OP_OpenRead;
+            if (pWInfo.eOnePass != ONEPASS_OFF) {
+                op = OP_OpenWrite;
+                pWInfo.aiCurOnePass[0] = pTabItem.iCursor;
+            }
+            openTable(pParse, pTabItem.iCursor, iDb, pTab, op);
+            if (pWInfo.eOnePass == ONEPASS_OFF
+                && pTab.aCol.len() < BMS
+                && (pTab.tabFlags & (TF_HasGenerated | TF_WithoutRowid)) == 0
+                && (pLoop.wsFlags & (WHERE_AUTO_INDEX | WHERE_BLOOMFILTER)) == 0) {
+                # If we know that only a prefix of the record will be used, it is advantageous to reduce the
+                # "column count" field in the P4 operand of the OP_OpenRead/Write opcode.
+                var b = pTabItem.colUsed;
+                var n = 0;
+                while (b != 0) {
+                    b = b >> 1;
+                    n += 1;
+                }
+                changeP4Int(v, -1, n);
+            }
+            changeP5(v, bFordelete);
+        } else {
+            tableLock(pParse, iDb, pTab.tnum, 0, pTab.zName);
+        }
+        if ((pLoop.wsFlags & WHERE_INDEXED) != 0) {
+            let pIx = pLoop.pIndex.unwrap();
+            var iIndexCur = 0;
+            var op = OP_OpenRead;
+            if (!hasRowid(pTab) && isPrimaryKeyIndex(pIx) && (wctrlFlags & WHERE_OR_SUBCLAUSE) != 0) {
+                # This is one term of an OR-optimization using the PRIMARY KEY of a WITHOUT ROWID table. No need
+                # for a separate index
+                iIndexCur = pLevel.iTabCur;
+                op = 0;
+            } else if (pWInfo.eOnePass != ONEPASS_OFF) {
+                var pJ = pTab.pIndex;
+                iIndexCur = iAuxArg;
+                while (pJ != None && pJ != pLoop.pIndex) {
+                    iIndexCur += 1;
+                    pJ = pJ.unwrap().pNext;
+                }
+                op = OP_OpenWrite;
+                pWInfo.aiCurOnePass[1] = iIndexCur;
+            } else if (iAuxArg != 0 && (wctrlFlags & WHERE_OR_SUBCLAUSE) != 0) {
+                iIndexCur = iAuxArg;
+                op = OP_ReopenIdx;
+            } else {
+                iIndexCur = pParse.nTab;
+                pParse.nTab += 1;
+                if (pIx.bHasExpr != 0 && optEnabled(db, SQLITE_IndexedExpr)) {
+                    whereAddIndexedExpr(pParse, pIx, iIndexCur, pTabItem);
+                }
+                match (pIx.pPartIdxWhere) {
+                    Some(w) => {
+                        if ((pTabItem.jointype & JT_RIGHT) == 0) {
+                            wherePartIdxExpr(pParse, pIx, w, iIndexCur, pTabItem);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            pLevel.iIdxCur = iIndexCur;
+            if (op != 0) {
+                addOp3(v, op, iIndexCur, pIx.tnum, iDb);
+                setP4KeyInfo(pParse, pIx);
+                let ws = pLoop.wsFlags;
+                if ((ws & WHERE_CONSTRAINT) != 0
+                    && (ws & (WHERE_COLUMN_RANGE | WHERE_SKIPSCAN)) == 0
+                    && (ws & WHERE_BIGNULL_SORT) == 0
+                    && (ws & WHERE_IN_SEEKSCAN) == 0
+                    && (pWInfo.wctrlFlags & WHERE_ORDERBY_MIN) == 0
+                    && pWInfo.eDistinct != WHERE_DISTINCT_ORDERED) {
+                    changeP5(v, OPFLAG_SEEKEQ);
+                }
+            }
+        }
+        if (iDb >= 0) {
+            codeVerifySchema(pParse, iDb);
+        }
+        if ((pTabItem.jointype & JT_RIGHT) != 0) {
+            let pRJ = WhereRightJoin();
+            pRJ.iMatch = pParse.nTab;
+            pParse.nTab += 1;
+            pParse.nMem += 1;
+            pRJ.regBloom = pParse.nMem;
+            addOp2(v, OP_Blob, 65536, pRJ.regBloom);
+            pParse.nMem += 1;
+            pRJ.regReturn = pParse.nMem;
+            addOp2(v, OP_Null, 0, pRJ.regReturn);
+            if (hasRowid(pTab)) {
+                addOp2(v, OP_OpenEphemeral, pRJ.iMatch, 1);
+                match (keyInfoAlloc(db, 1, 0)) {
+                    Some(pInfo0) => {
+                        let pInfo = pInfo0;
+                        pInfo.aColl[0] = None;
+                        pInfo.aSortFlags[0] = 0;
+                        appendP4KeyInfo(v, pInfo);
+                    }
+                    None => {}
+                }
+            } else {
+                let pPk = primaryKeyIndex(pTab).unwrap();
+                addOp2(v, OP_OpenEphemeral, pRJ.iMatch, pPk.nKeyCol);
+                setP4KeyInfo(pParse, pPk);
+            }
+            pLoop.wsFlags = pLoop.wsFlags & bnot WHERE_IDX_ONLY;
+            # The nature of RIGHT JOIN processing is such that it messes up the output order. So omit any ORDER
+            # BY/GROUP BY elimination optimizations. We need to do an actual sort for RIGHT JOIN.
+            pWInfo.nOBSat = 0;
+            pWInfo.eDistinct = WHERE_DISTINCT_UNORDERED;
+            let oRJ: Option[WhereRightJoin] = Some(pRJ);
+            pLevel.pRJ = oRJ;
+        }
+    }
+    pWInfo.iTop = currentAddr(v);
+
+    # Generate the code to do the search. Each iteration of the for loop below generates code for a single
+    # nested loop of the VM program.
+    for (ii in 0..nTabList) {
+        if (pParse.nErr != 0) {
+            return whereBeginError(pParse, pWInfo);
+        }
+        let pLevel = pWInfo.a[ii];
+        let wsFlags = levelLoop(pLevel).wsFlags;
+        let pSrc = pTabList.a[pLevel.iFrom];
+        if (pSrc.isMaterialized) {
+            if (pSrc.isCorrelated) {
+                addOp2(v, OP_Gosub, pSrc.regReturn, pSrc.addrFillSub);
+            } else {
+                let iOnce = addOp0(v, OP_Once);
+                addOp2(v, OP_Gosub, pSrc.regReturn, pSrc.addrFillSub);
+                jumpHere(v, iOnce);
+            }
+        }
+        if ((wsFlags & (WHERE_AUTO_INDEX | WHERE_BLOOMFILTER)) != 0) {
+            if ((wsFlags & WHERE_AUTO_INDEX) != 0) {
+                constructAutomaticIndex(pParse, pWInfo.sWC, notReady, pLevel);
+            } else {
+                constructBloomFilter(pWInfo, ii, pLevel, notReady);
+            }
+        }
+        whereExplainOneScan(pParse, pTabList, pLevel, wctrlFlags);
+        pLevel.addrBody = currentAddr(v);
+        notReady = whereCodeOneLoopStart(pParse, v, pWInfo, ii, pLevel, notReady);
+        pWInfo.iContinue = pLevel.addrCont;
+    }
+
+    # Done.
+    pWInfo.iEndWhere = currentAddr(v);
+    return pWInfoOpt;
+}
+
+# Ends the WHERE loop that whereBegin began: the end of each loop, innermost first (its next row, its IN loops,
+# skip-scan, the LIKE pass over BLOBs, the NULL row of a LEFT JOIN that matched nothing), the loops of RIGHT
+# JOINs' unmatched rows, and, where a loop scans an index, the reads of the table's columns between them made
+# reads of the index. Frees the plan.
+# C: sqlite3WhereEnd
+pub safe func whereEnd(pWInfo0: WhereInfo): void {
+    let pWInfo = pWInfo0;
+    let pParse = pWInfo.pParse;
+    let v = pParse.pVdbe.unwrap();
+    let pTabList = pWInfo.pTabList.unwrap();
+    let db = pParse.db;
+    let iEnd = currentAddr(v);
+    var nRJ = 0;
+
+    # Generate loop termination code.
+    var i = pWInfo.nLevel - 1;
+    while (i >= 0) {
+        let pLevel = pWInfo.a[i];
+        match (pLevel.pRJ) {
+            Some(pRJ0) => {
+                # Terminate the subroutine that forms the interior of the loop of the RIGHT JOIN table
+                let pRJ = pRJ0;
+                resolveLabel(pParse, v, pLevel.addrCont);
+                pLevel.addrCont = 0;
+                pRJ.endSubrtn = currentAddr(v);
+                addOp3(v, OP_Return, pRJ.regReturn, pRJ.addrSubrtn, 1);
+                nRJ += 1;
+            }
+            None => {}
+        }
+        let pLoop = levelLoop(pLevel);
+        if (pLevel.op != OP_Noop) {
+            var addrSeek = 0;
+            if (pWInfo.eDistinct == WHERE_DISTINCT_ORDERED
+                && i == pWInfo.nLevel - 1
+                && (pLoop.wsFlags & WHERE_INDEXED) != 0) {
+                # Ticket [ef9318757b152e3] 2017-10-21
+                let pIdx = pLoop.pIndex.unwrap();
+                let n = pLoop.nDistinctCol;
+                if (pIdx.hasStat1 != 0 && n > 0 && pIdx.aiRowLogEst[n] >= 36) {
+                    let r1 = pParse.nMem + 1;
+                    for (j in 0..n) {
+                        addOp3(v, OP_Column, pLevel.iIdxCur, j, r1 + j);
+                    }
+                    pParse.nMem += n + 1;
+                    let op = if (pLevel.op == OP_Prev) { OP_SeekLT } else { OP_SeekGT };
+                    addrSeek = addOp4Int(v, op, pLevel.iIdxCur, 0, r1, n);
+                    addOp2(v, OP_Goto, 1, pLevel.p2);
+                }
+            }
+            # The common case: Advance to the next row
+            if (pLevel.addrCont != 0) {
+                resolveLabel(pParse, v, pLevel.addrCont);
+            }
+            addOp3(v, pLevel.op, pLevel.p1, pLevel.p2, pLevel.p3);
+            changeP5(v, pLevel.p5);
+            if (pLevel.regBignull != 0) {
+                resolveLabel(pParse, v, pLevel.addrBignull);
+                addOp2(v, OP_DecrJumpZero, pLevel.regBignull, pLevel.p2 - 1);
+            }
+            if (addrSeek != 0) {
+                jumpHere(v, addrSeek);
+            }
+        } else if (pLevel.addrCont != 0) {
+            resolveLabel(pParse, v, pLevel.addrCont);
+        }
+        if ((pLoop.wsFlags & WHERE_IN_ABLE) != 0 && pLevel.nIn > 0) {
+            resolveLabel(pParse, v, pLevel.addrNxt);
+            var j = pLevel.nIn;
+            while (j > 0) {
+                let pIn = pLevel.aInLoop[j - 1];
+                jumpHere(v, pIn.addrInTop + 1);
+                if (pIn.eEndLoopOp != OP_Noop) {
+                    if (pIn.nPrefix != 0) {
+                        let bEarlyOut = if ((pLoop.wsFlags & WHERE_VIRTUALTABLE) == 0
+                                            && (pLoop.wsFlags & WHERE_IN_EARLYOUT) != 0) { 1 } else { 0 };
+                        if (pLevel.iLeftJoin != 0) {
+                            # For LEFT JOIN queries, cursor pIn->iCur may not have been opened yet. This occurs
+                            # for WHERE clauses such as "a = ? AND b IN (...)", where the index is on (a, b).
+                            # If the RHS of the (a=?) is NULL, then the "b IN (...)" may never have been coded,
+                            # but the body of the loop run to return the null-row. So, if the cursor is not
+                            # open yet, jump over the OP_Next or OP_Prev instruction about to be coded.
+                            addOp2(v, OP_IfNotOpen, pIn.iCur, currentAddr(v) + 2 + bEarlyOut);
+                        }
+                        if (bEarlyOut != 0) {
+                            addOp4Int(v, OP_IfNoHope, pLevel.iIdxCur, currentAddr(v) + 2, pIn.iBase, pIn.nPrefix);
+                            # Retarget the OP_IsNull against the left operand of IN so it jumps past the
+                            # OP_IfNoHope. This is because the OP_IsNull also bypasses the OP_Affinity opcode
+                            # that is required by OP_IfNoHope.
+                            jumpHere(v, pIn.addrInTop + 1);
+                        }
+                    }
+                    addOp2(v, pIn.eEndLoopOp, pIn.iCur, pIn.addrInTop);
+                }
+                jumpHere(v, pIn.addrInTop - 1);
+                j -= 1;
+            }
+        }
+        resolveLabel(pParse, v, pLevel.addrBrk);
+        match (pLevel.pRJ) {
+            Some(pRJ) => {
+                addOp3(v, OP_Return, pRJ.regReturn, 0, 1);
+            }
+            None => {}
+        }
+        if (pLevel.addrSkip != 0) {
+            vdbeGoto(v, pLevel.addrSkip);
+            jumpHere(v, pLevel.addrSkip);
+            jumpHere(v, pLevel.addrSkip - 2);
+        }
+        if (pLevel.addrLikeRep != 0) {
+            addOp2(v, OP_DecrJumpZero, pLevel.iLikeRepCntr >> 1, pLevel.addrLikeRep);
+        }
+        if (pLevel.iLeftJoin != 0) {
+            let ws = pLoop.wsFlags;
+            let addr = addOp1(v, OP_IfPos, pLevel.iLeftJoin);
+            if ((ws & WHERE_IDX_ONLY) == 0) {
+                let pSrc = pTabList.a[pLevel.iFrom];
+                if (pSrc.viaCoroutine) {
+                    let n = pSrc.regResult;
+                    let m = pSrc.pTab.unwrap().aCol.len();
+                    addOp3(v, OP_Null, 0, n, n + m - 1);
+                }
+                addOp1(v, OP_NullRow, pLevel.iTabCur);
+            }
+            if ((ws & WHERE_INDEXED) != 0 || ((ws & WHERE_MULTI_OR) != 0 && pLevel.pCoveringIdx != None)) {
+                if ((ws & WHERE_MULTI_OR) != 0) {
+                    let pIx = pLevel.pCoveringIdx.unwrap();
+                    let iDb = schemaToIndex(db, pIx.pSchema);
+                    addOp3(v, OP_ReopenIdx, pLevel.iIdxCur, pIx.tnum, iDb);
+                    setP4KeyInfo(pParse, pIx);
+                }
+                addOp1(v, OP_NullRow, pLevel.iIdxCur);
+            }
+            if (pLevel.op == OP_Return) {
+                addOp2(v, OP_Gosub, pLevel.p1, pLevel.addrFirst);
+            } else {
+                vdbeGoto(v, pLevel.addrFirst);
+            }
+            jumpHere(v, addr);
+        }
+        i -= 1;
+    }
+
+    for (il in 0..pWInfo.nLevel) {
+        let pLevel = pWInfo.a[il];
+        let pTabItem = pTabList.a[pLevel.iFrom];
+        let pTab = pTabItem.pTab.unwrap();
+        let pLoop = levelLoop(pLevel);
+
+        # Do RIGHT JOIN processing. Generate code that will output the unmatched rows of the right operand of
+        # the RIGHT JOIN with all of the columns of the left operand set to NULL.
+        if (pLevel.pRJ != None) {
+            whereRightJoinLoop(pWInfo, il, pLevel);
+            continue;
+        }
+
+        # For a co-routine, change all OP_Column references to the table of the co-routine into OP_Copy of
+        # result contained in a register. OP_Rowid becomes OP_Null.
+        if (pTabItem.viaCoroutine) {
+            translateColumnToCopy(pParse, pLevel.addrBody, pLevel.iTabCur, pTabItem.regResult, 0);
+            continue;
+        }
+
+        # If this scan uses an index, make VDBE code substitutions to read data from the index instead of from
+        # the table where possible. In some cases this optimization prevents the table from ever being read,
+        # which can yield a significant performance boost.
+        #
+        # Calls to the code generator in between sqlite3WhereBegin and sqlite3WhereEnd will have created code
+        # that references the table directly. This loop scans all that code looking for opcodes that reference
+        # the table and converts them into opcodes that reference the index.
+        var pIdxOpt: Option[Index] = None;
+        if ((pLoop.wsFlags & (WHERE_INDEXED | WHERE_IDX_ONLY)) != 0) {
+            pIdxOpt = pLoop.pIndex;
+        } else if ((pLoop.wsFlags & WHERE_MULTI_OR) != 0) {
+            pIdxOpt = pLevel.pCoveringIdx;
+        }
+        match (pIdxOpt) {
+            Some(pIdx) => {
+                var last = 0;
+                if (pWInfo.eOnePass == ONEPASS_OFF || !hasRowid(pIdx.pTable.unwrap())) {
+                    last = iEnd;
+                } else {
+                    last = pWInfo.iEndWhere;
+                }
+                if (pIdx.bHasExpr != 0) {
+                    var pOpt = pParse.pIdxEpr;
+                    while (pOpt != None) {
+                        let p = pOpt.unwrap();
+                        if (p.iIdxCur == pLevel.iIdxCur) {
+                            p.iDataCur = -1;
+                            p.iIdxCur = -1;
+                        }
+                        pOpt = p.pIENext;
+                    }
+                }
+                # C runs this as a do-while from addrBody+1 to last, so op k is translated even when k is last
+                var k = pLevel.addrBody + 1;
+                while (true) {
+                    let pOp = getOp(v, k);
+                    if (pOp.p1 != pLevel.iTabCur) {
+                        # no-op
+                    } else if (pOp.opcode == OP_Column) {
+                        var x = pOp.p2;
+                        if (!hasRowid(pTab)) {
+                            let pPk = primaryKeyIndex(pTab).unwrap();
+                            x = pPk.aiColumn[x];
+                        } else {
+                            x = storageColumnToTable(pTab, x);
+                        }
+                        x = tableColumnToIndex(pIdx, x);
+                        if (x >= 0) {
+                            pOp.p2 = x;
+                            pOp.p1 = pLevel.iIdxCur;
+                        }
+                    } else if (pOp.opcode == OP_Rowid) {
+                        pOp.p1 = pLevel.iIdxCur;
+                        pOp.opcode = OP_IdxRowid;
+                    } else if (pOp.opcode == OP_IfNullRow) {
+                        pOp.p1 = pLevel.iIdxCur;
+                    }
+                    k += 1;
+                    if (k >= last) {
+                        break;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    # The "break" point is here, just past the end of the outer loop. Set it.
+    resolveLabel(pParse, v, pWInfo.iBreak);
+
+    # Final cleanup
+    pParse.nQueryLoop = pWInfo.savedNQueryLoop;
+    whereInfoFree(pWInfo);
+    pParse.withinRJSubrtn -= nRJ;
+}

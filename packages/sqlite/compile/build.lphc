@@ -14,7 +14,7 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_NOMEM, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
                            SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB, SQLITE_INSERT, SQLITE_CREATE_TABLE,
                            SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW,
-                           SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX);
+                           SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX, SQLITE_ERROR_RETRY);
 from sqlite.db import (Sqlite3, EXTRA_SCHEMA_CHECKS, SQLITE_WriteSchema, SQLITE_Defensive, DBFLAG_SchemaChange,
                        DBFLAG_SchemaKnownOk, schemaToIndex, schemaTableName, dbHasProperty, dbSetProperty, dbIsNamed, findDbName, writableSchema);
 from sqlite.mem.malloc import (oomFault);
@@ -22,6 +22,7 @@ from sqlite.parse.token import (Token, tokenText, tokenInit, tokenWithN);
 from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgTok, inRenameObject, inSpecialParse,
                                   PARSE_MODE_DECLARE_VTAB, PARSE_MODE_NORMAL, releaseTabRefs);
+from sqlite.compile.objects import (setIdxColl, idxCollNamed, idxCollIsDefault);
 from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem, SrcList, OnOrUsing, Select,
                                     Cte, With, JT_LTORJ, JT_RIGHT, SF_NestedFrom, SQLITE_MAX_SRCLIST, Table, Column,
                                     Index, FKey, FKeyCol, Schema, EP_Skip, EP_Immutable, EXPRDUP_REDUCE, SF_View, SQLITE_SO_DESC,
@@ -41,7 +42,8 @@ from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, e
                                  exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
                                  exprIsConstantOrFunction, pExpr, getVdbe, exprCode);
 from sqlite.vdbe.opcodes import (OP_Halt, OP_Transaction);
-from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady, appendP4KeyInfo);
+from sqlite.vdbe.record import (KeyInfo, keyInfoAlloc, keyInfoUnref);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
 from sqlite.compile.resolve import (resolveSelfReference);
@@ -1296,7 +1298,9 @@ pub safe func addCollateType(pParse: Parse, pToken: Token): void {
         var pIdx = p.pIndex;
         while (pIdx != None) {
             let x = pIdx.unwrap();
-            if (x.aiColumn[0] == i) { x.azColl[0] = columnColl(p.aCol[i]).unwrap(); }
+            if (x.aiColumn[0] == i) {
+                setIdxColl(x, 0, columnColl(p.aCol[i]).unwrap(), true);
+            }
             pIdx = x.pNext;
         }
     }
@@ -1376,16 +1380,19 @@ safe func resizeIndexObject(pIdx0: Index, n: int): void {
     let pIdx = pIdx0;
     if (pIdx.nColumn >= n) { return; }
     var azColl: list[list[uint8]] = [];
+    var aCollNamed: list[bool] = [];
     var aiRowLogEst: list[int] = [];
     var aiColumn: list[int] = [];
     var aSortOrder: list[int] = [];
     for (i in 0..n) {
         azColl.push(if (i < pIdx.nColumn) { pIdx.azColl[i] } else { [] });
+        aCollNamed.push(i < pIdx.nColumn && idxCollNamed(pIdx, i));
         aiRowLogEst.push(if (i <= pIdx.nKeyCol) { pIdx.aiRowLogEst[i] } else { 0 });
         aiColumn.push(if (i < pIdx.nColumn) { pIdx.aiColumn[i] } else { 0 });
         aSortOrder.push(if (i < pIdx.nColumn) { pIdx.aSortOrder[i] } else { 0 });
     }
     pIdx.azColl = azColl;
+    pIdx.aCollNamed = aCollNamed;
     pIdx.aiRowLogEst = aiRowLogEst;
     pIdx.aiColumn = aiColumn;
     pIdx.aSortOrder = aSortOrder;
@@ -1497,7 +1504,7 @@ safe func convertToWithoutRowidTable(pParse: Parse, pTab0: Table): void {
             if (isDupColumn(pPk, j, pPk, i)) {
                 pPk.nColumn -= 1;
             } else {
-                pPk.azColl[j] = pPk.azColl[i];
+                setIdxColl(pPk, j, pPk.azColl[i], idxCollNamed(pPk, i));
                 pPk.aSortOrder[j] = pPk.aSortOrder[i];
                 pPk.aiColumn[j] = pPk.aiColumn[i];
                 j += 1;
@@ -1533,7 +1540,7 @@ safe func convertToWithoutRowidTable(pParse: Parse, pTab0: Table): void {
         for (i in 0..nPk) {
             if (!isDupColumn(x, x.nKeyCol, pPk, i)) {
                 x.aiColumn[j] = pPk.aiColumn[i];
-                x.azColl[j] = pPk.azColl[i];
+                setIdxColl(x, j, pPk.azColl[i], idxCollNamed(pPk, i));
                 if (pPk.aSortOrder[i] != 0) {
                     # See ticket https://www.sqlite.org/src/info/bba7b69f9849b5bf
                     x.bAscKeyBug = 1;
@@ -1552,7 +1559,7 @@ safe func convertToWithoutRowidTable(pParse: Parse, pTab0: Table): void {
     for (i in 0..pTab.nCol()) {
         if (!hasColumn(pPk.aiColumn, j, i) && (pTab.aCol[i].colFlags & COLFLAG_VIRTUAL) == 0) {
             pPk.aiColumn[j] = i;
-            pPk.azColl[j] = textBytes("BINARY");
+            setIdxColl(pPk, j, textBytes("BINARY"), false);
             j += 1;
         }
     }
@@ -2172,9 +2179,10 @@ safe func createIndexBody(pParse0: Parse, pName1: Option[Token], pName2: Option[
         } else if (j >= 0) {
             zColl = columnColl(pTab.aCol[j]);
         }
+        let named = zColl != None;
         if (zColl == None) { zColl = Some(textBytes("BINARY")); }
         if (db.initBusy == 0 && locateCollSeq(pParse, zColl.unwrap()) == None) { return Some(pTab); }
-        pIndex.azColl[i] = zColl.unwrap();
+        setIdxColl(pIndex, i, zColl.unwrap(), named);
         let requestedSortOrder = pListItem.sortFlags & sortOrderMask;
         pIndex.aSortOrder[i] = requestedSortOrder;
         i += 1;
@@ -2189,7 +2197,7 @@ safe func createIndexBody(pParse0: Parse, pName1: Option[Token], pName2: Option[
                     pIndex.nColumn -= 1;
                 } else {
                     pIndex.aiColumn[i] = x;
-                    pIndex.azColl[i] = pk.azColl[j];
+                    setIdxColl(pIndex, i, pk.azColl[j], idxCollNamed(pk, j));
                     pIndex.aSortOrder[i] = pk.aSortOrder[j];
                     i += 1;
                 }
@@ -2197,7 +2205,7 @@ safe func createIndexBody(pParse0: Parse, pName1: Option[Token], pName2: Option[
         }
         None => {
             pIndex.aiColumn[i] = XN_ROWID;
-            pIndex.azColl[i] = textBytes("BINARY");
+            setIdxColl(pIndex, i, textBytes("BINARY"), false);
         }
     }
     defaultRowEst(pIndex);
@@ -2581,4 +2589,68 @@ pub safe func rootPageMoved(db: Sqlite3, iDb: int, iFrom: int, iTo: int): void {
 pub safe func commitInternalChanges(db0: Sqlite3): void {
     let db = db0;
     db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaChange);
+}
+
+# The lock of table iTab in database iDb that a statement must take: only for a shared cache, which this
+# configuration has none of (SQLITE_OMIT_SHARED_CACHE is not set, but no b-tree is sharable), so nothing to do.
+# C: sqlite3TableLock
+pub safe func tableLock(pParse: Parse, iDb: int, iTab: int, isWriteLock: int, zName: list[uint8]): void {
+}
+
+# The KeyInfo of index pIdx (None after an error): a missing collating sequence is an error, and turns the index
+# off until the schema is read again.
+# C: sqlite3KeyInfoOfIndex
+pub safe func keyInfoOfIndex(pParse0: Parse, pIdx0: Index): Option[KeyInfo] {
+    let pParse = pParse0;
+    let pIdx = pIdx0;
+    if (pParse.nErr != 0) {
+        return None;
+    }
+    let nCol = pIdx.nColumn;
+    let nKey = pIdx.nKeyCol;
+    var pKeyOpt: Option[KeyInfo] = None;
+    if (pIdx.uniqNotNull != 0) {
+        pKeyOpt = keyInfoAlloc(pParse.db, nKey, nCol - nKey);
+    } else {
+        pKeyOpt = keyInfoAlloc(pParse.db, nCol, 0);
+    }
+    match (pKeyOpt) {
+        Some(pKey0) => {
+            let pKey = pKey0;
+            for (i in 0..nCol) {
+                # C compares the name with sqlite3StrBINARY by address: the default collation
+                let zColl = pIdx.azColl[i];
+                if (idxCollIsDefault(pIdx, i)) {
+                    pKey.aColl[i] = None;
+                } else {
+                    pKey.aColl[i] = locateCollSeq(pParse, zColl);
+                }
+                pKey.aSortFlags[i] = pIdx.aSortOrder[i];
+            }
+            if (pParse.nErr != 0) {
+                if (pIdx.bNoQuery == 0) {
+                    # Deactivate the index because it contains an unknown collating sequence. The only way to
+                    # reactive the index is to reload the schema.
+                    pIdx.bNoQuery = 1;
+                    pParse.rc = SQLITE_ERROR_RETRY;
+                }
+                keyInfoUnref(pKeyOpt);
+                return None;
+            }
+        }
+        None => {}
+    }
+    return pKeyOpt;
+}
+
+# Appends the KeyInfo of index pIdx to the last opcode as its P4.
+# C: sqlite3VdbeSetP4KeyInfo (vdbeaux.c, here beside sqlite3KeyInfoOfIndex, which sqlite.vdbe cannot import)
+pub safe func setP4KeyInfo(pParse: Parse, pIdx: Index): void {
+    let v = pParse.pVdbe.unwrap();
+    match (keyInfoOfIndex(pParse, pIdx)) {
+        Some(pKeyInfo) => {
+            appendP4KeyInfo(v, pKeyInfo);
+        }
+        None => {}
+    }
 }
