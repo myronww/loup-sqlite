@@ -636,8 +636,16 @@ static void schemaCase(int n, const char *zSql, const char *zFile){
 typedef struct ResolveCase ResolveCase;
 struct ResolveCase {
   const char *zSchema;
-  const char *azSql[200];
+  const char *azSql[400];
 };
+/* The statements of a case end at the first NULL: with -w, GCC drops initializers past the array's end without a
+** word, so a case whose last slot is used may have lost statements. */
+static void checkCaseSize(const ResolveCase *pCase){
+  if( pCase->azSql[sizeof(pCase->azSql)/sizeof(pCase->azSql[0])-1] ){
+    fprintf(stderr, "a case has too many statements for ResolveCase.azSql\n");
+    exit(1);
+  }
+}
 static const ResolveCase aResolveCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB);"
     "CREATE TABLE t2(a INT, b TEXT COLLATE nocase, e, f NUMERIC);"
@@ -914,6 +922,7 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
     printf("\n");
   }
   katResolve = 1;
+  checkCaseSize(pCase);
   for(k=0; pCase->azSql[k]; k++){
     const char *zSql = pCase->azSql[k];
     u64 savedFlags = db->flags;
@@ -950,7 +959,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** codes the result columns with SQLITE_ECEL_FACTOR, '-' turns off the SQLITE_FactorOutConst optimization, '?'
 ** records expr.c's analysis of the SELECT in place of coding it (katExprAnalysis), and '=' records
 ** sqlite3FirstAvailableRegister after coding it, and '&' allows the internal test functions
-** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS). */
+** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS), and '~' records the analysis of the WHERE clause in place of coding the
+** SELECT (katWhereAnalysis). */
 static const ResolveCase aCodegenCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
     " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
@@ -963,7 +973,9 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE INDEX t1b ON t1(b);"
     "CREATE TABLE t4(a DEFAULT (-(-5)), b DEFAULT (-(-2.5)), c DEFAULT (-(-9223372036854775808)), d DEFAULT (-(-'7')));"
     "CREATE INDEX t2xy ON t2(x, y);"
-    "CREATE INDEX t1ce ON t1(c, e)",
+    "CREATE INDEX t1ce ON t1(c, e);"
+    "CREATE INDEX t2e ON t2(x+y, lower(y));"
+    "CREATE INDEX t4k ON t4(a, abs(-3))",
     {
       /* literals */
       "select 1, -1, 0, 2147483647, 2147483648, -2147483648, -2147483649",
@@ -1120,6 +1132,49 @@ static const ResolveCase aCodegenCase[] = {
       "?select not (b in (select y from t2)), not (b between 1 and 2), (b between 1 and 2) = 1, null + 1, b notnull,"
       " null notnull from t1",
       "?select x = 1 or b = 2, b between x and 1 from t1, t2 where x = 1 or b = 2",
+      /* the analysis of WHERE clauses (katWhereAnalysis) */
+      "~select * from t1 where a = 1 and b > 'x' and 2 < c and e between 1 and 5 and d is null and f is not null",
+      "~select * from t1, t2 where a = x and b = y and t1.c is w and x in (1,2,3) and y in (select b from t1)",
+      "~select * from t1 where a = 1 or a = 2 or a = 3",
+      "~select * from t1, t2 where (a = x or a = y) and (b = 1 or c = 2) and (a < 5 or a = 5)"
+      " and (x > 1 or (x = 1 and y > 2))",
+      "~select * from t1 where b like 'abc%' and h like 'ab%' and b glob 'xy*' and b like '%x' and b like 'a_c'"
+      " and e like '12%' and b like 'a\\%%' escape '\\' and h like 'a@%' and b like 'z' and h like '-%'",
+      "~select * from t1 where b like ?1 and h like :p and b glob $g",
+      "~select * from t1 where (a, b) = (1, 'x') and (c, e) in (select x, w from t2) and (a, b) < (2, 'y')"
+      " and (a, b) is (3, 'z')",
+      "~select * from t1 left join t2 on x = a and y > 'q' where w is null and t2.x = 3 and x between 1 and 2",
+      "~select * from t1 join t2 on x = 5 right join t4 on t4.a = y where t1.b = 1 and t4.b notnull",
+      "~select * from t2 where x + y = 3 and lower(y) = 'q' and 4 = x + y and y + x = 1",
+      "~select * from t1 where likely(a = 1) and unlikely(b = 2) and likelihood(c = 3, 0.25) and +e = 4"
+      " and b collate nocase = 'x'",
+      "~select * from t1 where e is not null and a is not null and a isnull and e isnull and t1.rowid notnull",
+      "~select * from t1 where b in (1) and c not in (1,2) and b = (select y from t2 where x = a)"
+      " and exists (select 1 from t2 where x = t1.a)",
+      "~select * from t1 where b in () and a = 1",
+      "~select * from t1 where b like 'ab%c' and e like '-%' and e like '1%' and e like '-1%'",
+      "~select * from t1 where (f notnull and c = 1) or (f notnull and e = 2)",
+      "~select * from t1, t2 where t1.h = t2.y collate binary and t1.b = t2.y collate nocase",
+      "~select * from t1 join t2 on t2.x = t4.a join t4",
+      "~select * from t1 left join t2 on 1 where t2.rowid notnull and t2.x notnull",
+      "~select * from t1 where (e between 1 and 5 or a = 1)",
+      "~select * from t1, t2 where (select a, b from t1) = (select x, y from t2)"
+      " and (c, e) in (select x, w from t2 union select 1, 2) and (c, e) in (values (1, 2), (3, 4))",
+      "~select * from t1 left join t2 on t2.x between a and 5 and t2.y like 'q%'",
+      "~select * from t4 where abs(-3) = b and abs(-3) = t4.a",
+      "~select * from t1 join t2 on t1.a isnull and t2.rowid notnull and x = 1",
+      "~select * from t1 where unlikely(e between 1 and 5) and likelihood(b like 'x%', 0.125)",
+      "~select * from t1, t2 where a = x and x = a and b = b and c = c + 1 and t1.e = t2.w and t1.b = t2.x",
+      "~select * from t1, t2 where b = y collate nocase and y = b and h = y and h is y",
+      "~select * from t1 left join t2 on t2.x = t4.a join t4 on 1",
+      "~select * from t1 join t2 on t2.x = t4.a right join t4 on 1",
+      "~select * from t1 where (a = 1 and b = 2) or (a = 3 and c = 4)",
+      "~select * from t1, t2 where (a = x or a = y) and (x = a or x = b or x = 5)",
+      "~select a from t1 where a = 1 limit 5",
+      "~select * from t1 where (a > 1 or a = 1) and (b < 'x' or b = 'x') and (c = 1 or c = 1) and (e < 1 or e > 1)"
+      " and (e <= 2 or e < 2) and (e >= 3 or e is 3)",
+      "~select * from t1, t2 where (t1.b = x or t1.b = 1) and (x = 1 or y = 2 or x = 3) and (a = 1 or a = x + 1)",
+      "~select 1 where 1 = 1 and ?1 = 2",
       /* the internal test functions, coded inline */
       "&select expr_implies_expr(a > 5, a notnull), expr_implies_expr(b = 1, b = 2 or b = 1), expr_compare(a, a),"
       " expr_compare(a, b), implies_nonnull_row(b = 1, b), implies_nonnull_row(b is null, b), implies_nonnull_row(b, 1),"
@@ -1198,6 +1253,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     printf("\n");
   }
   katCodegen = 1;
+  checkCaseSize(pCase);
   for(k=0; pCase->azSql[k]; k++){
     const char *zSql = pCase->azSql[k];
     u32 savedOpt = db->dbOptFlags;
@@ -1209,6 +1265,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='?' ){ mode |= 8; zSql++; continue; }
       if( zSql[0]=='=' ){ mode |= 16; zSql++; continue; }
       if( zSql[0]=='&' ){ mode |= 32; zSql++; continue; }
+      if( zSql[0]=='~' ){ mode |= 64; zSql++; continue; }
       break;
     }
     katCodegenMode = mode;

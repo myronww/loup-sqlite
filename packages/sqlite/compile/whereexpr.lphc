@@ -1,0 +1,1283 @@
+@mode(host.native)
+
+# sqlite.compile.whereexpr: whereexpr.c (SQLite 3.46.0), the analysis of the terms of a WHERE clause: the
+# split of the clause at its AND operators (or, in an OR term, its OR operators), and for each term the tables
+# it uses, the operator and column an index could serve, and the virtual terms the optimizations add
+# (commuted copies, the ranges of BETWEEN and LIKE, x>NULL for x IS NOT NULL, IN for an OR of equalities, the
+# fields of a vector comparison, the auxiliary terms of virtual tables).
+#
+# C's sqlite3IsLikeFunction (func.c) is here, as likeFunction, since only this analysis uses it; the
+# wildcards of LIKE and GLOB are those of the compareInfo the function's pUserData names. sqlite3SetJoinExpr
+# (select.c) has a local copy, since select.c will call into the WHERE clause code. C compares the collating
+# sequences of a commuted comparison as pointers, which name one sequence of the connection's encoding each:
+# here their names are compared.
+#
+# Virtual tables come with E23: a term on one is analyzed here, but a function a virtual table overloads
+# (xFindFunction) stops the program. The value of a bound parameter used as a LIKE pattern comes with the
+# re-preparing of statements (sqlite3Reprepare, E24); until then, as in C for a statement prepared the first
+# time, there is none.
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_GLOB,
+                           SQLITE_INDEX_CONSTRAINT_LIKE, SQLITE_INDEX_CONSTRAINT_REGEXP, SQLITE_INDEX_CONSTRAINT_NE,
+                           SQLITE_INDEX_CONSTRAINT_ISNOT, SQLITE_INDEX_CONSTRAINT_ISNOTNULL,
+                           SQLITE_INDEX_CONSTRAINT_LIMIT, SQLITE_INDEX_CONSTRAINT_OFFSET);
+from sqlite.db import (Sqlite3, SQLITE_Transitive, SQLITE_EnableQPSG);
+from sqlite.parse.tokens import (TK_IN, TK_EQ, TK_GT, TK_LE, TK_LT, TK_GE, TK_ISNULL, TK_IS, TK_NE, TK_ISNOT,
+                                 TK_NOTNULL, TK_VECTOR, TK_FUNCTION, TK_AGG_FUNCTION, TK_VARIABLE, TK_STRING,
+                                 TK_COLUMN, TK_TRUEFALSE, TK_BETWEEN, TK_OR, TK_AND, TK_NULL, TK_MATCH, TK_INTEGER,
+                                 TK_REGISTER, TK_UPLUS, TK_IF_NULL_ROW, TK_LIMIT);
+from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.compile.objects import (Expr, ExprList, SrcList, SrcItem, Select, Index, Table, EP_Unlikely, EP_Commuted,
+                                    EP_OuterON, EP_InnerON, EP_xIsSelect, EP_IfNullRow, EP_FixedCol, EP_IsFalse,
+                                    EP_IntValue, EP_TokenOnly, EP_Leaf, EP_VarSelect, EP_WinFunc, EP_NoReduce,
+                                    SF_Distinct, SF_Aggregate, SF_Compound, SF_Values, JT_LEFT, JT_RIGHT, JT_LTORJ,
+                                    XN_EXPR, COLFLAG_HIDDEN, KEYINFO_ORDER_BIGNULL, SQLITE_FUNC_LIKE,
+                                    SQLITE_FUNC_CASE, USERDATA_GLOBINFO, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC,
+                                    TABTYP_VTAB, isVirtual);
+from sqlite.collseq import (CollSeq, isBinary);
+from sqlite.compile.callback import (findFunction);
+from sqlite.compile.resolve import (exprColUsed);
+from sqlite.compile.expr import (exprSkipCollate, exprSkipCollateAndLikely, exprStr, exprAlloc, pExpr, exprDup,
+                                 exprListAppend, exprAddCollateString, exprForVectorField, exprVectorSize,
+                                 exprAffinity, exprCanBeNull, exprCompare, exprCompareSkip, exprIsConstant,
+                                 exprIsInteger, exprCheckIN, binaryCompareCollSeq, exprCompareCollSeq,
+                                 exprCollSeqMatch, getTempReg, releaseTempReg, exprCodeTarget);
+from sqlite.compile.whereint import (WhereTerm, WhereClause, WhereOrInfo, WhereAndInfo, WhereMaskSet, WhereInfo,
+                                     whereGetMask, ALLBITS, TERM_DYNAMIC, TERM_VIRTUAL, TERM_CODED, TERM_COPIED,
+                                     TERM_ORINFO, TERM_ANDINFO, TERM_OK, TERM_VNULL, TERM_LIKEOPT, TERM_LIKE,
+                                     TERM_IS, TERM_VARSELECT, TERM_SLICE, WO_IN, WO_EQ, WO_LT, WO_LE, WO_GT, WO_GE,
+                                     WO_AUX, WO_IS, WO_ISNULL, WO_OR, WO_AND, WO_EQUIV, WO_ROWVAL, WO_ALL,
+                                     WO_SINGLE);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.ctype import (toUpper, toLower);
+from sqlite.util.util import (atoF, logEst, strICmp);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbeaux import (setVarmask, changeP3, currentAddr);
+
+# The byte z[i] of a C string held as a list: 0 past its end.
+func zAt(z: list[uint8], i: int): int {
+    if (i < 0 || i >= z.len()) { return 0; }
+    return z[i] as int;
+}
+
+# C: sqlite3IsNumericAffinity
+func isNumericAffinity(aff: int): bool {
+    return aff >= SQLITE_AFF_NUMERIC;
+}
+
+# Whether two collating sequences that binaryCompareCollSeq found are the same one (C compares the pointers).
+func sameCollSeq(a: Option[CollSeq], b: Option[CollSeq]): bool {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => { return strICmp(x.zName, y.zName) == 0; }
+                None => { return false; }
+            }
+        }
+        None => { return b == None; }
+    }
+}
+
+# A copy of select.c's setJoinExpr: marks every term of p as part of the ON clause of the join whose right
+# table is iTable.
+# C: sqlite3SetJoinExpr
+safe func setJoinExpr(p0: Option[Expr], iTable: int, joinFlag: int): void {
+    var p = p0;
+    while (p != None) {
+        let e = p.unwrap();
+        e.flags = e.flags | joinFlag;
+        e.vvaFlags = e.vvaFlags | EP_NoReduce;
+        e.w = iTable;
+        if (e.op == TK_FUNCTION) {
+            match (e.pList) {
+                Some(l) => {
+                    for (i in 0..l.a.len()) {
+                        setJoinExpr(l.a[i].pExpr, iTable, joinFlag);
+                    }
+                }
+                None => {}
+            }
+        }
+        setJoinExpr(e.pLeft, iTable, joinFlag);
+        p = e.pRight;
+    }
+}
+
+# ---- Terms ----
+
+# Adds a term for the expression p, with the flags wtFlags, to pWC, and returns its index. With TERM_DYNAMIC
+# the clause owns p (C frees it with the clause). C may move the terms when it grows the array; here a term
+# stays where it is.
+# C: whereClauseInsert
+safe func whereClauseInsert(pWC0: WhereClause, p: Option[Expr], wtFlags: int): int {
+    let pWC = pWC0;
+    let pTerm = WhereTerm();
+    let idx = pWC.nTerm;
+    if (idx < pWC.a.len()) {
+        pWC.a[idx] = pTerm;
+    } else {
+        pWC.a.push(pTerm);
+    }
+    pWC.nTerm += 1;
+    if ((wtFlags & TERM_VIRTUAL) == 0) { pWC.nBase = pWC.nTerm; }
+    var truthProb = 1;
+    match (p) {
+        Some(e) => {
+            if ((e.flags & EP_Unlikely) != 0) {
+                truthProb = logEst(e.iTable as uint64) - 270;
+            }
+        }
+        None => {}
+    }
+    pTerm.truthProb = truthProb;
+    pTerm.pExpr = exprSkipCollateAndLikely(p);
+    pTerm.wtFlags = wtFlags;
+    let owner: Option[WhereClause] = Some(pWC);
+    pTerm.pWC = owner;
+    # C sets iParent to -1 and then clears it with the fields from eOperator on: exprAnalyze sets it again.
+    pTerm.iParent = 0;
+    return idx;
+}
+
+# True for the operators of a term an index could serve: =, <, >, <=, >=, IN, IS and IS NULL.
+# C: allowedOp
+func allowedOp(op: int): bool {
+    return op == TK_IN || (op >= TK_EQ && op <= TK_GE) || op == TK_ISNULL || op == TK_IS;
+}
+
+# Turns "X op Y" into "Y op X", noting in EP_Commuted that the collating sequence was taken from the other
+# side. Returns 0, the flags for the term (C returns them as u16 too).
+# C: exprCommute
+safe func exprCommute(pParse: Parse, pExpr0: Expr): int {
+    let e = pExpr0;
+    let pL = e.pLeft.unwrap();
+    let pR = e.pRight.unwrap();
+    if (pL.op == TK_VECTOR || pR.op == TK_VECTOR
+        || !sameCollSeq(binaryCompareCollSeq(pParse, pL, e.pRight), binaryCompareCollSeq(pParse, pR, e.pLeft))) {
+        e.flags = e.flags ^ EP_Commuted;
+    }
+    let t = e.pRight;
+    e.pRight = e.pLeft;
+    e.pLeft = t;
+    if (e.op >= TK_GT) {
+        e.op = ((e.op - TK_GT) ^ 2) + TK_GT;
+    }
+    return 0;
+}
+
+# The WO_* bit of the operator op, which allowedOp accepts.
+# C: operatorMask
+func operatorMask(op: int): int {
+    if (op == TK_IN) { return WO_IN; }
+    if (op == TK_ISNULL) { return WO_ISNULL; }
+    if (op == TK_IS) { return WO_IS; }
+    return WO_EQ << (op - TK_EQ);
+}
+
+# Whether the function call pExpr is LIKE or GLOB: (true, case-insensitive, its wildcards) if so. The
+# wildcards are those for any number of characters, one character and a set, then the escape character of
+# its third argument, or 0. A third argument that is not one character other than the first two wildcards
+# makes it not one (an escape the optimization cannot use).
+# C: sqlite3IsLikeFunction (func.c)
+safe func likeFunction(db: Sqlite3, pE: Expr): (bool, bool, list[int]) {
+    if (pE.pList == None) { return (false, false, []); }
+    let pList = pE.pList.unwrap();
+    let nExpr = pList.a.len();
+    let pDef0 = findFunction(db, pE.zToken.unwrap(), nExpr, SQLITE_UTF8, false);
+    if (pDef0 == None) { return (false, false, []); }
+    let pDef = pDef0.unwrap();
+    if ((pDef.funcFlags & SQLITE_FUNC_LIKE) == 0) { return (false, false, []); }
+    # C: memcpy(aWc, pDef->pUserData, 3), of globInfo or likeInfoNorm
+    var aWc: list[int] = [];
+    if (pDef.pUserData == USERDATA_GLOBINFO) {
+        aWc = [0x2a, 0x3f, 0x5b, 0];
+    } else {
+        aWc = [0x25, 0x5f, 0, 0];
+    }
+    if (nExpr >= 3) {
+        let pEscape = pList.a[2].pExpr.unwrap();
+        if (pEscape.op != TK_STRING) { return (false, false, []); }
+        let zEscape = pEscape.zToken.unwrap();
+        if (zAt(zEscape, 0) == 0 || zAt(zEscape, 1) != 0) { return (false, false, []); }
+        if (zAt(zEscape, 0) == aWc[0]) { return (false, false, []); }
+        if (zAt(zEscape, 0) == aWc[1]) { return (false, false, []); }
+        aWc[3] = zAt(zEscape, 0);
+    }
+    return (true, (pDef.funcFlags & SQLITE_FUNC_CASE) == 0, aWc);
+}
+
+# Whether pExpr is a LIKE or GLOB that inequalities can narrow: its pattern a string (or a bound parameter's
+# text) that does not begin with a wildcard, and its left operand one that cannot be a number. Returns
+# (true, the pattern's prefix up to the first wildcard as a TK_STRING with its escapes removed, whether the
+# only wildcard is a final % or *, whether case is ignored), or (false, None, ...).
+# C: isLikeOrGlob
+safe func isLikeOrGlob(pParse: Parse, pE: Expr): (bool, Option[Expr], bool, bool) {
+    let db = pParse.db;
+    let lk = likeFunction(db, pE);
+    if (!lk.0) { return (false, None, false, false); }
+    let noCase = lk.1;
+    let wc = lk.2;
+    let pList = pE.pList.unwrap();
+    let pLeft = pList.a[1].pExpr.unwrap();
+    let pRight = exprSkipCollate(pList.a[0].pExpr).unwrap();
+    let op = pRight.op;
+    var z: list[uint8] = [];
+    var haveZ = false;
+    if (op == TK_VARIABLE && (db.flags & SQLITE_EnableQPSG) == 0) {
+        if (pParse.pReprepare) {
+            panic("isLikeOrGlob: the value bound to a LIKE pattern comes with sqlite3Reprepare (E24)");
+        }
+        # C: pVal = sqlite3VdbeGetBoundValue(pParse->pReprepare, ...), which is NULL for a first prepare
+        setVarmask(pParse.pVdbe.unwrap(), pRight.iColumn);
+    } else if (op == TK_STRING) {
+        z = pRight.zToken.unwrap();
+        haveZ = true;
+    }
+    var pPrefix: Option[Expr] = None;
+    var isComplete = false;
+    if (haveZ) {
+        # The number of characters before the first wildcard
+        var cnt = 0;
+        var c = 0;
+        while (true) {
+            c = zAt(z, cnt);
+            if (c == 0 || c == wc[0] || c == wc[1] || c == wc[2]) { break; }
+            cnt += 1;
+            if (c == wc[3] && zAt(z, cnt) != 0) { cnt += 1; }
+        }
+        # Not a pattern that begins with a wildcard, nor one whose prefix ends in 0xff (it is incremented for
+        # the upper bound), nor one that is a single escape character.
+        if ((cnt > 1 || (cnt > 0 && zAt(z, 0) != wc[3])) && 255 != zAt(z, cnt - 1)) {
+            isComplete = c == wc[0] && zAt(z, cnt + 1) == 0;
+            # The prefix, its escapes removed. C works on the string in place, cut at cnt: an escape just
+            # before cnt copies the cut's terminator, which stays in the bytes sqlite3AtoF reads.
+            var zNew: list[uint8] = [];
+            for (k in 0..cnt + 1) { zNew.push(zAt(z, k) as uint8); }
+            zNew[cnt] = 0;
+            var iFrom = 0;
+            var iTo = 0;
+            while (iFrom < cnt) {
+                if ((zNew[iFrom] as int) == wc[3]) { iFrom += 1; }
+                zNew[iTo] = zNew[iFrom];
+                iTo += 1;
+                iFrom += 1;
+            }
+            zNew[iTo] = 0;
+            # Unless the left operand is a column of TEXT affinity of an ordinary table, the bounds of the
+            # prefix must not look like a number, which would be compared as one.
+            var mightBeNumeric = pLeft.op != TK_COLUMN || exprAffinity(pLeft) != SQLITE_AFF_TEXT;
+            if (!mightBeNumeric) {
+                match (pLeft.pTab) {
+                    Some(t) => { mightBeNumeric = isVirtual(t); }
+                    None => {}
+                }
+            }
+            if (mightBeNumeric) {
+                var isNum = atoF(fromList(zNew[0 : iTo]), 0, iTo, SQLITE_UTF8).0;
+                if (isNum <= 0) {
+                    if (iTo == 1 && zNew[0] == 0x2d) {
+                        isNum = 1;
+                    } else {
+                        var zInc = zNew[0 : iTo];
+                        zInc[iTo - 1] = ((zInc[iTo - 1] as int + 1) & 0xff) as uint8;
+                        isNum = atoF(fromList(zInc), 0, iTo, SQLITE_UTF8).0;
+                    }
+                }
+                if (isNum > 0) {
+                    return (false, None, false, noCase);
+                }
+            }
+            # The token: the C string, up to its first terminator
+            var zTok: list[uint8] = [];
+            var k = 0;
+            while (k < iTo && zNew[k] != 0) { zTok.push(zNew[k]); k += 1; }
+            pPrefix = Some(exprStr(db, TK_STRING, Some(zTok)));
+            # A bound pattern: the statement is to be prepared again when it is bound anew
+            if (op == TK_VARIABLE) {
+                let v = pParse.pVdbe.unwrap();
+                setVarmask(v, pRight.iColumn);
+                if (isComplete && zAt(pRight.zToken.unwrap(), 1) != 0) {
+                    # A dummy OP_Variable, which sqlite3_bind_parameter_name needs when the value means
+                    # LIKE is not called
+                    let r1 = getTempReg(pParse);
+                    exprCodeTarget(pParse, pList.a[0].pExpr, r1);
+                    changeP3(v, currentAddr(v) - 1, 0);
+                    releaseTempReg(pParse, r1);
+                }
+            }
+        }
+    }
+    return (pPrefix != None, pPrefix, isComplete, noCase);
+}
+
+# Whether p is a column of a virtual table.
+# C: ExprIsVtab
+func exprIsVtab(p: Expr): bool {
+    if (p.op != TK_COLUMN) { return false; }
+    match (p.pTab) {
+        Some(t) => { return t.eTabType == TABTYP_VTAB; }
+        None => { return false; }
+    }
+}
+
+# Whether pExpr is a form the xBestIndex method of a virtual table is told of: column MATCH, GLOB, LIKE or
+# REGEXP expr, column != expr, column IS NOT expr, column IS NOT NULL, or a function a virtual table overloads.
+# Returns (1, or 2 if both sides of != or IS NOT are such columns, the operator, the column, the expression),
+# or 0 first.
+# C: isAuxiliaryVtabOperator
+safe func isAuxiliaryVtabOperator(db: Sqlite3, pE: Expr): (int, int, Option[Expr], Option[Expr]) {
+    if (pE.op == TK_FUNCTION) {
+        if (pE.pList == None) { return (0, 0, None, None); }
+        let pList = pE.pList.unwrap();
+        if (pList.a.len() != 2) { return (0, 0, None, None); }
+        # MATCH, GLOB, LIKE and REGEXP take the column as their second argument
+        let pCol = pList.a[1].pExpr.unwrap();
+        if (exprIsVtab(pCol)) {
+            let aName: list[string] = ["match", "glob", "like", "regexp"];
+            let aOp: list[int] = [SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_GLOB,
+                                  SQLITE_INDEX_CONSTRAINT_LIKE, SQLITE_INDEX_CONSTRAINT_REGEXP];
+            for (i in 0..4) {
+                if (strICmp(pE.zToken.unwrap(), textBytes(aName[i])) == 0) {
+                    return (1, aOp[i], pList.a[1].pExpr, pList.a[0].pExpr);
+                }
+            }
+        }
+        # An overloaded function takes the column as its first argument
+        let pCol0 = pList.a[0].pExpr.unwrap();
+        if (exprIsVtab(pCol0)) {
+            panic("isAuxiliaryVtabOperator: a virtual table's xFindFunction comes with E23");
+        }
+    } else if (pE.op == TK_NE || pE.op == TK_ISNOT || pE.op == TK_NOTNULL) {
+        var res = 0;
+        var pLeft = pE.pLeft;
+        var pRight = pE.pRight;
+        if (exprIsVtab(pLeft.unwrap())) {
+            res += 1;
+        }
+        match (pE.pRight) {
+            Some(r) => {
+                if (exprIsVtab(r)) {
+                    res += 1;
+                    let t = pLeft;
+                    pLeft = pRight;
+                    pRight = t;
+                }
+            }
+            None => {}
+        }
+        var eOp2 = 0;
+        if (pE.op == TK_NE) { eOp2 = SQLITE_INDEX_CONSTRAINT_NE; }
+        if (pE.op == TK_ISNOT) { eOp2 = SQLITE_INDEX_CONSTRAINT_ISNOT; }
+        if (pE.op == TK_NOTNULL) { eOp2 = SQLITE_INDEX_CONSTRAINT_ISNOTNULL; }
+        return (res, eOp2, pLeft, pRight);
+    }
+    return (0, 0, None, None);
+}
+
+# Gives pDerived the ON clause markings of pBase, which it was made from.
+# C: transferJoinMarkings
+safe func transferJoinMarkings(pDerived: Option[Expr], pBase: Expr): void {
+    match (pDerived) {
+        Some(d0) => {
+            if ((pBase.flags & (EP_OuterON | EP_InnerON)) != 0) {
+                let d = d0;
+                d.flags = d.flags | (pBase.flags & (EP_OuterON | EP_InnerON));
+                d.w = pBase.w;
+            }
+        }
+        None => {}
+    }
+}
+
+# Makes term iChild a child of term iParent.
+# C: markTermAsChild
+safe func markTermAsChild(pWC: WhereClause, iChild: int, iParent: int): void {
+    let pChild = pWC.a[iChild];
+    let pParent = pWC.a[iParent];
+    pChild.iParent = iParent;
+    pChild.truthProb = pParent.truthProb;
+    pParent.nChild += 1;
+}
+
+# The N-th subterm of an AND subterm, or the term itself for N 0 if it is not one; None past the last.
+# C: whereNthSubterm
+func whereNthSubterm(pTerm: WhereTerm, N: int): Option[WhereTerm] {
+    if (pTerm.eOperator != WO_AND) {
+        if (N == 0) { return Some(pTerm); }
+        return None;
+    }
+    let wc = pTerm.pAndInfo.unwrap().wc;
+    if (N < wc.nTerm) {
+        return Some(wc.a[N]);
+    }
+    return None;
+}
+
+# pOne and pTwo are OR-ed subterms. If both are "A op B" for the same A and B, with operators that combine
+# (x<y OR x=y is x<=y), adds the combination to pWC as a virtual term.
+# C: whereCombineDisjuncts
+safe func whereCombineDisjuncts(pSrc: SrcList, pWC: WhereClause, pOne: WhereTerm, pTwo: WhereTerm): void {
+    var eOp = pOne.eOperator | pTwo.eOperator;
+    if (((pOne.wtFlags | pTwo.wtFlags) & TERM_VNULL) != 0) { return; }
+    if ((pOne.eOperator & (WO_EQ | WO_LT | WO_LE | WO_GT | WO_GE)) == 0) { return; }
+    if ((pTwo.eOperator & (WO_EQ | WO_LT | WO_LE | WO_GT | WO_GE)) == 0) { return; }
+    if ((eOp & (WO_EQ | WO_LT | WO_LE)) != eOp && (eOp & (WO_EQ | WO_GT | WO_GE)) != eOp) { return; }
+    let e1 = pOne.pExpr.unwrap();
+    let e2 = pTwo.pExpr.unwrap();
+    if (exprCompare(None, e1.pLeft, e2.pLeft, -1) != 0) { return; }
+    if (exprCompare(None, e1.pRight, e2.pRight, -1) != 0) { return; }
+    # The two subterms combine
+    if ((eOp & (eOp - 1)) != 0) {
+        if ((eOp & (WO_LT | WO_LE)) != 0) {
+            eOp = WO_LE;
+        } else {
+            eOp = WO_GE;
+        }
+    }
+    let db = pWC.pWInfo.unwrap().pParse.db;
+    let pNew = exprDup(db, pOne.pExpr, 0);
+    if (pNew == None) { return; }
+    var op = TK_EQ;
+    while (eOp != (WO_EQ << (op - TK_EQ))) { op += 1; }
+    match (pNew) {
+        Some(n0) => {
+            let n = n0;
+            n.op = op;
+        }
+        None => {}
+    }
+    let idxNew = whereClauseInsert(pWC, pNew, TERM_VIRTUAL | TERM_DYNAMIC);
+    exprAnalyze(pSrc, pWC, idxNew);
+}
+
+# Analyzes a term of two or more OR-ed subterms, each of which may be an AND of subterms. It gets the
+# subclause of its subterms (TERM_ORINFO), and:
+#   1. if every subterm is T.C=expr for one column C of one table T, the virtual term T.C IN (expr, ...);
+#   2. for a two-way OR, the combination of a subterm on each side (whereCombineDisjuncts);
+#   3. the tables of which every subterm could use an index, in pOrInfo.indexable, and eOperator WO_OR.
+# C: exprAnalyzeOrTerm
+safe func exprAnalyzeOrTerm(pSrc: SrcList, pWC0: WhereClause, idxTerm: int): void {
+    let pWC = pWC0;
+    let pWInfo = pWC.pWInfo.unwrap();
+    let pParse = pWInfo.pParse;
+    let db = pParse.db;
+    let pTerm = pWC.a[idxTerm];
+    let pE = pTerm.pExpr.unwrap();
+
+    # The subterms, in the subclause of the term
+    let pOrInfo = WhereOrInfo();
+    let orInfo: Option[WhereOrInfo] = Some(pOrInfo);
+    pTerm.pOrInfo = orInfo;
+    pTerm.wtFlags = pTerm.wtFlags | TERM_ORINFO;
+    let pOrWc = pOrInfo.wc;
+    whereClauseInit(pOrWc, pWInfo);
+    whereSplit(pOrWc, pTerm.pExpr, TK_OR);
+    whereExprAnalyze(pSrc, pOrWc);
+    if (db.mallocFailed) { return; }
+
+    # The tables that might satisfy cases 1 and 3
+    var indexable = ALLBITS;
+    var chngToIN = ALLBITS;
+    var i = 0;
+    while (i < pOrWc.nTerm && indexable != 0) {
+        let pOrTerm = pOrWc.a[i];
+        if ((pOrTerm.eOperator & WO_SINGLE) == 0) {
+            chngToIN = 0;
+            let pAndInfo = WhereAndInfo();
+            let andInfo: Option[WhereAndInfo] = Some(pAndInfo);
+            pOrTerm.pAndInfo = andInfo;
+            pOrTerm.wtFlags = pOrTerm.wtFlags | TERM_ANDINFO;
+            pOrTerm.eOperator = WO_AND;
+            pOrTerm.leftCursor = -1;
+            let pAndWC = pAndInfo.wc;
+            whereClauseInit(pAndWC, pWInfo);
+            whereSplit(pAndWC, pOrTerm.pExpr, TK_AND);
+            whereExprAnalyze(pSrc, pAndWC);
+            let outer: Option[WhereClause] = Some(pWC);
+            pAndWC.pOuter = outer;
+            var b: uint64 = 0;
+            if (!db.mallocFailed) {
+                for (j in 0..pAndWC.nTerm) {
+                    let pAndTerm = pAndWC.a[j];
+                    if (allowedOp(pAndTerm.pExpr.unwrap().op) || pAndTerm.eOperator == WO_AUX) {
+                        b = b | whereGetMask(pWInfo.sMaskSet, pAndTerm.leftCursor);
+                    }
+                }
+            }
+            indexable = indexable & b;
+        } else if ((pOrTerm.wtFlags & TERM_COPIED) != 0) {
+            # Skipped: its TERM_VIRTUAL copy is looked at
+        } else {
+            var b = whereGetMask(pWInfo.sMaskSet, pOrTerm.leftCursor);
+            if ((pOrTerm.wtFlags & TERM_VIRTUAL) != 0) {
+                let pOther = pOrWc.a[pOrTerm.iParent];
+                b = b | whereGetMask(pWInfo.sMaskSet, pOther.leftCursor);
+            }
+            indexable = indexable & b;
+            if ((pOrTerm.eOperator & WO_EQ) == 0) {
+                chngToIN = 0;
+            } else {
+                chngToIN = chngToIN & b;
+            }
+        }
+        i += 1;
+    }
+
+    # Case 3, whose set of tables may be empty
+    pOrInfo.indexable = indexable;
+    pTerm.eOperator = WO_OR;
+    pTerm.leftCursor = -1;
+    if (indexable != 0) {
+        pWC.hasOr = 1;
+    }
+
+    # Case 2, for a two-way OR
+    if (indexable != 0 && pOrWc.nTerm == 2) {
+        var iOne = 0;
+        while (true) {
+            let pOne = whereNthSubterm(pOrWc.a[0], iOne);
+            iOne += 1;
+            if (pOne == None) { break; }
+            var iTwo = 0;
+            while (true) {
+                let pTwo = whereNthSubterm(pOrWc.a[1], iTwo);
+                iTwo += 1;
+                if (pTwo == None) { break; }
+                whereCombineDisjuncts(pSrc, pWC, pOne.unwrap(), pTwo.unwrap());
+            }
+        }
+    }
+
+    # Case 1: chngToIN holds the tables that might satisfy it, none, one, or two when every subterm is
+    # table1.column=table2.column. Find a table and column on one side of every subterm's ==.
+    if (chngToIN != 0) {
+        var okToChngToIN = false;
+        var iColumn = -1;
+        var iCursor = -1;
+        var j = 0;
+        while (j < 2 && !okToChngToIN) {
+            var pLeft: Option[Expr] = None;
+            var k = 0;
+            var iLeft = pOrWc.nTerm - 1;
+            while (iLeft >= 0) {
+                let pOrTerm = pOrWc.a[k];
+                pOrTerm.wtFlags = pOrTerm.wtFlags & bnot TERM_OK;
+                if (pOrTerm.leftCursor == iCursor) {
+                    # The two-table case's second pass, on a term of the first
+                    iLeft -= 1;
+                    k += 1;
+                    continue;
+                }
+                if ((chngToIN & whereGetMask(pWInfo.sMaskSet, pOrTerm.leftCursor)) == 0) {
+                    # t1.a=t2.b with t2 in chngToIN and t1 not: its commuted copy is used
+                    iLeft -= 1;
+                    k += 1;
+                    continue;
+                }
+                iColumn = pOrTerm.leftColumn;
+                iCursor = pOrTerm.leftCursor;
+                pLeft = pOrTerm.pExpr.unwrap().pLeft;
+                break;
+            }
+            if (iLeft < 0) {
+                # None found, which can only be on the second pass
+                break;
+            }
+            # Is the table and column common to every subterm?
+            okToChngToIN = true;
+            while (iLeft >= 0 && okToChngToIN) {
+                let pOrTerm = pOrWc.a[k];
+                let e = pOrTerm.pExpr.unwrap();
+                if (pOrTerm.leftCursor != iCursor) {
+                    pOrTerm.wtFlags = pOrTerm.wtFlags & bnot TERM_OK;
+                } else if (pOrTerm.leftColumn != iColumn
+                           || (iColumn == XN_EXPR && exprCompare(Some(pParse), e.pLeft, pLeft, -1) != 0)) {
+                    okToChngToIN = false;
+                } else {
+                    # When the right side is a column too, the affinities must need no conversion on the
+                    # right (ticket #2249)
+                    let affRight = exprAffinity(e.pRight.unwrap());
+                    let affLeft = exprAffinity(e.pLeft.unwrap());
+                    if (affRight != 0 && affRight != affLeft) {
+                        okToChngToIN = false;
+                    } else {
+                        pOrTerm.wtFlags = pOrTerm.wtFlags | TERM_OK;
+                    }
+                }
+                iLeft -= 1;
+                k += 1;
+            }
+            j += 1;
+        }
+
+        # The term as an IN operator, a new virtual term
+        if (okToChngToIN) {
+            var pList: Option[ExprList] = None;
+            var pLeft: Option[Expr] = None;
+            for (k in 0..pOrWc.nTerm) {
+                let pOrTerm = pOrWc.a[k];
+                if ((pOrTerm.wtFlags & TERM_OK) == 0) { continue; }
+                let e = pOrTerm.pExpr.unwrap();
+                let pDup = exprDup(db, e.pRight, 0);
+                pList = exprListAppend(pParse, pList, pDup);
+                pLeft = e.pLeft;
+            }
+            let pDup = exprDup(db, pLeft, 0);
+            let pNew = pExpr(pParse, TK_IN, pDup, None);
+            match (pNew) {
+                Some(n0) => {
+                    let n = n0;
+                    transferJoinMarkings(pNew, pE);
+                    n.pList = pList;
+                    let idxNew = whereClauseInsert(pWC, pNew, TERM_VIRTUAL | TERM_DYNAMIC);
+                    exprAnalyze(pSrc, pWC, idxNew);
+                    markTermAsChild(pWC, idxNew, idxTerm);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+# Whether pExpr, a binary operator on two columns, is an equivalence: the right side can stand for the left
+# anywhere in the WHERE clause. It must be == or IS, not from the ON clause of an outer join, with compatible
+# affinities, and the same collating sequence on both sides or BINARY overall; SQLITE_Transitive must be on.
+# C: termIsEquivalence
+safe func termIsEquivalence(pParse: Parse, pE: Expr): bool {
+    if ((pParse.db.dbOptFlags & SQLITE_Transitive) != 0) { return false; }
+    if (pE.op != TK_EQ && pE.op != TK_IS) { return false; }
+    if ((pE.flags & EP_OuterON) != 0) { return false; }
+    let aff1 = exprAffinity(pE.pLeft.unwrap());
+    let aff2 = exprAffinity(pE.pRight.unwrap());
+    if (aff1 != aff2 && (!isNumericAffinity(aff1) || !isNumericAffinity(aff2))) {
+        return false;
+    }
+    let pColl = exprCompareCollSeq(pParse, pE);
+    if (isBinary(pColl)) { return true; }
+    return exprCollSeqMatch(pParse, pE.pLeft.unwrap(), pE.pRight.unwrap());
+}
+
+# The tables the expressions of a SELECT (and of the SELECTs before it in a compound) use.
+# C: exprSelectUsage
+safe func exprSelectUsage(pMaskSet: WhereMaskSet, pS0: Option[Select]): uint64 {
+    var mask: uint64 = 0;
+    var pS = pS0;
+    while (pS != None) {
+        let s = pS.unwrap();
+        mask = mask | whereExprListUsage(pMaskSet, s.pEList);
+        mask = mask | whereExprListUsage(pMaskSet, s.pGroupBy);
+        mask = mask | whereExprListUsage(pMaskSet, s.pOrderBy);
+        mask = mask | whereExprUsage(pMaskSet, s.pWhere);
+        mask = mask | whereExprUsage(pMaskSet, s.pHaving);
+        match (s.pSrc) {
+            Some(pSrc) => {
+                for (i in 0..pSrc.a.len()) {
+                    let item = pSrc.a[i];
+                    mask = mask | exprSelectUsage(pMaskSet, item.pSelect);
+                    if (!item.isUsing) {
+                        mask = mask | whereExprUsage(pMaskSet, item.pOn);
+                    }
+                    if (item.isTabFunc) {
+                        mask = mask | whereExprListUsage(pMaskSet, item.pFuncArg);
+                    }
+                }
+            }
+            None => {}
+        }
+        pS = s.pPrior;
+    }
+    return mask;
+}
+
+# Whether pExpr, an operand of a comparison, is an indexed expression of a table of pFrom from the j-th on:
+# (true, its cursor, XN_EXPR) if so.
+# C: exprMightBeIndexed2
+safe func exprMightBeIndexed2(pFrom: SrcList, pE: Expr, j0: int): (bool, int, int) {
+    var j = j0;
+    while (true) {
+        let iCur = pFrom.a[j].iCursor;
+        var pIdx = pFrom.a[j].pTab.unwrap().pIndex;
+        while (pIdx != None) {
+            let idx = pIdx.unwrap();
+            match (idx.aColExpr) {
+                Some(aColExpr) => {
+                    for (i in 0..idx.nKeyCol) {
+                        if (idx.aiColumn[i] != XN_EXPR) { continue; }
+                        if (exprCompareSkip(Some(pE), aColExpr.a[i].pExpr, iCur) == 0
+                            && !exprIsConstant(None, aColExpr.a[i].pExpr)) {
+                            return (true, iCur, XN_EXPR);
+                        }
+                    }
+                }
+                None => {}
+            }
+            pIdx = idx.pNext;
+        }
+        j += 1;
+        if (j >= pFrom.a.len()) { break; }
+    }
+    return (false, 0, 0);
+}
+
+# Whether pExpr, an operand of the comparison op, might be served by an index: (true, cursor, column) for a
+# column, which an automatic index might serve, or for an indexed expression (column XN_EXPR). Of a vector
+# compared by an inequality, its first field is looked at.
+# C: exprMightBeIndexed
+safe func exprMightBeIndexed(pFrom: SrcList, pExpr0: Expr, op: int): (bool, int, int) {
+    var pE = pExpr0;
+    if (pE.op == TK_VECTOR && (op >= TK_GT && op <= TK_GE)) {
+        pE = pE.pList.unwrap().a[0].pExpr.unwrap();
+    }
+    if (pE.op == TK_COLUMN) {
+        return (true, pE.iTable, pE.iColumn);
+    }
+    for (i in 0..pFrom.a.len()) {
+        var pIdx = pFrom.a[i].pTab.unwrap().pIndex;
+        while (pIdx != None) {
+            let idx = pIdx.unwrap();
+            if (idx.aColExpr != None) {
+                return exprMightBeIndexed2(pFrom, pE, i);
+            }
+            pIdx = idx.pNext;
+        }
+    }
+    return (false, 0, 0);
+}
+
+# Analyzes term idxTerm of pWC, whose pExpr alone is set: fills in its other fields, and adds the virtual
+# terms the optimizations make of it. "<expr> <op> X" becomes "X <op> <expr>"; when both sides are columns,
+# the term stays and a commuted copy is added, a child of it (TERM_COPIED, TERM_VIRTUAL).
+# C: exprAnalyze
+safe func exprAnalyze(pSrc: SrcList, pWC: WhereClause, idxTerm: int): void {
+    let pWInfo = pWC.pWInfo.unwrap();
+    let pParse = pWInfo.pParse;
+    let db = pParse.db;
+    if (db.mallocFailed) {
+        return;
+    }
+    let pTerm = pWC.a[idxTerm];
+    let pMaskSet = pWInfo.sMaskSet;
+    let pE = pTerm.pExpr.unwrap();
+    var extraRight: uint64 = 0;
+    pMaskSet.bVarSelect = 0;
+    let prereqLeft = whereExprUsage(pMaskSet, pE.pLeft);
+    let op = pE.op;
+    var prereqAll: uint64 = 0;
+    if (op == TK_IN) {
+        if (exprCheckIN(pParse, pE) != 0) { return; }
+        if ((pE.flags & EP_xIsSelect) != 0) {
+            pTerm.prereqRight = exprSelectUsage(pMaskSet, pE.pSelect);
+        } else {
+            pTerm.prereqRight = whereExprListUsage(pMaskSet, pE.pList);
+        }
+        prereqAll = prereqLeft | pTerm.prereqRight;
+    } else {
+        pTerm.prereqRight = whereExprUsage(pMaskSet, pE.pRight);
+        if (pE.pLeft == None || (pE.flags & (EP_xIsSelect | EP_IfNullRow)) != 0 || pE.pList != None) {
+            prereqAll = whereExprUsageNN(pMaskSet, pE);
+        } else {
+            prereqAll = prereqLeft | pTerm.prereqRight;
+        }
+    }
+    if (pMaskSet.bVarSelect != 0) { pTerm.wtFlags = pTerm.wtFlags | TERM_VARSELECT; }
+
+    if ((pE.flags & (EP_OuterON | EP_InnerON)) != 0) {
+        let x = whereGetMask(pMaskSet, pE.w);
+        if ((pE.flags & EP_OuterON) != 0) {
+            prereqAll = prereqAll | x;
+            # ON clause terms may not use an index of the left table of a LEFT JOIN (ticket #3015).
+            # C: x-1, which wraps for 0
+            if (x == 0) { extraRight = ALLBITS; } else { extraRight = x - 1; }
+            if ((prereqAll >> 1) >= x) {
+                errorMsg(pParse, "ON clause references tables to its right", []);
+                return;
+            }
+        } else if ((prereqAll >> 1) >= x) {
+            # The ON clause of an INNER JOIN refers to a table to its right: an error only with a RIGHT or
+            # FULL JOIN in the query (3.39 on), else the term is a WHERE clause term.
+            if (pSrc.a.len() > 0 && (pSrc.a[0].jointype & JT_LTORJ) != 0) {
+                errorMsg(pParse, "ON clause references tables to its right", []);
+                return;
+            }
+            pE.flags = pE.flags & bnot EP_InnerON;
+        }
+    }
+    pTerm.prereqAll = prereqAll;
+    pTerm.leftCursor = -1;
+    pTerm.iParent = -1;
+    pTerm.eOperator = 0;
+    if (allowedOp(op)) {
+        var pLeft = exprSkipCollate(pE.pLeft).unwrap();
+        let pRight = exprSkipCollate(pE.pRight);
+        let opMask = if ((pTerm.prereqRight & prereqLeft) == 0) { WO_ALL } else { WO_EQUIV };
+
+        if (pTerm.iField > 0) {
+            pLeft = pLeft.pList.unwrap().a[pTerm.iField - 1].pExpr.unwrap();
+        }
+
+        let r = exprMightBeIndexed(pSrc, pLeft, op);
+        if (r.0) {
+            pTerm.leftCursor = r.1;
+            pTerm.leftColumn = r.2;
+            pTerm.eOperator = operatorMask(op) & opMask;
+        }
+        if (op == TK_IS) { pTerm.wtFlags = pTerm.wtFlags | TERM_IS; }
+        var rightIndexed = false;
+        var rr = (false, 0, 0);
+        match (pRight) {
+            Some(pr) => {
+                rr = exprMightBeIndexed(pSrc, pr, op);
+                rightIndexed = rr.0 && (pr.flags & EP_FixedCol) == 0;
+            }
+            None => {}
+        }
+        if (rightIndexed) {
+            var eExtraOp = 0;
+            var pNew = pTerm;
+            var pDup = pE;
+            if (pTerm.leftCursor >= 0) {
+                let pDupO = exprDup(db, pTerm.pExpr, 0);
+                if (db.mallocFailed) {
+                    return;
+                }
+                let idxNew = whereClauseInsert(pWC, pDupO, TERM_VIRTUAL | TERM_DYNAMIC);
+                if (idxNew == 0) { return; }
+                pNew = pWC.a[idxNew];
+                markTermAsChild(pWC, idxNew, idxTerm);
+                if (op == TK_IS) { pNew.wtFlags = pNew.wtFlags | TERM_IS; }
+                pTerm.wtFlags = pTerm.wtFlags | TERM_COPIED;
+                pDup = pNew.pExpr.unwrap();
+                if (termIsEquivalence(pParse, pDup)) {
+                    pTerm.eOperator = pTerm.eOperator | WO_EQUIV;
+                    eExtraOp = WO_EQUIV;
+                }
+            }
+            let nt = pNew;
+            nt.wtFlags = nt.wtFlags | exprCommute(pParse, pDup);
+            nt.leftCursor = rr.1;
+            nt.leftColumn = rr.2;
+            nt.prereqRight = prereqLeft | extraRight;
+            nt.prereqAll = prereqAll;
+            nt.eOperator = (operatorMask(pDup.op) + eExtraOp) & opMask;
+        } else if (op == TK_ISNULL && (pE.flags & EP_OuterON) == 0 && !exprCanBeNull(pLeft)) {
+            # tag-20230504-1
+            pE.op = TK_TRUEFALSE;
+            pE.zToken = Some(textBytes("false"));
+            pE.flags = pE.flags | EP_IsFalse;
+            pTerm.prereqAll = 0;
+            pTerm.eOperator = 0;
+        }
+    } else if (pE.op == TK_BETWEEN && pWC.op == TK_AND) {
+        # "a BETWEEN b AND c" gets the virtual terms a>=b and a<=c, its children: if it is coded they are
+        # skipped, and if an index serves them it is.
+        let pList = pE.pList.unwrap();
+        let ops: list[int] = [TK_GE, TK_LE];
+        for (i in 0..2) {
+            let pNewExpr = pExpr(pParse, ops[i], exprDup(db, pE.pLeft, 0), exprDup(db, pList.a[i].pExpr, 0));
+            transferJoinMarkings(pNewExpr, pE);
+            let idxNew = whereClauseInsert(pWC, pNewExpr, TERM_VIRTUAL | TERM_DYNAMIC);
+            exprAnalyze(pSrc, pWC, idxNew);
+            markTermAsChild(pWC, idxNew, idxTerm);
+        }
+    } else if (pE.op == TK_OR) {
+        exprAnalyzeOrTerm(pSrc, pWC, idxTerm);
+    } else if (pE.op == TK_NOTNULL) {
+        # "x IS NOT NULL" may be done faster as the virtual term x>NULL (TERM_VNULL) if x is not an INTEGER
+        # PRIMARY KEY
+        let pLeft = pE.pLeft.unwrap();
+        if (pLeft.op == TK_COLUMN && pLeft.iColumn >= 0 && (pE.flags & EP_OuterON) == 0) {
+            let pNull: Option[Expr] = Some(exprAlloc(db, TK_NULL, None, false));
+            let pNewExpr = pExpr(pParse, TK_GT, exprDup(db, pE.pLeft, 0), pNull);
+            let idxNew = whereClauseInsert(pWC, pNewExpr, TERM_VIRTUAL | TERM_DYNAMIC | TERM_VNULL);
+            if (idxNew != 0) {
+                let pNewTerm = pWC.a[idxNew];
+                pNewTerm.prereqRight = 0;
+                pNewTerm.leftCursor = pLeft.iTable;
+                pNewTerm.leftColumn = pLeft.iColumn;
+                pNewTerm.eOperator = WO_GT;
+                markTermAsChild(pWC, idxNew, idxTerm);
+                pTerm.wtFlags = pTerm.wtFlags | TERM_COPIED;
+                pNewTerm.prereqAll = pTerm.prereqAll;
+            }
+        }
+    } else if (pE.op == TK_FUNCTION && pWC.op == TK_AND) {
+        # "x LIKE 'aBc%'" gets the virtual terms x>='ABC' and x<'abd'; the lower bound is made upper case
+        # and the upper bound lower case (upper is less than lower in ASCII) when case is ignored, so that the
+        # range works for BLOBs too.
+        let lk = isLikeOrGlob(pParse, pE);
+        if (lk.0) {
+            var isComplete = lk.2;
+            let noCase = lk.3;
+            let pStr1 = lk.1;
+            let wtFlags = TERM_LIKEOPT | TERM_VIRTUAL | TERM_DYNAMIC;
+            let pLeft = pE.pList.unwrap().a[1].pExpr;
+            let pStr2 = exprDup(db, pStr1, 0);
+            let s1 = pStr1.unwrap();
+            let s2 = pStr2.unwrap();
+            if (noCase && !db.mallocFailed) {
+                pTerm.wtFlags = pTerm.wtFlags | TERM_LIKE;
+                let z = s1.zToken.unwrap();
+                var zUp: list[uint8] = [];
+                var zLo: list[uint8] = [];
+                for (i in 0..z.len()) {
+                    zUp.push(toUpper(z[i] as int) as uint8);
+                    zLo.push(toLower(z[i] as int) as uint8);
+                }
+                s1.zToken = Some(zUp);
+                s2.zToken = Some(zLo);
+            }
+            if (!db.mallocFailed) {
+                # Increment the last character before the first wildcard. Incrementing '@' would bring it into
+                # the letters, where case conversion upsets the inequality: then the full LIKE is run too.
+                var z2: list[uint8] = [];
+                let zOld = s2.zToken.unwrap();
+                for (i in 0..zOld.len()) { z2.push(zOld[i]); }
+                let iLast = z2.len() - 1;
+                var c = z2[iLast] as int;
+                if (noCase) {
+                    if (c == 0x40) { isComplete = false; }
+                    c = toLower(c);
+                }
+                z2[iLast] = ((c + 1) & 0xff) as uint8;
+                s2.zToken = Some(z2);
+            }
+            let zCollSeqName = if (noCase) { textBytes("NOCASE") } else { textBytes("BINARY") };
+            let pNewExpr1 = pExpr(pParse, TK_GE, exprAddCollateString(pParse, exprDup(db, pLeft, 0), zCollSeqName),
+                                  pStr1);
+            transferJoinMarkings(pNewExpr1, pE);
+            let idxNew1 = whereClauseInsert(pWC, pNewExpr1, wtFlags);
+            let pNewExpr2 = pExpr(pParse, TK_LT, exprAddCollateString(pParse, exprDup(db, pLeft, 0), zCollSeqName),
+                                  pStr2);
+            transferJoinMarkings(pNewExpr2, pE);
+            let idxNew2 = whereClauseInsert(pWC, pNewExpr2, wtFlags);
+            exprAnalyze(pSrc, pWC, idxNew1);
+            exprAnalyze(pSrc, pWC, idxNew2);
+            if (isComplete) {
+                markTermAsChild(pWC, idxNew1, idxTerm);
+                markTermAsChild(pWC, idxNew2, idxTerm);
+            }
+        }
+    }
+
+    # A vector == or IS, "(a, b) == (?, ?)", not a subquery on both sides, gets a term for each field
+    # ("a = ?", "b = ?"), which replace it (tag-20220128a).
+    var nLeft = 0;
+    if (pE.op == TK_EQ || pE.op == TK_IS) {
+        nLeft = exprVectorSize(pE.pLeft.unwrap());
+    }
+    let pELeft = pE.pLeft;
+    if ((pE.op == TK_EQ || pE.op == TK_IS)
+        && nLeft > 1
+        && exprVectorSize(pE.pRight.unwrap()) == nLeft
+        && ((pE.pLeft.unwrap().flags & EP_xIsSelect) == 0 || (pE.pRight.unwrap().flags & EP_xIsSelect) == 0)
+        && pWC.op == TK_AND) {
+        for (i in 0..nLeft) {
+            let pL: Option[Expr] = Some(exprForVectorField(pParse, pE.pLeft.unwrap(), i, nLeft));
+            let pR: Option[Expr] = Some(exprForVectorField(pParse, pE.pRight.unwrap(), i, nLeft));
+            let pNew = pExpr(pParse, pE.op, pL, pR);
+            transferJoinMarkings(pNew, pE);
+            let idxNew = whereClauseInsert(pWC, pNew, TERM_DYNAMIC | TERM_SLICE);
+            exprAnalyze(pSrc, pWC, idxNew);
+        }
+        pTerm.wtFlags = pTerm.wtFlags | TERM_CODED | TERM_VIRTUAL;
+        pTerm.eOperator = WO_ROWVAL;
+    } else if (pE.op == TK_IN && pTerm.iField == 0 && pELeft != None && pELeft.unwrap().op == TK_VECTOR
+               && (pE.flags & EP_xIsSelect) != 0
+               && (pE.pSelect.unwrap().pPrior == None || (pE.pSelect.unwrap().selFlags & SF_Values) != 0)
+               && pE.pSelect.unwrap().pWin == None
+               && pWC.op == TK_AND) {
+        # A vector IN, "(a, b) IN (SELECT ...)", of a simple SELECT without window functions: a virtual term
+        # for each field, of the whole IN, its field in iField.
+        let n = exprVectorSize(pE.pLeft.unwrap());
+        for (i in 0..n) {
+            let idxNew = whereClauseInsert(pWC, pTerm.pExpr, TERM_VIRTUAL | TERM_SLICE);
+            let pSlice = pWC.a[idxNew];
+            pSlice.iField = i + 1;
+            exprAnalyze(pSrc, pWC, idxNew);
+            markTermAsChild(pWC, idxNew, idxTerm);
+        }
+    } else if (pWC.op == TK_AND) {
+        # A WO_AUX term for "column OP expr" where the column is a virtual table's and OP one of MATCH, LIKE,
+        # GLOB, REGEXP, !=, IS NOT or NOT NULL, for its xBestIndex method
+        let aux = isAuxiliaryVtabOperator(db, pE);
+        var res = aux.0;
+        let eOp2 = aux.1;
+        var pLeft = aux.2;
+        var pRight = aux.3;
+        while (res > 0) {
+            res -= 1;
+            let prereqExpr = whereExprUsage(pMaskSet, pRight);
+            let prereqColumn = whereExprUsage(pMaskSet, pLeft);
+            if ((prereqExpr & prereqColumn) == 0) {
+                let pNewExpr = pExpr(pParse, TK_MATCH, None, exprDup(db, pRight, 0));
+                if ((pE.flags & EP_OuterON) != 0) {
+                    match (pNewExpr) {
+                        Some(n0) => {
+                            let n = n0;
+                            n.flags = n.flags | EP_OuterON;
+                            n.w = pE.w;
+                        }
+                        None => {}
+                    }
+                }
+                let idxNew = whereClauseInsert(pWC, pNewExpr, TERM_VIRTUAL | TERM_DYNAMIC);
+                let pNewTerm = pWC.a[idxNew];
+                let l = pLeft.unwrap();
+                pNewTerm.prereqRight = prereqExpr;
+                pNewTerm.leftCursor = l.iTable;
+                pNewTerm.leftColumn = l.iColumn;
+                pNewTerm.eOperator = WO_AUX;
+                pNewTerm.eMatchOp = eOp2;
+                markTermAsChild(pWC, idxNew, idxTerm);
+                pTerm.wtFlags = pTerm.wtFlags | TERM_COPIED;
+                pNewTerm.prereqAll = pTerm.prereqAll;
+            }
+            let t = pLeft;
+            pLeft = pRight;
+            pRight = t;
+        }
+    }
+
+    # ON clause terms of a LEFT JOIN must not drive an index of a table to the join's left
+    pTerm.prereqRight = pTerm.prereqRight | extraRight;
+}
+
+# ---- The interface to the rest of the WHERE clause code ----
+
+# Adds the subexpressions of pExpr separated by the operator op (TK_AND or TK_OR) to pWC as terms; the
+# expression itself is not changed.
+# C: sqlite3WhereSplit
+pub safe func whereSplit(pWC0: WhereClause, pE: Option[Expr], op: int): void {
+    let pWC = pWC0;
+    let pE2 = exprSkipCollateAndLikely(pE);
+    pWC.op = op;
+    match (pE2) {
+        Some(e) => {
+            if (e.op != op) {
+                whereClauseInsert(pWC, pE, 0);
+            } else {
+                whereSplit(pWC, e.pLeft, op);
+                whereSplit(pWC, e.pRight, op);
+            }
+        }
+        None => {}
+    }
+}
+
+# Adds a LIMIT (eMatchOp SQLITE_INDEX_CONSTRAINT_LIMIT) or OFFSET term for the cursor iCsr, whose value is in
+# register iReg: a TK_INTEGER where it is a non-negative integer (for sqlite3_vtab_rhs_value), else a
+# TK_REGISTER.
+# C: whereAddLimitExpr
+safe func whereAddLimitExpr(pWC: WhereClause, iReg: int, pE: Expr, iCsr: int, eMatchOp: int): void {
+    let pParse = pWC.pWInfo.unwrap().pParse;
+    let db = pParse.db;
+    var pNew: Option[Expr] = None;
+    let r = exprIsInteger(pE);
+    if (r.0 && r.1 >= 0) {
+        let pVal = exprStr(db, TK_INTEGER, None);
+        pVal.flags = pVal.flags | EP_IntValue;
+        pVal.iValue = r.1;
+        let v: Option[Expr] = Some(pVal);
+        pNew = pExpr(pParse, TK_MATCH, None, v);
+    } else {
+        let pVal = exprStr(db, TK_REGISTER, None);
+        pVal.iTable = iReg;
+        let v: Option[Expr] = Some(pVal);
+        pNew = pExpr(pParse, TK_MATCH, None, v);
+    }
+    if (pNew != None) {
+        let idx = whereClauseInsert(pWC, pNew, TERM_DYNAMIC | TERM_VIRTUAL);
+        let pTerm = pWC.a[idx];
+        pTerm.leftCursor = iCsr;
+        pTerm.eOperator = WO_AUX;
+        pTerm.eMatchOp = eMatchOp;
+    }
+}
+
+# Adds LIMIT and OFFSET terms for the xBestIndex method of the one virtual table of p's FROM clause, when p
+# has a LIMIT (the caller checks), is no aggregate or DISTINCT, every term of the WHERE clause goes to the
+# virtual table, and its ORDER BY, if any, does too.
+# C: sqlite3WhereAddLimit
+pub safe func whereAddLimit(pWC: WhereClause, p: Select): void {
+    let pSrc = p.pSrc.unwrap();
+    if (p.pGroupBy == None
+        && (p.selFlags & (SF_Distinct | SF_Aggregate)) == 0
+        && (pSrc.a.len() == 1 && isVirtual(pSrc.a[0].pTab.unwrap()))) {
+        let iCsr = pSrc.a[0].iCursor;
+        # Condition 4
+        for (ii in 0..pWC.nTerm) {
+            let t = pWC.a[ii];
+            if ((t.wtFlags & TERM_CODED) != 0) {
+                # A vector term replaced by the terms after it (tag-20220128a)
+                continue;
+            }
+            if (t.nChild != 0) {
+                # Its children are terms of the clause too, and are tested
+                continue;
+            }
+            if (t.leftCursor != iCsr) { return; }
+            if (t.prereqRight != 0) { return; }
+        }
+        # Condition 5
+        match (p.pOrderBy) {
+            Some(pOrderBy) => {
+                for (ii in 0..pOrderBy.a.len()) {
+                    let e = pOrderBy.a[ii].pExpr.unwrap();
+                    if (e.op != TK_COLUMN) { return; }
+                    if (e.iTable != iCsr) { return; }
+                    if ((pOrderBy.a[ii].sortFlags & KEYINFO_ORDER_BIGNULL) != 0) { return; }
+                }
+            }
+            None => {}
+        }
+        let pLimit = p.pLimit.unwrap();
+        if (p.iOffset != 0 && (p.selFlags & SF_Compound) == 0) {
+            whereAddLimitExpr(pWC, p.iOffset, pLimit.pRight.unwrap(), iCsr, SQLITE_INDEX_CONSTRAINT_OFFSET);
+        }
+        if (p.iOffset == 0 || (p.selFlags & SF_Compound) == 0) {
+            whereAddLimitExpr(pWC, p.iLimit, pLimit.pLeft.unwrap(), iCsr, SQLITE_INDEX_CONSTRAINT_LIMIT);
+        }
+    }
+}
+
+# Makes pWC an empty clause of pWInfo.
+# C: sqlite3WhereClauseInit
+pub safe func whereClauseInit(pWC0: WhereClause, pWInfo: WhereInfo): void {
+    let pWC = pWC0;
+    let w: Option[WhereInfo] = Some(pWInfo);
+    pWC.pWInfo = w;
+    pWC.hasOr = 0;
+    pWC.pOuter = None;
+    pWC.nTerm = 0;
+    pWC.nBase = 0;
+    pWC.a = [];
+}
+
+# Lets go of what pWC holds: C frees the expressions of its TERM_DYNAMIC terms and the subclauses of its OR
+# and AND terms; here the references back to the clause, its WhereInfo and the clause around it go, which
+# would keep them all alive.
+# C: sqlite3WhereClauseClear
+pub safe func whereClauseClear(pWC0: WhereClause): void {
+    let pWC = pWC0;
+    for (i in 0..pWC.nTerm) {
+        let a = pWC.a[i];
+        if ((a.wtFlags & TERM_ORINFO) != 0) {
+            whereClauseClear(a.pOrInfo.unwrap().wc);
+        } else if ((a.wtFlags & TERM_ANDINFO) != 0) {
+            whereClauseClear(a.pAndInfo.unwrap().wc);
+        }
+        a.pWC = None;
+    }
+    pWC.pWInfo = None;
+    pWC.pOuter = None;
+}
+
+# The tables p uses, for an expression that is not a column and not a leaf.
+# C: sqlite3WhereExprUsageFull
+safe func whereExprUsageFull(pMaskSet0: WhereMaskSet, p: Expr): uint64 {
+    let pMaskSet = pMaskSet0;
+    var mask: uint64 = 0;
+    if (p.op == TK_IF_NULL_ROW) { mask = whereGetMask(pMaskSet, p.iTable); }
+    match (p.pLeft) {
+        Some(l) => { mask = mask | whereExprUsageNN(pMaskSet, l); }
+        None => {}
+    }
+    match (p.pRight) {
+        Some(r) => { mask = mask | whereExprUsageNN(pMaskSet, r); }
+        None => {
+            if ((p.flags & EP_xIsSelect) != 0) {
+                if ((p.flags & EP_VarSelect) != 0) { pMaskSet.bVarSelect = 1; }
+                mask = mask | exprSelectUsage(pMaskSet, p.pSelect);
+            } else if (p.pList != None) {
+                mask = mask | whereExprListUsage(pMaskSet, p.pList);
+            }
+        }
+    }
+    if ((p.op == TK_FUNCTION || p.op == TK_AGG_FUNCTION) && (p.flags & EP_WinFunc) != 0) {
+        let pWin = p.pWin.unwrap();
+        mask = mask | whereExprListUsage(pMaskSet, pWin.pPartition);
+        mask = mask | whereExprListUsage(pMaskSet, pWin.pOrderBy);
+        mask = mask | whereExprUsage(pMaskSet, pWin.pFilter);
+    }
+    return mask;
+}
+
+# The bitmask of the tables the expression p uses.
+# C: sqlite3WhereExprUsageNN
+pub safe func whereExprUsageNN(pMaskSet: WhereMaskSet, p: Expr): uint64 {
+    if (p.op == TK_COLUMN && (p.flags & EP_FixedCol) == 0) {
+        return whereGetMask(pMaskSet, p.iTable);
+    } else if ((p.flags & (EP_TokenOnly | EP_Leaf)) != 0) {
+        return 0;
+    }
+    return whereExprUsageFull(pMaskSet, p);
+}
+
+# The bitmask of the tables the expression p uses, 0 for none.
+# C: sqlite3WhereExprUsage
+pub safe func whereExprUsage(pMaskSet: WhereMaskSet, p: Option[Expr]): uint64 {
+    match (p) {
+        Some(e) => { return whereExprUsageNN(pMaskSet, e); }
+        None => { return 0; }
+    }
+}
+
+# The bitmask of the tables the expressions of pList use.
+# C: sqlite3WhereExprListUsage
+pub safe func whereExprListUsage(pMaskSet: WhereMaskSet, pList: Option[ExprList]): uint64 {
+    var mask: uint64 = 0;
+    match (pList) {
+        Some(l) => {
+            for (i in 0..l.a.len()) {
+                mask = mask | whereExprUsage(pMaskSet, l.a[i].pExpr);
+            }
+        }
+        None => {}
+    }
+    return mask;
+}
+
+# Analyzes every term of pWC, from the last: the virtual terms the analysis adds at the end are not analyzed
+# again.
+# C: sqlite3WhereExprAnalyze
+pub safe func whereExprAnalyze(pTabList: SrcList, pWC: WhereClause): void {
+    var i = pWC.nTerm - 1;
+    while (i >= 0) {
+        exprAnalyze(pTabList, pWC, i);
+        i -= 1;
+    }
+}
+
+# Turns the arguments of a table-valued function in the FROM clause into terms: each is an equality with the
+# next HIDDEN column of the table.
+# C: sqlite3WhereTabFuncArgs
+pub safe func whereTabFuncArgs(pParse: Parse, pItem0: SrcItem, pWC: WhereClause): void {
+    let pItem = pItem0;
+    if (!pItem.isTabFunc) { return; }
+    let pTab = pItem.pTab.unwrap();
+    if (pItem.pFuncArg == None) { return; }
+    let pArgs = pItem.pFuncArg.unwrap();
+    var k = 0;
+    for (j in 0..pArgs.a.len()) {
+        while (k < pTab.nCol() && (pTab.aCol[k].colFlags & COLFLAG_HIDDEN) == 0) { k += 1; }
+        if (k >= pTab.nCol()) {
+            errorMsg(pParse, "too many arguments on %s() - max %d", [PrintfArg.Text(pTab.zName), PrintfArg.Int(j)]);
+            return;
+        }
+        let pColRef = exprAlloc(pParse.db, TK_COLUMN, None, false);
+        pColRef.iTable = pItem.iCursor;
+        pColRef.iColumn = k;
+        k += 1;
+        pColRef.pTab = pItem.pTab;
+        pItem.colUsed = pItem.colUsed | exprColUsed(pColRef);
+        let pRhs = pExpr(pParse, TK_UPLUS, exprDup(pParse.db, pArgs.a[j].pExpr, 0), None);
+        let colRef: Option[Expr] = Some(pColRef);
+        let pTerm = pExpr(pParse, TK_EQ, colRef, pRhs);
+        var joinType = EP_InnerON;
+        if ((pItem.jointype & (JT_LEFT | JT_RIGHT)) != 0) {
+            joinType = EP_OuterON;
+        }
+        setJoinExpr(pTerm, pItem.iCursor, joinType);
+        whereClauseInsert(pWC, pTerm, TERM_DYNAMIC);
+    }
+}

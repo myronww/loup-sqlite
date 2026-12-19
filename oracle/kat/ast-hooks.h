@@ -326,7 +326,8 @@ static int katAuth(void *pArg, int code, const char *z1, const char *z2, const c
 ** SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an OP_ResultRow; bit 16 then records what
 ** sqlite3FirstAvailableRegister answers. A SELECT that is not that simple (a compound, an aggregate, a window,
 ** GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, a FROM term that is not a table with a rowid, an outer join) is
-** recorded as skipped and not coded. With bit 8, the SELECT is analyzed (katExprAnalysis) instead. */
+** recorded as skipped and not coded. With bit 8, the SELECT is analyzed (katExprAnalysis) instead, and with bit
+** 64 its WHERE clause (katWhereAnalysis). */
 static int katCodegenMode = 0;
 
 /* The codegen oracle's analysis of a prepared SELECT (katCodegenMode bit 8, in place of coding it): expr.c's
@@ -409,6 +410,108 @@ static void katExprAnalysis(Parse *pParse, Select *p){
   }
 }
 
+/* The codegen oracle's dump of the analysis of a SELECT's WHERE clause (katCodegenMode bit 64, in place of coding
+** it): the steps of sqlite3WhereBegin up to sqlite3WhereAddLimit (the mask set, sqlite3WhereSplit,
+** sqlite3WhereTabFuncArgs, sqlite3WhereExprAnalyze), then each WhereClause, its terms and the clauses of their
+** OR and AND subterms:
+**   "c <path> op hasOr nTerm nBase"
+**   "t <path>.<i> wtFlags eOperator nChild iParent leftCursor leftColumn iField prereqRight prereqAll truthProb
+**      eMatchOp <expression>", leftColumn and iField "-" for a term with an OR or AND subclause;
+**   "o <path>.<i> indexable" for an OR term, whose subclause's path is <path>.<i>o (an AND subterm's <path>.<i>a);
+**   "m <expmask of the program>".
+** An expression is written "(op flags iTable iColumn w token-or-value left right [list] S)". */
+static void katSerHex(const char *z){
+  size_t i, n = strlen(z);
+  if( n==0 ){ printf("-"); return; }
+  for(i=0; i<n; i++) printf("%02x", (unsigned char)z[i]);
+}
+static void katSerExpr(Expr *p){
+  if( p==0 ){ printf("-"); return; }
+  printf("(%d %x %d %d %d ", p->op, p->flags, p->iTable, p->iColumn, p->w.iJoin);
+  if( ExprHasProperty(p, EP_IntValue) ){
+    printf("#%d", p->u.iValue);
+  }else if( p->u.zToken ){
+    printf(":"); katSerHex(p->u.zToken);
+  }else{
+    printf("!");
+  }
+  if( !ExprHasProperty(p, EP_TokenOnly) ){
+    printf(" "); katSerExpr(p->pLeft);
+    printf(" "); katSerExpr(p->pRight);
+    if( ExprUseXSelect(p) ){
+      printf(" S");
+    }else if( p->x.pList ){
+      int i;
+      printf(" [");
+      for(i=0; i<p->x.pList->nExpr; i++){ if( i ) printf(" "); katSerExpr(p->x.pList->a[i].pExpr); }
+      printf("]");
+    }
+  }
+  printf(")");
+}
+static void katDumpWhereClause(WhereClause *pWC, const char *zPath){
+  int i;
+  printf("  c %s %d %d %d %d\n", zPath, pWC->op, pWC->hasOr, pWC->nTerm, pWC->nBase);
+  for(i=0; i<pWC->nTerm; i++){
+    WhereTerm *pT = &pWC->a[i];
+    char zSub[200];
+    printf("  t %s.%d %x %x %d %d %d ", zPath, i, pT->wtFlags, pT->eOperator, pT->nChild, pT->iParent,
+           pT->leftCursor);
+    if( pT->wtFlags & (TERM_ORINFO|TERM_ANDINFO) ){
+      printf("- -");
+    }else{
+      printf("%d %d", pT->u.x.leftColumn, pT->u.x.iField);
+    }
+    printf(" %llx %llx %d %d ", (unsigned long long)pT->prereqRight, (unsigned long long)pT->prereqAll,
+           pT->truthProb, pT->eMatchOp);
+    katSerExpr(pT->pExpr);
+    printf("\n");
+    if( pT->wtFlags & TERM_ORINFO ){
+      printf("  o %s.%d %llx\n", zPath, i, (unsigned long long)pT->u.pOrInfo->indexable);
+      snprintf(zSub, sizeof(zSub), "%s.%do", zPath, i);
+      katDumpWhereClause(&pT->u.pOrInfo->wc, zSub);
+    }else if( pT->wtFlags & TERM_ANDINFO ){
+      snprintf(zSub, sizeof(zSub), "%s.%da", zPath, i);
+      katDumpWhereClause(&pT->u.pAndInfo->wc, zSub);
+    }
+  }
+}
+static void katWhereAnalysis(Parse *pParse, Select *p){
+  sqlite3 *db = pParse->db;
+  SrcList *pTabList = p->pSrc;
+  int nSrc = pTabList ? pTabList->nSrc : 0;
+  WhereInfo *pWInfo;
+  WhereMaskSet *pMaskSet;
+  Vdbe *v = sqlite3GetVdbe(pParse);
+  int ii;
+  if( v==0 ) return;
+  pWInfo = sqlite3DbMallocZero(db, sizeof(WhereInfo));
+  if( pWInfo==0 ) return;
+  pWInfo->pParse = pParse;
+  pWInfo->pTabList = pTabList;
+  pWInfo->pSelect = p;
+  pMaskSet = &pWInfo->sMaskSet;
+  pMaskSet->n = 0;
+  pMaskSet->ix[0] = -99;
+  sqlite3WhereClauseInit(&pWInfo->sWC, pWInfo);
+  sqlite3WhereSplit(&pWInfo->sWC, p->pWhere, TK_AND);
+  if( nSrc>0 ){
+    ii = 0;
+    do{
+      createMask(pMaskSet, pTabList->a[ii].iCursor);
+      sqlite3WhereTabFuncArgs(pParse, &pTabList->a[ii], &pWInfo->sWC);
+    }while( (++ii)<nSrc );
+  }
+  sqlite3WhereExprAnalyze(pTabList, &pWInfo->sWC);
+  if( p->pLimit ){
+    sqlite3WhereAddLimit(&pWInfo->sWC, p);
+  }
+  katDumpWhereClause(&pWInfo->sWC, "w");
+  printf("  m %x\n", v->expmask);
+  sqlite3WhereClauseClear(&pWInfo->sWC);
+  sqlite3DbFree(db, pWInfo);
+}
+
 static void katCodegenSelect(Parse *pParse, Select *p){
   Vdbe *v;
   SrcList *pSrc = p->pSrc;
@@ -418,6 +521,10 @@ static void katCodegenSelect(Parse *pParse, Select *p){
   nSrc = pSrc ? pSrc->nSrc : 0;
   if( katCodegenMode & 8 ){
     katExprAnalysis(pParse, p);
+    return;
+  }
+  if( katCodegenMode & 64 ){
+    katWhereAnalysis(pParse, p);
     return;
   }
   if( p->pPrior || (p->selFlags & (SF_Aggregate|SF_Distinct)) || p->pWin || p->pGroupBy || p->pHaving

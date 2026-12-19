@@ -10,7 +10,8 @@
 # bits: 1 codes the WHERE clause with sqlite3ExprIfTrue (else sqlite3ExprIfFalse), 2 the result columns with
 # SQLITE_ECEL_FACTOR (else SQLITE_ECEL_DUP), 4 turns off the factoring of constants (SQLITE_FactorOutConst),
 # 8 records expr.c's analysis of the SELECT in place of coding it, 16 records sqlite3FirstAvailableRegister
-# after coding it, and 32 allows the internal test functions (DBFLAG_InternalFunc).
+# after coding it, 32 allows the internal test functions (DBFLAG_InternalFunc), and 64 records the analysis of
+# the WHERE clause (whereexpr.c, E16 s1) in place of coding the SELECT.
 #
 # As tests/resolve_test.lpscr does, the port takes the case's rows of sqlite_schema and meta values as its main
 # database; C's main database is a file, which OP_OpenEphemeral finds its VFS through (db->pVfs): here an empty
@@ -25,7 +26,10 @@ from sqlite.parse.tokens import (TK_AND);
 from sqlite.compile.prepare import (installCompiler);
 from sqlite.compile.select import (setSelectCodegen);
 from sqlite.compile.build import (setCodegenMode);
-from sqlite.compile.objects import (Select, Expr, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, SF_Aggregate, SF_Distinct, JT_LEFT, JT_RIGHT, SQLITE_JUMPIFNULL,
+from sqlite.compile.whereint import (WhereClause, WhereInfo, createMask, TERM_ORINFO, TERM_ANDINFO);
+from sqlite.compile.whereexpr import (whereClauseInit, whereSplit, whereTabFuncArgs, whereExprAnalyze, whereAddLimit,
+                                      whereClauseClear);
+from sqlite.compile.objects import (Select, Expr, EP_IntValue, EP_TokenOnly, EP_xIsSelect, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, SF_Aggregate, SF_Distinct, JT_LEFT, JT_RIGHT, SQLITE_JUMPIFNULL,
                                     SQLITE_ECEL_FACTOR, SQLITE_ECEL_DUP, isView, isVirtual, hasRowid);
 from sqlite.compile.expr import (getVdbe, codeVerifySchema, exprIfTrue, exprIfFalse, exprCodeExprList,
                                  exprNeedsNoAffinityChange, exprIsConstantOrGroupBy, exprIsTableConstant,
@@ -241,16 +245,128 @@ safe func exprAnalysis(pParse: Parse, p: Select): void {
     }
 }
 
+# The lower-case hexadecimal of v, as C's %x and %llx print it.
+func hexOf(v0: uint64): string {
+    if (v0 == 0) { return "0"; }
+    let digits = "0123456789abcdef";
+    var v = v0;
+    var s = "";
+    while (v != 0) {
+        let d = (v % 16) as int;
+        s = digits[d : d + 1] + s;
+        v = v / 16;
+    }
+    return s;
+}
+
+# An expression as the oracle writes it (C: katSerExpr): "(op flags iTable iColumn w token left right [list] S)",
+# the token "#value", ":hex" or "!" for none, the subtrees left out of a EP_TokenOnly node.
+func serExpr(p0: Option[Expr]): string {
+    match (p0) {
+        None => { return "-"; }
+        Some(p) => {
+            var s = "(" + str(p.op) + " " + hexOf(p.flags as uint64) + " " + str(p.iTable) + " " + str(p.iColumn) + " "
+                    + str(p.w) + " ";
+            if ((p.flags & EP_IntValue) != 0) {
+                s = s + "#" + str(p.iValue);
+            } else {
+                match (p.zToken) {
+                    Some(z) => { s = s + ":" + toHex(z); }
+                    None => { s = s + "!"; }
+                }
+            }
+            if ((p.flags & EP_TokenOnly) == 0) {
+                s = s + " " + serExpr(p.pLeft) + " " + serExpr(p.pRight);
+                if ((p.flags & EP_xIsSelect) != 0) {
+                    s = s + " S";
+                } else {
+                    match (p.pList) {
+                        Some(l) => {
+                            s = s + " [";
+                            for (i in 0..l.a.len()) {
+                                if (i > 0) { s = s + " "; }
+                                s = s + serExpr(l.a[i].pExpr);
+                            }
+                            s = s + "]";
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return s + ")";
+        }
+    }
+}
+
+# A WHERE clause, its terms and the subclauses of its OR and AND terms (C: katDumpWhereClause).
+func dumpWhereClause(pWC: WhereClause, zPath: string): void {
+    treeviewOutS("  c " + zPath + " " + str(pWC.op) + " " + str(pWC.hasOr) + " " + str(pWC.nTerm) + " "
+                 + str(pWC.nBase) + "\n");
+    for (i in 0..pWC.nTerm) {
+        let t = pWC.a[i];
+        var line = "  t " + zPath + "." + str(i) + " " + hexOf(t.wtFlags as uint64) + " " + hexOf(t.eOperator as uint64)
+                   + " " + str(t.nChild) + " " + str(t.iParent) + " " + str(t.leftCursor) + " ";
+        if ((t.wtFlags & (TERM_ORINFO | TERM_ANDINFO)) != 0) {
+            line = line + "- -";
+        } else {
+            line = line + str(t.leftColumn) + " " + str(t.iField);
+        }
+        line = line + " " + hexOf(t.prereqRight) + " " + hexOf(t.prereqAll) + " " + str(t.truthProb) + " "
+               + str(t.eMatchOp) + " " + serExpr(t.pExpr);
+        treeviewOutS(line + "\n");
+        if ((t.wtFlags & TERM_ORINFO) != 0) {
+            let o = t.pOrInfo.unwrap();
+            treeviewOutS("  o " + zPath + "." + str(i) + " " + hexOf(o.indexable) + "\n");
+            dumpWhereClause(o.wc, zPath + "." + str(i) + "o");
+        } else if ((t.wtFlags & TERM_ANDINFO) != 0) {
+            dumpWhereClause(t.pAndInfo.unwrap().wc, zPath + "." + str(i) + "a");
+        }
+    }
+}
+
+# The analysis of a SELECT's WHERE clause, as sqlite3WhereBegin does it up to sqlite3WhereAddLimit, in place of
+# coding the SELECT (C: katWhereAnalysis): the clause and its terms, then the expmask of the program.
+safe func whereAnalysis(pParse: Parse, p: Select): void {
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            let pWInfo = WhereInfo(pParse);
+            pWInfo.pTabList = p.pSrc;
+            let sel: Option[Select] = Some(p);
+            pWInfo.pSelect = sel;
+            let pTabList = p.pSrc.unwrap();
+            whereClauseInit(pWInfo.sWC, pWInfo);
+            whereSplit(pWInfo.sWC, p.pWhere, TK_AND);
+            for (ii in 0..pTabList.a.len()) {
+                createMask(pWInfo.sMaskSet, pTabList.a[ii].iCursor);
+                whereTabFuncArgs(pParse, pTabList.a[ii], pWInfo.sWC);
+            }
+            whereExprAnalyze(pTabList, pWInfo.sWC);
+            if (p.pLimit != None) {
+                whereAddLimit(pWInfo.sWC, p);
+            }
+            dumpWhereClause(pWInfo.sWC, "w");
+            treeviewOutS("  m " + hexOf(v.expmask as uint64) + "\n");
+            whereClauseClear(pWInfo.sWC);
+        }
+        None => {}
+    }
+}
+
 # The oracle's program for a SELECT that sqlite3SelectPrep has prepared (C: katCodegenSelect in
 # oracle/kat/ast-hooks.h): a loop over the rows of each table of its FROM clause, the outer table first, in
 # which the WHERE clause is coded with sqlite3ExprIfFalse (or sqlite3ExprIfTrue, mode bit 1) and the result
 # columns with sqlite3ExprCodeExprList, flags SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an
 # OP_ResultRow; bit 16 then records what sqlite3FirstAvailableRegister answers. A SELECT that is not that
-# simple is recorded as skipped and not coded. With bit 8, the SELECT is analyzed (exprAnalysis) instead.
+# simple is recorded as skipped and not coded. With bit 8, the SELECT is analyzed (exprAnalysis) instead, and
+# with bit 64 its WHERE clause (whereAnalysis).
 safe func codegenSelect(pParse0: Parse, p: Select): void {
     let pParse = pParse0;
     if ((gMode & 8) != 0) {
         exprAnalysis(pParse, p);
+        return;
+    }
+    if ((gMode & 64) != 0) {
+        whereAnalysis(pParse, p);
         return;
     }
     let pEList = p.pEList.unwrap();
@@ -538,6 +654,6 @@ func test_codegen_kat(): void {
         setCodegenMode(false);
     }
     expectEq(nCase, 1, "cases");
-    expectEq(nStmt, 169, "statements");
-    expectEq(nRun, 77, "programs run");
+    expectEq(nStmt, 204, "statements");
+    expectEq(nRun, 110, "programs run");
 }
