@@ -1,10 +1,14 @@
 @mode(host.native)
 
-# sqlite.compile.analyze: analyze.c (SQLite 3.46.0), built with SQLITE_ENABLE_STAT4. So far the loading of the
-# statistics, sqlite3AnalysisLoad: the rows of sqlite_stat1 give each index the rows its key prefixes select
-# (aiRowLogEst) and each table its rows, and those of sqlite_stat4 give each index its samples (aSample). The code
-# of the ANALYZE statement comes with E16 s3 part C: until then sqlite3Analyze is a stub that records its call
-# (decision 0006).
+# sqlite.compile.analyze: analyze.c (SQLite 3.46.0), built with SQLITE_ENABLE_STAT4. The code of the ANALYZE
+# statement (sqlite3Analyze), and the loading of the statistics, sqlite3AnalysisLoad: the rows of sqlite_stat1
+# give each index the rows its key prefixes select (aiRowLogEst) and each table its rows, and those of
+# sqlite_stat4 give each index its samples (aSample).
+#
+# ANALYZE codes so far only what needs no nested statement: the statistics tables must exist, and all of a
+# database is analyzed (creating the tables comes with E13's CREATE TABLE, deleting the rows of one table with
+# E14's DELETE). Until the oracle tests call for its code (setAnalyzeCode), sqlite3Analyze records its call
+# (decision 0006). The bodies of stat_init(), stat_push() and stat_get() come next (E16 s3 part C).
 #
 # C reads the statistics tables with SELECT statements (sqlite3_exec for sqlite_stat1, prepared statements for
 # sqlite_stat4), which need select.c (E15). The port asks a reader for the rows of each SELECT (see StatReader):
@@ -13,20 +17,561 @@
 from sqlite.parse.token import (Token);
 from sqlite.parse.context import (Parse);
 from sqlite.util.treeview import (recCall, recTok);
-from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM);
-from sqlite.db import (Sqlite3, SQLITE_Stat4);
-from sqlite.compile.objects import (Table, Index, IndexSample, TF_HasStat1, TF_HasStat4, isOrdinaryTable, hasRowid,
-                                    isPrimaryKeyIndex, primaryKeyIndex);
-from sqlite.compile.build import (findTable, findIndex, defaultRowEst);
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_UTF8, SQLITE_ANALYZE);
+from sqlite.db import (Sqlite3, SQLITE_Stat4, schemaToIndex);
+from sqlite.compile.objects import (Table, Index, IndexSample, FuncDef, TF_HasStat1, TF_HasStat4, OPFLAG_APPEND,
+                                    SQLITE_NULLEQ, SQLITE_AFF_INTEGER, isOrdinaryTable, hasRowid, isPrimaryKeyIndex,
+                                    isUniqueIndex, primaryKeyIndex, tableColumnToIndex, funcDef);
+from sqlite.compile.build import (findTable, findIndex, defaultRowEst, readSchema, findDb, twoPartName, locateTable,
+                                  tableLock, setP4KeyInfo, beginWriteOperation);
+from sqlite.compile.expr import (getVdbe, nameFromToken, touchRegister, getTempRange, releaseTempRange,
+                                 clearTempRegCache, firstAvailableRegister, exprCodeLoadIndexColumn);
+from sqlite.compile.indexkey import (openTable);
+from sqlite.compile.callback import (locateCollSeq);
+from sqlite.compile.auth import (authCheck);
+from sqlite.vdbe.opcodes import (OP_Clear, OP_OpenWrite, OP_OpenRead, OP_Integer, OP_Count, OP_Rewind, OP_Goto,
+                                 OP_NotNull, OP_Column, OP_Ne, OP_IdxRowid, OP_MakeRecord, OP_IsNull, OP_If,
+                                 OP_SeekGT, OP_Next, OP_NewRowid, OP_Insert, OP_Cast, OP_IfNot, OP_NotExists,
+                                 OP_NotFound, OP_Null, OP_LoadAnalysis, OP_Expire);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4Coll, changeP5, jumpHere,
+                                 vdbeGoto, makeLabel, resolveLabel, currentAddr, loadString, addFunctionCall);
+from core.math import (maxInt);
 from sqlite.mem.malloc import (oomFault);
 from sqlite.util.util import (logEst, atoi, strICmp);
 from sqlite.util.bytes import (textBytes, fromList);
 
-# C: sqlite3Analyze (its code comes with E16 s3 part C)
+# ---- The code of ANALYZE
+
+# Whether analyze codes the statement (setAnalyzeCode): the codegen oracle's mode '!' does. Otherwise it records
+# its call, as the oracle's hook does (decision 0006).
+var gAnalyzeCode: bool = false;
+
+pub safe func setAnalyzeCode(bOn: bool): void {
+    gAnalyzeCode = bOn;
+}
+
+# The arguments of stat_get(): which statistic to get.
+pub const STAT_GET_STAT1: int = 0;
+pub const STAT_GET_ROWID: int = 1;
+pub const STAT_GET_NEQ: int = 2;
+pub const STAT_GET_NLT: int = 3;
+pub const STAT_GET_NDLT: int = 4;
+
+# The functions ANALYZE's program calls, which are in no function table (C: statInitFuncdef, statPushFuncdef,
+# statGetFuncdef). With STAT4, stat_push() takes the rowid and stat_get() which statistic to get.
+pub safe func statInitFuncdef(): FuncDef {
+    return funcDef(4, SQLITE_UTF8, 0, "statInit", "", "", "", "stat_init");
+}
+
+pub safe func statPushFuncdef(): FuncDef {
+    return funcDef(3, SQLITE_UTF8, 0, "statPush", "", "", "", "stat_push");
+}
+
+pub safe func statGetFuncdef(): FuncDef {
+    return funcDef(2, SQLITE_UTF8, 0, "statGet", "", "", "", "stat_get");
+}
+
+# The names and columns of the statistics tables: sqlite_stat3 is obsolete, and only deleted.
+const STAT_TABLES: list[string] = ["sqlite_stat1", "sqlite_stat4", "sqlite_stat3"];
+
+# Codes the opening of the statistics tables of database iDb for writing, on cursors iStatCur and iStatCur+1:
+# their rows are deleted first, those of the table or index zWhere (of type zWhereType, "tbl" or "idx"), or all.
+# C creates a table that is missing (sqlite3NestedParse of CREATE TABLE, which comes with E13) and deletes the
+# rows of one table with a nested DELETE (E14); so far the port clears whole tables that exist (OP_Clear).
+# C: openStatTable
+safe func openStatTable(pParse: Parse, iDb: int, iStatCur: int, zWhere: Option[list[uint8]], zWhereType: string): void {
+    let db = pParse.db;
+    match (getVdbe(pParse)) {
+        None => {}
+        Some(v) => {
+            let pDb = db.aDb[iDb];
+            var nToOpen = 1;
+            if ((db.dbOptFlags & SQLITE_Stat4) == 0) {
+                nToOpen = 2;
+            }
+            var aRoot: list[int] = [];
+            var aCreateTbl: list[int] = [];
+
+            # Create new statistic tables if they do not exist, or clear them if they do already exist.
+            for (i in 0..STAT_TABLES.len()) {
+                let zTab = textBytes(STAT_TABLES[i]);
+                aCreateTbl.push(0);
+                aRoot.push(0);
+                match (findTable(db, zTab, Some(pDb.zDbSName))) {
+                    None => {
+                        if (i < nToOpen) {
+                            panic("ANALYZE: creating " + STAT_TABLES[i] + " (sqlite3NestedParse of CREATE TABLE) comes with E13");
+                        }
+                    }
+                    Some(pStat) => {
+                        # The table already exists. If zWhere is not NULL, delete all entries associated with the
+                        # table zWhere. If zWhere is NULL, delete the entire contents of the table. (A pre-update
+                        # hook, E24, would delete them with a nested DELETE too.)
+                        aRoot[i] = pStat.tnum;
+                        tableLock(pParse, iDb, aRoot[i], 1, zTab);
+                        if (zWhere != None) {
+                            panic("ANALYZE: deleting the statistics of one table (a nested DELETE) comes with E14");
+                        }
+                        addOp2(v, OP_Clear, aRoot[i], iDb);
+                    }
+                }
+            }
+
+            # Open the sqlite_stat[134] tables for writing.
+            for (i in 0..nToOpen) {
+                addOp4Int(v, OP_OpenWrite, iStatCur + i, aRoot[i], iDb, 3);
+                changeP5(v, aCreateTbl[i]);
+            }
+        }
+    }
+}
+
+# Codes a call of stat_get(regStat, iParam) into regOut.
+# C: callStatGet
+safe func callStatGet(pParse: Parse, regStat: int, iParam: int, regOut: int): void {
+    addOp2(pParse.pVdbe.unwrap(), OP_Integer, iParam, regStat + 1);
+    addFunctionCall(pParse, 0, regStat, regOut, 2, statGetFuncdef(), 0);
+}
+
+# True if zName is that of a system table: LIKE 'sqlite\_%' ESCAPE '\', a case-insensitive "sqlite_" prefix.
+# C: sqlite3_strlike("sqlite\\_%", zName, '\\')==0
+func isSystemName(zName: list[uint8]): bool {
+    let p = textBytes("sqlite_");
+    if (zName.len() < p.len()) {
+        return false;
+    }
+    for (i in 0..p.len()) {
+        var c = zName[i] as int;
+        if (c >= 0x41 && c <= 0x5A) {
+            c += 0x20;
+        }
+        if (c != (p[i] as int)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+# The columns of index pIdx that ANALYZE samples: a WITHOUT ROWID table's PRIMARY KEY has only its key.
+func statColumns(pTab: Table, pIdx: Index): int {
+    if (!hasRowid(pTab) && isPrimaryKeyIndex(pIdx)) {
+        return pIdx.nKeyCol;
+    }
+    return pIdx.nColumn;
+}
+
+# Codes the analysis of the indexes of table pTab (only pOnlyIdx, if given): for each, a scan that feeds each
+# key to stat_push(), then the rows of sqlite_stat1 and sqlite_stat4 that stat_get() gives; and a row of
+# sqlite_stat1 with the table's row count if no index covers all its rows. Registers from iMem and cursors
+# from iTab are free.
+# C: analyzeOneTable
+safe func analyzeOneTable(pParse0: Parse, pTab: Table, pOnlyIdx: Option[Index], iStatCur: int, iMem0: int,
+                          iTab0: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    var iMem = iMem0;
+    var iTab = iTab0;
+    var jZeroRows = -1;
+    var needTableCnt = true;
+    let regNewRowid = iMem;
+    let regStat = iMem + 1;
+    let regChng = iMem + 2;
+    let regRowid = iMem + 3;
+    let regTemp = iMem + 4;
+    let regTemp2 = iMem + 5;
+    let regTabname = iMem + 6;
+    let regIdxname = iMem + 7;
+    let regStat1 = iMem + 8;
+    iMem += 9;
+    # MUST BE LAST (see below)
+    let regPrev = iMem;
+    var doOnce = true;
+
+    touchRegister(pParse, iMem);
+    var vOpt = getVdbe(pParse);
+    if (vOpt == None) {
+        return;
+    }
+    let v = vOpt.unwrap();
+    if (!isOrdinaryTable(pTab)) {
+        # Do not gather statistics on views or virtual tables
+        return;
+    }
+    if (isSystemName(pTab.zName)) {
+        # Do not gather statistics on system tables
+        return;
+    }
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    if (authCheck(pParse, SQLITE_ANALYZE, Some(pTab.zName), None, Some(db.aDb[iDb].zDbSName)) != 0) {
+        return;
+    }
+
+    # Establish a read-lock on the table at the shared-cache level. Open a read-only cursor on the table. Also
+    # allocate a cursor number to use for scanning indexes (iIdxCur). No index cursor is opened at this time
+    # though.
+    tableLock(pParse, iDb, pTab.tnum, 0, pTab.zName);
+    let iTabCur = iTab;
+    let iIdxCur = iTab + 1;
+    iTab += 2;
+    pParse.nTab = maxInt(pParse.nTab, iTab);
+    openTable(pParse, iTabCur, iDb, pTab, OP_OpenRead);
+    loadString(v, regTabname, pTab.zName);
+
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        pIdxOpt = pIdx.pNext;
+        var skip = false;
+        match (pOnlyIdx) {
+            Some(o) => {
+                skip = !(o == pIdx);
+            }
+            None => {}
+        }
+        if (skip) {
+            continue;
+        }
+        if (pIdx.pPartIdxWhere == None) {
+            needTableCnt = false;
+        }
+        var nCol = 0;
+        var zIdxName: list[uint8] = [];
+        var nColTest = 0;
+        if (!hasRowid(pTab) && isPrimaryKeyIndex(pIdx)) {
+            nCol = pIdx.nKeyCol;
+            zIdxName = pTab.zName;
+            nColTest = nCol - 1;
+        } else {
+            nCol = pIdx.nColumn;
+            zIdxName = pIdx.zName;
+            nColTest = if (pIdx.uniqNotNull != 0) { pIdx.nKeyCol - 1 } else { nCol - 1 };
+        }
+
+        # Populate the register containing the index name.
+        loadString(v, regIdxname, zIdxName);
+
+        # Make sure there are enough memory cells allocated to accommodate the regPrev array and a trailing
+        # rowid (the rowid slot is required when building a record to insert into the sample column of the
+        # sqlite_stat4 table.
+        touchRegister(pParse, regPrev + nColTest);
+
+        # Open a read-only cursor on the index being analyzed.
+        addOp3(v, OP_OpenRead, iIdxCur, pIdx.tnum, iDb);
+        setP4KeyInfo(pParse, pIdx);
+
+        #   regChng = 0
+        #   Rewind csr
+        #   if eof(csr){
+        #      stat_init() with count = 0;
+        #      goto end_of_scan;
+        #   }
+        #   count()
+        #   stat_init()
+        #   goto chng_addr_0;
+        addOp2(v, OP_Integer, db.nAnalysisLimit, regTemp2);
+
+        # Arguments to stat_init(): (1) the number of columns in the index including the rowid (or for a
+        # WITHOUT ROWID table, the number of PK columns), (2) the number of columns in the key without the
+        # rowid/pk, (3) estimated number of rows in the index.
+        addOp2(v, OP_Integer, nCol, regStat + 1);
+        addOp2(v, OP_Integer, pIdx.nKeyCol, regRowid);
+        addOp3(v, OP_Count, iIdxCur, regTemp, if ((db.dbOptFlags & SQLITE_Stat4) != 0) { 1 } else { 0 });
+        addFunctionCall(pParse, 0, regStat + 1, regStat, 4, statInitFuncdef(), 0);
+        var addrGotoEnd = addOp1(v, OP_Rewind, iIdxCur);
+
+        addOp2(v, OP_Integer, 0, regChng);
+        var addrNextRow = currentAddr(v);
+
+        if (nColTest > 0) {
+            let endDistinctTest = makeLabel(pParse);
+            var aGotoChng: list[int] = [];
+
+            #  next_row:
+            #   regChng = 0
+            #   if( idx(0) != regPrev(0) ) goto chng_addr_0
+            #   regChng = 1
+            #   if( idx(1) != regPrev(1) ) goto chng_addr_1
+            #   ...
+            #   regChng = N
+            #   goto endDistinctTest
+            addOp0(v, OP_Goto);
+            addrNextRow = currentAddr(v);
+            if (nColTest == 1 && pIdx.nKeyCol == 1 && isUniqueIndex(pIdx)) {
+                # For a single-column UNIQUE index, once we have found a non-NULL row, we know that all the
+                # rest will be distinct, so skip subsequent distinctness tests.
+                addOp2(v, OP_NotNull, regPrev, endDistinctTest);
+            }
+            for (i in 0..nColTest) {
+                let pColl = locateCollSeq(pParse, pIdx.azColl[i]);
+                addOp2(v, OP_Integer, i, regChng);
+                addOp3(v, OP_Column, iIdxCur, i, regTemp);
+                aGotoChng.push(addOp4Coll(v, OP_Ne, regTemp, 0, regPrev + i, pColl));
+                changeP5(v, SQLITE_NULLEQ);
+            }
+            addOp2(v, OP_Integer, nColTest, regChng);
+            vdbeGoto(v, endDistinctTest);
+
+            #  chng_addr_0:
+            #   regPrev(0) = idx(0)
+            #  chng_addr_1:
+            #   regPrev(1) = idx(1)
+            #  ...
+            jumpHere(v, addrNextRow - 1);
+            for (i in 0..nColTest) {
+                jumpHere(v, aGotoChng[i]);
+                addOp3(v, OP_Column, iIdxCur, i, regPrev + i);
+            }
+            resolveLabel(pParse, v, endDistinctTest);
+        }
+
+        #  chng_addr_N:
+        #   regRowid = idx(rowid)            // STAT4 only
+        #   stat_push(P, regChng, regRowid)  // 3rd parameter STAT4 only
+        #   Next csr
+        #   if !eof(csr) goto next_row;
+        if ((db.dbOptFlags & SQLITE_Stat4) == 0) {
+            if (hasRowid(pTab)) {
+                addOp2(v, OP_IdxRowid, iIdxCur, regRowid);
+            } else {
+                let pPk = primaryKeyIndex(pIdx.pTable.unwrap()).unwrap();
+                let regKey = getTempRange(pParse, pPk.nKeyCol);
+                for (j in 0..pPk.nKeyCol) {
+                    let k = tableColumnToIndex(pIdx, pPk.aiColumn[j]);
+                    addOp3(v, OP_Column, iIdxCur, k, regKey + j);
+                }
+                addOp3(v, OP_MakeRecord, regKey, pPk.nKeyCol, regRowid);
+                releaseTempRange(pParse, regKey, pPk.nKeyCol);
+            }
+        }
+        addFunctionCall(pParse, 1, regStat, regTemp, 3, statPushFuncdef(), 0);
+        if (db.nAnalysisLimit != 0) {
+            let j1 = addOp1(v, OP_IsNull, regTemp);
+            let j2 = addOp1(v, OP_If, regTemp);
+            let j3 = addOp4Int(v, OP_SeekGT, iIdxCur, 0, regPrev, 1);
+            jumpHere(v, j1);
+            addOp2(v, OP_Next, iIdxCur, addrNextRow);
+            jumpHere(v, j2);
+            jumpHere(v, j3);
+        } else {
+            addOp2(v, OP_Next, iIdxCur, addrNextRow);
+        }
+
+        # Add the entry to the stat1 table.
+        if (pIdx.pPartIdxWhere != None) {
+            # Partial indexes might get a zero-entry in sqlite_stat1. But an empty table is omitted from
+            # sqlite_stat1.
+            jumpHere(v, addrGotoEnd);
+            addrGotoEnd = 0;
+        }
+        callStatGet(pParse, regStat, STAT_GET_STAT1, regStat1);
+        addOp4(v, OP_MakeRecord, regTabname, 3, regTemp, Some(textBytes("BBB")), 0);
+        addOp2(v, OP_NewRowid, iStatCur, regNewRowid);
+        addOp3(v, OP_Insert, iStatCur, regTemp, regNewRowid);
+        changeP5(v, OPFLAG_APPEND);
+
+        # Add the entries to the stat4 table.
+        if ((db.dbOptFlags & SQLITE_Stat4) == 0 && db.nAnalysisLimit == 0) {
+            let regEq = regStat1;
+            let regLt = regStat1 + 1;
+            let regDLt = regStat1 + 2;
+            let regSample = regStat1 + 3;
+            let regCol = regStat1 + 4;
+            let regSampleRowid = regCol + nCol;
+            let seekOp = if (hasRowid(pTab)) { OP_NotExists } else { OP_NotFound };
+
+            # No STAT4 data is generated if the number of rows is zero
+            if (addrGotoEnd == 0) {
+                addOp2(v, OP_Cast, regStat1, SQLITE_AFF_INTEGER);
+                addrGotoEnd = addOp1(v, OP_IfNot, regStat1);
+            }
+
+            if (doOnce) {
+                # Compute the maximum number of columns in any index, and allocate space to compute results for
+                # the largest index
+                var mxCol = nCol;
+                var pXOpt = pTab.pIndex;
+                while (pXOpt != None) {
+                    let pX = pXOpt.unwrap();
+                    pXOpt = pX.pNext;
+                    let nColX = statColumns(pTab, pX);
+                    if (nColX > mxCol) {
+                        mxCol = nColX;
+                    }
+                }
+                touchRegister(pParse, regCol + mxCol);
+                doOnce = false;
+                # tag-20230325-1
+                clearTempRegCache(pParse);
+            }
+
+            let addrNext = currentAddr(v);
+            callStatGet(pParse, regStat, STAT_GET_ROWID, regSampleRowid);
+            let addrIsNull = addOp1(v, OP_IsNull, regSampleRowid);
+            callStatGet(pParse, regStat, STAT_GET_NEQ, regEq);
+            callStatGet(pParse, regStat, STAT_GET_NLT, regLt);
+            callStatGet(pParse, regStat, STAT_GET_NDLT, regDLt);
+            addOp4Int(v, seekOp, iTabCur, addrNext, regSampleRowid, 0);
+            for (i in 0..nCol) {
+                exprCodeLoadIndexColumn(pParse, pIdx, iTabCur, i, regCol + i);
+            }
+            addOp3(v, OP_MakeRecord, regCol, nCol, regSample);
+            addOp3(v, OP_MakeRecord, regTabname, 6, regTemp);
+            addOp2(v, OP_NewRowid, iStatCur + 1, regNewRowid);
+            addOp3(v, OP_Insert, iStatCur + 1, regTemp, regNewRowid);
+            # P1==1 for end-of-loop
+            addOp2(v, OP_Goto, 1, addrNext);
+            jumpHere(v, addrIsNull);
+        }
+
+        # End of analysis
+        if (addrGotoEnd != 0) {
+            jumpHere(v, addrGotoEnd);
+        }
+    }
+
+    # Create a single sqlite_stat1 entry containing NULL as the index name and the row count as the content.
+    if (pOnlyIdx == None && needTableCnt) {
+        addOp2(v, OP_Count, iTabCur, regStat1);
+        jZeroRows = addOp1(v, OP_IfNot, regStat1);
+        addOp2(v, OP_Null, 0, regIdxname);
+        addOp4(v, OP_MakeRecord, regTabname, 3, regTemp, Some(textBytes("BBB")), 0);
+        addOp2(v, OP_NewRowid, iStatCur, regNewRowid);
+        addOp3(v, OP_Insert, iStatCur, regTemp, regNewRowid);
+        changeP5(v, OPFLAG_APPEND);
+        jumpHere(v, jZeroRows);
+    }
+}
+
+# Codes the loading of the statistics just gathered.
+# C: loadAnalysis
+safe func loadAnalysis(pParse: Parse, iDb: int): void {
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            addOp1(v, OP_LoadAnalysis, iDb);
+        }
+        None => {}
+    }
+}
+
+# Codes the analysis of every table of database iDb.
+# C: analyzeDatabase
+safe func analyzeDatabase(pParse0: Parse, iDb: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let pSchema = db.aDb[iDb].pSchema;
+    beginWriteOperation(pParse, 0, iDb);
+    let iStatCur = pParse.nTab;
+    pParse.nTab += 3;
+    openStatTable(pParse, iDb, iStatCur, None, "");
+    var iMem = pParse.nMem + 1;
+    let iTab = pParse.nTab;
+    var e = pSchema.tblHash.firstElem();
+    while (e >= 0) {
+        let pTab = pSchema.tblHash.elemData(e);
+        analyzeOneTable(pParse, pTab, None, iStatCur, iMem, iTab);
+        iMem = firstAvailableRegister(pParse, iMem);
+        e = pSchema.tblHash.nextElem(e);
+    }
+    loadAnalysis(pParse, iDb);
+}
+
+# Codes the analysis of table pTab, or of its index pOnlyIdx.
+# C: analyzeTable
+safe func analyzeTable(pParse0: Parse, pTab: Table, pOnlyIdx: Option[Index]): void {
+    let pParse = pParse0;
+    let iDb = schemaToIndex(pParse.db, pTab.pSchema);
+    beginWriteOperation(pParse, 0, iDb);
+    let iStatCur = pParse.nTab;
+    pParse.nTab += 3;
+    match (pOnlyIdx) {
+        Some(pIdx) => {
+            openStatTable(pParse, iDb, iStatCur, Some(pIdx.zName), "idx");
+        }
+        None => {
+            openStatTable(pParse, iDb, iStatCur, Some(pTab.zName), "tbl");
+        }
+    }
+    analyzeOneTable(pParse, pTab, pOnlyIdx, iStatCur, pParse.nMem + 1, pParse.nTab);
+    loadAnalysis(pParse, iDb);
+}
+
+# The ANALYZE statement: of every database but temp (ANALYZE), of the database named (ANALYZE <database>), or of
+# the table or index named (ANALYZE ?<database>.?<name>). Unless setAnalyzeCode is on, records its call.
+# C: sqlite3Analyze
 pub safe func analyze(pParse: Parse, pName1: Option[Token], pName2: Option[Token]): void {
-    recCall("sqlite3Analyze");
-    recTok("pName1", pName1);
-    recTok("pName2", pName2);
+    if (!gAnalyzeCode) {
+        recCall("sqlite3Analyze");
+        recTok("pName1", pName1);
+        recTok("pName2", pName2);
+        return;
+    }
+    let db = pParse.db;
+
+    # Read the database schema. If an error occurs, leave an error message and code in pParse and return.
+    if (readSchema(pParse) != SQLITE_OK) {
+        return;
+    }
+
+    match (pName1) {
+        None => {
+            # Form 1: Analyze everything
+            for (i in 0..db.aDb.len()) {
+                if (i == 1) {
+                    # Do not analyze the TEMP database
+                    continue;
+                }
+                analyzeDatabase(pParse, i);
+            }
+        }
+        Some(n1) => {
+            let n2 = pName2.unwrap();
+            var iDb = -1;
+            if (n2.n == 0) {
+                iDb = findDb(db, n1);
+            }
+            if (iDb >= 0) {
+                # Analyze the schema named as the argument
+                analyzeDatabase(pParse, iDb);
+            } else {
+                # Form 3: Analyze the table or index named as an argument
+                let r = twoPartName(pParse, n1, n2);
+                iDb = r.0;
+                if (iDb >= 0) {
+                    var zDb: Option[list[uint8]] = None;
+                    if (n2.n != 0) {
+                        zDb = Some(db.aDb[iDb].zDbSName);
+                    }
+                    match (nameFromToken(r.1)) {
+                        Some(z) => {
+                            match (findIndex(db, z, zDb)) {
+                                Some(pIdx) => {
+                                    let o: Option[Index] = Some(pIdx);
+                                    analyzeTable(pParse, pIdx.pTable.unwrap(), o);
+                                }
+                                None => {
+                                    match (locateTable(pParse, 0, z, zDb)) {
+                                        Some(pTab) => {
+                                            analyzeTable(pParse, pTab, None);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    if (db.nSqlExec == 0) {
+        match (getVdbe(pParse)) {
+            Some(v) => {
+                addOp0(v, OP_Expire);
+            }
+            None => {}
+        }
+    }
 }
 
 # ---- Reading the statistics tables

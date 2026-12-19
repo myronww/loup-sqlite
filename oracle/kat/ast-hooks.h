@@ -895,8 +895,9 @@ static void katReindex(Parse *pParse, Token *pName1, Token *pName2){
   recTok("pName1", pName1);
   recTok("pName2", pName2);
 }
+/* The codegen oracle's mode 512 ("!") codes ANALYZE with the real sqlite3Analyze. */
 static void katAnalyze(Parse *pParse, Token *pName1, Token *pName2){
-  if( KAT_PASS(pParse) ){ sqlite3Analyze(pParse, pName1, pName2); return; }
+  if( KAT_PASS(pParse) || (katCodegenMode & 512) ){ sqlite3Analyze(pParse, pName1, pName2); return; }
   recCall("sqlite3Analyze");
   recTok("pName1", pName1);
   recTok("pName2", pName2);

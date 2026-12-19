@@ -1578,6 +1578,46 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* Case 3: the code of ANALYZE (mode 512), of a database whose statistics tables exist (making them, or
+  ** deleting the rows of one table, takes a nested statement, E13 and E14); with an analysis limit (mode 1024)
+  ** or STAT4 turned off (mode 2048) */
+  { "CREATE TABLE a1(a INT, b TEXT COLLATE NOCASE, c INT, d INT NOT NULL, e); "
+    "CREATE INDEX a1ab ON a1(a, b); "
+    "CREATE INDEX a1cd ON a1(c DESC, d); "
+    "CREATE UNIQUE INDEX a1c ON a1(c); "
+    "CREATE UNIQUE INDEX a1d ON a1(d); "
+    "CREATE INDEX a1e ON a1(e) WHERE e IS NOT NULL; "
+    "CREATE INDEX a1x ON a1(a+c, lower(b)); "
+    "CREATE TABLE a2(k TEXT, j INT, v INT, w, PRIMARY KEY(k, j)) WITHOUT ROWID; "
+    "CREATE INDEX a2v ON a2(v, w); "
+    "CREATE TABLE a3(p, q); "
+    "CREATE TABLE a4(h INT); "
+    "CREATE INDEX a4h ON a4(h) WHERE h>0; "
+    "CREATE TABLE a5(x INTEGER PRIMARY KEY, y INT, z AS (y*2)); "
+    "CREATE INDEX a5z ON a5(z, y); "
+    "CREATE TABLE a6(k INT PRIMARY KEY, v) WITHOUT ROWID; "
+    "CREATE VIEW a7 AS SELECT * FROM a1; "
+    "CREATE TABLE a8(a, b, c, d); "
+    "CREATE INDEX a8abcd ON a8(a, b, c, d); "
+    "CREATE INDEX a8a ON a8(a); "
+    "CREATE TABLE a9(k INT, j INT, u, v, PRIMARY KEY(k, j)) WITHOUT ROWID; "
+    "CREATE INDEX a9u ON a9(u); "
+    "CREATE INDEX a9v ON a9(v); "
+    "INSERT INTO a1 VALUES(1, 'x', 1, 1, NULL); "
+    "INSERT INTO a3 VALUES(1, 2); "
+    "ANALYZE; ",
+    {
+      "!analyze",
+      "!analyze main",
+      "!analyze \"main\"",
+      "%!analyze",
+      "$!analyze main",
+      "%$!analyze",
+      "!analyze nosuch",
+      "!analyze nosuch.a1",
+      0
+    }
+  },
 };
 
 /* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
@@ -1715,6 +1755,9 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='=' ){ mode |= 16; zSql++; continue; }
       if( zSql[0]=='&' ){ mode |= 32; zSql++; continue; }
       if( zSql[0]=='~' ){ mode |= 64; zSql++; continue; }
+      if( zSql[0]=='!' ){ mode |= 512; zSql++; continue; }
+      if( zSql[0]=='%' ){ mode |= 1024; zSql++; continue; }
+      if( zSql[0]=='$' ){ mode |= 2048; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -1731,6 +1774,8 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     katCodegenMode = mode;
     if( mode & 4 ) db->dbOptFlags |= SQLITE_FactorOutConst;
     if( mode & 32 ) db->mDbFlags |= DBFLAG_InternalFunc;
+    if( mode & 1024 ) db->nAnalysisLimit = 100;
+    if( mode & 2048 ) db->dbOptFlags |= SQLITE_Stat4;
     if( mode & (128|256) ){
       printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
     }else{
@@ -1741,6 +1786,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     katWherePlanNQ = 0;
     db->dbOptFlags = savedOpt;
     db->mDbFlags &= ~(u32)DBFLAG_InternalFunc;
+    db->nAnalysisLimit = 0;
   }
   katCodegen = 0;
   katCodegenMode = 0;
