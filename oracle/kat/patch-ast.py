@@ -13,6 +13,8 @@ oracle/vendor/sqlite3.c with these changes, each checked to apply exactly where 
 4. sqlite3WhereBegin calls katWherePlanHook (ast-hooks.h) when it has chosen the plan, before it opens the
    tables, and wherePathSolver calls katPathHook with its final paths: the codegen oracle's mode 128 records
    the plan and the paths there.
+5. The FuncDefs of ANALYZE's stat_init, stat_push and stat_get call katStatInit, katStatPush and katStatGet
+   (ast-hooks.h), which call them and record each call while katStatLog is set (ast.c statfn).
 
 Usage: patch-ast.py <vendor/sqlite3.c> <out.c> <hooks.h path>
 """
@@ -89,6 +91,14 @@ def main():
                      "  katPathHook(pWInfo, nRowEst, aFrom, nFrom);\n"
                      "  /* Find the lowest cost path.  pFrom will be left pointing to that path */\n",
                      "lowest cost path")
+
+    # 5. ANALYZE's functions stat_init, stat_push and stat_get are called through katStatInit, katStatPush and
+    #    katStatGet (ast-hooks.h), which record each call while katStatLog is set: the statfn oracle
+    for name, fn in [("Init", "statInit,        "), ("Push", "statPush,        "), ("Get", "statGet,         ")]:
+        anchor = "static const FuncDef stat%sFuncdef = {\n" % name
+        decl = "static void katStat%s(sqlite3_context*, int, sqlite3_value**);\n" % name
+        s = replace_once(s, anchor, decl + anchor, "stat%sFuncdef" % name)
+        s = replace_once(s, "  %s/* xSFunc */\n" % fn, "  katStat%s, /* xSFunc */\n" % name, "stat%s xSFunc" % name)
 
     open(out, "w", encoding="latin-1").write(s)
     print("patch-ast: %d calls hooked; wrote %s" % (total, out))

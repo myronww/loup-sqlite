@@ -38,7 +38,12 @@ from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4I
 from core.math import (maxInt);
 from sqlite.mem.malloc import (oomFault);
 from sqlite.util.util import (logEst, atoi, strICmp);
-from sqlite.util.bytes import (textBytes, fromList);
+from sqlite.util.bytes import (ByteBuf, textBytes, fromList);
+from sqlite.consts import (SQLITE_INTEGER);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelFunc, xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, contextDbHandle, valueInt, valueInt64, valueBlob, valueBytes,
+                                 resultBlob, resultInt, resultInt64, resultText);
 
 # ---- The code of ANALYZE
 
@@ -56,6 +61,513 @@ pub const STAT_GET_ROWID: int = 1;
 pub const STAT_GET_NEQ: int = 2;
 pub const STAT_GET_NLT: int = 3;
 pub const STAT_GET_NDLT: int = 4;
+
+# ---- stat_init(), stat_push() and stat_get(), which ANALYZE's program calls
+
+# The number of samples sqlite_stat4 keeps of an index (C: SQLITE_STAT4_SAMPLES).
+const STAT4_SAMPLES: int = 24;
+
+# A row of the index being scanned, as stat_push() keeps it, and a sample of it: its counts of equal rows, of
+# lesser rows and of lesser distinct keys of each prefix, and its rowid, or the key of its PRIMARY KEY for a
+# WITHOUT ROWID table (C: StatSample, tRowcnt counts; u.iRowid, or u.aRowid when nRowid is not 0).
+class StatSample {
+    pub var anEq: list[int] = [];
+    pub var anLt: list[int] = [];
+    pub var anDLt: list[int] = [];
+    pub var iRowid: int = 0;
+    pub var aRowid: list[uint8] = [];
+    pub var nRowid: int = 0;
+    # True if a periodic sample
+    pub var isPSample: bool = false;
+    # If !isPSample, the reason for inclusion
+    pub var iCol: int = 0;
+    # Tiebreaker hash (C: u32)
+    pub var iHash: int = 0;
+}
+
+safe func statSample(nCol: int): StatSample {
+    let s = StatSample();
+    for (i in 0..nCol) {
+        s.anEq.push(0);
+        s.anLt.push(0);
+        s.anDLt.push(0);
+    }
+    return s;
+}
+
+# The state stat_init() makes and stat_push() and stat_get() share (C: StatAccum). C passes it as a pointer in a
+# BLOB; the port passes a handle into gStatAccums (statHandleBlob).
+class StatAccum {
+    pub var db: Sqlite3;
+    # Estimated number of rows, number of rows visited so far, and the analysis row-scan limit
+    pub var nEst: int = 0;
+    pub var nRow: int = 0;
+    pub var nLimit: int = 0;
+    # Number of columns in index + pk/rowid, and of index columns w/o the pk/rowid
+    pub var nCol: int = 0;
+    pub var nKeyCol: int = 0;
+    # Number of times of skip-ahead
+    pub var nSkipAhead: int = 0;
+    # Current row as a StatSample
+    pub var current: StatSample = StatSample();
+    # How often to do a periodic sample
+    pub var nPSample: int = 0;
+    # Maximum number of samples to accumulate
+    pub var mxSample: int = 0;
+    # Pseudo-random number used for sampling (C: u32)
+    pub var iPrn: int = 0;
+    # Array of nCol best samples
+    pub var aBest: list[StatSample] = [];
+    # Index in a[] of entry with minimum score
+    pub var iMin: int = 0;
+    # Max leading 0 in anEq[] for any a[] entry
+    pub var nMaxEqZero: int = 0;
+    # Index of current sample accessed by stat_get()
+    pub var iGet: int = 0;
+    # The samples (C: a[], with nSample of them)
+    pub var a: list[StatSample] = [];
+
+    pub new(db: Sqlite3) {
+        this.db = db;
+    }
+}
+
+# The StatAccums that stat_init() made and whose BLOB is still held (C: the heap).
+var gStatAccums: list[Option[StatAccum]] = [];
+
+# (a * b) mod 2^32, of a and b below 2^32 (C: u32 arithmetic).
+func mulU32(a: int, b: int): int {
+    let lo = (a * (b & 0xffff)) & 0xffffffff;
+    let hi = ((a * (b >> 16)) & 0xffff) << 16;
+    return (lo + hi) & 0xffffffff;
+}
+
+# The BLOB that stands for the StatAccum of handle h: its eight bytes, little-endian.
+func statHandleBlob(h: int): list[uint8] {
+    var b: list[uint8] = [];
+    for (i in 0..8) {
+        b.push(((h >> (8 * i)) & 0xff) as uint8);
+    }
+    return b;
+}
+
+func statHandleOf(b: list[uint8]): int {
+    var h = 0;
+    for (i in 0..8) {
+        h = h | ((b[i] as int) << (8 * i));
+    }
+    return h;
+}
+
+# Reclaim all memory of a StatAccum structure: the BLOB's destructor frees its handle.
+# C: statAccumDestructor
+safe func statAccumDestructor(pOld: ByteBuf): void {
+    let h = statHandleOf(pOld.d[0 : 8]);
+    gStatAccums[h] = None;
+}
+
+# The StatAccum that argument pVal (stat_init()'s BLOB) stands for.
+# C: (StatAccum*)sqlite3_value_blob(argv[0])
+safe func statAccumOf(pVal0: Mem): StatAccum {
+    let pVal = pVal0;
+    valueBlob(edits: pVal);
+    let h = statHandleOf(pVal.z.d[pVal.zOff : pVal.zOff + 8]);
+    match (gStatAccums[h]) {
+        Some(p) => {
+            return p;
+        }
+        None => {}
+    }
+    panic("analyze: stat_push() or stat_get() of a StatAccum that was freed");
+}
+
+# Copy the contents of object pFrom into pTo.
+# C: sampleCopy
+safe func sampleCopy(pTo0: StatSample, pFrom: StatSample): void {
+    let pTo = pTo0;
+    pTo.isPSample = pFrom.isPSample;
+    pTo.iCol = pFrom.iCol;
+    pTo.iHash = pFrom.iHash;
+    pTo.anEq = pFrom.anEq;
+    pTo.anLt = pFrom.anLt;
+    pTo.anDLt = pFrom.anDLt;
+    pTo.nRowid = pFrom.nRowid;
+    pTo.aRowid = pFrom.aRowid;
+    pTo.iRowid = pFrom.iRowid;
+}
+
+# Implementation of the stat_init(N,K,C,L) SQL function. The four parameters are:
+#     N:    The number of columns in the index including the rowid/pk (note 1)
+#     K:    The number of columns in the index excluding the rowid/pk.
+#     C:    Estimated number of rows in the index
+#     L:    A limit on the number of rows to scan, or 0 for no-limit
+#
+# Note 1: In the special case of the covering index that implements a WITHOUT ROWID table, N is the number of
+# PRIMARY KEY columns, not the total number of columns in the table.
+#
+# This routine makes the StatAccum object. The return value is a BLOB that stands for it (C: a pointer to it).
+# C: statInit
+safe func statInit(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDbHandle(context);
+    # Maximum number of samples. 0 if STAT4 data is not collected
+    let mxSample = if ((db.dbOptFlags & SQLITE_Stat4) == 0) { STAT4_SAMPLES } else { 0 };
+
+    # Decode the three function arguments
+    let nCol = valueInt(argv[0]);
+    let nKeyCol = valueInt(argv[1]);
+
+    let p = StatAccum(db);
+    p.nEst = valueInt64(argv[2]);
+    p.nRow = 0;
+    p.nLimit = valueInt64(argv[3]);
+    p.nCol = nCol;
+    p.nKeyCol = nKeyCol;
+    p.nSkipAhead = 0;
+    p.current = statSample(nCol);
+    p.mxSample = if (p.nLimit == 0) { mxSample } else { 0 };
+    if (mxSample != 0) {
+        p.iGet = -1;
+        p.nPSample = p.nEst / (mxSample / 3 + 1) + 1;
+        p.iPrn = mulU32(0x689e962d, nCol & 0xffffffff) ^ mulU32(0xd0944565, valueInt(argv[2]) & 0xffffffff);
+
+        # Set up the StatAccum.a[] and aBest[] arrays
+        for (i in 0..nCol) {
+            let s = statSample(nCol);
+            s.iCol = i;
+            p.aBest.push(s);
+        }
+    }
+
+    # Return a BLOB that stands for the object.
+    var h = gStatAccums.len();
+    for (i in 0..gStatAccums.len()) {
+        if (gStatAccums[i] == None) {
+            h = i;
+            break;
+        }
+    }
+    let o: Option[StatAccum] = Some(p);
+    if (h == gStatAccums.len()) {
+        gStatAccums.push(o);
+    } else {
+        gStatAccums[h] = o;
+    }
+    resultBlob(context, Some(fromList(statHandleBlob(h))), 0, 8, xdelFunc(statAccumDestructor));
+}
+
+# pNew and pOld are both candidate non-periodic samples selected for the same column (pNew.iCol==pOld.iCol).
+# Ignoring this column and considering only any trailing columns and the sample hash value, this function
+# returns true if sample pNew is to be preferred over pOld. In other words, if we assume that the cardinalities
+# of the selected column for pNew and pOld are equal, is pNew to be preferred over pOld.
+#
+# This function assumes that for each argument sample, the contents of the anEq[] array from
+# pSample.anEq[pSample.iCol+1] onwards are valid.
+# C: sampleIsBetterPost
+safe func sampleIsBetterPost(pAccum: StatAccum, pNew: StatSample, pOld: StatSample): bool {
+    let nCol = pAccum.nCol;
+    for (i in (pNew.iCol + 1)..nCol) {
+        if (pNew.anEq[i] > pOld.anEq[i]) {
+            return true;
+        }
+        if (pNew.anEq[i] < pOld.anEq[i]) {
+            return false;
+        }
+    }
+    return pNew.iHash > pOld.iHash;
+}
+
+# Return true if pNew is to be preferred over pOld.
+#
+# This function assumes that for each argument sample, the contents of the anEq[] array from
+# pSample.anEq[pSample.iCol] onwards are valid.
+# C: sampleIsBetter
+safe func sampleIsBetter(pAccum: StatAccum, pNew: StatSample, pOld: StatSample): bool {
+    let nEqNew = pNew.anEq[pNew.iCol];
+    let nEqOld = pOld.anEq[pOld.iCol];
+    if (nEqNew > nEqOld) {
+        return true;
+    }
+    if (nEqNew == nEqOld) {
+        if (pNew.iCol < pOld.iCol) {
+            return true;
+        }
+        return pNew.iCol == pOld.iCol && sampleIsBetterPost(pAccum, pNew, pOld);
+    }
+    return false;
+}
+
+# Copy the contents of sample pNew into the p.a[] array. If necessary, remove the least desirable sample from
+# p.a[] to make room.
+# C: sampleInsert
+safe func sampleInsert(p0: StatAccum, pNew: StatSample, nEqZero: int): void {
+    let p = p0;
+    # StatAccum.nMaxEqZero is set to the maximum number of leading 0 values in the anEq[] array of any sample in
+    # StatAccum.a[]. In other words, if nMaxEqZero is n, then it is guaranteed that there are no samples with
+    # StatSample.anEq[m]==0 for (m>=n).
+    if (nEqZero > p.nMaxEqZero) {
+        p.nMaxEqZero = nEqZero;
+    }
+    var upgraded = false;
+    if (!pNew.isPSample) {
+        var iUpgrade = -1;
+
+        # This sample is being added because the prefix that ends in column iCol occurs many times in the table.
+        # However, if we have already added a sample that shares this prefix, there is no need to add this one.
+        # Instead, upgrade the priority of the highest priority existing sample that shares this prefix.
+        var i = p.a.len() - 1;
+        while (i >= 0) {
+            let pOld = p.a[i];
+            if (pOld.anEq[pNew.iCol] == 0) {
+                if (pOld.isPSample) {
+                    return;
+                }
+                if (iUpgrade < 0 || sampleIsBetter(p, pOld, p.a[iUpgrade])) {
+                    iUpgrade = i;
+                }
+            }
+            i -= 1;
+        }
+        if (iUpgrade >= 0) {
+            let pUpgrade = p.a[iUpgrade];
+            pUpgrade.iCol = pNew.iCol;
+            pUpgrade.anEq[pUpgrade.iCol] = pNew.anEq[pUpgrade.iCol];
+            upgraded = true;
+        }
+    }
+
+    if (!upgraded) {
+        # If necessary, remove sample iMin to make room for the new sample.
+        if (p.a.len() >= p.mxSample) {
+            p.a.remove(p.iMin);
+        }
+
+        # Insert the new sample
+        let pSample = StatSample();
+        sampleCopy(pSample, pNew);
+
+        # Zero the first nEqZero entries in the anEq[] array.
+        for (i in 0..nEqZero) {
+            pSample.anEq[i] = 0;
+        }
+        p.a.push(pSample);
+    }
+
+    # find_new_min:
+    if (p.a.len() >= p.mxSample) {
+        var iMin = -1;
+        for (i in 0..p.mxSample) {
+            if (p.a[i].isPSample) {
+                continue;
+            }
+            if (iMin < 0 || sampleIsBetter(p, p.a[iMin], p.a[i])) {
+                iMin = i;
+            }
+        }
+        p.iMin = iMin;
+    }
+}
+
+# Field iChng of the index being scanned has changed. So at this point p.current contains a sample that reflects
+# the previous row of the index. The value of anEq[iChng] and subsequent anEq[] elements are correct at this
+# point.
+# C: samplePushPrevious
+safe func samplePushPrevious(p0: StatAccum, iChng: int): void {
+    let p = p0;
+    # Check if any samples from the aBest[] array should be pushed into IndexSample.a[] at this point.
+    var i = p.nCol - 2;
+    while (i >= iChng) {
+        let pBest = p.aBest[i];
+        pBest.anEq[i] = p.current.anEq[i];
+        if (p.a.len() < p.mxSample || sampleIsBetter(p, pBest, p.a[p.iMin])) {
+            sampleInsert(p, pBest, i);
+        }
+        i -= 1;
+    }
+
+    # Update the anEq[] fields of any samples already collected.
+    if (iChng < p.nMaxEqZero) {
+        var k = p.a.len() - 1;
+        while (k >= 0) {
+            let s = p.a[k];
+            for (j in iChng..p.nCol) {
+                if (s.anEq[j] == 0) {
+                    s.anEq[j] = p.current.anEq[j];
+                }
+            }
+            k -= 1;
+        }
+        p.nMaxEqZero = iChng;
+    }
+}
+
+# Implementation of the stat_push SQL function: stat_push(P,C,R)
+# Arguments:
+#
+#    P     The StatAccum object created by stat_init()
+#    C     Index of left-most column to differ from previous row
+#    R     Rowid for the current row. Might be a key record for WITHOUT ROWID tables.
+#
+# The purpose of this routine is to collect statistical data and/or samples from the index being analyzed into
+# the StatAccum object. The stat_get() SQL function will be used afterwards to retrieve the information
+# gathered.
+#
+# This SQL function usually returns NULL, but might return an integer if it wants the byte-code to do special
+# processing.
+# C: statPush
+safe func statPush(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # The three function arguments
+    let p = statAccumOf(argv[0]);
+    let iChng = valueInt(argv[1]);
+
+    if (p.nRow == 0) {
+        # This is the first call to this function. Do initialization.
+        for (i in 0..p.nCol) {
+            p.current.anEq[i] = 1;
+        }
+    } else {
+        # Second and subsequent calls get processed here
+        if (p.mxSample != 0) {
+            samplePushPrevious(p, iChng);
+        }
+
+        # Update anDLt[], anLt[] and anEq[] to reflect the values that apply to the current row of the index.
+        for (i in 0..iChng) {
+            p.current.anEq[i] += 1;
+        }
+        for (i in iChng..p.nCol) {
+            p.current.anDLt[i] += 1;
+            if (p.mxSample != 0) {
+                p.current.anLt[i] += p.current.anEq[i];
+            }
+            p.current.anEq[i] = 1;
+        }
+    }
+
+    p.nRow += 1;
+    if (p.mxSample != 0) {
+        let r = argv[2];
+        if (valueType(r) == SQLITE_INTEGER) {
+            p.current.nRowid = 0;
+            p.current.aRowid = [];
+            p.current.iRowid = valueInt64(r);
+        } else {
+            let n = valueBytes(edits: r);
+            valueBlob(edits: r);
+            p.current.nRowid = n;
+            p.current.aRowid = r.z.d[r.zOff : r.zOff + n];
+        }
+        p.iPrn = (mulU32(p.iPrn, 1103515245) + 12345) & 0xffffffff;
+        p.current.iHash = p.iPrn;
+
+        let nLt = p.current.anLt[p.nCol - 1];
+        # Check if this is to be a periodic sample. If so, add it.
+        if ((nLt / p.nPSample) != (nLt + 1) / p.nPSample) {
+            p.current.isPSample = true;
+            p.current.iCol = 0;
+            sampleInsert(p, p.current, p.nCol - 1);
+            p.current.isPSample = false;
+        }
+
+        # Update the aBest[] array.
+        for (i in 0..(p.nCol - 1)) {
+            p.current.iCol = i;
+            if (i >= iChng || sampleIsBetterPost(p, p.current, p.aBest[i])) {
+                sampleCopy(p.aBest[i], p.current);
+            }
+        }
+    } else if (p.nLimit != 0 && p.nRow > p.nLimit * (p.nSkipAhead + 1)) {
+        p.nSkipAhead += 1;
+        resultInt(context, if (p.current.anDLt[0] > 0) { 1 } else { 0 });
+    }
+}
+
+# The text of a list of counts, separated by spaces, as a result.
+safe func resultCounts(context: Sqlite3Context, aCnt: list[int], n: int): void {
+    var z = "";
+    for (i in 0..n) {
+        if (i > 0) {
+            z = z + " ";
+        }
+        z = z + str(aCnt[i]);
+    }
+    let b = textBytes(z);
+    resultText(context, Some(fromList(b)), 0, b.len(), xdelTransient());
+}
+
+# Implementation of the stat_get(P,J) SQL function. This routine is used to query statistical information that
+# has been gathered into the StatAccum object by prior calls to stat_push(). The P parameter stands for the
+# StatAccum object. The content to returned is determined by the parameter J which is one of the STAT_GET_xxxx
+# values defined above.
+# C: statGet
+safe func statGet(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let p = statAccumOf(argv[0]);
+    # STAT4 has a parameter on this routine.
+    let eCall = valueInt(argv[1]);
+    if (eCall == STAT_GET_STAT1) {
+        # Return the value to store in the "stat" column of the sqlite_stat1 table for this index.
+        #
+        # The value is a string composed of a list of integers describing the index. The first integer in the
+        # list is the total number of entries in the index. There is one additional integer in the list for each
+        # indexed column. This additional integer is an estimate of the number of rows matched by a equality
+        # query on the index using a key with the corresponding number of fields. In other words, if the index
+        # is on columns (a,b) and the sqlite_stat1 value is "100 10 2", then SQLite estimates that:
+        #
+        #   * the index contains 100 rows,
+        #   * "WHERE a=?" matches 10 rows, and
+        #   * "WHERE a=? AND b=?" matches 2 rows.
+        #
+        # If D is the count of distinct values and K is the total number of rows, then each estimate is usually
+        # computed as:
+        #
+        #        I = (K+D-1)/D
+        #
+        # In other words, I is K/D rounded up to the next whole integer. However, if I is between 1.0 and 1.1
+        # (in other words if I is close to 1.0 but just a little larger) then do not round up but instead keep
+        # the I value at 1.0.
+        var aStat: list[int] = [];
+        aStat.push(if (p.nSkipAhead != 0) { p.nEst } else { p.nRow });
+        for (i in 0..p.nKeyCol) {
+            let nDistinct = p.current.anDLt[i] + 1;
+            var iVal = (p.nRow + nDistinct - 1) / nDistinct;
+            if (iVal == 2 && p.nRow * 10 <= nDistinct * 11) {
+                iVal = 1;
+            }
+            aStat.push(iVal);
+        }
+        resultCounts(context, aStat, aStat.len());
+    } else if (eCall == STAT_GET_ROWID) {
+        if (p.iGet < 0) {
+            samplePushPrevious(p, 0);
+            p.iGet = 0;
+        }
+        if (p.iGet < p.a.len()) {
+            let pS = p.a[p.iGet];
+            if (pS.nRowid == 0) {
+                resultInt64(context, pS.iRowid);
+            } else {
+                resultBlob(context, Some(fromList(pS.aRowid)), 0, pS.nRowid, xdelTransient());
+            }
+        }
+    } else {
+        let pS = p.a[p.iGet];
+        if (eCall == STAT_GET_NEQ) {
+            resultCounts(context, pS.anEq, p.nCol);
+        } else if (eCall == STAT_GET_NLT) {
+            resultCounts(context, pS.anLt, p.nCol);
+        } else {
+            resultCounts(context, pS.anDLt, p.nCol);
+            p.iGet += 1;
+        }
+    }
+}
+
+# Registers the implementations of stat_init(), stat_push() and stat_get(). sqlite.compile.prepare's
+# installCompiler() runs it.
+pub safe func registerStatFunctions(): void {
+    registerStep("statInit", statInit);
+    registerStep("statPush", statPush);
+    registerStep("statGet", statGet);
+}
 
 # The functions ANALYZE's program calls, which are in no function table (C: statInitFuncdef, statPushFuncdef,
 # statGetFuncdef). With STAT4, stat_push() takes the rowid and stat_get() which statistic to get.

@@ -1796,9 +1796,78 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
   remove(zFile);
 }
 
+/* The statfn oracle: ANALYZE of tables with rows, which records each call of stat_init, stat_push and stat_get
+** (katStatInit and its kin in ast-hooks.h): with STAT4, with an analysis limit (no samples, and skip-ahead), and
+** with STAT4 turned off. The port's tests/statfn_test.lpscr makes the same calls of its own functions. */
+static const char zStatfnSchema[] =
+  "CREATE TABLE t1(a INT, b TEXT, c INT, d); "
+  "CREATE INDEX t1ab ON t1(a, b); "
+  "CREATE UNIQUE INDEX t1c ON t1(c); "
+  "CREATE INDEX t1d ON t1(d) WHERE d IS NOT NULL; "
+  "CREATE TABLE t2(k TEXT, j INT, v, PRIMARY KEY(k, j)) WITHOUT ROWID; "
+  "CREATE INDEX t2v ON t2(v); "
+  "CREATE TABLE t3(x INT, y INT); "
+  "CREATE INDEX t3xy ON t3(x, y); "
+  "CREATE TABLE t4(p INT); "
+  "CREATE INDEX t4p ON t4(p); "
+  "CREATE TABLE t5(q INT); "
+  "CREATE INDEX t5q ON t5(q); "
+  "CREATE INDEX t5qp ON t5(q) WHERE q>0; "
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<400) "
+  "  INSERT INTO t1 SELECT i%37, 'x'||(i%5), i, CASE WHEN i%3=0 THEN i%11 END FROM c; "
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) "
+  "  INSERT INTO t2 SELECT 'k'||(i%7), i, CASE WHEN i%4=0 THEN NULL ELSE i%13 END FROM c; "
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<700) "
+  "  INSERT INTO t3 SELECT CASE WHEN i%2 THEN 1 WHEN i%5=0 THEN 2 ELSE i END, i%9 FROM c; "
+  "INSERT INTO t4 VALUES(3),(1),(4),(1),(5); "
+  "CREATE TABLE t6(r INT); "
+  "CREATE INDEX t6r ON t6(r); "
+  "INSERT INTO t6 VALUES(1),(1),(2),(3),(4),(5),(6),(7),(8),(9),(10); "
+  "CREATE TABLE t7(a INT, b INT); "
+  "CREATE INDEX t7ab ON t7(a, b); "
+  "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<599) "
+  "  INSERT INTO t7 SELECT i/6, (i/6)%3 FROM c; "
+  "CREATE TABLE t8(a INT, b INT); "
+  "CREATE INDEX t8ab ON t8(a, b); "
+  "WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM c WHERE i<499) "
+  "  INSERT INTO t8 SELECT i%40, CASE WHEN i%7=0 THEN i ELSE i%40 END FROM c; ";
+
+static void statfnMain(void){
+  sqlite3 *db;
+  char *zErr = 0;
+  const char *azScenario[] = { "stat4", "limit", "nostat4" };
+  int k;
+  printf("# Calls of stat_init, stat_push and stat_get made by ANALYZE (oracle/kat/ast.c statfn): per scenario, fi"
+         " id nCol nKeyCol nEst nLimit stat4-off, fp id iChng R result, fg id J result\n");
+  katPass = 1;
+  for(k=0; k<3; k++){
+    if( sqlite3_open(":memory:", &db)!=SQLITE_OK ) exit(1);
+    if( sqlite3_exec(db, zStatfnSchema, 0, 0, &zErr)!=SQLITE_OK ){
+      fprintf(stderr, "ast statfn: %s\n", zErr);
+      exit(1);
+    }
+    if( k==1 ) sqlite3_exec(db, "PRAGMA analysis_limit=50", 0, 0, 0);
+    if( k==2 ) sqlite3_test_control(SQLITE_TESTCTRL_OPTIMIZATIONS, db, SQLITE_Stat4);
+    printf("scenario %s\n", azScenario[k]);
+    katStatNObj = 0;
+    katStatLog = 1;
+    if( sqlite3_exec(db, "ANALYZE", 0, 0, &zErr)!=SQLITE_OK ){
+      fprintf(stderr, "ast statfn: %s\n", zErr);
+      exit(1);
+    }
+    katStatLog = 0;
+    sqlite3_close(db);
+  }
+  katPass = 0;
+}
+
 int main(int argc, char **argv){
   sqlite3 *db;
   size_t i;
+  if( argc>1 && strcmp(argv[1], "statfn")==0 ){
+    statfnMain();
+    return 0;
+  }
   if( argc>1 && strcmp(argv[1], "codegen")==0 ){
     printf("# SELECTs prepared and coded against a schema (oracle/kat/ast.c codegen): per case, the rows and meta"
            " of the schema, then per statement its mode, q hex sql, r hex record, e outcome, p and o its program,"

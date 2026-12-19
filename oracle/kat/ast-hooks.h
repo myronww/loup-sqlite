@@ -983,3 +983,79 @@ static Select *katMultiValues(Parse *pParse, Select *pLeft, ExprList *pRow){
   }
   return pLeft;
 }
+
+/* ANALYZE's functions (patch-ast.py, change 5): while katStatLog is set, each call of stat_init, stat_push and
+** stat_get is recorded, a line each, with its arguments and its result (ast.c statfn):
+**   fi <id> <nCol> <nKeyCol> <nEst> <nLimit> <stat4 off>
+**   fp <id> <iChng> <R> <result>
+**   fg <id> <J> <result>
+** id numbers the StatAccum objects in the order stat_init made them; R and the result are "!" for NULL,
+** "i <n>" for an integer, "t <hex>" for text and "b <hex>" for a BLOB. */
+static int katStatLog = 0;
+static StatAccum *katStatObj[1024];
+static int katStatNObj = 0;
+static void katStatHex(const unsigned char *z, int n){
+  int i;
+  if( n==0 ){ printf("-"); return; }
+  for(i=0; i<n; i++) printf("%02x", z[i]);
+}
+static void katStatValue(sqlite3_value *p){
+  switch( sqlite3_value_type(p) ){
+    case SQLITE_NULL: printf("!"); break;
+    case SQLITE_INTEGER: printf("i %lld", sqlite3_value_int64(p)); break;
+    case SQLITE_TEXT: {
+      const unsigned char *z = sqlite3_value_text(p);
+      printf("t ");
+      katStatHex(z, sqlite3_value_bytes(p));
+      break;
+    }
+    default: {
+      const unsigned char *z = (const unsigned char*)sqlite3_value_blob(p);
+      printf("b ");
+      katStatHex(z, sqlite3_value_bytes(p));
+      break;
+    }
+  }
+}
+static int katStatId(sqlite3_value *p){
+  StatAccum *pAccum = (StatAccum*)sqlite3_value_blob(p);
+  int i;
+  for(i=katStatNObj-1; i>=0; i--){
+    if( katStatObj[i]==pAccum ) return i;
+  }
+  return -1;
+}
+static void katStatInit(sqlite3_context *context, int argc, sqlite3_value **argv){
+  sqlite3 *db = sqlite3_context_db_handle(context);
+  statInit(context, argc, argv);
+  if( katStatLog ){
+    if( katStatNObj>=1024 ){
+      fprintf(stderr, "ast statfn: too many stat_init calls\n");
+      exit(1);
+    }
+    katStatObj[katStatNObj] = (StatAccum*)sqlite3_value_blob(context->pOut);
+    printf("fi %d %d %d %lld %lld %d\n", katStatNObj, sqlite3_value_int(argv[0]), sqlite3_value_int(argv[1]),
+           sqlite3_value_int64(argv[2]), sqlite3_value_int64(argv[3]), OptimizationDisabled(db, SQLITE_Stat4));
+    katStatNObj++;
+  }
+}
+static void katStatPush(sqlite3_context *context, int argc, sqlite3_value **argv){
+  int id = katStatLog ? katStatId(argv[0]) : 0;
+  statPush(context, argc, argv);
+  if( katStatLog ){
+    printf("fp %d %d ", id, sqlite3_value_int(argv[1]));
+    katStatValue(argv[2]);
+    printf(" ");
+    katStatValue(context->pOut);
+    printf("\n");
+  }
+}
+static void katStatGet(sqlite3_context *context, int argc, sqlite3_value **argv){
+  int id = katStatLog ? katStatId(argv[0]) : 0;
+  statGet(context, argc, argv);
+  if( katStatLog ){
+    printf("fg %d %d ", id, sqlite3_value_int(argv[1]));
+    katStatValue(context->pOut);
+    printf("\n");
+  }
+}
