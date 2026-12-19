@@ -947,7 +947,10 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 **   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
 **   x end <rc> <hex message|!>
 ** The characters that start a statement are its mode: '>' codes the WHERE clause with sqlite3ExprIfTrue, '+'
-** codes the result columns with SQLITE_ECEL_FACTOR, '-' turns off the SQLITE_FactorOutConst optimization. */
+** codes the result columns with SQLITE_ECEL_FACTOR, '-' turns off the SQLITE_FactorOutConst optimization, '?'
+** records expr.c's analysis of the SELECT in place of coding it (katExprAnalysis), and '=' records
+** sqlite3FirstAvailableRegister after coding it, and '&' allows the internal test functions
+** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS). */
 static const ResolveCase aCodegenCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
     " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
@@ -958,7 +961,9 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE wr(k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
     "CREATE VIEW v1 AS SELECT a, b FROM t1;"
     "CREATE INDEX t1b ON t1(b);"
-    "CREATE TABLE t4(a DEFAULT (-(-5)), b DEFAULT (-(-2.5)), c DEFAULT (-(-9223372036854775808)), d DEFAULT (-(-'7')))",
+    "CREATE TABLE t4(a DEFAULT (-(-5)), b DEFAULT (-(-2.5)), c DEFAULT (-(-9223372036854775808)), d DEFAULT (-(-'7')));"
+    "CREATE INDEX t2xy ON t2(x, y);"
+    "CREATE INDEX t1ce ON t1(c, e)",
     {
       /* literals */
       "select 1, -1, 0, 2147483647, 2147483648, -2147483648, -2147483649",
@@ -1087,6 +1092,43 @@ static const ResolveCase aCodegenCase[] = {
       "select a from t1 where a = 2 or 0",
       ">select a from t1 where a = 2 or 1",
       ">select a from t1 where a = 2 and 1",
+      /* expr.c's analysis (katExprAnalysis) */
+      "?select a, b, c, a + 1, -b, x'01', 'q', -'q', 1.5, -2, -x'01', a is not null, +c, e from t1",
+      "?select ((((1)))), (1+(2*(3-4))), b from t1 where (b = 1 or (c = 2 and (d = 3 or e = 4)))",
+      "?select * from t1, t2 where a = x and b = y and x > 5 and c + w > 1 and 1",
+      "?select a, x from t1 left join t2 on a = x and y = 'k' where w is null",
+      "?select a, x from t1 left join t2 on a = x where x is not null and t2.y = 3 and w + 1 > 0",
+      "?select a, x from t2 right join t1 on a = x where b = 1 and x = 2",
+      "?select t1.a, t4.a from t1 join t2 on t1.a = x right join t4 on t4.a = t1.a where t4.b = y",
+      "?select t1.a, x from t1 cross join t2 left join t4 on t4.a = x and t4.b = 1 where t4.c is null",
+      "?select b, count(*) from t1 group by b, c having b > 'm' and c = 1 and count(*) > 2 and upper(b) = 'X'",
+      "?select h, b from t1 group by h, b collate nocase having h = 'a' and b = 'b' and h || b = 'c'",
+      "?select a > 5, a > 5 or b = 1, a is not null, b = 1, b notnull, a + b notnull, b in (1,2), b between 1 and 2,"
+      " not b, b is true, ~b, c * 2, b is not true, (b = 1) is not null, -b notnull, b collate nocase notnull from t1",
+      "?select b = 1 or c = 2, b = 1, c = 2, (b = 1 or c = 2) or d = 3, b notnull, c notnull, b > 1 and c > 1,"
+      " b + c > 1, b || c notnull, b - c notnull, b % 2 notnull, b & 2 notnull, b < c, b is c from t1",
+      "?select * from t1 where b in (select y from t2 where y = t1.c) and c in (select w from t2) and exists (select 1)",
+      "?select (select x from t2), b in (select y from t2 where y = t1.c), a from t1",
+      "?select a from t1 where (a = 1 or b = 2) and not (c is null) and (d = 1 and e = 2) and case when a then 1 end",
+      "?select a from t1 where not (a > 1 and b > 2) and (c is not null or d is null) and f in (1) and g not in (2, 3)",
+      "?select a from t1 where h between 1 and 2 and i not between j and k and l is 1 and m is not 2 and (n, o) = (1, 2)",
+      "?select * from t1, t2 where coalesce(a, x) = 1 and abs(a) = 1 and random() = x and a = abs(x) and upper(y) = b",
+      "?select b, a, c, e, b || a, c + e, x from t1, t2",
+      "?select a from t1 where a = ?1 and b = :b and c = 1.5 and d = x'00' and e = -1 and f = 'z'",
+      "?select t1.a from t1 left join t2 on ?1 = 2 left join t4 on t4.a = 1",
+      "?select b from t1 group by b collate binary having b = 'x'",
+      "?select not (b in (select y from t2)), not (b between 1 and 2), (b between 1 and 2) = 1, null + 1, b notnull,"
+      " null notnull from t1",
+      "?select x = 1 or b = 2, b between x and 1 from t1, t2 where x = 1 or b = 2",
+      /* the internal test functions, coded inline */
+      "&select expr_implies_expr(a > 5, a notnull), expr_implies_expr(b = 1, b = 2 or b = 1), expr_compare(a, a),"
+      " expr_compare(a, b), implies_nonnull_row(b = 1, b), implies_nonnull_row(b is null, b), implies_nonnull_row(b, 1),"
+      " affinity(c) from t1",
+      "select expr_compare(1, 1)",
+      /* registers free past the factored constants (sqlite3FirstAvailableRegister) */
+      "=select a + b, a * 2 + c, b || c || d, max(a, b, c), a in (1, 2, 3), case a when 1 then b else c end from t1",
+      "=select 1 + 2, abs(-3), 'x' || 'y', 4 * 5 from t1 where a > 10 + 1",
+      "=select 1, 2, 3",
       "+select 1, abs(2), 'x', a, a + 1, 3 * 4 from t1",
       "select a + 1 from t1 where a + 1 > 0 and 1 + 1 = 2 and b = 'x' || 'y'",
       "-select a + 1 from t1 where a + 1 > 0 and 1 + 1 = 2 and b = 'x' || 'y'",
@@ -1164,13 +1206,18 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='>' ){ mode |= 1; zSql++; continue; }
       if( zSql[0]=='+' ){ mode |= 2; zSql++; continue; }
       if( zSql[0]=='-' ){ mode |= 4; zSql++; continue; }
+      if( zSql[0]=='?' ){ mode |= 8; zSql++; continue; }
+      if( zSql[0]=='=' ){ mode |= 16; zSql++; continue; }
+      if( zSql[0]=='&' ){ mode |= 32; zSql++; continue; }
       break;
     }
     katCodegenMode = mode;
     if( mode & 4 ) db->dbOptFlags |= SQLITE_FactorOutConst;
+    if( mode & 32 ) db->mDbFlags |= DBFLAG_InternalFunc;
     printf("stmt %d\n", mode);
     runOne(db, zSql);
     db->dbOptFlags = savedOpt;
+    db->mDbFlags &= ~(u32)DBFLAG_InternalFunc;
   }
   katCodegen = 0;
   katCodegenMode = 0;

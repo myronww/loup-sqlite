@@ -323,10 +323,92 @@ static int katAuth(void *pArg, int code, const char *z1, const char *z2, const c
 /* The codegen oracle's program for a SELECT that sqlite3SelectPrep has prepared: a loop over the rows of each
 ** table of its FROM clause, the outer table first, in which the WHERE clause is coded with sqlite3ExprIfFalse
 ** (or sqlite3ExprIfTrue, katCodegenMode bit 1) and the result columns with sqlite3ExprCodeExprList, flags
-** SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an OP_ResultRow. A SELECT that is not that simple (a
-** compound, an aggregate, a window, GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, a FROM term that is not a table
-** with a rowid, an outer join) is recorded as skipped and not coded. */
+** SQLITE_ECEL_DUP (or SQLITE_ECEL_FACTOR, bit 2), into an OP_ResultRow; bit 16 then records what
+** sqlite3FirstAvailableRegister answers. A SELECT that is not that simple (a compound, an aggregate, a window,
+** GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, a FROM term that is not a table with a rowid, an outer join) is
+** recorded as skipped and not coded. With bit 8, the SELECT is analyzed (katExprAnalysis) instead. */
 static int katCodegenMode = 0;
+
+/* The codegen oracle's analysis of a prepared SELECT (katCodegenMode bit 8, in place of coding it): expr.c's
+** analysis functions on its result columns and on the terms of its WHERE clause (which holds the ON clauses
+** of its joins once prepared), one line each:
+**   "a h N": sqlite3SelectExprHeight;
+**   "a c<i>" or "a w<i>": "f" sqlite3ExprNeedsNoAffinityChange for the
+**     affinities BLOB to REAL, "g" sqlite3ExprIsConstantOrGroupBy (with a GROUP BY), then for each FROM item:
+**     "t" sqlite3ExprIsTableConstant without and with subqueries allowed, "n" sqlite3ExprImpliesNonNullRow
+**     with isRJ 0 and 1, "x" sqlite3ExprCoveredByIndex for each index of its table, and for a WHERE term
+**     "o" sqlite3ExprIsSingleTableConstraint without and with subqueries allowed;
+**   "a i<i>": sqlite3ExprImpliesExpr of expression i (the columns, then the terms) and each, with iTab -1 and
+**     with the cursor of the first FROM item;
+**   "a n": sqlite3ExprImpliesNonNullRow of the whole WHERE clause, for each FROM item, isRJ 0 and 1. */
+static int sqlite3ExprIsTableConstant(Expr*, int, int);
+static void katAnalyzeExpr(Parse *pParse, Select *p, char cTag, int iExpr, Expr *pE, int isTerm){
+  SrcList *pSrc = p->pSrc;
+  int nSrc = pSrc ? pSrc->nSrc : 0;
+  int k, aff;
+  printf("  a %c%d f", cTag, iExpr);
+  for(aff=SQLITE_AFF_BLOB; aff<=SQLITE_AFF_REAL; aff++) printf("%d", sqlite3ExprNeedsNoAffinityChange(pE, (char)aff));
+  if( p->pGroupBy ) printf(" g%d", sqlite3ExprIsConstantOrGroupBy(pParse, pE, p->pGroupBy)!=0);
+  for(k=0; k<nSrc; k++){
+    SrcItem *pItem = &pSrc->a[k];
+    Index *pIdx;
+    printf(" | t%d%d n%d%d x", sqlite3ExprIsTableConstant(pE, pItem->iCursor, 0)!=0,
+           sqlite3ExprIsTableConstant(pE, pItem->iCursor, 1)!=0, sqlite3ExprImpliesNonNullRow(pE, pItem->iCursor, 0),
+           sqlite3ExprImpliesNonNullRow(pE, pItem->iCursor, 1));
+    for(pIdx=pItem->pTab ? pItem->pTab->pIndex : 0; pIdx; pIdx=pIdx->pNext){
+      printf("%d", sqlite3ExprCoveredByIndex(pE, pItem->iCursor, pIdx));
+    }
+    if( isTerm ){
+      printf(" o%d%d", sqlite3ExprIsSingleTableConstraint(pE, pSrc, k, 0)!=0,
+             sqlite3ExprIsSingleTableConstraint(pE, pSrc, k, 1)!=0);
+    }
+  }
+  printf("\n");
+}
+static void katExprAnalysis(Parse *pParse, Select *p){
+  Expr *aE[64];
+  int nCol = 0, nE = 0, i, j, k;
+  int nSrc = p->pSrc ? p->pSrc->nSrc : 0;
+  printf("  a h %d\n", sqlite3SelectExprHeight(p));
+  for(i=0; i<p->pEList->nExpr && nE<64; i++) aE[nE++] = p->pEList->a[i].pExpr;
+  nCol = nE;
+  /* The terms of the WHERE clause: the operands of its top-level ANDs, left to right */
+  if( p->pWhere ){
+    Expr *aStack[64];
+    int nStack = 0;
+    aStack[nStack++] = p->pWhere;
+    while( nStack>0 && nE<64 ){
+      Expr *pX = aStack[--nStack];
+      if( pX->op==TK_AND && nStack<62 ){
+        aStack[nStack++] = pX->pRight;
+        aStack[nStack++] = pX->pLeft;
+      }else{
+        aE[nE++] = pX;
+      }
+    }
+  }
+  for(i=0; i<nE; i++){
+    katAnalyzeExpr(pParse, p, i<nCol ? 'c' : 'w', i<nCol ? i : i-nCol, aE[i], i>=nCol);
+  }
+  for(i=0; i<nE; i++){
+    printf("  a i%d ", i);
+    for(j=0; j<nE; j++) printf("%d", sqlite3ExprImpliesExpr(pParse, aE[i], aE[j], -1));
+    if( nSrc>0 ){
+      printf(" ");
+      for(j=0; j<nE; j++) printf("%d", sqlite3ExprImpliesExpr(pParse, aE[i], aE[j], p->pSrc->a[0].iCursor));
+    }
+    printf("\n");
+  }
+  if( p->pWhere ){
+    printf("  a n");
+    for(k=0; k<nSrc; k++){
+      printf(" %d%d", sqlite3ExprImpliesNonNullRow(p->pWhere, p->pSrc->a[k].iCursor, 0),
+             sqlite3ExprImpliesNonNullRow(p->pWhere, p->pSrc->a[k].iCursor, 1));
+    }
+    printf("\n");
+  }
+}
+
 static void katCodegenSelect(Parse *pParse, Select *p){
   Vdbe *v;
   SrcList *pSrc = p->pSrc;
@@ -334,6 +416,10 @@ static void katCodegenSelect(Parse *pParse, Select *p){
   int i, nSrc, iCont, regResult;
   int aTop[64];
   nSrc = pSrc ? pSrc->nSrc : 0;
+  if( katCodegenMode & 8 ){
+    katExprAnalysis(pParse, p);
+    return;
+  }
   if( p->pPrior || (p->selFlags & (SF_Aggregate|SF_Distinct)) || p->pWin || p->pGroupBy || p->pHaving
    || p->pOrderBy || p->pLimit || nSrc>64 ){
     printf("  skip select\n");
@@ -379,6 +465,12 @@ static void katCodegenSelect(Parse *pParse, Select *p){
   for(i=nSrc-1; i>=0; i--){
     sqlite3VdbeAddOp2(v, OP_Next, pSrc->a[i].iCursor, aTop[i]+1);
     sqlite3VdbeJumpHere(v, aTop[i]);
+  }
+  if( katCodegenMode & 16 ){
+    /* The registers free past the factored constants, which also forgets the temporary registers */
+    int iMid = pParse->nMem/2 + 1;
+    printf("  a r %d", sqlite3FirstAvailableRegister(pParse, 1));
+    printf(" %d %d\n", sqlite3FirstAvailableRegister(pParse, iMid), pParse->nMem);
   }
 }
 

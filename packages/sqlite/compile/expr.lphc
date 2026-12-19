@@ -6,15 +6,17 @@
 # needs and which cannot live in sqlite.compile.window without an import cycle), and what name resolution and
 # sqlite3SelectPrep need (E12 s1): the affinity, data type and collating sequence of an expression. Then, in
 # expr.c's order, its code generation (E12 s2): comparisons and vectors, the IN operator, coding expressions and
-# jumps on them, and the temporary registers. With it are the functions of other C files that it calls and that
+# jumps on them, and the temporary registers; and the analysis the planner and select.c use (E12 s2): constants
+# per table and per group, implication between terms, coverage by an index. With it are the functions of other C files that it calls and that
 # cannot live in their own modules without an import cycle: select.c's sqlite3GetVdbe, build.c's
 # sqlite3CodeVerifySchema and sqlite3HaltConstraint, update.c's sqlite3ColumnDefault, and vtab.c's
 # sqlite3VtabOverloadFunction (whose virtual tables come with E23).
 #
 # Not here yet: the code of subqueries (sqlite3CodeSubselect, the SELECT of IN, sqlite3FindInIndex on an existing
 # table or index) and of aggregates (AggInfo), with select.c (E15); index expressions (pIdxEpr, pIdxPartExpr),
-# which where.c sets (E16); and expr.c's analysis functions (sqlite3ExprImpliesExpr, sqlite3ExprCoveredByIndex,
-# sqlite3ExprAnalyzeAggregates, ...). Each panics where it is due.
+# which where.c sets (E16), with sqlite3IndexedExprLookup. Each panics where it is due. Not compiled in this
+# configuration, so not here: sqlite3ExprContainsSubquery (SQLITE_ENABLE_CURSOR_HINTS) and sqlite3NoTempsInRange
+# (SQLITE_DEBUG).
 #
 # C frees parse trees explicitly (sqlite3ExprDelete, sqlite3ExprListDelete, ...); here ARC does, so those calls
 # are left out of the translation, as are sqlite3ParserAddCleanup and sqlite3ExprDeferredDelete. Allocation
@@ -52,7 +54,8 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG, SQLITE_FUNC_DIRECT, EP_CanBeNull,
                                     FuncDef, isWindowFunc, Table, EP_IfNullRow, SQLITE_AFF_INTEGER,
                                     SQLITE_AFF_NUMERIC, SQLITE_AFF_TEXT, SQLITE_AFF_BLOB, SQLITE_AFF_REAL,
-                                    columnColl, Index, Column, SQLITE_AFF_NONE, SF_Aggregate, EP_VarSelect,
+                                    columnColl, Index, Column, SQLITE_AFF_NONE, SF_Aggregate, SF_Correlated, JT_LEFT, JT_LTORJ,
+                                    EP_VarSelect,
                                     EP_Subrtn, EP_InfixFunc, SQLITE_FUNC_INLINE, SQLITE_FUNC_UNSAFE,
                                     SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_LENGTH, SQLITE_FUNC_TYPEOF, OPFLAG_BYTELENARG,
                                     OPFLAG_TYPEOFARG, OPFLAG_NOCHNG, INLINEFUNC_coalesce, INLINEFUNC_iif,
@@ -64,7 +67,7 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     IN_INDEX_ROWID, IN_INDEX_NOOP_OK, IN_INDEX_MEMBERSHIP, IN_INDEX_LOOP,
                                     affinityOfType, columnExpr, primaryKeyIndex, tableColumnToIndex,
                                     tableColumnToStorage, isVirtual, hasRowid);
-from sqlite.collseq import (CollSeq);
+from sqlite.collseq import (CollSeq, isBinary);
 from sqlite.compile.callback import (findFunction, findCollSeq, getCollSeq, checkCollSeq);
 from sqlite.compile.walker import (Walker, RefSrcList, walkExpr, walkExprList, walkSelect, selectWalkFail, WRC_Continue,
                                    WRC_Prune, WRC_Abort);
@@ -405,6 +408,12 @@ func heightOfSelect(pSelect: Option[Select], h0: int): int {
         p = s.pPrior;
     }
     return h;
+}
+
+# The height of the deepest expression of SELECT p and of the SELECTs compounded with it.
+# C: sqlite3SelectExprHeight
+pub func selectExprHeight(p: Option[Select]): int {
+    return heightOfSelect(p, 0);
 }
 
 # The OR of the flags of a list's expressions.
@@ -968,6 +977,120 @@ pub safe func exprIsConstant(pParse: Option[Parse], p: Option[Expr]): bool {
     return exprIsConst(pParse, p, 1) != 0;
 }
 
+# The callback of sqlite3ExprIsTableConstant for a SELECT: a correlated subquery is not constant.
+# C: exprSelectWalkTableConstant
+safe func exprSelectWalkTableConstant(pWalker0: Walker, pSelect: Select): int {
+    let pWalker = pWalker0;
+    if ((pSelect.selFlags & SF_Correlated) != 0) {
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    return WRC_Prune;
+}
+
+# True if p is constant with respect to the table of cursor iCur: it refers to no column of another table,
+# and calls no function that is not constant. With bAllowSubq, a subquery that is not correlated is allowed.
+# C: sqlite3ExprIsTableConstant
+pub safe func exprIsTableConstant(p: Option[Expr], iCur: int, bAllowSubq: bool): bool {
+    let w = Walker();
+    w.eCode = 3;
+    w.xExprCallback = exprNodeIsConstant;
+    w.hasSelectCallback = true;
+    if (bAllowSubq) {
+        w.xSelectCallback = exprSelectWalkTableConstant;
+    } else {
+        w.xSelectCallback = selectWalkFail;
+    }
+    w.iCur = iCur;
+    walkExpr(w, p);
+    return w.eCode != 0;
+}
+
+# True if pExpr, a term of the WHERE clause or of an ON clause, is a constraint on the table iSrc of the FROM
+# clause pSrcList alone, which a subquery for that table may test before the rest of the query sees its rows
+# (the push-down optimization and automatic indexes). Rules, as C numbers them:
+#   (1) pExpr refers to no table but iSrc's; (2a) it calls no function that is not constant; (2b) it has no
+#   subquery, unless bAllowSubq and the subquery is not correlated; (3) iSrc is not left of a RIGHT JOIN;
+#   (4) if iSrc is the right table of a LEFT JOIN, pExpr is from that join's ON clause; (5) else pExpr is
+#   from no ON clause of an outer join; (6) pExpr is from no ON clause of a table left of a RIGHT JOIN.
+# C: sqlite3ExprIsSingleTableConstraint
+pub safe func exprIsSingleTableConstraint(pExpr: Expr, pSrcList: SrcList, iSrc: int, bAllowSubq: bool): bool {
+    let pSrc = pSrcList.a[iSrc];
+    if ((pSrc.jointype & JT_LTORJ) != 0) {
+        return false;  # rule (3)
+    }
+    if ((pSrc.jointype & JT_LEFT) != 0) {
+        if ((pExpr.flags & EP_OuterON) == 0) { return false; }  # rule (4a)
+        if (pExpr.w != pSrc.iCursor) { return false; }          # rule (4b)
+    } else {
+        if ((pExpr.flags & EP_OuterON) != 0) { return false; }  # rule (5)
+    }
+    if ((pExpr.flags & (EP_OuterON | EP_InnerON)) != 0     # (6a)
+        && (pSrcList.a[0].jointype & JT_LTORJ) != 0) {     # Fast pre-test of (6b)
+        for (jj in 0..iSrc) {
+            if (pExpr.w == pSrcList.a[jj].iCursor) {
+                if ((pSrcList.a[jj].jointype & JT_LTORJ) != 0) {
+                    return false;  # restriction (6)
+                }
+                break;
+            }
+        }
+    }
+    # Rules (1), (2a), and (2b) handled by the following:
+    let o: Option[Expr] = Some(pExpr);
+    return exprIsTableConstant(o, pSrc.iCursor, bAllowSubq);
+}
+
+# The callback of sqlite3ExprIsConstantOrGroupBy: a term equal to one of the GROUP BY clause's (compared with
+# BINARY) is constant; a subquery is not.
+# C: exprNodeIsConstantOrGroupBy
+safe func exprNodeIsConstantOrGroupBy(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    match (pWalker.pGroupBy) {
+        Some(pGroupBy) => {
+            # Check if pExpr is identical to any GROUP BY term. If so, consider it constant.
+            for (i in 0..pGroupBy.a.len()) {
+                match (pGroupBy.a[i].pExpr) {
+                    Some(p) => {
+                        if (exprCompare(None, Some(pExpr), Some(p), -1) < 2) {
+                            match (pWalker.pParse) {
+                                Some(pParse) => {
+                                    if (isBinary(exprNNCollSeq(pParse, p))) { return WRC_Prune; }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    # Check if pExpr is a sub-select. If so, consider it variable.
+    if ((pExpr.flags & EP_xIsSelect) != 0) {
+        pWalker.eCode = 0;
+        return WRC_Abort;
+    }
+    return exprNodeIsConstant(pWalker, pExpr);
+}
+
+# True if p, a term of the HAVING clause of an aggregate query whose GROUP BY clause is pGroupBy, is constant
+# within a group: it uses only terms of the GROUP BY clause and constants. Such a term may then move to the
+# WHERE clause.
+# C: sqlite3ExprIsConstantOrGroupBy
+pub safe func exprIsConstantOrGroupBy(pParse: Parse, p: Option[Expr], pGroupBy: ExprList): bool {
+    let w = Walker();
+    w.eCode = 1;
+    w.xExprCallback = exprNodeIsConstantOrGroupBy;
+    let og: Option[ExprList] = Some(pGroupBy);
+    w.pGroupBy = og;
+    let op: Option[Parse] = Some(pParse);
+    w.pParse = op;
+    walkExpr(w, p);
+    return w.eCode != 0;
+}
+
 # True if p is constant or a function call (a DEFAULT may call one): isInit while the schema is read, when a
 # function of any kind counts and a parameter becomes NULL.
 # C: sqlite3ExprIsConstantOrFunction
@@ -995,6 +1118,31 @@ pub func exprCanBeNull(p0: Expr): bool {
         }
     }
     return true;
+}
+
+# True if applying affinity aff to the value of p is known to change nothing, so that OP_Affinity can be
+# left out: a number for a numeric affinity, a string for TEXT, a blob, the rowid. False when unsure.
+# C: sqlite3ExprNeedsNoAffinityChange
+pub func exprNeedsNoAffinityChange(p0: Expr, aff: int): bool {
+    if (aff == SQLITE_AFF_BLOB) { return true; }
+    var p = p0;
+    var unaryMinus = false;
+    while (p.op == TK_UPLUS || p.op == TK_UMINUS) {
+        if (p.op == TK_UMINUS) { unaryMinus = true; }
+        p = p.pLeft.unwrap();
+    }
+    var op = p.op;
+    if (op == TK_REGISTER) { op = p.op2; }
+    if (op == TK_INTEGER || op == TK_FLOAT) {
+        return aff >= SQLITE_AFF_NUMERIC;
+    } else if (op == TK_STRING) {
+        return !unaryMinus && aff == SQLITE_AFF_TEXT;
+    } else if (op == TK_BLOB) {
+        return !unaryMinus;
+    } else if (op == TK_COLUMN) {
+        return aff >= SQLITE_AFF_NUMERIC && p.iColumn < 0;
+    }
+    return false;
 }
 
 # True for the names of the rowid: _ROWID_, ROWID and OID, in any case.
@@ -2830,8 +2978,26 @@ safe func exprCodeInlineFunction(pParse: Parse, pFarg: ExprList, iFuncId: int, t
     } else if (iFuncId == INLINEFUNC_expr_compare) {
         # Compare two expressions using sqlite3ExprCompare()
         addOp2(v, OP_Integer, exprCompare(None, pFarg.a[0].pExpr, pFarg.a[1].pExpr, -1), target);
-    } else if (iFuncId == INLINEFUNC_expr_implies_expr || iFuncId == INLINEFUNC_implies_nonnull_row) {
-        panic("expr: the test functions expr_implies_expr() and implies_nonnull_row() come with expr.c's analysis");
+    } else if (iFuncId == INLINEFUNC_expr_implies_expr) {
+        # Compare two expressions using sqlite3ExprImpliesExpr()
+        let op: Option[Parse] = Some(pParse);
+        addOp2(v, OP_Integer,
+               if (exprImpliesExpr(op, pFarg.a[0].pExpr.unwrap(), pFarg.a[1].pExpr.unwrap(), -1)) { 1 } else { 0 },
+               target);
+    } else if (iFuncId == INLINEFUNC_implies_nonnull_row) {
+        # Result of sqlite3ExprImpliesNonNullRow()
+        var coded = false;
+        match (pFarg.a[1].pExpr) {
+            Some(pA1) => {
+                if (pA1.op == TK_COLUMN) {
+                    addOp2(v, OP_Integer, if (exprImpliesNonNullRow(pFarg.a[0].pExpr, pA1.iTable, true)) { 1 } else { 0 },
+                           target);
+                    coded = true;
+                }
+            }
+            None => {}
+        }
+        if (!coded) { addOp2(v, OP_Null, 0, target); }
     } else if (iFuncId == INLINEFUNC_affinity) {
         # The AFFINITY() function evaluates to a string that describes the type affinity of the argument. This
         # is used for testing of the SQLite type logic.
@@ -3690,6 +3856,220 @@ pub safe func exprCompareSkip(pA: Option[Expr], pB: Option[Expr], iTab: int): in
     return exprCompare(None, exprSkipCollate(pA), exprSkipCollate(pB), iTab);
 }
 
+# ---- Analysis ----
+
+# True if p cannot be true (or, with seenNot, cannot be any value but NULL) unless pNN is not NULL: pNN is p,
+# or an operand that makes p NULL when it is.
+# C: exprImpliesNotNull
+safe func exprImpliesNotNull(pParse: Option[Parse], p: Expr, pNN: Expr, iTab: int, seenNot0: bool): bool {
+    if (exprCompare(pParse, Some(p), Some(pNN), iTab) == 0) {
+        return pNN.op != TK_NULL;
+    }
+    var seenNot = seenNot0;
+    let op = p.op;
+    if (op == TK_IN) {
+        if (seenNot && (p.flags & EP_xIsSelect) != 0) { return false; }
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, true);
+    } else if (op == TK_BETWEEN) {
+        let pList = p.pList.unwrap();
+        if (seenNot) { return false; }
+        if (exprImpliesNotNull(pParse, pList.a[0].pExpr.unwrap(), pNN, iTab, true)
+            || exprImpliesNotNull(pParse, pList.a[1].pExpr.unwrap(), pNN, iTab, true)) {
+            return true;
+        }
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, true);
+    }
+    let setsNot = op == TK_EQ || op == TK_NE || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE
+                  || op == TK_PLUS || op == TK_MINUS || op == TK_BITOR || op == TK_LSHIFT || op == TK_RSHIFT
+                  || op == TK_CONCAT;
+    if (setsNot || op == TK_STAR || op == TK_REM || op == TK_BITAND || op == TK_SLASH) {
+        if (setsNot) { seenNot = true; }
+        if (exprImpliesNotNull(pParse, p.pRight.unwrap(), pNN, iTab, seenNot)) { return true; }
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, seenNot);
+    } else if (op == TK_SPAN || op == TK_COLLATE || op == TK_UPLUS || op == TK_UMINUS) {
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, seenNot);
+    } else if (op == TK_TRUTH) {
+        if (seenNot) { return false; }
+        if (p.op2 != TK_IS) { return false; }
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, true);
+    } else if (op == TK_BITNOT || op == TK_NOT) {
+        return exprImpliesNotNull(pParse, p.pLeft.unwrap(), pNN, iTab, true);
+    }
+    return false;
+}
+
+# True if pE1 being true means pE2 is true too; false when that cannot be shown, as it is only a test of
+# their form: pE2 is pE1 (TK_COLUMNs of table iTab, or iTab < 0, matching TK_COLUMNs of table -1), an OR of
+# which one side is implied, or "x NOT NULL" where pE1 cannot be true when x is NULL. The partial-index
+# planner uses it: a query's WHERE term that implies the index's WHERE clause can use the index.
+# C: sqlite3ExprImpliesExpr
+pub safe func exprImpliesExpr(pParse: Option[Parse], pE1: Expr, pE2: Expr, iTab: int): bool {
+    if (exprCompare(pParse, Some(pE1), Some(pE2), iTab) == 0) {
+        return true;
+    }
+    if (pE2.op == TK_OR
+        && (exprImpliesExpr(pParse, pE1, pE2.pLeft.unwrap(), iTab)
+            || exprImpliesExpr(pParse, pE1, pE2.pRight.unwrap(), iTab))) {
+        return true;
+    }
+    if (pE2.op == TK_NOTNULL && exprImpliesNotNull(pParse, pE1, pE2.pLeft.unwrap(), iTab, false)) {
+        return true;
+    }
+    return false;
+}
+
+# Walks pE1 and then, if it implies a row, pE2: both must, for an AND or an OR to.
+# C: bothImplyNotNullRow
+safe func bothImplyNotNullRow(pWalker0: Walker, pE1: Option[Expr], pE2: Option[Expr]): void {
+    let pWalker = pWalker0;
+    if (pWalker.eCode == 0) {
+        walkExpr(pWalker, pE1);
+        if (pWalker.eCode != 0) {
+            pWalker.eCode = 0;
+            walkExpr(pWalker, pE2);
+        }
+    }
+}
+
+# The callback of sqlite3ExprImpliesNonNullRow: sets eCode when it finds a column of the table, iCur, in a
+# place where its being NULL would make the expression NULL or false.
+# C: impliesNotNullRow
+safe func impliesNotNullRow(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if ((pExpr.flags & EP_OuterON) != 0) { return WRC_Prune; }
+    if ((pExpr.flags & EP_InnerON) != 0 && pWalker.mWFlags != 0) {
+        # If iCur is used in an inner-join ON clause to the left of a RIGHT JOIN, that does *not* mean that
+        # the table must be non-null. But it is difficult to check for that condition precisely. To keep
+        # things simple, any use of iCur from any inner-join is ignored while attempting to simplify a RIGHT
+        # JOIN.
+        return WRC_Prune;
+    }
+    let op = pExpr.op;
+    if (op == TK_ISNOT || op == TK_ISNULL || op == TK_NOTNULL || op == TK_IS || op == TK_VECTOR
+        || op == TK_FUNCTION || op == TK_TRUTH || op == TK_CASE) {
+        return WRC_Prune;
+    } else if (op == TK_COLUMN) {
+        if (pWalker.iCur == pExpr.iTable) {
+            pWalker.eCode = 1;
+            return WRC_Abort;
+        }
+        return WRC_Prune;
+    } else if (op == TK_OR || op == TK_AND) {
+        # Both sides of an AND or OR must separately imply non-null-row. Consider these cases:
+        #    1.  NOT (x AND y)
+        #    2.  x OR y
+        # If only one of x or y is non-null-row, then the overall expression can be true if the other arm is
+        # false (case 1) or true (case 2).
+        bothImplyNotNullRow(pWalker, pExpr.pLeft, pExpr.pRight);
+        return WRC_Prune;
+    } else if (op == TK_IN) {
+        # Beware of "x NOT IN ()" and "x NOT IN (SELECT 1 WHERE false)", both of which can be true. But apart
+        # from these cases, if the left-hand side of the IN is NULL then the IN itself will be NULL.
+        if ((pExpr.flags & EP_xIsSelect) == 0 && pExpr.pList.unwrap().a.len() > 0) {
+            walkExpr(pWalker, pExpr.pLeft);
+        }
+        return WRC_Prune;
+    } else if (op == TK_BETWEEN) {
+        # In "x NOT BETWEEN y AND z" either x must be non-null-row or else both y and z must be non-null row
+        let pList = pExpr.pList.unwrap();
+        walkExpr(pWalker, pExpr.pLeft);
+        bothImplyNotNullRow(pWalker, pList.a[0].pExpr, pList.a[1].pExpr);
+        return WRC_Prune;
+    } else if (op == TK_EQ || op == TK_NE || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE) {
+        # Virtual tables are allowed to use constraints like x=NULL. So a term of the form x=y does not prove
+        # that y is not null if x is the column of a virtual table
+        if (isVirtualColumn(pExpr.pLeft) || isVirtualColumn(pExpr.pRight)) {
+            return WRC_Prune;
+        }
+    }
+    return WRC_Continue;
+}
+
+# True if p is a column of a virtual table.
+func isVirtualColumn(p: Option[Expr]): bool {
+    match (p) {
+        Some(e) => {
+            if (e.op == TK_COLUMN) {
+                match (e.pTab) {
+                    Some(t) => { return isVirtual(t); }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return false;
+}
+
+# True if p cannot be true when every column of the table of cursor iTab is NULL, as for the row a LEFT JOIN
+# makes up when no row of that table matches: the LEFT JOIN may then become an inner join. isRJ when it is a
+# RIGHT JOIN that would be simplified, where terms of inner joins' ON clauses do not count.
+# C: sqlite3ExprImpliesNonNullRow
+pub safe func exprImpliesNonNullRow(p0: Option[Expr], iTab: int, isRJ: bool): bool {
+    var p = exprSkipCollateAndLikely(p0);
+    match (p) {
+        None => { return false; }
+        Some(e) => {
+            if (e.op == TK_NOTNULL) {
+                p = e.pLeft;
+            } else {
+                var more = true;
+                while (more) {
+                    more = false;
+                    match (p) {
+                        Some(a) => {
+                            if (a.op == TK_AND) {
+                                if (exprImpliesNonNullRow(a.pLeft, iTab, isRJ)) { return true; }
+                                p = a.pRight;
+                                more = true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    let w = Walker();
+    w.xExprCallback = impliesNotNullRow;
+    w.eCode = 0;
+    w.mWFlags = if (isRJ) { 1 } else { 0 };
+    w.iCur = iTab;
+    walkExpr(w, p);
+    return w.eCode != 0;
+}
+
+# The callback of sqlite3ExprCoveredByIndex: a column of the table that the index does not hold.
+# C: exprIdxCover
+safe func exprIdxCover(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if (pExpr.op == TK_COLUMN && pExpr.iTable == pWalker.iCur) {
+        match (pWalker.pIdxCover) {
+            Some(pIdx) => {
+                if (tableColumnToIndex(pIdx, pExpr.iColumn) < 0) {
+                    pWalker.eCode = 1;
+                    return WRC_Abort;
+                }
+            }
+            None => {}
+        }
+    }
+    return WRC_Continue;
+}
+
+# True if every column of the table of cursor iCur that pExpr uses is a column of the index pIdx, so that
+# pExpr can be computed from the index alone.
+# C: sqlite3ExprCoveredByIndex
+pub safe func exprCoveredByIndex(pExpr: Option[Expr], iCur: int, pIdx: Index): bool {
+    let w = Walker();
+    w.iCur = iCur;
+    let o: Option[Index] = Some(pIdx);
+    w.pIdxCover = o;
+    w.xExprCallback = exprIdxCover;
+    walkExpr(w, pExpr);
+    return w.eCode == 0;
+}
+
 # ---- Registers ----
 
 # A register for temporary use: one released before, or a new one. C's sqlite3VdbeReleaseRegisters, which
@@ -3761,4 +4141,25 @@ pub safe func clearTempRegCache(pParse0: Parse): void {
 pub safe func touchRegister(pParse0: Parse, iReg: int): void {
     let pParse = pParse0;
     if (pParse.nMem < iReg) { pParse.nMem = iReg; }
+}
+
+# The first register from iMin that no constant factored out of the program uses. It also forgets the
+# registers given back for reuse (sqlite3ClearTempRegCache).
+# C: sqlite3FirstAvailableRegister
+pub safe func firstAvailableRegister(pParse0: Parse, iMin0: int): int {
+    let pParse = pParse0;
+    var iMin = iMin0;
+    match (pParse.pConstExpr) {
+        Some(pList) => {
+            for (i in 0..pList.a.len()) {
+                if (pList.a[i].iConstExprReg >= iMin) {
+                    iMin = pList.a[i].iConstExprReg + 1;
+                }
+            }
+        }
+        None => {}
+    }
+    pParse.nTempReg = 0;
+    pParse.nRangeReg = 0;
+    return iMin;
 }
