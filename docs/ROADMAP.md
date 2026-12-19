@@ -50,8 +50,9 @@
 | E30 | sqlite3 command-line shell in Loup | 2027-04-19 → 2027-05-28 | p2 | s1 Shell core; s2 Dot-commands | 4 |
 | E31 | Conformance, compatibility and performance testing | 2026-12-21 → 2027-07-30 | p1 | s1 Correctness; s2 Performance | 7 |
 | E32 | Helios integration | 2027-05-10 → 2027-06-11 | p2 | s1 Helios support | 4 |
+| E33 | Dataframes: SQL over Loup dataframes, shared with Loup-DuckDB | 2027-05-24 → 2027-06-25 | p2 | s1 Shared dataframe bridge: value mapping, scan contract, builders; s2 SQLite dataframe virtual table and table-valued function; s3 Results to and from dataframes in the Loup API | 0 |
 
-**Totals:** 34 epics, 65 segments, 214 tasks.
+**Totals:** 35 epics, 68 segments, 214 tasks.
 
 ## Order of work
 
@@ -70,6 +71,7 @@
 4. **Surface, Mar–May:** E24 public API and Loup bindings (early, so tests can drive the engine), E20 JSON, E21 pragmas, E22 maintenance, E23 virtual tables, E30 shell.
 5. **Extensions, May–Jul:** E25 FTS5, E27 R*Tree/Geopoly, E28 sessions, then E26 FTS3/4 and E29 RBU (lowest priority).
 6. **Throughout:** E31 conformance and performance; E32 Helios integration from May.
+7. **Dataframes, May–Jun:** E33 lets SQL query Loup dataframes and builds dataframes from query results. It waits for E23 (virtual tables) and a dataframe module in the Loup runtime, which Loup does not have yet (ask ak_389TZ8XMJ8BC). Its engine-neutral bridge (s1: value mapping, the scan contract for column, filter and order pushdown, result builders) is meant to be shared with Loup-DuckDB, which has its own scan API; the SQLite virtual table (s2) and the Loup API helpers (s3) are this project's. The design note is dataframe-bridge in the project's notebook (ne_G5KA8JAJXRA9).
 
 ## Out of scope for v1
 
