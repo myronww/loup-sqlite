@@ -27,7 +27,9 @@
 # - pointer values (sqlite3VdbeMemSetPointer) and sqlite3ValueIsOfClass: the API and JSON (E24, E20);
 #   sqlite3_free and sqlite3RCStrUnref destructors, which sqlite3VdbeMemZeroTerminateIfAble recognises;
 # - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset: the b-tree (E08);
-# - the STAT4 functions (valueFromFunction, sqlite3Stat4*): SQLITE_ENABLE_STAT4 is off;
+# - the STAT4 functions (valueFromFunction, sqlite3Stat4*) are in sqlite.compile.stat4: they need the index's
+#   KeyInfo and the definitions of functions, which are above this module, and they hand valueFromExpr the
+#   evaluation of a function call through a ValueFnCtx;
 # - sqlite3VdbeMemAboutToChange, sqlite3VdbeCheckMemInvariants and sqlite3VdbeMemValidStrRep: debug builds only.
 # sqlite3ErrorToParser has no parser to tell yet: a too-big string returns SQLITE_TOOBIG.
 
@@ -44,7 +46,7 @@ from sqlite.util.printf import (snprintf, PrintfArg);
 from sqlite.util.rowset import (RowSet);
 from sqlite.compile.objects import (FuncDef, Expr, EP_IntValue, affinityOfType);
 from sqlite.parse.tokens import (TK_UPLUS, TK_SPAN, TK_REGISTER, TK_CAST, TK_UMINUS, TK_INTEGER, TK_FLOAT, TK_STRING,
-                                 TK_NULL, TK_BLOB, TK_TRUEFALSE);
+                                 TK_NULL, TK_BLOB, TK_TRUEFALSE, TK_FUNCTION);
 
 # The representations a Mem holds.
 # C: MEM_Undefined, ..., MEM_AffMask
@@ -885,6 +887,28 @@ pub safe func valueText(edits pVal: Mem, enc: int): bool {
     return valueToText(edits: pVal, enc);
 }
 
+# What valueFromExpr needs to compute the value of a function call, which it does only for the STAT4 probes
+# (C: struct ValueNewStat4Ctx, given to valueFromExpr as pCtx): xFunc, sqlite.compile.stat4's valueFromFunction,
+# called as xFunc(ctx, db, pExpr, enc, affinity), which returns (rc, value). The probe's other fields (pParse,
+# pIdx, ppRec, iVal) are that module's: valueNew's placing of the value in the probe record is done there too,
+# once the value is made.
+pub class ValueFnCtx {
+    pub var xFunc: fn(ValueFnCtx, Sqlite3, Expr, int, int): (int, Option[Mem]) = noValueFn;
+    # The error a function reported, for the caller to give its Parse (C: sqlite3ErrorMsg(pCtx->pParse, ...)
+    # and pCtx->pParse->rc); isError is 0 if there was none
+    pub var isError: int = 0;
+    pub var hasErrMsg: bool = false;
+    pub var zErrMsg: list[uint8] = [];
+    # Errors to count without a message (C: pCtx->pParse->nErr++)
+    pub var nErr: int = 0;
+
+    pub new() {}
+}
+
+safe func noValueFn(pCtx: ValueFnCtx, db: Sqlite3, pExpr: Expr, enc: int, aff: int): (int, Option[Mem]) {
+    return (SQLITE_OK, None);
+}
+
 # A new NULL value for db, charged as C allocates it; None if that fails.
 # C: sqlite3ValueNew
 pub safe func valueNew(db: Option[Sqlite3]): Option[Mem] {
@@ -902,11 +926,12 @@ func tokAt(z: list[uint8], i: int): int {
 }
 
 # The value of the expression pExpr if it is a constant C can compute without running it: a literal, NULL,
-# TRUE or FALSE, a negated number, or a CAST of one; with affinity applied and in encoding enc. (rc, value):
-# the value is None for any other expression, and rc is SQLITE_NOMEM if an allocation failed. The function
-# values of SQLITE_ENABLE_STAT4 are left out: it is off.
-# C: valueFromExpr (pCtx NULL)
-safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int): (int, Option[Mem]) {
+# TRUE or FALSE, a negated number, or a CAST of one, and with pCtx (the STAT4 probes) a call of a constant
+# function too; with affinity applied and in encoding enc. (rc, value): the value is None for any other
+# expression, and rc is SQLITE_NOMEM if an allocation failed.
+# C: valueFromExpr
+safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int,
+                             pCtx: Option[ValueFnCtx]): (int, Option[Mem]) {
     var pExpr = pExpr0;
     var op = pExpr.op;
     while (op == TK_UPLUS || op == TK_SPAN) {
@@ -917,16 +942,17 @@ safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int)
 
     if (op == TK_CAST) {
         let aff = affinityOfType(pExpr.zToken.unwrap());
-        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, aff);
+        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, aff, pCtx);
+        var rc = r.0;
         match (r.1) {
             Some(v) => {
-                # zero-blobs only come from functions, not literal values, and functions only under STAT4
+                rc = expandBlob(edits: v);
                 memCast(edits: v, aff, enc);
                 valueApplyAffinity(edits: v, affinity, enc);
             }
             None => {}
         }
-        return r;
+        return (rc, r.1);
     }
 
     # Handle negative integers in a single step. This is needed in the case when the value is
@@ -1008,7 +1034,7 @@ safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int)
         }
     } else if (op == TK_UMINUS) {
         # This branch happens for multiple negative signs. Ex: -(-5)
-        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, affinity);
+        let r = valueFromExprInner(db, pExpr.pLeft.unwrap(), enc, affinity, pCtx);
         if (r.0 == SQLITE_OK) {
             match (r.1) {
                 Some(v) => {
@@ -1053,6 +1079,11 @@ safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int)
             }
             None => { return (SQLITE_NOMEM, None); }
         }
+    } else if (op == TK_FUNCTION && pCtx != None) {
+        match (pCtx) {
+            Some(c) => { return c.xFunc(c, db, pExpr, enc, affinity); }
+            None => {}
+        }
     } else if (op == TK_TRUEFALSE) {
         match (valueNew(Some(db))) {
             Some(v) => {
@@ -1071,9 +1102,17 @@ safe func valueFromExprInner(db: Sqlite3, pExpr0: Expr, enc: int, affinity: int)
 # C: sqlite3ValueFromExpr
 pub safe func valueFromExpr(db: Sqlite3, pExpr: Option[Expr], enc: int, affinity: int): (int, Option[Mem]) {
     match (pExpr) {
-        Some(e) => { return valueFromExprInner(db, e, enc, affinity); }
+        Some(e) => { return valueFromExprInner(db, e, enc, affinity, None); }
         None => { return (SQLITE_OK, None); }
     }
+}
+
+# The value of pExpr as valueFromExpr has it for a STAT4 probe, which computes a call of a constant function
+# with pCtx.xFunc; (rc, value).
+# C: valueFromExpr (pCtx not NULL)
+pub safe func valueFromExprCtx(db: Sqlite3, pExpr: Expr, enc: int, affinity: int, pCtx: ValueFnCtx): (int, Option[Mem]) {
+    let c: Option[ValueFnCtx] = Some(pCtx);
+    return valueFromExprInner(db, pExpr, enc, affinity, c);
 }
 
 # Changes the string value of v.

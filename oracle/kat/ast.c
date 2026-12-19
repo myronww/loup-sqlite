@@ -281,7 +281,7 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
   }
   canRun = v->eVdbeState==VDBE_READY_STATE;
   if( canRun ){
-    printf("p %d %d %d %d %d\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar);
+    printf("p %d %d %d %d %d %x\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar, v->expmask);
   }else{
     printf("p %d %d\n", v->nOp, (int)v->eVdbeState);
   }
@@ -951,7 +951,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** with katCodegen set: the hook of sqlite3Select prepares the SELECT and codes it (katCodegenSelect in
 ** ast-hooks.h), and the hook of sqlite3FinishCoding finishes the program. After the q, r and e lines of the
 ** statement come its program and, when it can run, its rows (katDumpProgram):
-**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar>, for a program that is ready] ("p none": no program)
+**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar> <hex expmask>, for a program that is ready] ("p none": no
+**     program)
 **   o <opcode> <p1> <p2> <p3> <p5> <hex P4|!>         (one per instruction, P4 as sqlite3VdbeDisplayP4 has it)
 **   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
 **   x end <rc> <hex message|!>
@@ -961,7 +962,10 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** sqlite3FirstAvailableRegister after coding it, and '&' allows the internal test functions
 ** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS), and '~' records the analysis of the WHERE clause in place of coding the
 ** SELECT (katWhereAnalysis), and '*' its plan (katWherePlan), with the WHERE_* flags and the outer loops' LogEst
-** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode. */
+** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode.
+** A case whose schema has sqlite_stat1 or sqlite_stat4 gives, after its rows of sqlite_schema, the rows of the
+** SELECTs sqlite3AnalysisLoad runs on them (t1, t4c and t4 lines: see statRows), and after its statements the
+** statistics C loaded (st, si and ss lines: see statDump). */
 static const ResolveCase aCodegenCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
     " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
@@ -1429,12 +1433,233 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* Case 2: the statistics of sqlite_stat1 and sqlite_stat4, made by ANALYZE of rows deleted afterwards (the
+  ** port's tables are empty), and some rows of sqlite_stat1 changed or added: the planner's estimates from them */
+  { "CREATE TABLE s1(a INT, b TEXT, c INT, d REAL, e INT); "
+    "CREATE INDEX s1a ON s1(a); "
+    "CREATE INDEX s1bc ON s1(b, c); "
+    "CREATE INDEX s1cd ON s1(c DESC, d); "
+    "CREATE INDEX s1e ON s1(e) WHERE e IS NOT NULL; "
+    "CREATE INDEX s1u ON s1(d); "
+    "CREATE TABLE s2(k TEXT PRIMARY KEY, v INT, w) WITHOUT ROWID; "
+    "CREATE INDEX s2v ON s2(v); "
+    "CREATE TABLE s3(x INTEGER PRIMARY KEY, y INT, z INT, t INT); "
+    "CREATE INDEX s3y ON s3(y); "
+    "CREATE INDEX s3t ON s3(t); "
+    "CREATE TABLE s4(p, q); "
+    "CREATE TABLE s5(m INT, n INT); "
+    "CREATE INDEX s5mn ON s5(m, n); "
+    "CREATE TABLE s6(m INT, n INT); "
+    "CREATE INDEX s6mn ON s6(m, n); "
+    "CREATE TABLE s7(id INTEGER PRIMARY KEY, f INT); "
+    "CREATE TABLE s8(id INTEGER PRIMARY KEY, g INT); "
+    "CREATE TABLE s9(u INT, v INT); "
+    "CREATE TABLE s10(t INT, z INT); "
+    "CREATE INDEX s10t ON s10(t); "
+    "CREATE TABLE s11(h INT); "
+    "CREATE INDEX s11h ON s11(h) WHERE h>0; "
+    "CREATE TABLE s12(x INT, y INT); "
+    "CREATE INDEX s12xy ON s12(x, y); "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<2000) "
+    "  INSERT INTO s1 SELECT CASE WHEN i%3=0 THEN 7 ELSE i%100 END, 'k'||(i%40), i%200, i*0.5, "
+    "                        CASE WHEN i%10=0 THEN i END FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<500) "
+    "  INSERT INTO s2 SELECT 'key'||i, i%25, i FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<3000) "
+    "  INSERT INTO s3 SELECT i, i%300, i%7, 1 FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<100) "
+    "  INSERT INTO s4 SELECT i, i FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<2000) "
+    "  INSERT INTO s5 SELECT i%4, i FROM c; "
+    "INSERT INTO s6 SELECT * FROM s5; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<100) "
+    "  INSERT INTO s7 SELECT i, i%4 FROM c; "
+    "INSERT INTO s8 SELECT * FROM s7; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<2000) "
+    "  INSERT INTO s9 SELECT i%150, i%170 FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<1000) "
+    "  INSERT INTO s10 SELECT 1, i FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) "
+    "  INSERT INTO s11 SELECT CASE WHEN i%2 THEN i END FROM c; "
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<2000) "
+    "  INSERT INTO s12 SELECT CASE WHEN i%200 THEN NULL ELSE i END, i%5 FROM c; "
+    "ANALYZE; "
+    "UPDATE sqlite_stat1 SET stat=stat||' sz=20' WHERE tbl='s4'; "
+    "UPDATE sqlite_stat1 SET stat=stat||' unordered sz=3' WHERE idx='s1u'; "
+    "UPDATE sqlite_stat1 SET stat=stat||' noskipscan' WHERE idx='s6mn'; "
+    "UPDATE sqlite_stat1 SET stat='50 50' WHERE idx='s10t'; "
+    "DELETE FROM sqlite_stat1 WHERE tbl='s11' AND idx IS NULL; "
+    "INSERT INTO sqlite_stat1 VALUES('nosuch','nosuch','10 1'); "
+    "INSERT INTO sqlite_stat1 VALUES('s4','s4x',NULL); "
+    "INSERT INTO sqlite_stat1 VALUES(NULL,'s1a','5 5'); "
+    "DELETE FROM s1; DELETE FROM s2; DELETE FROM s3; DELETE FROM s4; DELETE FROM s5; DELETE FROM s6; DELETE FROM s7; DELETE FROM s8; DELETE FROM s9; DELETE FROM s10; DELETE FROM s11; DELETE FROM s12; ",
+    {
+      "*select * from s1 where a=7",
+      "*select * from s1 where a=13",
+      "*select * from s1 where a=+7",
+      "*select * from s1 where a=-3",
+      "*select * from s1 where a='7'",
+      "*select * from s1 where a=cast('13' as int)",
+      "*select * from s1 where a=random()",
+      "*select * from s1 where a=?1",
+      "*select * from s1 where a is null",
+      "*select * from s1 where a>90",
+      "*select * from s1 where a<5",
+      "*select * from s1 where a between 10 and 20",
+      "*select * from s1 where a>=7 and a<=7",
+      "*select * from s1 where a>?1 and a<20",
+      "*select * from s1 where a in (7, 13, 99)",
+      "*select * from s1 where a in (7, ?1)",
+      "*select * from s1 where b='k3' and c>100",
+      "*select * from s1 where b='k3' and c=17",
+      "*select * from s1 where b='k3' and c in (1, 2, 3)",
+      "*select * from s1 where b>'k3' and b<'k5'",
+      "*select * from s1 where (b,c)>('k3',5)",
+      "*select * from s1 where (b,c)>('k3',?1) and b<'k4'",
+      "*select * from s1 where c>50 and c<60",
+      "*select * from s1 where c=17 and d>3.5",
+      "*select * from s1 where c<=10",
+      "*select * from s1 where a=7 and c=3",
+      "*select * from s1 where a=13 and b='k13'",
+      "*select * from s1 where d>100.0",
+      "*select * from s1 where e>100",
+      "*select * from s1 where e=1000",
+      "*select * from s1 where a=7 or b='k5'",
+      "*select * from s2 where k>'key5'",
+      "*select * from s2 where k='key17'",
+      "*select * from s2 where v=3",
+      "*select * from s2 where v>20",
+      "*select * from s3 where t=1",
+      "*select * from s3 indexed by s3t where t=1",
+      "*select * from s3 where y=5 and z=2",
+      "*select * from s3 where x>2900",
+      "*select * from s4 where p=1",
+      "*select * from s5 where n=17",
+      "*select * from s5 where n between 10 and 20",
+      "*select * from s5 where n>1990",
+      "*select * from s5 where n<?1",
+      "*select * from s5 where m=2 and n>100",
+      "*select * from s5 where m in (1,2) and n=40",
+      "*select * from s6 where n=17",
+      "*select * from s1, s3 where s1.c=s3.x",
+      "*select * from s1, s3 where s1.c=s3.y and s3.z=1",
+      "*select * from s1 cross join s7 where s7.id=s1.c and s7.f=3",
+      "*select * from s1 cross join s7 cross join s8 where s7.id=s1.c and s8.id=s1.a and s7.f=3 and s8.g=2",
+      "*select * from s7, s8, s1 where s7.id=s1.c and s8.id=s1.a and s7.f=3 and s8.g=2",
+      "^select * from s1 where a=7",
+      "^select * from s5 where n between 10 and 20",
+      "^select * from s1 cross join s7 where s7.id=s1.c and s7.f=3",
+      "^select * from s1 cross join s7 cross join s8 where s7.id=s1.c and s8.id=s1.a and s7.f=3 and s8.g=2",
+      "^select * from s1 cross join s3 where s3.y=s1.c and s3.z=1",
+      "^explain query plan select * from s1 cross join s7 cross join s8 where s7.id=s1.c and s8.id=s1.a and s7.f=3 and s8.g=2",
+      "^explain query plan select * from s5 where n=17",
+      "*select * from s5 where (m,n)>(2,1990)",
+      "*select * from s5 where (m,n)<(1,30)",
+      "*select * from s1 where a>150",
+      "*select * from s1 where c>500",
+      "*select * from s1 where a>50 and a<40",
+      "*select * from s5 where n>=636 and n<=1304",
+      "*select * from s1 where a=7 and rowid=5",
+      "*select * from s2 where v=3 and k='key17'",
+      "*select * from s1 where b=?1 and c=17",
+      "*select * from s1 where a in (7, 7, 7, 7)",
+      "*select * from s10 where t=1",
+      "*select * from s11 where h>5",
+      "*select * from s9, s7, s8 where s7.id=s9.u and s8.id=s9.v and s7.f=3 and s8.g=2",
+      "^select * from s9, s7, s8 where s7.id=s9.u and s8.id=s9.v and s7.f=3 and s8.g=2",
+      "^select * from s9 left join s7 on s7.id=s9.u and s7.f=3 left join s8 on s8.id=s9.v and s8.g=2",
+      "^select * from s1 where a=?1",
+      "^select * from s1 where b like ?1",
+      "*select * from s12 where x=?1 and y=3",
+      "*select * from s12 where x is null and y=3",
+      "*select k, v from s2 where v=3 and k in ('key17','key18')",
+      "*select a from s1 where a=7 and rowid in (5, 6)",
+      "*select a from s1 where a=7 and rowid=5",
+      0
+    }
+  },
 };
+
+/* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
+** zTag then each column's text (sqlite3_column_text; column iBlob's bytes, sqlite3_column_blob), in hex, '!'
+** for NULL. The port reads the statistics through these rows until it can run a SELECT (E15). */
+static void statRows(sqlite3 *db, const char *zTab, const char *zTag, const char *zSql, int iBlob){
+  sqlite3_stmt *pStmt;
+  if( sqlite3_table_column_metadata(db, "main", zTab, 0, 0, 0, 0, 0, 0)!=SQLITE_OK ) return;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)!=SQLITE_OK ){
+    fprintf(stderr, "ast codegen: %s\n", sqlite3_errmsg(db));
+    exit(1);
+  }
+  while( sqlite3_step(pStmt)==SQLITE_ROW ){
+    int i;
+    printf("%s", zTag);
+    for(i=0; i<sqlite3_column_count(pStmt); i++){
+      printf(" ");
+      if( sqlite3_column_type(pStmt, i)==SQLITE_NULL ){
+        printf("!");
+      }else if( i==iBlob ){
+        int n = sqlite3_column_bytes(pStmt, i);
+        hexBytes((const char*)sqlite3_column_blob(pStmt, i), n);
+      }else{
+        const char *z = (const char*)sqlite3_column_text(pStmt, i);
+        hexBytes(z, sqlite3_column_bytes(pStmt, i));
+      }
+    }
+    printf("\n");
+  }
+  sqlite3_finalize(pStmt);
+}
+
+/* The statistics of the main schema, as sqlite3AnalysisLoad left them, in the order of the hash tables:
+**   st <hex name> <nRowLogEst> <szTabRow> <tabFlags & (TF_HasStat1|TF_HasStat4)>      (each table)
+**   si <hex name> <hasStat1> <bUnordered> <noSkipScan> <bLowQual> <szIdxRow> <nSample> <nSampleCol> <nRowEst0>
+**      <aiRowLogEst[0..nKeyCol], by commas> <aAvgEq[0..nSampleCol), by commas, or ->   (each index)
+**   ss <hex record> <anEq> <anLt> <anDLt>                                              (each of its samples) */
+static void statDump(sqlite3 *db){
+  Schema *pSchema = db->aDb[0].pSchema;
+  HashElem *e;
+  for(e=sqliteHashFirst(&pSchema->tblHash); e; e=sqliteHashNext(e)){
+    Table *pTab = sqliteHashData(e);
+    printf("st ");
+    hexBytes(pTab->zName, strlen(pTab->zName));
+    printf(" %d %d %d\n", pTab->nRowLogEst, pTab->szTabRow, (int)(pTab->tabFlags & (TF_HasStat1|TF_HasStat4)));
+  }
+  for(e=sqliteHashFirst(&pSchema->idxHash); e; e=sqliteHashNext(e)){
+    Index *pIdx = sqliteHashData(e);
+    int i, j;
+    printf("si ");
+    hexBytes(pIdx->zName, strlen(pIdx->zName));
+    printf(" %d %d %d %d %d %d %d %llu ", pIdx->hasStat1, pIdx->bUnordered, pIdx->noSkipScan, pIdx->bLowQual,
+           pIdx->szIdxRow, pIdx->nSample, pIdx->nSampleCol, (unsigned long long)pIdx->nRowEst0);
+    for(i=0; i<=pIdx->nKeyCol; i++) printf("%s%d", i ? "," : "", pIdx->aiRowLogEst[i]);
+    printf(" ");
+    if( pIdx->aSample==0 || pIdx->nSampleCol==0 ) printf("-");
+    for(i=0; pIdx->aSample && i<pIdx->nSampleCol; i++){
+      printf("%s%llu", i ? "," : "", (unsigned long long)pIdx->aAvgEq[i]);
+    }
+    printf("\n");
+    for(j=0; j<pIdx->nSample; j++){
+      IndexSample *p = &pIdx->aSample[j];
+      tRowcnt *aa[3];
+      int k;
+      aa[0] = p->anEq;
+      aa[1] = p->anLt;
+      aa[2] = p->anDLt;
+      printf("ss ");
+      hexBytes((const char*)p->p, p->n);
+      for(k=0; k<3; k++){
+        printf(" ");
+        for(i=0; i<pIdx->nSampleCol; i++) printf("%s%llu", i ? "," : "", (unsigned long long)aa[k][i]);
+      }
+      printf("\n");
+    }
+  }
+}
 
 static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
   sqlite3 *db;
   char *zErr = 0;
-  int iDb, k;
+  int iDb, k, bStat;
   remove(zFile);
   if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
   katPass = 1;
@@ -1448,6 +1673,11 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     fprintf(stderr, "ast codegen: case %d: %s\n", n, zErr);
     exit(1);
   }
+  bStat = sqlite3_table_column_metadata(db, "main", "sqlite_stat1", 0, 0, 0, 0, 0, 0)==SQLITE_OK
+       || sqlite3_table_column_metadata(db, "main", "sqlite_stat4", 0, 0, 0, 0, 0, 0)==SQLITE_OK;
+  statRows(db, "sqlite_stat1", "t1", "SELECT tbl,idx,stat FROM 'main'.sqlite_stat1", -1);
+  statRows(db, "sqlite_stat4", "t4c", "SELECT idx,count(*) FROM 'main'.sqlite_stat4 GROUP BY idx COLLATE nocase", -1);
+  statRows(db, "sqlite_stat4", "t4", "SELECT idx,neq,nlt,ndlt,sample FROM 'main'.sqlite_stat4", 4);
   katPass = 0;
   sqlite3_close(db);
   /* A new connection, which has not read the schema */
@@ -1514,6 +1744,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
   }
   katCodegen = 0;
   katCodegenMode = 0;
+  if( bStat ) statDump(db);
   sqlite3_mutex_leave(db->mutex);
   sqlite3_close(db);
   remove(zFile);

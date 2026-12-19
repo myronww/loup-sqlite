@@ -8,15 +8,14 @@
 # sqlite3WhereBegin before the tables are opened. The rest of sqlite3WhereBegin, sqlite3WhereEnd, automatic
 # indexes, Bloom filters and the code of the loops (wherecode.c) are in sqlite.compile.wherecode (E16 s3).
 #
-# Not yet here: virtual tables (whereLoopAddVirtual waits for E23) and the use of sqlite_stat4 samples
-# (whereKeyStats and the estimates built on it), which needs analyze.c (E16 s3) to load them: until then no
-# index has samples (Index.nSample is 0), so those paths are not reached, and they stop naming E16 s3.
+# Not yet here: virtual tables (whereLoopAddVirtual waits for E23). The estimates from sqlite_stat4 samples
+# (whereKeyStats and those built on it) take the values of constraints with sqlite.compile.stat4.
 #
 # C keeps the plan's loops in a list through WhereLoop.pNextLoop, and whereLoopFindLesser returns the link to
 # change; here WhereInfo.pLoops is a list and whereLoopFindLesser returns an index into it (-1 for none, the
 # length to append). C compares terms and loops by address; here == on objects compares references.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_DONE, SQLITE_ERROR);
+from sqlite.consts import (SQLITE_OK, SQLITE_DONE, SQLITE_ERROR, SQLITE_NOTFOUND);
 from sqlite.db import (Sqlite3, SQLITE_AutoIndex, SQLITE_EnableQPSG, SQLITE_ReverseOrder, SQLITE_DistinctOpt,
                        SQLITE_CoverIdxScan, SQLITE_OrderByIdxJoin, SQLITE_OmitNoopJoin, SQLITE_Stat4,
                        SQLITE_SkipScan, SQLITE_SeekScan, SQLITE_BloomFilter, SQLITE_OnePass);
@@ -27,8 +26,10 @@ from sqlite.compile.objects import (Expr, ExprList, SrcList, SrcItem, Select, In
                                     JT_CROSS, XN_ROWID, XN_EXPR, KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL,
                                     OE_Replace, SQLITE_IDXTYPE_IPK, SQLITE_IDXTYPE_PRIMARYKEY, SQLITE_AFF_TEXT,
                                     TF_Ephemeral, TF_HasStat1, TF_HasStat4, TF_MaybeReanalyze, SF_MultiValue,
-                                    M10d_Yes, OPFLAG_FORDELETE, isUniqueIndex, isVirtual, isView, hasRowid);
+                                    M10d_Yes, OPFLAG_FORDELETE, isUniqueIndex, isVirtual, isView, hasRowid,
+                                    isPrimaryKeyIndex);
 from sqlite.collseq import (CollSeq, isBinary);
+from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.walker import (Walker, WRC_Continue, WRC_Prune, WRC_Abort, walkExpr, walkSelect,
                                    selectWalkFail, selectWalkNoop);
 from sqlite.compile.expr import (exprSkipCollateAndLikely, exprAffinity, exprVectorSize, exprIsVector, exprIsConstant,
@@ -55,7 +56,11 @@ from sqlite.compile.whereint import (WhereTerm, WhereClause, WhereMaskSet, Where
 from sqlite.compile.whereexpr import (whereClauseInit, whereClauseClear, whereSplit, whereAddLimit,
                                       whereExprUsage, whereExprListUsage, whereExprAnalyze, whereTabFuncArgs);
 from core.math import (minInt, maxInt);
-from sqlite.util.util import (logEst, logEstAdd, strICmp);
+from sqlite.util.util import (logEst, logEstAdd, logEstToInt, strICmp);
+from sqlite.compile.stat4 import (indexColumnAffinity, stat4ValueFromExprPlain, stat4ProbeSetValue, stat4Column,
+                                  stat4ProbeFree);
+from sqlite.vdbe.vdbemem import (Mem, memCompare, valueFree);
+from sqlite.vdbe.record import (UnpackedRecord, recordCompare);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.vdbe.vdbeaux import (makeLabel, vdbeExplain);
@@ -568,6 +573,102 @@ pub func termCanDriveIndex(pTerm: WhereTerm, pSrc: SrcItem, notReady: uint64): b
     return true;
 }
 
+# The place of the probe pRec among the samples of index pIdx: (i, the rows less than pRec, the rows equal to
+# it), i being the smallest of a virtual set of samples (nField prefixes of each sample) that is greater than
+# or equal to pRec. Between two samples, the rows less than pRec are a third of the way across the gap from
+# the lower one, or two thirds if roundUp, and those equal to it the average of aAvgEq.
+# C: whereKeyStats
+safe func whereKeyStats(pParse: Parse, pIdx: Index, pRec0: UnpackedRecord, roundUp: bool): (int, uint64, uint64) {
+    let pRec = pRec0;
+    let aSample = pIdx.aSample;
+    var iCol = 0;
+    var iMin = 0;
+    var res = 0;
+    var iLower: uint64 = 0;
+
+    # Do a binary search to find the first sample greater than or equal to pRec. If pRec contains a single
+    # field, the set of samples to search is simply the aSample[] array. If pRec contains N fields, the search
+    # also considers prefixes of the samples: for each sample, N effective samples, sample i of each block
+    # of N having (i+1) fields, except that each is extended to be greater than or equal to the previous one.
+    var nField = 0;
+    if (!hasRowid(pIdx.pTable.unwrap()) && isPrimaryKeyIndex(pIdx)) {
+        nField = pIdx.nKeyCol;
+    } else {
+        nField = pIdx.nColumn;
+    }
+    nField = minInt(pRec.nField, nField);
+    var iSample = pIdx.nSample * nField;
+    while (true) {
+        let iTest = (iMin + iSample) / 2;
+        let iSamp = iTest / nField;
+        var n = 0;
+        if (iSamp > 0) {
+            # The proposed effective sample is a prefix of sample aSample[iSamp]. Specifically, the shortest
+            # prefix of at least (1 + iTest%nField) fields that is greater than the previous effective sample.
+            n = (iTest % nField) + 1;
+            while (n < nField) {
+                if (aSample[iSamp - 1].anLt[n - 1] != aSample[iSamp].anLt[n - 1]) {
+                    break;
+                }
+                n += 1;
+            }
+        } else {
+            n = iTest + 1;
+        }
+        pRec.nField = n;
+        res = recordCompare(aSample[iSamp].n, aSample[iSamp].p, 0, pRec);
+        if (res < 0) {
+            iLower = aSample[iSamp].anLt[n - 1] + aSample[iSamp].anEq[n - 1];
+            iMin = iTest + 1;
+        } else if (res == 0 && n < nField) {
+            iLower = aSample[iSamp].anLt[n - 1];
+            iMin = iTest + 1;
+            res = -1;
+        } else {
+            iSample = iTest;
+            iCol = n - 1;
+        }
+        if (res == 0 || iMin >= iSample) {
+            break;
+        }
+    }
+    let i = iSample / nField;
+
+    var aStat0: uint64 = 0;
+    var aStat1: uint64 = 0;
+    if (res == 0) {
+        # Record pRec is equal to sample i
+        aStat0 = aSample[i].anLt[iCol];
+        aStat1 = aSample[i].anEq[iCol];
+    } else {
+        # At this point, the (iCol+1) field prefix of aSample[i] is the first sample that is greater than pRec.
+        # Or, if i==pIdx->nSample then pRec is larger than all samples in the array.
+        var iUpper: uint64 = 0;
+        var iGap: uint64 = 0;
+        if (i >= pIdx.nSample) {
+            iUpper = pIdx.nRowEst0;
+        } else {
+            iUpper = aSample[i].anLt[iCol];
+        }
+        if (iLower >= iUpper) {
+            iGap = 0;
+        } else {
+            iGap = iUpper - iLower;
+        }
+        if (roundUp) {
+            iGap = (iGap * 2) / 3;
+        } else {
+            iGap = iGap / 3;
+        }
+        aStat0 = iLower + iGap;
+        aStat1 = pIdx.aAvgEq[nField - 1];
+    }
+
+    # Restore the pRec->nField value before returning.
+    pRec.nField = nField;
+    return (i, aStat0, aStat1);
+}
+
 # The rows a range scan visits after bound pTerm, nNew before: the likelihood() given, else 1/4 (the 1/2 of an
 # IS NOT NULL is the term's own).
 # C: whereRangeAdjust
@@ -586,22 +687,249 @@ func whereRangeAdjust(pTerm: Option[WhereTerm], nNew: int): int {
     return nRet;
 }
 
-# Reduces pLoop.nOut, the rows the scan of index pLoop.pIndex visits with its nEq equality constraints, for
-# the bounds pLower and pUpper on the next column: by 4 for each, and 4 more for both, without sqlite_stat4.
-# C: whereRangeScanEst
-safe func whereRangeScanEst(pParse: Parse, pBuilder: WhereLoopBuilder, pLower: Option[WhereTerm],
-                            pUpper: Option[WhereTerm], pLoop0: WhereLoop): int {
+# For a range on a column after a skip-scan's (a=? AND c BETWEEN ? AND ? on an index of (a, b, c)), reduces
+# pLoop.nOut by the share of the samples of the index between the bounds, counted on the column: by
+# nSample/(U-L), U and L being the samples less than or equal to the upper and the lower bound. (rc, done):
+# not done if neither bound has a value, or both do and the same samples are below them.
+# C: whereRangeSkipScanEst
+safe func whereRangeSkipScanEst(pParse: Parse, pLower: Option[WhereTerm], pUpper: Option[WhereTerm],
+                                pLoop0: WhereLoop): (int, bool) {
     let pLoop = pLoop0;
-    let rc = SQLITE_OK;
-    var nOut = pLoop.nOut;
     let p = pLoop.pIndex.unwrap();
-    if (p.nSample > 0 && optEnabled(pParse.db, SQLITE_Stat4)) {
-        panic("where: estimates from sqlite_stat4 samples wait for E16 s3");
+    let nEq = pLoop.nEq;
+    let db = pParse.db;
+    var nLower = -1;
+    var nUpper = p.nSample + 1;
+    var rc = SQLITE_OK;
+    let aff = indexColumnAffinity(db, p, nEq);
+    var bDone = false;
+    var p1: Option[Mem] = None;
+    var p2: Option[Mem] = None;
+    var pVal: Option[Mem] = None;
+
+    let pColl = locateCollSeq(pParse, p.azColl[nEq]);
+    match (pLower) {
+        Some(t) => {
+            let r = stat4ValueFromExprPlain(pParse, t.pExpr.unwrap().pRight, aff);
+            rc = r.0;
+            p1 = r.1;
+            nLower = 0;
+        }
+        None => {}
     }
-    var nNew = whereRangeAdjust(pLower, nOut);
+    match (pUpper) {
+        Some(t) => {
+            if (rc == SQLITE_OK) {
+                let r = stat4ValueFromExprPlain(pParse, t.pExpr.unwrap().pRight, aff);
+                rc = r.0;
+                p2 = r.1;
+                nUpper = if (p2 != None) { 0 } else { p.nSample };
+            }
+        }
+        None => {}
+    }
+
+    if (p1 != None || p2 != None) {
+        var i = 0;
+        while (rc == SQLITE_OK && i < p.nSample) {
+            let r = stat4Column(db, p.aSample[i].p, p.aSample[i].n, nEq, pVal);
+            rc = r.0;
+            pVal = r.1;
+            if (rc == SQLITE_OK) {
+                let v = pVal.unwrap();
+                match (p1) {
+                    Some(a) => {
+                        if (memCompare(a, v, pColl) >= 0) {
+                            nLower += 1;
+                        }
+                    }
+                    None => {}
+                }
+                match (p2) {
+                    Some(b) => {
+                        if (memCompare(b, v, pColl) >= 0) {
+                            nUpper += 1;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            i += 1;
+        }
+        var nDiff = nUpper - nLower;
+        if (nDiff <= 0) {
+            nDiff = 1;
+        }
+
+        # If there is both an upper and lower bound specified, and the comparisons indicate that they are close
+        # together, use the fallback method (assume that the scan visits 1/64 of the rows) for estimating the
+        # number of rows visited. Otherwise, estimate the number of rows using the method described above.
+        if (nDiff != 1 || pUpper == None || pLower == None) {
+            let nAdjust = logEst(p.nSample as uint64) - logEst(nDiff as uint64);
+            pLoop.nOut -= nAdjust;
+            bDone = true;
+        }
+    }
+
+    freeValue(p1);
+    freeValue(p2);
+    freeValue(pVal);
+    return (rc, bDone);
+}
+
+# Frees a value, if there is one (C: sqlite3ValueFree).
+safe func freeValue(p: Option[Mem]): void {
+    match (p) {
+        Some(v) => {
+            valueFree(edits: v);
+        }
+        None => {}
+    }
+}
+
+# Reduces pLoop.nOut, the rows the scan of index pLoop.pIndex visits with its nEq equality constraints, for
+# the bounds pLower and pUpper on the next column: from the index's sqlite_stat4 samples where the bounds
+# have values, else by 4 for each bound, and 4 more for both.
+# C: whereRangeScanEst
+safe func whereRangeScanEst(pParse: Parse, pBuilder0: WhereLoopBuilder, pLower0: Option[WhereTerm],
+                            pUpper0: Option[WhereTerm], pLoop0: WhereLoop): int {
+    let pBuilder = pBuilder0;
+    let pLoop = pLoop0;
+    var pLower = pLower0;
+    var pUpper = pUpper0;
+    var rc = SQLITE_OK;
+    var nOut = pLoop.nOut;
+    var nNew = 0;
+    let p = pLoop.pIndex.unwrap();
+    let nEq = pLoop.nEq;
+    if (p.nSample > 0 && nEq < p.nSampleCol && optEnabled(pParse.db, SQLITE_Stat4)) {
+        if (nEq == pBuilder.nRecValid) {
+            var pRec = pBuilder.pRec;
+            var nBtm = pLoop.nBtm;
+            var nTop = pLoop.nTop;
+
+            # iLower is the estimate of the rows of the index less than the lower bound of the range: the
+            # key-prefix $P of the nEq values matched against the nEq left-most columns, and $L, the value in
+            # pLower. Or, if pLower is NULL or $L cannot be extracted from it, the lower bound is $P. Even if $L
+            # is available, whereKeyStats() is called for both ($P) and ($P:$L) and the larger of the two
+            # returned values is used. Similarly iUpper, for the upper bound, with the smaller of the two.
+            var iLower: uint64 = 0;
+            var iUpper: uint64 = 0;
+            var iLwrIdx = -2;
+            var iUprIdx = -1;
+            match (pRec) {
+                Some(r) => {
+                    r.nField = pBuilder.nRecValid;
+                }
+                None => {}
+            }
+            # Determine iLower and iUpper using ($P) only.
+            if (nEq == 0) {
+                iLower = 0;
+                iUpper = p.nRowEst0;
+            } else {
+                # Note: this call could be optimized away - since the same values must have been requested when
+                # testing key $P in whereEqualScanEst().
+                let a = whereKeyStats(pParse, p, pRec.unwrap(), false);
+                iLower = a.1;
+                iUpper = a.1 + a.2;
+            }
+
+            if (p.aSortOrder[nEq] != 0) {
+                # The roles of pLower and pUpper are swapped for a DESC index
+                let t = pLower;
+                pLower = pUpper;
+                pUpper = t;
+                let b = nBtm;
+                nBtm = nTop;
+                nTop = b;
+            }
+
+            # If possible, improve on the iLower estimate using ($P:$L).
+            match (pLower) {
+                Some(pL) => {
+                    let pExpr = pL.pExpr.unwrap().pRight;
+                    let r = stat4ProbeSetValue(pParse, p, pRec, pExpr, nBtm, nEq);
+                    rc = r.0;
+                    pRec = r.1;
+                    let n = r.2;
+                    if (rc == SQLITE_OK && n != 0) {
+                        var mask = WO_GT | WO_LE;
+                        if (exprVectorSize(pExpr.unwrap()) > n) {
+                            mask = WO_LE | WO_LT;
+                        }
+                        let a = whereKeyStats(pParse, p, pRec.unwrap(), false);
+                        iLwrIdx = a.0;
+                        let iNew = a.1 + (if ((pL.eOperator & mask) != 0) { a.2 } else { 0 });
+                        if (iNew > iLower) {
+                            iLower = iNew;
+                        }
+                        nOut -= 1;
+                        pLower = None;
+                    }
+                }
+                None => {}
+            }
+
+            # If possible, improve on the iUpper estimate using ($P:$U).
+            match (pUpper) {
+                Some(pU) => {
+                    let pExpr = pU.pExpr.unwrap().pRight;
+                    let r = stat4ProbeSetValue(pParse, p, pRec, pExpr, nTop, nEq);
+                    rc = r.0;
+                    pRec = r.1;
+                    let n = r.2;
+                    if (rc == SQLITE_OK && n != 0) {
+                        var mask = WO_GT | WO_LE;
+                        if (exprVectorSize(pExpr.unwrap()) > n) {
+                            mask = WO_LE | WO_LT;
+                        }
+                        let a = whereKeyStats(pParse, p, pRec.unwrap(), true);
+                        iUprIdx = a.0;
+                        let iNew = a.1 + (if ((pU.eOperator & mask) != 0) { a.2 } else { 0 });
+                        if (iNew < iUpper) {
+                            iUpper = iNew;
+                        }
+                        nOut -= 1;
+                        pUpper = None;
+                    }
+                }
+                None => {}
+            }
+
+            pBuilder.pRec = pRec;
+            if (rc == SQLITE_OK) {
+                if (iUpper > iLower) {
+                    nNew = logEst(iUpper - iLower);
+                    # TUNING: If both iUpper and iLower are derived from the same sample, then assume they are
+                    # 4x more selective. This brings the estimated selectivity more in line with what it would
+                    # be if estimated without the use of STAT4 tables.
+                    if (iLwrIdx == iUprIdx) {
+                        nNew -= 20;
+                    }
+                } else {
+                    nNew = 10;
+                }
+                if (nNew < nOut) {
+                    nOut = nNew;
+                }
+            }
+        } else {
+            let r = whereRangeSkipScanEst(pParse, pLower, pUpper, pLoop);
+            rc = r.0;
+            if (r.1) {
+                return rc;
+            }
+        }
+    }
+
+    nNew = whereRangeAdjust(pLower, nOut);
     nNew = whereRangeAdjust(pUpper, nNew);
 
-    # An upper and a lower bound without likelihood(): another 75% fewer
+    # TUNING: If there is both an upper and lower limit and neither limit has an application-defined
+    # likelihood(), assume the range is reduced by an additional 75%. This means that, by default, an
+    # open-ended range query (e.g. col > ?) is assumed to match 1/4 of the rows in the index. While a closed
+    # range (e.g. col BETWEEN ? AND ?) is estimated to match 1/64 of the index.
     match (pLower) {
         Some(l) => {
             match (pUpper) {
@@ -629,6 +957,69 @@ safe func whereRangeScanEst(pParse: Parse, pBuilder: WhereLoopBuilder, pLower: O
     }
     pLoop.nOut = nOut;
     return rc;
+}
+
+# The rows of the index of pBuilder.pNew equal to x=pExpr on its column nEq-1, after equality on the columns
+# before it, from its sqlite_stat4 samples: (rc, the rows; nRow0 if not known). SQLITE_NOTFOUND if the columns
+# before it have no values in the probe, or pExpr has none.
+# C: whereEqualScanEst
+safe func whereEqualScanEst(pParse: Parse, pBuilder0: WhereLoopBuilder, pExpr: Option[Expr],
+                            nRow0: uint64): (int, uint64) {
+    let pBuilder = pBuilder0;
+    let p = pBuilder.pNew.pIndex.unwrap();
+    let nEq = pBuilder.pNew.nEq;
+
+    # If values are not available for all fields of the index to the left of this one, no estimate can be
+    # made. Return SQLITE_NOTFOUND.
+    if (pBuilder.nRecValid < nEq - 1) {
+        return (SQLITE_NOTFOUND, nRow0);
+    }
+
+    # This is an optimization only. The call to sqlite3Stat4ProbeSetValue() below would return the same value.
+    if (nEq >= p.nColumn) {
+        return (SQLITE_OK, 1);
+    }
+
+    let r = stat4ProbeSetValue(pParse, p, pBuilder.pRec, pExpr, 1, nEq - 1);
+    pBuilder.pRec = r.1;
+    if (r.0 != SQLITE_OK) {
+        return (r.0, nRow0);
+    }
+    if (r.2 == 0) {
+        return (SQLITE_NOTFOUND, nRow0);
+    }
+    pBuilder.nRecValid = nEq;
+
+    let a = whereKeyStats(pParse, p, r.1.unwrap(), false);
+    return (SQLITE_OK, a.2);
+}
+
+# The rows of the index of pBuilder.pNew in x IN (pList) on its column nEq-1: the sum of each value's
+# (whereEqualScanEst), at most the rows of the index. (rc, the rows; nRow0 unless rc is SQLITE_OK).
+# C: whereInScanEst
+safe func whereInScanEst(pParse: Parse, pBuilder0: WhereLoopBuilder, pList: ExprList, nRow0: uint64): (int, uint64) {
+    let pBuilder = pBuilder0;
+    let p = pBuilder.pNew.pIndex.unwrap();
+    let nRowIdx = logEstToInt(p.aiRowLogEst[0]);
+    let nRecValid = pBuilder.nRecValid;
+    var rc = SQLITE_OK;
+    var nRowEst: uint64 = 0;
+    var i = 0;
+    while (rc == SQLITE_OK && i < pList.a.len()) {
+        let r = whereEqualScanEst(pParse, pBuilder, pList.a[i].pExpr, nRowIdx);
+        rc = r.0;
+        nRowEst += r.1;
+        pBuilder.nRecValid = nRecValid;
+        i += 1;
+    }
+
+    if (rc == SQLITE_OK) {
+        if (nRowEst > nRowIdx) {
+            nRowEst = nRowIdx;
+        }
+        return (rc, nRowEst);
+    }
+    return (rc, nRow0);
 }
 
 # ==== WhereLoop objects ====
@@ -1194,14 +1585,53 @@ safe func whereLoopAddBtreeIndex(pBuilder0: WhereLoopBuilder, pSrc: SrcItem, pPr
                 pNew.nOut += pTerm.truthProb;
                 pNew.nOut -= nIn;
             } else {
-                if (nInMul == 0 && pProbe.nSample != 0 && ((eOp & WO_IN) == 0 || (pTerm.pExpr.unwrap().flags & EP_xIsSelect) == 0)
+                var nOut: uint64 = 0;
+                if (nInMul == 0
+                    && pProbe.nSample != 0
+                    && pNew.nEq <= pProbe.nSampleCol
+                    && ((eOp & WO_IN) == 0 || (pTerm.pExpr.unwrap().flags & EP_xIsSelect) == 0)
                     && optEnabled(db, SQLITE_Stat4)) {
-                    panic("where: estimates from sqlite_stat4 samples wait for E16 s3");
+                    let pExpr = pTerm.pExpr.unwrap();
+                    if ((eOp & (WO_EQ | WO_ISNULL | WO_IS)) != 0) {
+                        let r = whereEqualScanEst(pParse, pBuilder, pExpr.pRight, nOut);
+                        rc = r.0;
+                        nOut = r.1;
+                    } else {
+                        let r = whereInScanEst(pParse, pBuilder, pExpr.pList.unwrap(), nOut);
+                        rc = r.0;
+                        nOut = r.1;
+                    }
+                    if (rc == SQLITE_NOTFOUND) {
+                        rc = SQLITE_OK;
+                    }
+                    if (rc != SQLITE_OK) {
+                        # Jump out of the pTerm loop
+                        break;
+                    }
+                    if (nOut != 0) {
+                        pNew.nOut = logEst(nOut);
+                        # TUNING: Mark terms as "low selectivity" if they seem likely to be true for half or
+                        # more of the rows in the table. See tag-202002240-1
+                        if (nEq == 1 && pNew.nOut + 10 > pProbe.aiRowLogEst[0]) {
+                            pTerm.wtFlags = pTerm.wtFlags | TERM_HIGHTRUTH;
+                            if ((pTerm.wtFlags & TERM_HEURTRUTH) != 0) {
+                                # If the term has previously been used with an assumption of higher
+                                # selectivity, then set the flag to rerun the loop computations.
+                                pBuilder.bldFlags2 = pBuilder.bldFlags2 | SQLITE_BLDF2_2NDPASS;
+                            }
+                        }
+                        if (pNew.nOut > saved_nOut) {
+                            pNew.nOut = saved_nOut;
+                        }
+                        pNew.nOut -= nIn;
+                    }
                 }
-                pNew.nOut += pProbe.aiRowLogEst[nEq] - pProbe.aiRowLogEst[nEq - 1];
-                if ((eOp & WO_ISNULL) != 0) {
-                    # "col IS NULL" matches twice as many rows as "col=?"
-                    pNew.nOut += 10;
+                if (nOut == 0) {
+                    pNew.nOut += pProbe.aiRowLogEst[nEq] - pProbe.aiRowLogEst[nEq - 1];
+                    if ((eOp & WO_ISNULL) != 0) {
+                        # "col IS NULL" matches twice as many rows as "col=?"
+                        pNew.nOut += 10;
+                    }
                 }
             }
         }
@@ -1704,7 +2134,9 @@ safe func whereLoopAddBtree(pBuilder0: WhereLoopBuilder, mPrereq: uint64): int {
             # A non-unique index, or a prefix of a unique one: sqlite_stat1 matters
             pTab.tabFlags = pTab.tabFlags | TF_MaybeReanalyze;
         }
+        stat4ProbeFree(pBuilder.pRec);
         pBuilder.nRecValid = 0;
+        pBuilder.pRec = None;
     }
     return rc;
 }
@@ -1749,6 +2181,7 @@ safe func whereLoopAddOr(pBuilder0: WhereLoopBuilder, mPrereq: uint64, mUnusable
         let sSubBuild = WhereLoopBuilder(pBuilder.pWInfo, pBuilder.pWC, pBuilder.pNew);
         let cur: Option[WhereOrSet] = Some(sCur);
         sSubBuild.pOrSet = cur;
+        sSubBuild.pRec = pBuilder.pRec;
         sSubBuild.nRecValid = pBuilder.nRecValid;
         sSubBuild.bldFlags1 = pBuilder.bldFlags1;
         sSubBuild.bldFlags2 = pBuilder.bldFlags2;

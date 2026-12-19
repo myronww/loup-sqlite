@@ -15,6 +15,10 @@
 # E16 s2; whereBeginPlan below), and 256 codes it through sqlite3WhereBegin and sqlite3WhereEnd (where.c's and
 # wherecode.c's code generation, E16 s3; whereCode below).
 #
+# A case with sqlite_stat1 or sqlite_stat4 (case 2) gives the rows that C's sqlite3AnalysisLoad read from them,
+# which the port's reads through caseStatReader until it runs a SELECT (E15), and after its statements the
+# statistics C loaded, which statDump compares with the port's.
+#
 # As tests/resolve_test.lpscr does, the port takes the case's rows of sqlite_schema and meta values as its main
 # database; C's main database is a file, which OP_OpenEphemeral finds its VFS through (db->pVfs): here an empty
 # b-tree of the test VFS (tests/kvfs.lphc) stands for it, as the connection has no VFS of its own before E24.
@@ -33,11 +37,12 @@ from sqlite.compile.whereint import (WhereClause, WhereInfo, WhereLoop, createMa
                                      WHERE_ONEPASS_DESIRED);
 from sqlite.compile.where import (WherePath, whereBeginPlan, whereInfoFree, setWherePathHook);
 from sqlite.compile.wherecode import (whereBegin, whereEnd);
+from sqlite.compile.analyze import (StatRow, installStatReader, STAT_SQL_STAT1, STAT_SQL_STAT4_COUNT);
 from sqlite.util.util import (logEst);
 from sqlite.compile.whereexpr import (whereClauseInit, whereSplit, whereTabFuncArgs, whereExprAnalyze, whereAddLimit,
                                       whereClauseClear);
 from sqlite.compile.objects import (Select, Expr, ExprList, EP_IntValue, EP_TokenOnly, EP_xIsSelect, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, SF_Aggregate, SF_Distinct, JT_LEFT, JT_RIGHT, SQLITE_JUMPIFNULL,
-                                    SQLITE_ECEL_FACTOR, SQLITE_ECEL_DUP, isView, isVirtual, hasRowid);
+                                    SQLITE_ECEL_FACTOR, SQLITE_ECEL_DUP, TF_HasStat1, TF_HasStat4, isView, isVirtual, hasRowid);
 from sqlite.compile.expr import (getVdbe, codeVerifySchema, exprIfTrue, exprIfFalse, exprCodeExprList,
                                  exprNeedsNoAffinityChange, exprIsConstantOrGroupBy, exprIsTableConstant,
                                  exprImpliesNonNullRow, exprCoveredByIndex, exprIsSingleTableConstraint,
@@ -77,9 +82,10 @@ func fromHex(h: string): list[uint8] {
     return out;
 }
 
-# A column of a row: None for "!".
+# A column of a row: None for "!", empty for "-".
 func colOf(h: string): Option[list[uint8]] {
     if (h == "!") { return None; }
+    if (h == "-") { return Some([]); }
     return Some(fromHex(h));
 }
 
@@ -681,6 +687,96 @@ safe func codegenSelect(pParse0: Parse, p: Select): void {
     }
 }
 
+# The rows of the SELECTs that sqlite3AnalysisLoad runs on the statistics tables of the case being run: its t1,
+# t4c and t4 lines, which C's SELECTs returned.
+var gStat1: list[StatRow] = [];
+var gStat4Count: list[StatRow] = [];
+var gStat4: list[StatRow] = [];
+
+# The reader of the statistics tables (sqlite.compile.analyze) until the port runs a SELECT (E15): the rows of
+# the case.
+safe func caseStatReader(db: Sqlite3, zDb: list[uint8], eSql: int): (int, list[StatRow]) {
+    if (eSql == STAT_SQL_STAT1) {
+        return (0, gStat1);
+    }
+    if (eSql == STAT_SQL_STAT4_COUNT) {
+        return (0, gStat4Count);
+    }
+    return (0, gStat4);
+}
+
+# The row of a t1, t4c or t4 line.
+func statRowOf(line: string): StatRow {
+    let f = line.split(" ");
+    let r = StatRow();
+    for (k in 1..f.len()) {
+        r.a.push(colOf(f[k]));
+    }
+    return r;
+}
+
+# The values a[0..n), by commas.
+func csvInt(a: list[int], n: int): string {
+    var s = "";
+    for (i in 0..n) {
+        if (i > 0) {
+            s = s + ",";
+        }
+        s = s + str(a[i]);
+    }
+    return s;
+}
+
+func csvU64(a: list[uint64], n: int): string {
+    var s = "";
+    for (i in 0..n) {
+        if (i > 0) {
+            s = s + ",";
+        }
+        s = s + str(a[i]);
+    }
+    return s;
+}
+
+# The statistics of the main schema, as the oracle's statDump has C's: st, si and ss lines.
+func statDump(db: Sqlite3): list[string] {
+    let pSchema = db.aDb[0].pSchema;
+    var out: list[string] = [];
+    var e = pSchema.tblHash.firstElem();
+    while (e >= 0) {
+        let pTab = pSchema.tblHash.elemData(e);
+        out.push("st " + toHex(pTab.zName) + " " + str(pTab.nRowLogEst) + " " + str(pTab.szTabRow) + " "
+                 + str(pTab.tabFlags & (TF_HasStat1 | TF_HasStat4)));
+        e = pSchema.tblHash.nextElem(e);
+    }
+    e = pSchema.idxHash.firstElem();
+    while (e >= 0) {
+        let pIdx = pSchema.idxHash.elemData(e);
+        var l = "si " + toHex(pIdx.zName) + " " + str(pIdx.hasStat1) + " " + str(pIdx.bUnordered) + " "
+                + str(pIdx.noSkipScan) + " " + str(pIdx.bLowQual) + " " + str(pIdx.szIdxRow) + " "
+                + str(pIdx.nSample) + " " + str(pIdx.nSampleCol) + " " + str(pIdx.nRowEst0) + " "
+                + csvInt(pIdx.aiRowLogEst, pIdx.nKeyCol + 1) + " ";
+        if (!pIdx.bSampleAlloc || pIdx.nSampleCol == 0) {
+            l = l + "-";
+        }
+        if (pIdx.bSampleAlloc) {
+            l = l + csvU64(pIdx.aAvgEq, pIdx.nSampleCol);
+        }
+        out.push(l);
+        for (j in 0..pIdx.nSample) {
+            let p = pIdx.aSample[j];
+            var b: list[uint8] = [];
+            for (k in 0..p.n) {
+                b.push(getByte(p.p, k) as uint8);
+            }
+            out.push("ss " + toHex(b) + " " + csvU64(p.anEq, pIdx.nSampleCol) + " " + csvU64(p.anLt, pIdx.nSampleCol)
+                     + " " + csvU64(p.anDLt, pIdx.nSampleCol));
+        }
+        e = pSchema.idxHash.nextElem(e);
+    }
+    return out;
+}
+
 # A connection whose main database holds the rows of sqlite_schema and the meta values of a case, not read yet,
 # with an empty b-tree of the VFS kv in the place of the main database's file.
 func openCase(rows: list[string], dbLine: string, kv: Sqlite3Vfs): Sqlite3 {
@@ -736,7 +832,7 @@ safe func dumpProgram(db: Sqlite3, pParse0: Parse): list[string] {
             var canRun = v.eVdbeState == VDBE_READY_STATE;
             if (canRun) {
                 out.push("p " + str(v.nOp) + " " + str(v.eVdbeState) + " " + str(v.nMem) + " " + str(v.nCursor) + " " +
-                         str(v.nVar));
+                         str(v.nVar) + " " + hexOf(v.expmask as uint64));
             } else {
                 out.push("p " + str(v.nOp) + " " + str(v.eVdbeState));
             }
@@ -837,11 +933,13 @@ func test_codegen_kat(): void {
         setSelectCodegen(true, codegenSelect);
         setCodegenMode(true);
         setWherePathHook(true, pathHook);
+        installStatReader(caseStatReader);
     }
     let lines = katLines("codegen.kat");
     var nCase = 0;
     var nStmt = 0;
     var nRun = 0;
+    var nStat = 0;
     var i = 0;
     while (i < lines.len()) {
         expectEq(lines[i].startsWith("case "), true, "case at line " + str(i));
@@ -851,6 +949,25 @@ func test_codegen_kat(): void {
         while (lines[i].startsWith("row ")) {
             rows.push(lines[i]);
             i += 1;
+        }
+        var aStat1: list[StatRow] = [];
+        var aStat4Count: list[StatRow] = [];
+        var aStat4: list[StatRow] = [];
+        while (lines[i].startsWith("t1 ") || lines[i].startsWith("t4c ") || lines[i].startsWith("t4 ")) {
+            let r = statRowOf(lines[i]);
+            if (lines[i].startsWith("t1 ")) {
+                aStat1.push(r);
+            } else if (lines[i].startsWith("t4c ")) {
+                aStat4Count.push(r);
+            } else {
+                aStat4.push(r);
+            }
+            i += 1;
+        }
+        safe {
+            gStat1 = aStat1;
+            gStat4Count = aStat4Count;
+            gStat4 = aStat4;
         }
         let dbLine = lines[i];
         expectEq(dbLine.startsWith("db 0 main "), true, zCase + ": db 0");
@@ -890,6 +1007,23 @@ func test_codegen_kat(): void {
             }
             nStmt += 1;
         }
+        # The statistics C loaded, if the case has them
+        var wantStat: list[string] = [];
+        while (i < lines.len() && (lines[i].startsWith("st ") || lines[i].startsWith("si ") || lines[i].startsWith("ss "))) {
+            wantStat.push(lines[i]);
+            i += 1;
+        }
+        if (wantStat.len() > 0) {
+            let gotStat = statDump(db);
+            var k = 0;
+            while (k < wantStat.len() || k < gotStat.len()) {
+                let w = if (k < wantStat.len()) { wantStat[k] } else { "(none)" };
+                let g = if (k < gotStat.len()) { gotStat[k] } else { "(none)" };
+                expectEq(g, w, zCase + ": line " + str(k) + " of the statistics");
+                k += 1;
+            }
+            nStat += 1;
+        }
         # C closes the connection: its pages leave the page cache, which later tests measure
         safe {
             expectEq(btreeClose(dbBtree(db.aDb[0])), 0, zCase + ": close");
@@ -902,7 +1036,8 @@ func test_codegen_kat(): void {
         setCodegenMode(false);
         setWherePathHook(false, pathHook);
     }
-    expectEq(nCase, 2, "cases");
-    expectEq(nStmt, 391, "statements");
-    expectEq(nRun, 221, "programs run");
+    expectEq(nCase, 3, "cases");
+    expectEq(nStmt, 472, "statements");
+    expectEq(nStat, 1, "cases with statistics");
+    expectEq(nRun, 291, "programs run");
 }

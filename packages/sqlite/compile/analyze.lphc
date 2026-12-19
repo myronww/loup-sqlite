@@ -1,29 +1,482 @@
 @mode(host.native)
 
-# sqlite.compile.analyze: analyze.c (SQLite 3.46.0). ANALYZE comes with E21: until then sqlite3Analyze is a
-# stub that records its call (decision 0006), and sqlite3AnalysisLoad gives every index the default estimates
-# (reading sqlite_stat1 comes with E21 too).
+# sqlite.compile.analyze: analyze.c (SQLite 3.46.0), built with SQLITE_ENABLE_STAT4. So far the loading of the
+# statistics, sqlite3AnalysisLoad: the rows of sqlite_stat1 give each index the rows its key prefixes select
+# (aiRowLogEst) and each table its rows, and those of sqlite_stat4 give each index its samples (aSample). The code
+# of the ANALYZE statement comes with E16 s3 part C: until then sqlite3Analyze is a stub that records its call
+# (decision 0006).
+#
+# C reads the statistics tables with SELECT statements (sqlite3_exec for sqlite_stat1, prepared statements for
+# sqlite_stat4), which need select.c (E15). The port asks a reader for the rows of each SELECT (see StatReader):
+# until E15 the default reader stops, and the tests install one that gives the rows C's SELECTs returned.
 
 from sqlite.parse.token import (Token);
 from sqlite.parse.context import (Parse);
 from sqlite.util.treeview import (recCall, recTok);
-from sqlite.consts import (SQLITE_OK);
-from sqlite.db import (Sqlite3);
-from sqlite.compile.objects import (TF_HasStat1, isOrdinaryTable);
-from sqlite.compile.build import (findTable, defaultRowEst);
-from sqlite.util.bytes import (textBytes);
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM);
+from sqlite.db import (Sqlite3, SQLITE_Stat4);
+from sqlite.compile.objects import (Table, Index, IndexSample, TF_HasStat1, TF_HasStat4, isOrdinaryTable, hasRowid,
+                                    isPrimaryKeyIndex, primaryKeyIndex);
+from sqlite.compile.build import (findTable, findIndex, defaultRowEst);
+from sqlite.mem.malloc import (oomFault);
+from sqlite.util.util import (logEst, atoi, strICmp);
+from sqlite.util.bytes import (textBytes, fromList);
 
-# C: sqlite3Analyze (E21)
+# C: sqlite3Analyze (its code comes with E16 s3 part C)
 pub safe func analyze(pParse: Parse, pName1: Option[Token], pName2: Option[Token]): void {
     recCall("sqlite3Analyze");
     recTok("pName1", pName1);
     recTok("pName2", pName2);
 }
 
-# Loads the statistics of database iDb's indexes: with no sqlite_stat1 table, the default estimates.
-# C: sqlite3AnalysisLoad (STAT4 is not compiled in)
+# ---- Reading the statistics tables
+
+# The SELECTs sqlite3AnalysisLoad runs, on the statistics tables of schema zDb:
+# STAT_SQL_STAT1: SELECT tbl,idx,stat FROM zDb.sqlite_stat1
+pub const STAT_SQL_STAT1: int = 1;
+# STAT_SQL_STAT4_COUNT: SELECT idx,count(*) FROM zDb.sqlite_stat4 GROUP BY idx COLLATE nocase
+pub const STAT_SQL_STAT4_COUNT: int = 2;
+# STAT_SQL_STAT4: SELECT idx,neq,nlt,ndlt,sample FROM zDb.sqlite_stat4
+pub const STAT_SQL_STAT4: int = 3;
+
+# A row of one of those SELECTs: each column's text (sqlite3_column_text; the bytes of the sample column,
+# sqlite3_column_blob), None for NULL.
+pub class StatRow {
+    pub var a: list[Option[list[uint8]]] = [];
+
+    pub new() {}
+}
+
+# What reads the rows of a SELECT on the statistics tables: xRead(db, zDb, eSql) gives (rc, rows), rc being
+# what sqlite3_exec, or sqlite3_prepare and sqlite3_finalize, return, and rows those it stepped through first.
+pub class StatReader {
+    pub var xRead: fn(Sqlite3, list[uint8], int): (int, list[StatRow]) = readStatSelect;
+
+    pub new() {}
+}
+
+var gStatReader: StatReader = StatReader();
+
+# The default reader: running a SELECT comes with select.c (E15).
+safe func readStatSelect(db: Sqlite3, zDb: list[uint8], eSql: int): (int, list[StatRow]) {
+    panic("sqlite3AnalysisLoad: reading sqlite_stat1 and sqlite_stat4 runs a SELECT, which comes with E15");
+}
+
+# Installs the reader of the statistics tables: until E15, a test's.
+pub safe func installStatReader(xRead: fn(Sqlite3, list[uint8], int): (int, list[StatRow])): void {
+    gStatReader.xRead = xRead;
+}
+
+# Column i of row r, or None.
+func statCol(r: StatRow, i: int): Option[list[uint8]] {
+    if (i < r.a.len()) {
+        return r.a[i];
+    }
+    return None;
+}
+
+# The text z, to its first zero byte (C reads a string to its terminator).
+func cstr(z: list[uint8]): list[uint8] {
+    var out: list[uint8] = [];
+    for (i in 0..z.len()) {
+        if (z[i] == 0) {
+            break;
+        }
+        out.push(z[i]);
+    }
+    return out;
+}
+
+# True if z[off..] starts with the text p.
+func startsWith(z: list[uint8], off: int, p: string): bool {
+    let b = textBytes(p);
+    if (z.len() - off < b.len()) {
+        return false;
+    }
+    for (i in 0..b.len()) {
+        if (z[off + i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+func isDigit(c: uint8): bool {
+    return c >= 0x30 && c <= 0x39;
+}
+
+# ---- Decoding
+
+# Decodes the integers of the text zIntArray: up to nOut of them, into aOut0 (each a row count) and aLog0 (each
+# as a LogEst), where either may be empty (C: NULL) and is otherwise returned with them; (aOut, aLog). With an
+# index pIndex, the words after the integers then set its flags: "unordered", "sz=N" (its row size) and
+# "noskipscan"; and it is marked low quality if one value of its first column is likely its whole.
+# C: decodeIntArray
+safe func decodeIntArray(zIntArray: Option[list[uint8]], nOut: int, aOut0: list[uint64], aLog0: list[int],
+                         pIndex0: Option[Index]): (list[uint64], list[int]) {
+    var aOut = aOut0;
+    var aLog = aLog0;
+    var z: list[uint8] = [];
+    match (zIntArray) {
+        Some(t) => {
+            z = cstr(t);
+        }
+        None => {}
+    }
+    let n = z.len();
+    var k = 0;
+    var i = 0;
+    while (k < n && i < nOut) {
+        var v: uint64 = 0;
+        while (k < n && isDigit(z[k])) {
+            v = v * 10 + ((z[k] - 0x30) as uint64);
+            k += 1;
+        }
+        if (aOut.len() > 0) {
+            aOut[i] = v;
+        }
+        if (aLog.len() > 0) {
+            aLog[i] = logEst(v);
+        }
+        if (k < n && z[k] == 0x20) {
+            k += 1;
+        }
+        i += 1;
+    }
+    match (pIndex0) {
+        Some(pIndex1) => {
+            let pIndex = pIndex1;
+            pIndex.bUnordered = 0;
+            pIndex.noSkipScan = 0;
+            while (k < n) {
+                # C: sqlite3_strglob("unordered*", z), ("sz=[0-9]*", z) and ("noskipscan*", z)
+                if (startsWith(z, k, "unordered")) {
+                    pIndex.bUnordered = 1;
+                } else if (startsWith(z, k, "sz=") && k + 3 < n && isDigit(z[k + 3])) {
+                    var sz = atoi(fromList(z), k + 3, n - k - 3);
+                    if (sz < 2) {
+                        sz = 2;
+                    }
+                    pIndex.szIdxRow = logEst(sz as uint64);
+                } else if (startsWith(z, k, "noskipscan")) {
+                    pIndex.noSkipScan = 1;
+                }
+                while (k < n && z[k] != 0x20) {
+                    k += 1;
+                }
+                while (k < n && z[k] == 0x20) {
+                    k += 1;
+                }
+            }
+
+            # Set the bLowQual flag if the peak number of rows obtained from a full equality match is so large
+            # that a full table scan seems likely to be faster than using the index.
+            if (aLog[0] > 66 && aLog[0] <= aLog[nOut - 1]) {
+                pIndex.bLowQual = 1;
+            }
+        }
+        None => {}
+    }
+    return (aOut, aLog);
+}
+
+# The statistics of one row of sqlite_stat1, (tbl, idx, stat): of the index idx of table tbl, or of the table
+# if idx is NULL (or a rowid table's own name).
+# C: analysisLoader
+safe func analysisLoader(db: Sqlite3, zDb: list[uint8], row: StatRow): void {
+    let argv0 = statCol(row, 0);
+    let argv1 = statCol(row, 1);
+    let argv2 = statCol(row, 2);
+    if (argv0 == None || argv2 == None) {
+        return;
+    }
+    let zTab = cstr(argv0.unwrap());
+    let pTableOpt = findTable(db, zTab, Some(zDb));
+    match (pTableOpt) {
+        None => {
+            return;
+        }
+        Some(pTable0) => {
+            let pTable = pTable0;
+            var pIndexOpt: Option[Index] = None;
+            match (argv1) {
+                None => {}
+                Some(zIdx0) => {
+                    let zIdx = cstr(zIdx0);
+                    if (strICmp(zTab, zIdx) == 0) {
+                        pIndexOpt = primaryKeyIndex(pTable);
+                    } else {
+                        pIndexOpt = findIndex(db, zIdx, Some(zDb));
+                    }
+                }
+            }
+            match (pIndexOpt) {
+                Some(pIndex0) => {
+                    let pIndex = pIndex0;
+                    let nCol = pIndex.nKeyCol + 1;
+                    # Index.aiRowEst may already be set here if there are duplicate sqlite_stat1 entries for
+                    # this index. In that case just clobber the old data with the new.
+                    if (pIndex.aiRowEst.len() == 0) {
+                        var a: list[uint64] = [];
+                        for (i in 0..nCol) {
+                            a.push(0);
+                        }
+                        pIndex.aiRowEst = a;
+                    }
+                    pIndex.bUnordered = 0;
+                    let r = decodeIntArray(argv2, nCol, pIndex.aiRowEst, pIndex.aiRowLogEst, pIndexOpt);
+                    pIndex.aiRowEst = r.0;
+                    pIndex.aiRowLogEst = r.1;
+                    pIndex.hasStat1 = 1;
+                    if (pIndex.pPartIdxWhere == None) {
+                        pTable.nRowLogEst = pIndex.aiRowLogEst[0];
+                        pTable.tabFlags = pTable.tabFlags | TF_HasStat1;
+                    }
+                }
+                None => {
+                    # C: an Index on the stack, fakeIdx, of which only szIdxRow counts
+                    let fakeIdx = Index();
+                    fakeIdx.szIdxRow = pTable.szTabRow;
+                    let fake: Option[Index] = Some(fakeIdx);
+                    let r = decodeIntArray(argv2, 1, [], [pTable.nRowLogEst], fake);
+                    pTable.nRowLogEst = r.1[0];
+                    pTable.szTabRow = fakeIdx.szIdxRow;
+                    pTable.tabFlags = pTable.tabFlags | TF_HasStat1;
+                }
+            }
+        }
+    }
+}
+
+# Frees the samples of pIdx.
+# C: sqlite3DeleteIndexSamples
+pub safe func deleteIndexSamples(db: Sqlite3, pIdx0: Index): void {
+    let pIdx = pIdx0;
+    pIdx.aSample = [];
+    pIdx.aAvgEq = [];
+    pIdx.bSampleAlloc = false;
+    pIdx.nSample = 0;
+}
+
+# Sets pIdx.aAvgEq: for each column of its samples, the average number of rows equal to a value of a prefix
+# that is not a sample's; and pIdx.nRowEst0.
+# C: initAvgEq
+safe func initAvgEq(pIdxOpt: Option[Index]): void {
+    match (pIdxOpt) {
+        None => {}
+        Some(pIdx0) => {
+            let pIdx = pIdx0;
+            let aSample = pIdx.aSample;
+            var nCol = 1;
+            if (pIdx.nSampleCol > 1) {
+                # If this is stat4 data, then calculate aAvgEq[] values for all sample columns except the last.
+                # The last is always set to 1, as once the trailing PK fields are considered all index keys are
+                # unique.
+                nCol = pIdx.nSampleCol - 1;
+                pIdx.aAvgEq[nCol] = 1;
+            }
+            for (iCol in 0..nCol) {
+                var nSample = pIdx.nSample;
+                var sumEq: uint64 = 0;
+                var avgEq: uint64 = 0;
+                var nRow: uint64 = 0;
+                var nSum100: int = 0;
+                var nDist100: int = 0;
+                if (pIdx.aiRowEst.len() == 0 || iCol >= pIdx.nKeyCol || pIdx.aiRowEst[iCol + 1] == 0) {
+                    let pFinal = aSample[pIdx.nSample - 1];
+                    nRow = pFinal.anLt[iCol];
+                    nDist100 = 100 * (pFinal.anDLt[iCol] as int);
+                    nSample -= 1;
+                } else {
+                    nRow = pIdx.aiRowEst[0];
+                    nDist100 = ((100 * pIdx.aiRowEst[0]) / pIdx.aiRowEst[iCol + 1]) as int;
+                }
+                pIdx.nRowEst0 = nRow;
+
+                # Set nSum to the number of distinct (iCol+1) field prefixes that occur in the stat4 table for
+                # this index. Set sumEq to the sum of the nEq values for column iCol for the same set (adding
+                # the value only once where there exist duplicate prefixes).
+                for (i in 0..nSample) {
+                    if (i == pIdx.nSample - 1 || aSample[i].anDLt[iCol] != aSample[i + 1].anDLt[iCol]) {
+                        sumEq += aSample[i].anEq[iCol];
+                        nSum100 += 100;
+                    }
+                }
+
+                if (nDist100 > nSum100 && sumEq < nRow) {
+                    avgEq = ((100 * (nRow - sumEq)) / ((nDist100 - nSum100) as uint64));
+                }
+                if (avgEq == 0) {
+                    avgEq = 1;
+                }
+                pIdx.aAvgEq[iCol] = avgEq;
+            }
+        }
+    }
+}
+
+# The index zName of database zDb, or the PRIMARY KEY index of the WITHOUT ROWID table of that name.
+# C: findIndexOrPrimaryKey
+func findIndexOrPrimaryKey(db: Sqlite3, zName: list[uint8], zDb: list[uint8]): Option[Index] {
+    let pIdx = findIndex(db, zName, Some(zDb));
+    if (pIdx == None) {
+        match (findTable(db, zName, Some(zDb))) {
+            Some(pTab) => {
+                if (!hasRowid(pTab)) {
+                    return primaryKeyIndex(pTab);
+                }
+            }
+            None => {}
+        }
+    }
+    return pIdx;
+}
+
+# True if a and b are the same index (C compares the pointers).
+func sameIndex(a: Option[Index], b: Index): bool {
+    match (a) {
+        Some(x) => {
+            return x == b;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+# Loads the samples of sqlite_stat4: the number of each index's samples, to allocate them, then the samples.
+# C: loadStatTbl
+safe func loadStatTbl(db: Sqlite3, zDb: list[uint8]): int {
+    let r1 = gStatReader.xRead(db, zDb, STAT_SQL_STAT4_COUNT);
+    for (k in 0..r1.1.len()) {
+        let row = r1.1[k];
+        match (statCol(row, 0)) {
+            None => {}
+            Some(zIndex) => {
+                var nSample = 0;
+                match (statCol(row, 1)) {
+                    Some(z) => {
+                        let t = cstr(z);
+                        nSample = atoi(fromList(t), 0, t.len());
+                    }
+                    None => {}
+                }
+                match (findIndexOrPrimaryKey(db, cstr(zIndex), zDb)) {
+                    None => {}
+                    Some(pIdx0) => {
+                        let pIdx = pIdx0;
+                        # The same index may appear in sqlite_stat4 under multiple names
+                        if (!pIdx.bSampleAlloc) {
+                            let pTab = pIdx.pTable.unwrap();
+                            var nIdxCol = 1;
+                            if (!hasRowid(pTab) && isPrimaryKeyIndex(pIdx)) {
+                                nIdxCol = pIdx.nKeyCol;
+                            } else {
+                                nIdxCol = pIdx.nColumn;
+                            }
+                            pIdx.nSampleCol = nIdxCol;
+                            pIdx.mxSample = nSample;
+                            var aSample: list[IndexSample] = [];
+                            for (i in 0..nSample) {
+                                let s = IndexSample();
+                                for (j in 0..nIdxCol) {
+                                    s.anEq.push(0);
+                                    s.anLt.push(0);
+                                    s.anDLt.push(0);
+                                }
+                                aSample.push(s);
+                            }
+                            pIdx.aSample = aSample;
+                            var aAvgEq: list[uint64] = [];
+                            for (j in 0..nIdxCol) {
+                                aAvgEq.push(0);
+                            }
+                            pIdx.aAvgEq = aAvgEq;
+                            pIdx.bSampleAlloc = true;
+                            pTab.tabFlags = pTab.tabFlags | TF_HasStat4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (r1.0 != SQLITE_OK) {
+        return r1.0;
+    }
+
+    let r2 = gStatReader.xRead(db, zDb, STAT_SQL_STAT4);
+    var pPrevIdx: Option[Index] = None;
+    for (k in 0..r2.1.len()) {
+        let row = r2.1[k];
+        match (statCol(row, 0)) {
+            None => {}
+            Some(zIndex) => {
+                match (findIndexOrPrimaryKey(db, cstr(zIndex), zDb)) {
+                    None => {}
+                    Some(pIdx0) => {
+                        let pIdx = pIdx0;
+                        # Too many slots used because the same index appears in sqlite_stat4 using multiple
+                        # names
+                        if (pIdx.nSample < pIdx.mxSample) {
+                            let nCol = pIdx.nSampleCol;
+                            if (!sameIndex(pPrevIdx, pIdx)) {
+                                initAvgEq(pPrevIdx);
+                                pPrevIdx = Some(pIdx);
+                            }
+                            let pSample = pIdx.aSample[pIdx.nSample];
+                            pSample.anEq = decodeIntArray(statCol(row, 1), nCol, pSample.anEq, [], None).0;
+                            pSample.anLt = decodeIntArray(statCol(row, 2), nCol, pSample.anLt, [], None).0;
+                            pSample.anDLt = decodeIntArray(statCol(row, 3), nCol, pSample.anDLt, [], None).0;
+
+                            # Take a copy of the sample, with 8 extra 0x00 bytes at the end of the buffer, in
+                            # case the sample record is corrupted.
+                            var p: list[uint8] = [];
+                            match (statCol(row, 4)) {
+                                Some(b) => {
+                                    p = b;
+                                }
+                                None => {}
+                            }
+                            pSample.n = p.len();
+                            for (j in 0..8) {
+                                p.push(0);
+                            }
+                            pSample.p = fromList(p);
+                            pIdx.nSample += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (r2.0 == SQLITE_OK) {
+        initAvgEq(pPrevIdx);
+    }
+    return r2.0;
+}
+
+# Loads the samples of sqlite_stat4 of schema zDb, if it has the table and the Stat4 optimization is on.
+# C: loadStat4
+safe func loadStat4(db: Sqlite3, zDb: list[uint8]): int {
+    var rc = SQLITE_OK;
+    if ((db.dbOptFlags & SQLITE_Stat4) == 0) {
+        match (findTable(db, textBytes("sqlite_stat4"), Some(zDb))) {
+            Some(pStat4) => {
+                if (isOrdinaryTable(pStat4)) {
+                    rc = loadStatTbl(db, zDb);
+                }
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# Loads the statistics of database iDb's indexes and tables: those of sqlite_stat1 (the default estimates for
+# an index that has none), then the samples of sqlite_stat4.
+# C: sqlite3AnalysisLoad
 pub safe func analysisLoad(db: Sqlite3, iDb: int): int {
-    let rc = SQLITE_OK;
+    var rc = SQLITE_OK;
     let pSchema = db.aDb[iDb].pSchema;
     # Clear any prior statistics
     var e = pSchema.tblHash.firstElem();
@@ -36,23 +489,48 @@ pub safe func analysisLoad(db: Sqlite3, iDb: int): int {
     while (e >= 0) {
         let pIdx = pSchema.idxHash.elemData(e);
         pIdx.hasStat1 = 0;
+        deleteIndexSamples(db, pIdx);
         e = pSchema.idxHash.nextElem(e);
     }
+
     # Load new statistics out of the sqlite_stat1 table
-    match (findTable(db, textBytes("sqlite_stat1"), Some(db.aDb[iDb].zDbSName))) {
+    let zDb = db.aDb[iDb].zDbSName;
+    match (findTable(db, textBytes("sqlite_stat1"), Some(zDb))) {
         Some(pStat1) => {
             if (isOrdinaryTable(pStat1)) {
-                panic("reading sqlite_stat1 comes with E21");
+                let r = gStatReader.xRead(db, zDb, STAT_SQL_STAT1);
+                for (k in 0..r.1.len()) {
+                    analysisLoader(db, zDb, r.1[k]);
+                }
+                rc = r.0;
             }
         }
         None => {}
     }
+
     # Set appropriate defaults on all indexes not in the sqlite_stat1 table
     e = pSchema.idxHash.firstElem();
     while (e >= 0) {
         let pIdx = pSchema.idxHash.elemData(e);
-        if (pIdx.hasStat1 == 0) { defaultRowEst(pIdx); }
+        if (pIdx.hasStat1 == 0) {
+            defaultRowEst(pIdx);
+        }
         e = pSchema.idxHash.nextElem(e);
+    }
+
+    # Load the statistics from the sqlite_stat4 table.
+    if (rc == SQLITE_OK) {
+        rc = loadStat4(db, zDb);
+    }
+    e = pSchema.idxHash.firstElem();
+    while (e >= 0) {
+        let pIdx = pSchema.idxHash.elemData(e);
+        pIdx.aiRowEst = [];
+        e = pSchema.idxHash.nextElem(e);
+    }
+
+    if (rc == SQLITE_NOMEM) {
+        oomFault(db);
     }
     return rc;
 }

@@ -1,0 +1,410 @@
+@mode(host.native)
+
+# sqlite.compile.stat4: the STAT4 probes of vdbemem.c (SQLite 3.46.0) and where.c's sqlite3IndexColumnAffinity:
+# the values the planner takes from the constraints of a query, to look up among an index's sqlite_stat4
+# samples (where.c's whereKeyStats and the estimates built on it). They are here, not in sqlite.vdbe.vdbemem,
+# because they need the index's KeyInfo and the definitions of functions, which are above that module.
+#
+# C builds a probe's values in place, in the Mems of its UnpackedRecord (valueNew with a ValueNewStat4Ctx);
+# here valueFromExpr makes the value, which then moves into the record's Mem, as C's would be.
+# A function call computes its value only when its implementation is ported (E19, E20): until then calling it
+# stops in sqlite.vdbe.vdbeapi.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_CORRUPT, SQLITE_UTF8);
+from sqlite.db import (Sqlite3, SQLITE_EnableQPSG);
+from sqlite.parse.tokens import (TK_SELECT, TK_VARIABLE);
+from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.compile.objects import (Expr, Index, FuncDef, SQLITE_AFF_BLOB, SQLITE_FUNC_CONSTANT, SQLITE_FUNC_SLOCHNG,
+                                    SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_RUNONLY);
+from sqlite.compile.expr import (exprSkipCollate, vectorFieldSubexpr);
+from sqlite.compile.callback import (findFunction);
+from sqlite.compile.build import (keyInfoOfIndex);
+from sqlite.compile.indexkey import (indexAffinityStr);
+from sqlite.vdbe.vdbemem import (Mem, ValueFnCtx, MEM_SIZE, MEM_Null, valueNew, valueFree, valueFromExpr,
+                                 valueFromExprCtx, valueApplyAffinity, changeEncoding, memTooBig, memSetNull,
+                                 memMove, memRelease, memInit);
+from sqlite.vdbe.record import (UnpackedRecord, KeyInfo, UNPACKED_SIZE, keyInfoUnref, serialTypeLen, serialGet);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeaux import (setVarmask);
+from sqlite.vdbe.vdbeapi import (callStep, valueTextUtf8);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree);
+from sqlite.util.bytes import (ByteBuf, getByte, getVarint32);
+from sqlite.util.printf import (PrintfArg);
+
+# The affinity of column iCol of index pIdx.
+# C: sqlite3IndexColumnAffinity
+pub safe func indexColumnAffinity(db: Sqlite3, pIdx: Index, iCol: int): int {
+    let zColAff = indexAffinityStr(pIdx);
+    if (iCol >= zColAff.len()) {
+        return SQLITE_AFF_BLOB;
+    }
+    return zColAff[iCol] as int;
+}
+
+# Where a probe's next value goes: C's struct ValueNewStat4Ctx (pParse, pIdx, *ppRec, iVal).
+class ProbeCtx {
+    pub var pParse: Parse;
+    pub var pIdx: Index;
+    pub var pRec: Option[UnpackedRecord] = None;
+    pub var iVal: int = 0;
+
+    pub new(pParse: Parse, pIdx: Index) {
+        this.pParse = pParse;
+        this.pIdx = pIdx;
+    }
+}
+
+# The probe record of pAlloc, allocated the first time a value goes in it: a Mem for each column of the index,
+# NULL; None if that fails.
+# C: valueNew (p not NULL), its allocation of the UnpackedRecord
+safe func probeRecord(pAlloc0: ProbeCtx): Option[UnpackedRecord] {
+    let pAlloc = pAlloc0;
+    match (pAlloc.pRec) {
+        Some(r) => {
+            return Some(r);
+        }
+        None => {}
+    }
+    let db = pAlloc.pParse.db;
+    let pIdx = pAlloc.pIdx;
+    let nCol = pIdx.nColumn;
+    let charge = dbMallocRaw(Some(db), MEM_SIZE * nCol + UNPACKED_SIZE);
+    if (charge == 0) {
+        return None;
+    }
+    match (keyInfoOfIndex(pAlloc.pParse, pIdx)) {
+        Some(pKeyInfo) => {
+            let pRec = UnpackedRecord(pKeyInfo);
+            pRec.charge = charge;
+            for (i in 0..nCol) {
+                pRec.aMem.push(memInit(Some(db), MEM_Null));
+            }
+            let r: Option[UnpackedRecord] = Some(pRec);
+            pAlloc.pRec = r;
+            return r;
+        }
+        None => {
+            dbFree(Some(db), charge);
+            return None;
+        }
+    }
+}
+
+# Moves value v into the probe record of pAlloc, as field iVal: the record now has iVal+1 fields. (rc, the
+# record's Mem): SQLITE_NOMEM and None if the record cannot be allocated.
+# C: valueNew (p not NULL), which places the value before it is computed
+safe func probePlace(pAlloc: ProbeCtx, v0: Mem): (int, Option[Mem]) {
+    let v = v0;
+    match (probeRecord(pAlloc)) {
+        Some(pRec0) => {
+            let pRec = pRec0;
+            pRec.nField = pAlloc.iVal + 1;
+            let m = pRec.aMem[pAlloc.iVal];
+            memSetNull(edits: m);
+            memMove(edits: m, edits: v);
+            valueFree(edits: v);
+            return (SQLITE_OK, Some(m));
+        }
+        None => {
+            valueFree(edits: v);
+            return (SQLITE_NOMEM, None);
+        }
+    }
+}
+
+# The value of a call of a constant function whose arguments are all constants, computed now: pCtx.xFunc while
+# a probe is made. (rc, value): no value for another function or argument. An error the function reports goes
+# in pCtx, for the caller to give its Parse.
+# C: valueFromFunction
+safe func valueFromFunction(pCtx0: ValueFnCtx, db: Sqlite3, p: Expr, enc: int, aff: int): (int, Option[Mem]) {
+    let pCtx = pCtx0;
+    var nVal = 0;
+    match (p.pList) {
+        Some(l) => {
+            nVal = l.a.len();
+        }
+        None => {}
+    }
+    let pFunc = findFunction(db, p.zToken.unwrap(), nVal, enc, false).unwrap();
+    if ((pFunc.funcFlags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG)) == 0
+        || (pFunc.funcFlags & (SQLITE_FUNC_NEEDCOLL | SQLITE_FUNC_RUNONLY)) != 0) {
+        return (SQLITE_OK, None);
+    }
+    var rc = SQLITE_OK;
+    var apVal: list[Mem] = [];
+    var bArgs = true;
+    match (p.pList) {
+        Some(pList) => {
+            # C: sqlite3DbMallocZero of the argument array
+            let charge = dbMallocRaw(Some(db), 8 * nVal);
+            if (charge == 0) {
+                rc = SQLITE_NOMEM;
+                bArgs = false;
+            } else {
+                dbFree(Some(db), charge);
+                var i = 0;
+                while (bArgs && i < nVal) {
+                    let r = valueFromExpr(db, pList.a[i].pExpr, enc, aff);
+                    rc = r.0;
+                    match (r.1) {
+                        Some(a) => {
+                            apVal.push(a);
+                            if (rc != SQLITE_OK) {
+                                bArgs = false;
+                            }
+                        }
+                        None => {
+                            bArgs = false;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        None => {}
+    }
+    var pValOpt: Option[Mem] = None;
+    if (bArgs) {
+        match (valueNew(Some(db))) {
+            Some(pVal0) => {
+                let pVal = pVal0;
+                let ctx = Sqlite3Context();
+                ctx.pOut = Some(pVal);
+                ctx.pFunc = Some(pFunc);
+                ctx.enc = db.enc;
+                callStep(pFunc.xSFunc, ctx, nVal, apVal);
+                if (ctx.isError != 0) {
+                    rc = ctx.isError;
+                    pCtx.isError = rc;
+                    pCtx.hasErrMsg = true;
+                    pCtx.zErrMsg = valueBytes(pVal);
+                    valueFree(edits: pVal);
+                } else {
+                    valueApplyAffinity(edits: pVal, aff, SQLITE_UTF8);
+                    rc = changeEncoding(edits: pVal, enc);
+                    if (rc == SQLITE_OK && memTooBig(pVal)) {
+                        rc = SQLITE_TOOBIG;
+                        pCtx.nErr += 1;
+                    }
+                    if (rc == SQLITE_OK) {
+                        pValOpt = Some(pVal);
+                    } else {
+                        valueFree(edits: pVal);
+                    }
+                }
+            }
+            None => {
+                rc = SQLITE_NOMEM;
+            }
+        }
+    }
+    if (rc != SQLITE_OK && pCtx.isError == 0) {
+        # C: pCtx->pParse->rc = rc
+        pCtx.isError = rc;
+    }
+    for (k in 0..apVal.len()) {
+        let a = apVal[k];
+        valueFree(edits: a);
+    }
+    return (rc, pValOpt);
+}
+
+# The text of pVal in UTF-8 (C: sqlite3_value_text), as bytes; empty for NULL.
+safe func valueBytes(pVal0: Mem): list[uint8] {
+    let pVal = pVal0;
+    var z: list[uint8] = [];
+    if (!valueTextUtf8(edits: pVal)) {
+        return z;
+    }
+    for (i in 0..pVal.n) {
+        z.push(getByte(pVal.z, pVal.zOff + i) as uint8);
+    }
+    return z;
+}
+
+# Gives pParse the error a function reported while its value was computed: C reports it to the Parse at once.
+safe func takeFnError(pParse0: Parse, pCtx: ValueFnCtx): void {
+    let pParse = pParse0;
+    if (pCtx.hasErrMsg) {
+        errorMsg(pParse, "%s", [PrintfArg.Text(pCtx.zErrMsg)]);
+    }
+    pParse.nErr += pCtx.nErr;
+    if (pCtx.isError != 0) {
+        pParse.rc = pCtx.isError;
+    }
+}
+
+# The value of pExpr, with affinity, if it is a constant (or NULL, if pExpr is None); in a probe (pAlloc), a
+# constant function's call is computed too and the value is field pAlloc.iVal of its record. A bound parameter
+# has no value (except when a statement is re-prepared, E24) but marks its variable. (rc, value).
+# C: stat4ValueFromExpr
+safe func stat4ValueFromExpr(pParse: Parse, pExpr0: Option[Expr], affinity: int,
+                             pAlloc: Option[ProbeCtx]): (int, Option[Mem]) {
+    let db = pParse.db;
+    var rc = SQLITE_OK;
+    var pVal: Option[Mem] = None;
+    match (exprSkipCollate(pExpr0)) {
+        None => {
+            match (valueNew(Some(db))) {
+                Some(v) => {
+                    memSetNull(edits: v);
+                    pVal = Some(v);
+                }
+                None => {
+                    rc = SQLITE_NOMEM;
+                }
+            }
+        }
+        Some(pExpr) => {
+            if (pExpr.op == TK_VARIABLE && (db.flags & SQLITE_EnableQPSG) == 0) {
+                let iBindVar = pExpr.iColumn;
+                setVarmask(pParse.pVdbe.unwrap(), iBindVar);
+                if (pParse.pReprepare) {
+                    panic("stat4ValueFromExpr: the value bound to a parameter comes with sqlite3Reprepare (E24)");
+                }
+            } else {
+                match (pAlloc) {
+                    Some(a) => {
+                        let ctx = ValueFnCtx();
+                        ctx.xFunc = valueFromFunction;
+                        let r = valueFromExprCtx(db, pExpr, db.enc, affinity, ctx);
+                        rc = r.0;
+                        pVal = r.1;
+                        takeFnError(a.pParse, ctx);
+                    }
+                    None => {
+                        let r = valueFromExpr(db, Some(pExpr), db.enc, affinity);
+                        rc = r.0;
+                        pVal = r.1;
+                    }
+                }
+            }
+        }
+    }
+    match (pAlloc) {
+        Some(a) => {
+            match (pVal) {
+                Some(v) => {
+                    let r = probePlace(a, v);
+                    if (r.0 != SQLITE_OK) {
+                        return r;
+                    }
+                    return (rc, r.1);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return (rc, pVal);
+}
+
+# The value of pExpr, with affinity, if it is a constant; (rc, value).
+# C: sqlite3Stat4ValueFromExpr
+pub safe func stat4ValueFromExprPlain(pParse: Parse, pExpr: Option[Expr], affinity: int): (int, Option[Mem]) {
+    return stat4ValueFromExpr(pParse, pExpr, affinity, None);
+}
+
+# Puts in the probe record pRec0 of index pIdx the values of up to nElem fields of the vector pExpr (or of
+# pExpr itself), from field iVal: the values to the first that is not a constant. The record is allocated if
+# there is none yet. (rc, the record, the number of values put in it). A subquery gives none.
+# C: sqlite3Stat4ProbeSetValue
+pub safe func stat4ProbeSetValue(pParse: Parse, pIdx: Index, pRec0: Option[UnpackedRecord], pExpr: Option[Expr],
+                                 nElem: int, iVal: int): (int, Option[UnpackedRecord], int) {
+    var rc = SQLITE_OK;
+    var nExtract = 0;
+    let alloc = ProbeCtx(pParse, pIdx);
+    alloc.pRec = pRec0;
+    var bSelect = false;
+    match (pExpr) {
+        Some(e) => {
+            bSelect = e.op == TK_SELECT;
+        }
+        None => {}
+    }
+    if (!bSelect) {
+        let pAlloc: Option[ProbeCtx] = Some(alloc);
+        var i = 0;
+        while (i < nElem) {
+            var pElem: Option[Expr] = None;
+            match (pExpr) {
+                Some(e) => {
+                    let x = vectorFieldSubexpr(e, i);
+                    pElem = Some(x);
+                }
+                None => {}
+            }
+            let aff = indexColumnAffinity(pParse.db, pIdx, iVal + i);
+            alloc.iVal = iVal + i;
+            let r = stat4ValueFromExpr(pParse, pElem, aff, pAlloc);
+            rc = r.0;
+            if (r.1 == None) {
+                break;
+            }
+            nExtract += 1;
+            i += 1;
+        }
+    }
+    return (rc, alloc.pRec, nExtract);
+}
+
+# The value of column iCol of the nRec-byte record pRec, in pMem0 (or a new value, if None); (rc, the value).
+# C: sqlite3Stat4Column
+pub safe func stat4Column(db: Sqlite3, pRec: ByteBuf, nRec: int, iCol: int, pMem0: Option[Mem]): (int, Option[Mem]) {
+    var t = 0;
+    let h = getVarint32(pRec, 0);
+    var iHdr = h.0;
+    let nHdr = h.1;
+    if (nHdr > nRec || iHdr >= nHdr) {
+        return (SQLITE_CORRUPT, pMem0);
+    }
+    var iField = nHdr;
+    var szField = 0;
+    for (i in 0..iCol + 1) {
+        let v = getVarint32(pRec, iHdr);
+        iHdr += v.0;
+        t = v.1;
+        if (iHdr > nHdr) {
+            return (SQLITE_CORRUPT, pMem0);
+        }
+        szField = serialTypeLen(t);
+        iField += szField;
+    }
+    if (iField > nRec) {
+        return (SQLITE_CORRUPT, pMem0);
+    }
+    var pMem: Option[Mem] = pMem0;
+    if (pMem == None) {
+        pMem = valueNew(Some(db));
+        if (pMem == None) {
+            return (SQLITE_NOMEM, None);
+        }
+    }
+    match (pMem) {
+        Some(m) => {
+            serialGet(pRec, iField - szField, t, edits: m);
+            m.enc = db.enc;
+        }
+        None => {}
+    }
+    return (SQLITE_OK, pMem);
+}
+
+# Frees a probe record.
+# C: sqlite3Stat4ProbeFree
+pub safe func stat4ProbeFree(pRec0: Option[UnpackedRecord]): void {
+    match (pRec0) {
+        Some(pRec) => {
+            let nCol = pRec.pKeyInfo.nAllField;
+            let db = pRec.aMem[0].db;
+            for (i in 0..nCol) {
+                let m = pRec.aMem[i];
+                memRelease(edits: m);
+            }
+            let k: Option[KeyInfo] = Some(pRec.pKeyInfo);
+            keyInfoUnref(k);
+            dbFree(db, pRec.charge);
+        }
+        None => {}
+    }
+}
