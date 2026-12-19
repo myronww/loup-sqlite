@@ -10,6 +10,9 @@ oracle/vendor/sqlite3.c with these changes, each checked to apply exactly where 
    node prints 0 for them, as the port's does.
 3. printf's %p prints, in place of an address, the order in which the object was first printed since the last
    recorded call (katPtrId in ast-hooks.h), so the record does not depend on where objects are.
+4. sqlite3WhereBegin calls katWherePlanHook (ast-hooks.h) when it has chosen the plan, before it opens the
+   tables, and wherePathSolver calls katPathHook with its final paths: the codegen oracle's mode 128 records
+   the plan and the paths there.
 
 Usage: patch-ast.py <vendor/sqlite3.c> <out.c> <hooks.h path>
 """
@@ -70,6 +73,22 @@ def main():
     s = replace_once(s, "        if( longvalue==0 ) flag_alternateform = 0;\n",
                      "        if( xtype==etPOINTER ) longvalue = katPtrId(longvalue);\n"
                      "        if( longvalue==0 ) flag_alternateform = 0;\n", "etPOINTER")
+
+    # 4. sqlite3WhereBegin calls katWherePlanHook (ast-hooks.h) once the plan is chosen, before the tables open
+    decl = "static void katWherePlanHook(WhereInfo*);\n"
+    anchor = "SQLITE_PRIVATE WhereInfo *sqlite3WhereBegin(\n"
+    s = replace_once(s, anchor, decl + anchor, "sqlite3WhereBegin")
+    s = replace_once(s, "  /* Open all tables in the pTabList and any indices selected for\n",
+                     "  katWherePlanHook(pWInfo);\n  /* Open all tables in the pTabList and any indices selected for\n",
+                     "open all tables")
+    # and wherePathSolver calls katPathHook with the paths it ends with, before it takes the cheapest
+    decl = "static void katPathHook(WhereInfo*, LogEst, WherePath*, int);\n"
+    anchor = "static int wherePathSolver(WhereInfo *pWInfo, LogEst nRowEst){\n"
+    s = replace_once(s, anchor, decl + anchor, "wherePathSolver")
+    s = replace_once(s, "  /* Find the lowest cost path.  pFrom will be left pointing to that path */\n",
+                     "  katPathHook(pWInfo, nRowEst, aFrom, nFrom);\n"
+                     "  /* Find the lowest cost path.  pFrom will be left pointing to that path */\n",
+                     "lowest cost path")
 
     open(out, "w", encoding="latin-1").write(s)
     print("patch-ast: %d calls hooked; wrote %s" % (total, out))

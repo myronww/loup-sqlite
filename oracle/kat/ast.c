@@ -960,7 +960,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** records expr.c's analysis of the SELECT in place of coding it (katExprAnalysis), and '=' records
 ** sqlite3FirstAvailableRegister after coding it, and '&' allows the internal test functions
 ** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS), and '~' records the analysis of the WHERE clause in place of coding the
-** SELECT (katWhereAnalysis). */
+** SELECT (katWhereAnalysis), and '*' its plan (katWherePlan), with the WHERE_* flags and the outer loops' LogEst
+** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode. */
 static const ResolveCase aCodegenCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
     " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
@@ -1210,6 +1211,142 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* The query planner (E16 s2): plans, mode 128 */
+  { "CREATE TABLE p1(a INTEGER PRIMARY KEY, b INT, c TEXT, d REAL, e INT, f);"
+    "CREATE INDEX p1b ON p1(b);"
+    "CREATE INDEX p1cd ON p1(c, d);"
+    "CREATE UNIQUE INDEX p1e ON p1(e);"
+    "CREATE TABLE p2(x INT NOT NULL, y TEXT COLLATE nocase, z INT, w INT);"
+    "CREATE UNIQUE INDEX p2xy ON p2(x, y);"
+    "CREATE INDEX p2z ON p2(z) WHERE z>0;"
+    "CREATE INDEX p2wz ON p2(w DESC, z);"
+    "CREATE INDEX p2y ON p2(y);"
+    "CREATE TABLE p3(k TEXT PRIMARY KEY, v INT, u INT) WITHOUT ROWID;"
+    "CREATE INDEX p3v ON p3(v);"
+    "CREATE TABLE p4(m INT, n INT, o TEXT);"
+    "CREATE INDEX p4mn ON p4(m+n);"
+    "CREATE TABLE p5(id INTEGER PRIMARY KEY, r INT NOT NULL, s INT NOT NULL, t);"
+    "CREATE UNIQUE INDEX p5rs ON p5(r, s);"
+    "CREATE TABLE p6(g, h);"
+    "CREATE TABLE p7(a, b);"
+    "CREATE INDEX p7a1 ON p7(a);"
+    "CREATE INDEX p7a2 ON p7(a);"
+    "CREATE VIEW pv AS SELECT b, c FROM p1 WHERE d>0",
+    {
+      "*select * from p1",
+      "*select * from p1 where a=5",
+      "*select * from p1 where e=7",
+      "*select * from p1 where e is 7",
+      "*select * from p1 where b=3",
+      "*select * from p1 where b>3",
+      "*select * from p1 where b>3 and b<10",
+      "*select * from p1 where b between 3 and 10",
+      "*select * from p1 where b in (1,2,3)",
+      "*select * from p1 where b in (select z from p2)",
+      "*select * from p1 where b is null",
+      "*select * from p1 where b is not null",
+      "*select * from p1 where c='x' and d>1.5",
+      "*select * from p1 where c='x' and d=2 and b=1",
+      "*select * from p1 where b=1 or c='x'",
+      "*select * from p1 where b=1 or f=2",
+      "*select * from p1 where b=1 or b=2 or e=3",
+      "*select * from p1 where a=1 or a=2",
+      "*select * from p1 where a>10 and a<20",
+      "*select * from p1 where a in (1,2)",
+      "*select * from p1 where b>?1 and b<?2",
+      "*select * from p1 where b=?1",
+      "*select b from p1",
+      "*select b from p1 order by b",
+      "*select * from p1 order by b desc",
+      "*select * from p1 order by c, d",
+      "*select * from p1 order by c desc, d",
+      "*select * from p1 where c='x' order by d",
+      "*select * from p1 order by a desc",
+      "*select * from p1 where b=1 order by a",
+      "*select * from p1 order by b limit 5",
+      "*select * from p1 where b>0 order by e limit 10",
+      "*select b, count(*) from p1 group by b",
+      "*select count(*) from p1 group by b, c",
+      "*select b from p1 group by b order by b",
+      "*select distinct b from p1",
+      "*select distinct a, b from p1",
+      "*select distinct e from p1",
+      "*select distinct c, d from p1 where c='x'",
+      "*select * from p1, p2 where p1.b=p2.z",
+      "*select * from p1, p2 where p1.b=p2.x and p2.y='q'",
+      "*select * from p1, p2 where p1.b=p2.x order by p2.x",
+      "*select * from p1, p2 where p1.b=p2.x and p1.a=p2.z",
+      "*select * from p1 join p4 on p1.b=p4.m",
+      "*select * from p1, p6 where p1.b=p6.g and p6.h=1",
+      "*select * from p1 left join p5 on p5.id=p1.b",
+      "*select p1.a from p1 left join p5 on p5.id=p1.b",
+      "*select distinct p1.a from p1 left join p6 on p6.g=p1.b",
+      "*select * from p1 left join p2 on p2.x=p1.b where p2.z=3",
+      "*select * from p1 cross join p2 where p1.b=p2.x",
+      "*select * from p1 right join p2 on p1.b=p2.x",
+      "*select * from p1, p2, p5 where p1.b=p2.x and p2.z=p5.r and p5.s=1",
+      "*select * from p1, p2, p3, p5 where p1.b=p2.x and p2.w=p3.v and p3.u=p5.id",
+      "*select * from p1 x, p1 y where x.b=y.e",
+      "*select * from p2 where z=5",
+      "*select * from p2 where z=-5",
+      "*select * from p2 where w=1 order by w desc, z desc",
+      "*select * from p2 where x=1 and y='Q'",
+      "*select * from p2 where x in (1,2) and y='a'",
+      "*select * from p2 where y like 'ab%'",
+      "*select * from p1 where c like 'ab%'",
+      "*select * from p3 where k='a'",
+      "*select * from p3 where v=1",
+      "*select * from p3 order by k",
+      "*select * from p4 where m+n=5",
+      "*select m+n from p4 order by m+n",
+      "*select * from p1 indexed by p1b where b>0",
+      "*select * from p1 not indexed where b=1",
+      "*select * from p1 where (c,d) > ('a',1)",
+      "*select * from p1 where (c,d) = ('a',1)",
+      "*select * from p1 where likelihood(b=1, 0.9)",
+      "*select * from p1 where unlikely(b>5)",
+      "*select * from p1 where 0 and b=1",
+      "*select * from p1 where random()>0 and b=1",
+      "*select * from p1 where exists(select 1 from p2 where p2.x=p1.b)",
+      "*select * from pv where b=1",
+      "*select * from p5 where r=1 and s=2",
+      "*select * from p5 where r=1 order by s",
+      "*select * from p1 where b=1 and c='x' and e>0",
+      "*select 1",
+      "*select * from p1 where a=b and b=5",
+      "*select * from p7 where a=1",
+      "*select * from p7, p1 where p7.a=p1.b",
+      "*select * from p1 order by c, f limit 5",
+      "*select * from p1 order by c, f",
+      "*select distinct f from p1",
+      "*select distinct f from p1 limit 3",
+      "*select * from p1 where c='x' order by d, a, f",
+      "*select * from p2 where x in (1,2) order by y",
+      "*select * from p1, p2 where p2.x in (1,2) and p2.z=p1.b order by p2.y",
+      "*select * from p1 where likelihood(b>3, 0.99)",
+      "*select * from p1 where likelihood(b>3, 0.99) and likelihood(b<9, 0.99)",
+      "*select * from p1 where d=2 order by c",
+      "*{0,50}select * from p1 where b=1",
+      "*{0,30}select * from p1, p2 where p1.b=p2.z",
+      "*{0,2}select * from p6 where g=5",
+      "*{0,60}select * from p6 where g=5",
+      "*select b from p1 where likelihood(b>3, 1.0)",
+      "*select b from p1 where likelihood(b>3, 1.0) and b<8",
+      "*select * from p1 where d=2 and d<9 order by c",
+      "*select * from p2 where z=1 order by w",
+      "*select * from p2 where z=1 and z<>4 order by w",
+      "*select * from p6 x, p6 y",
+      "*select * from p6 x, p6 y where x.g=y.h",
+      "*select * from p7 x, p7 y where x.b=y.b",
+      "*select * from p1 where e=b and b=7",
+      "*select * from p1, p2 where p1.a=p2.x and p2.x=3",
+      "*{4}select * from p1 where a=5",
+      "*{c}select * from p1 where b>5",
+      "*{1c}select * from p1 where b=1 or e=2",
+      "*{1}select b from p1 order by b",
+      0
+    }
+  },
 };
 
 static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
@@ -1266,13 +1403,30 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='=' ){ mode |= 16; zSql++; continue; }
       if( zSql[0]=='&' ){ mode |= 32; zSql++; continue; }
       if( zSql[0]=='~' ){ mode |= 64; zSql++; continue; }
+      if( zSql[0]=='*' ){
+        char *zEnd;
+        mode |= 128;
+        zSql++;
+        if( zSql[0]=='{' ){
+          katWherePlanFlags = (unsigned)strtoul(zSql+1, &zEnd, 16);
+          if( zEnd[0]==',' ) katWherePlanNQ = (int)strtol(zEnd+1, &zEnd, 10);
+          zSql = zEnd + 1;
+        }
+        continue;
+      }
       break;
     }
     katCodegenMode = mode;
     if( mode & 4 ) db->dbOptFlags |= SQLITE_FactorOutConst;
     if( mode & 32 ) db->mDbFlags |= DBFLAG_InternalFunc;
-    printf("stmt %d\n", mode);
+    if( mode & 128 ){
+      printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
+    }else{
+      printf("stmt %d\n", mode);
+    }
     runOne(db, zSql);
+    katWherePlanFlags = 0;
+    katWherePlanNQ = 0;
     db->dbOptFlags = savedOpt;
     db->mDbFlags &= ~(u32)DBFLAG_InternalFunc;
   }

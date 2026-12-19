@@ -10,9 +10,15 @@
 # iField (u.x) are fields, and so are pOrInfo and pAndInfo, of which TERM_ORINFO and TERM_ANDINFO say which is
 # set. C's a[] grows from eight slots in the clause (aStatic) by doubling; here it is a list, and nSlot is gone.
 #
-# WhereInfo has only the fields the analysis uses: where.c (E16 s2) adds the rest.
+# The query planner's objects (where.c, sqlite.compile.where) are here too: WhereLoop, one way to run the loop
+# over one table of the FROM clause; WhereLevel, the loop chosen for one level of the nest; WhereScan, the
+# iterator over the terms that constrain a column; WhereLoopBuilder; and the rest of WhereInfo. C keeps
+# WhereInfo.pLoops as a linked list through WhereLoop.pNextLoop; here it is a list in the same order. C's
+# WhereLoop.u is a union of the b-tree fields (u.btree) and the virtual-table fields (u.vtab): here both are
+# fields, which whereLoopXfer copies and whereLoopAddOr clears together, as C does the union. aLTerm has
+# None where C has a NULL (a skip-scan column).
 
-from sqlite.compile.objects import (Expr, SrcList, Select);
+from sqlite.compile.objects import (Expr, ExprList, SrcList, Select, Index);
 from sqlite.parse.context import (Parse);
 
 # The number of bits of a Bitmask (C: BMS, sizeof(Bitmask)*8)
@@ -154,23 +160,291 @@ pub class WhereMaskSet {
     # C: initMaskSet and the setting of ix[0] in sqlite3WhereBegin
     pub new() {
         var i = 0;
-        while (i < BMS) { this.ix.push(0); i += 1; }
+        while (i < BMS) {
+            this.ix.push(0);
+            i += 1;
+        }
         this.ix[0] = -99;
     }
 }
 
-# The context of the processing of a WHERE clause: so far, what its analysis uses.
+# C: WHERE_* (WhereLoop.wsFlags)
+pub const WHERE_COLUMN_EQ: int = 0x00000001;
+pub const WHERE_COLUMN_RANGE: int = 0x00000002;
+pub const WHERE_COLUMN_IN: int = 0x00000004;
+pub const WHERE_COLUMN_NULL: int = 0x00000008;
+pub const WHERE_CONSTRAINT: int = 0x0000000f;
+pub const WHERE_TOP_LIMIT: int = 0x00000010;
+pub const WHERE_BTM_LIMIT: int = 0x00000020;
+pub const WHERE_BOTH_LIMIT: int = 0x00000030;
+pub const WHERE_IDX_ONLY: int = 0x00000040;
+pub const WHERE_IPK: int = 0x00000100;
+pub const WHERE_INDEXED: int = 0x00000200;
+pub const WHERE_VIRTUALTABLE: int = 0x00000400;
+pub const WHERE_IN_ABLE: int = 0x00000800;
+pub const WHERE_ONEROW: int = 0x00001000;
+pub const WHERE_MULTI_OR: int = 0x00002000;
+pub const WHERE_AUTO_INDEX: int = 0x00004000;
+pub const WHERE_SKIPSCAN: int = 0x00008000;
+pub const WHERE_UNQ_WANTED: int = 0x00010000;
+pub const WHERE_PARTIALIDX: int = 0x00020000;
+pub const WHERE_IN_EARLYOUT: int = 0x00040000;
+pub const WHERE_BIGNULL_SORT: int = 0x00080000;
+pub const WHERE_IN_SEEKSCAN: int = 0x00100000;
+pub const WHERE_TRANSCONS: int = 0x00200000;
+pub const WHERE_BLOOMFILTER: int = 0x00400000;
+pub const WHERE_SELFCULL: int = 0x00800000;
+pub const WHERE_OMIT_OFFSET: int = 0x01000000;
+pub const WHERE_EXPRIDX: int = 0x04000000;
+
+# C: WHERE_* (the wctrlFlags of sqlite3WhereBegin, sqliteInt.h)
+pub const WHERE_ORDERBY_NORMAL: int = 0x0000;
+pub const WHERE_ORDERBY_MIN: int = 0x0001;
+pub const WHERE_ORDERBY_MAX: int = 0x0002;
+pub const WHERE_ONEPASS_DESIRED: int = 0x0004;
+pub const WHERE_ONEPASS_MULTIROW: int = 0x0008;
+pub const WHERE_DUPLICATES_OK: int = 0x0010;
+pub const WHERE_OR_SUBCLAUSE: int = 0x0020;
+pub const WHERE_GROUPBY: int = 0x0040;
+pub const WHERE_DISTINCTBY: int = 0x0080;
+pub const WHERE_WANT_DISTINCT: int = 0x0100;
+pub const WHERE_SORTBYGROUP: int = 0x0200;
+pub const WHERE_AGG_DISTINCT: int = 0x0400;
+pub const WHERE_ORDERBY_LIMIT: int = 0x0800;
+pub const WHERE_RIGHT_JOIN: int = 0x1000;
+pub const WHERE_USE_LIMIT: int = 0x4000;
+
+# C: WHERE_DISTINCT_* (WhereInfo.eDistinct, sqlite3WhereIsDistinct)
+pub const WHERE_DISTINCT_NOOP: int = 0;
+pub const WHERE_DISTINCT_UNIQUE: int = 1;
+pub const WHERE_DISTINCT_ORDERED: int = 2;
+pub const WHERE_DISTINCT_UNORDERED: int = 3;
+
+# C: ONEPASS_* (WhereInfo.eOnePass)
+pub const ONEPASS_OFF: int = 0;
+pub const ONEPASS_SINGLE: int = 1;
+pub const ONEPASS_MULTI: int = 2;
+
+# C: SQLITE_BLDF1_*, SQLITE_BLDF2_* (WhereLoopBuilder.bldFlags1, bldFlags2)
+pub const SQLITE_BLDF1_INDEXED: int = 0x0001;
+pub const SQLITE_BLDF1_UNIQUE: int = 0x0002;
+pub const SQLITE_BLDF2_2NDPASS: int = 0x0004;
+
+# C: SQLITE_QUERY_PLANNER_LIMIT, SQLITE_QUERY_PLANNER_LIMIT_INCR
+pub const SQLITE_QUERY_PLANNER_LIMIT: int = 20000;
+pub const SQLITE_QUERY_PLANNER_LIMIT_INCR: int = 1000;
+
+# One way to run the loop over one table of the FROM clause: the algorithm, its prerequisites and its costs.
+# C: struct WhereLoop
+pub class WhereLoop {
+    # The loops that must run first, and the bit of this loop's table (C: Bitmask prereq, maskSelf)
+    pub var prereq: uint64 = 0;
+    pub var maskSelf: uint64 = 0;
+    # The table's position in the FROM clause (C: u8 iTab), and its sorting index number, 0 for none
+    # (C: u8 iSortIdx)
+    pub var iTab: int = 0;
+    pub var iSortIdx: int = 0;
+    # One-time setup cost, cost of each run, and estimated output rows, LogEst (C: rSetup, rRun, nOut)
+    pub var rSetup: int = 0;
+    pub var rRun: int = 0;
+    pub var nOut: int = 0;
+    # C: u.btree: the equality constraints, the sizes of the BTM and TOP vectors, the index columns used to
+    # sort for DISTINCT, and the index used
+    pub var nEq: int = 0;
+    pub var nBtm: int = 0;
+    pub var nTop: int = 0;
+    pub var nDistinctCol: int = 0;
+    pub var pIndex: Option[Index] = None;
+    # C: u.vtab
+    pub var idxNum: int = 0;
+    pub var needFree: int = 0;
+    pub var bOmitOffset: int = 0;
+    pub var isOrdered: int = 0;
+    pub var omitMask: int = 0;
+    pub var idxStr: Option[list[uint8]] = None;
+    pub var mHandleIn: int = 0;
+    # WHERE_* (C: u32 wsFlags)
+    pub var wsFlags: int = 0;
+    # The terms used, and how many of them are None (C: u16 nLTerm, nSkip); aLTerm may hold more than nLTerm
+    pub var nLTerm: int = 0;
+    pub var nSkip: int = 0;
+    pub var aLTerm: list[Option[WhereTerm]] = [];
+
+    pub new() {}
+}
+
+# The prerequisites and cost of a subquery for one operand of an OR.
+# C: struct WhereOrCost
+pub class WhereOrCost {
+    pub var prereq: uint64 = 0;
+    pub var rRun: int = 0;
+    pub var nOut: int = 0;
+
+    pub new() {}
+}
+
+# C: N_OR_COST
+pub const N_OR_COST: int = 3;
+
+# The best N_OR_COST costs of the subqueries of an OR.
+# C: struct WhereOrSet
+pub class WhereOrSet {
+    pub var n: int = 0;
+    pub var a: list[WhereOrCost] = [];
+
+    pub new() {
+        var i = 0;
+        while (i < N_OR_COST) {
+            this.a.push(WhereOrCost());
+            i += 1;
+        }
+    }
+}
+
+# The iterator over the terms of a WHERE clause that constrain a column (whereScanInit, whereScanNext).
+# C: struct WhereScan
+pub class WhereScan {
+    # The innermost clause, and the clause being scanned (C: pOrigWC, pWC)
+    pub var pOrigWC: Option[WhereClause] = None;
+    pub var pWC: Option[WhereClause] = None;
+    # The collation required, if any (C: zCollName)
+    pub var zCollName: Option[list[uint8]] = None;
+    # The index expression searched for (C: pIdxExpr)
+    pub var pIdxExpr: Option[Expr] = None;
+    # Where scanning resumes in pWC.a (C: k), the operators accepted (C: u32 opMask) and the affinity
+    # required with zCollName (C: char idxaff)
+    pub var k: int = 0;
+    pub var opMask: int = 0;
+    pub var idxaff: int = 0;
+    # The current slot of aiCur and aiColumn, and the number in use (C: iEquiv, nEquiv)
+    pub var iEquiv: int = 0;
+    pub var nEquiv: int = 0;
+    # The cursors and columns of the equivalence class (C: int aiCur[11]; i16 aiColumn[11])
+    pub var aiCur: list[int] = [];
+    pub var aiColumn: list[int] = [];
+
+    pub new() {
+        var i = 0;
+        while (i < 11) {
+            this.aiCur.push(0);
+            this.aiColumn.push(0);
+            i += 1;
+        }
+    }
+}
+
+# What sqlite3WhereBegin needs to build the WhereLoops of a query.
+# C: struct WhereLoopBuilder
+pub class WhereLoopBuilder {
+    pub var pWInfo: WhereInfo;
+    # The terms (C: pWC)
+    pub var pWC: WhereClause;
+    # The template loop (C: pNew)
+    pub var pNew: WhereLoop;
+    # The costs of the best loops, when building for an operand of an OR (C: pOrSet)
+    pub var pOrSet: Option[WhereOrSet] = None;
+    # The fields of the stat4 probe that are valid (C: nRecValid; pRec waits for E16 s3)
+    pub var nRecValid: int = 0;
+    # SQLITE_BLDF1_*, SQLITE_BLDF2_* (C: bldFlags1, bldFlags2)
+    pub var bldFlags1: int = 0;
+    pub var bldFlags2: int = 0;
+    # The search limiter (C: iPlanLimit)
+    pub var iPlanLimit: int = 0;
+
+    pub new(pWInfo: WhereInfo, pWC: WhereClause, pNew: WhereLoop) {
+        this.pWInfo = pWInfo;
+        this.pWC = pWC;
+        this.pNew = pNew;
+    }
+}
+
+# The loop of one level of the nest, and how it is coded. Code generation (wherecode.c, E16 s3) adds the
+# fields of the IN loops (u.in) and of a RIGHT JOIN (pRJ).
+# C: struct WhereLevel
+pub class WhereLevel {
+    # Memory cell of a LEFT OUTER JOIN (C: iLeftJoin)
+    pub var iLeftJoin: int = 0;
+    # The cursors of the table and of the index (C: iTabCur, iIdxCur)
+    pub var iTabCur: int = 0;
+    pub var iIdxCur: int = 0;
+    # C: addrBrk, addrNxt, addrSkip, addrCont, addrFirst, addrBody, regBignull, addrBignull, iLikeRepCntr,
+    # addrLikeRep, regFilter
+    pub var addrBrk: int = 0;
+    pub var addrNxt: int = 0;
+    pub var addrSkip: int = 0;
+    pub var addrCont: int = 0;
+    pub var addrFirst: int = 0;
+    pub var addrBody: int = 0;
+    pub var regBignull: int = 0;
+    pub var addrBignull: int = 0;
+    pub var iLikeRepCntr: int = 0;
+    pub var addrLikeRep: int = 0;
+    pub var regFilter: int = 0;
+    # The entry of the FROM clause (C: u8 iFrom)
+    pub var iFrom: int = 0;
+    # The opcode that ends the loop and its operands (C: op, p3, p5, p1, p2)
+    pub var op: int = 0;
+    pub var p3: int = 0;
+    pub var p5: int = 0;
+    pub var p1: int = 0;
+    pub var p2: int = 0;
+    # A possible covering index of a WHERE_MULTI_OR loop (C: u.pCoveringIdx)
+    pub var pCoveringIdx: Option[Index] = None;
+    # The loop chosen (C: pWLoop)
+    pub var pWLoop: Option[WhereLoop] = None;
+    # The FROM entries not usable at this level (C: Bitmask notReady)
+    pub var notReady: uint64 = 0;
+
+    pub new() {}
+}
+
+# The state of the query planner, and what code generation needs to finish the loops.
 # C: struct WhereInfo
 pub class WhereInfo {
     pub var pParse: Parse;
     # The FROM clause (C: pTabList)
     pub var pTabList: Option[SrcList] = None;
+    # The ORDER BY (or GROUP BY, or DISTINCT) clause, and the result set (C: pOrderBy, pResultSet)
+    pub var pOrderBy: Option[ExprList] = None;
+    pub var pResultSet: Option[ExprList] = None;
     # The SELECT the WHERE clause belongs to, if any (C: pSelect)
     pub var pSelect: Option[Select] = None;
+    # The OP_OpenWrite cursors of the one-pass optimization (C: aiCurOnePass[2])
+    pub var aiCurOnePass: list[int] = [-1, -1];
+    # Labels to continue with the next row, and to break out (C: iContinue, iBreak)
+    pub var iContinue: int = 0;
+    pub var iBreak: int = 0;
+    # pParse.nQueryLoop outside the loop (C: savedNQueryLoop)
+    pub var savedNQueryLoop: int = 0;
+    # The flags given to sqlite3WhereBegin (C: u16 wctrlFlags), and the LIMIT with WHERE_USE_LIMIT (C: iLimit)
+    pub var wctrlFlags: int = 0;
+    pub var iLimit: int = 0;
+    # The number of levels (C: u8 nLevel), and of ORDER BY terms the loops satisfy (C: i8 nOBSat)
+    pub var nLevel: int = 0;
+    pub var nOBSat: int = 0;
+    # ONEPASS_* (C: eOnePass) and WHERE_DISTINCT_* (C: eDistinct)
+    pub var eOnePass: int = 0;
+    pub var eDistinct: int = 0;
+    # C: bDeferredSeek, untestedTerms, bOrderedInnerLoop, sorted
+    pub var bDeferredSeek: int = 0;
+    pub var untestedTerms: int = 0;
+    pub var bOrderedInnerLoop: int = 0;
+    pub var sorted: int = 0;
+    # Estimated output rows, LogEst (C: nRowOut)
+    pub var nRowOut: int = 0;
+    # The start of the loops, and the end of the WHERE clause (C: iTop, iEndWhere)
+    pub var iTop: int = 0;
+    pub var iEndWhere: int = 0;
+    # Every WhereLoop built (C: pLoops, a list through pNextLoop)
+    pub var pLoops: list[WhereLoop] = [];
+    # The ORDER BY terms that need reversing (C: Bitmask revMask)
+    pub var revMask: uint64 = 0;
     # The terms of the WHERE clause (C: sWC)
     pub var sWC: WhereClause;
     # The map of cursors to bits (C: sMaskSet)
     pub var sMaskSet: WhereMaskSet;
+    # The levels of the nest, outermost first (C: a[])
+    pub var a: list[WhereLevel] = [];
 
     pub new(pParse: Parse) {
         this.pParse = pParse;

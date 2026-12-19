@@ -512,6 +512,129 @@ static void katWhereAnalysis(Parse *pParse, Select *p){
   sqlite3DbFree(db, pWInfo);
 }
 
+/* The plan of the query planner (mode 128): sqlite3WhereBegin calls katWherePlanHook (patch-ast.py) once it
+** has chosen the loops and before it opens the tables, and the hook, while katWherePlanOn is set, records
+** the plan: a "W" line of the WhereInfo, an "l" line per level with its loop, an "a" line per loop in
+** pWInfo->pLoops (every loop considered and kept), then the WHERE clause as mode 64 does. A loop is
+** "iTab iSortIdx rSetup rRun nOut wsFlags prereq maskSelf nLTerm nSkip nEq nBtm nTop nDistinctCol index terms",
+** each term its position in pWInfo->sWC (or - for a skip-scan column, ? if not there). */
+static int katWherePlanOn = 0;
+static unsigned katWherePlanFlags = 0;
+static int katWherePlanNQ = 0;
+/* The paths wherePathSolver ends with (patch-ast.py), while the plan is recorded: a "P" line with nRowEst and
+** their number, then a "q" line per path, "maskLoop revLoop nRow rCost rUnsorted isOrdered" and the position
+** in pWInfo->pLoops of each of its loops. */
+static void katPathHook(WhereInfo *pWInfo, LogEst nRowEst, WherePath *aPath, int nPath){
+  int ii, i;
+  if( !katWherePlanOn ) return;
+  printf("  P %d %d\n", nRowEst, nPath);
+  for(ii=0; ii<nPath; ii++){
+    WherePath *p = &aPath[ii];
+    printf("  q %d %llx %llx %d %d %d %d", ii, (unsigned long long)p->maskLoop, (unsigned long long)p->revLoop,
+           p->nRow, p->rCost, p->rUnsorted, p->isOrdered);
+    for(i=0; i<pWInfo->nLevel; i++){
+      WhereLoop *pL;
+      int k = 0;
+      for(pL=pWInfo->pLoops; pL && pL!=p->aLoop[i]; pL=pL->pNextLoop) k++;
+      printf(" %d", pL ? k : -1);
+    }
+    printf("\n");
+  }
+}
+static void katDumpLoop(WhereInfo *pWInfo, WhereLoop *p){
+  int i;
+  printf("%d %d %d %d %d %x %llx %llx %d %d %d %d %d %d %s", p->iTab, p->iSortIdx, p->rSetup, p->rRun, p->nOut,
+         p->wsFlags, (unsigned long long)p->prereq, (unsigned long long)p->maskSelf, p->nLTerm, p->nSkip,
+         p->u.btree.nEq, p->u.btree.nBtm, p->u.btree.nTop, p->u.btree.nDistinctCol,
+         p->u.btree.pIndex ? p->u.btree.pIndex->zName : "-");
+  for(i=0; i<p->nLTerm; i++){
+    WhereTerm *pT = p->aLTerm[i];
+    int k;
+    if( pT==0 ){
+      printf(" -");
+      continue;
+    }
+    for(k=0; k<pWInfo->sWC.nTerm && &pWInfo->sWC.a[k]!=pT; k++){}
+    if( k<pWInfo->sWC.nTerm ) printf(" %d", k); else printf(" ?");
+  }
+  printf("\n");
+}
+static void katWherePlanHook(WhereInfo *pWInfo){
+  int i;
+  WhereLoop *p;
+  if( !katWherePlanOn ) return;
+  katWherePlanOn = 0;
+  printf("  W %d %d %d %x %d %d %d %llx %d %d\n", pWInfo->nLevel, pWInfo->nOBSat, pWInfo->eDistinct,
+         pWInfo->wctrlFlags, pWInfo->bOrderedInnerLoop, pWInfo->sorted, pWInfo->nRowOut,
+         (unsigned long long)pWInfo->revMask, pWInfo->eOnePass, pWInfo->pParse->nQueryLoop);
+  for(i=0; i<pWInfo->nLevel; i++){
+    printf("  l %d %d %d ", i, pWInfo->a[i].iFrom, pWInfo->a[i].iTabCur);
+    katDumpLoop(pWInfo, pWInfo->a[i].pWLoop);
+  }
+  for(i=0, p=pWInfo->pLoops; p; p=p->pNextLoop, i++){
+    printf("  a %d ", i);
+    katDumpLoop(pWInfo, p);
+  }
+  katDumpWhereClause(&pWInfo->sWC, "w");
+}
+/* Plans the SELECT with sqlite3WhereBegin as sqlite3Select would: GROUP BY (WHERE_GROUPBY, and
+** WHERE_SORTBYGROUP with an ORDER BY too) or else ORDER BY, WHERE_WANT_DISTINCT for DISTINCT, WHERE_USE_LIMIT
+** with the LogEst of a positive integer LIMIT, and the flags given in the statement ("*{hex}"); with
+** WHERE_ONEPASS_DESIRED, the next cursor as the first index cursor. "*{hex,n}" plans it as if inside loops
+** that run LogEst n times (pParse->nQueryLoop, as for a subquery). Then sqlite3WhereEnd, and the program,
+** registers, cursors, labels, constants and schema cookies coded since are dropped: the port codes the loops
+** with E16 s3. */
+static void katWherePlan(Parse *pParse, Select *p){
+  Vdbe *v = sqlite3GetVdbe(pParse);
+  ExprList *pOrderBy = p->pOrderBy;
+  u16 wctrlFlags = (u16)katWherePlanFlags;
+  int iAuxArg = 0, i, nOp0, nMem0, nTab0, nLabel0, nConst0;
+  IndexedExpr *pIdxEpr0, *pIdxPartExpr0;
+  yDbMask cookieMask0, writeMask0;
+  WhereInfo *pWInfo;
+  if( v==0 ) return;
+  if( p->pGroupBy ){
+    pOrderBy = p->pGroupBy;
+    wctrlFlags |= WHERE_GROUPBY;
+    if( p->pOrderBy ) wctrlFlags |= WHERE_SORTBYGROUP;
+  }
+  if( p->selFlags & SF_Distinct ) wctrlFlags |= WHERE_WANT_DISTINCT;
+  if( p->pLimit ){
+    int n;
+    if( sqlite3ExprIsInteger(p->pLimit->pLeft, &n) && n>0 ){
+      wctrlFlags |= WHERE_USE_LIMIT;
+      iAuxArg = sqlite3LogEst((u64)n);
+    }
+  }
+  if( wctrlFlags & WHERE_ONEPASS_DESIRED ) iAuxArg = pParse->nTab;
+  nOp0 = v->nOp;
+  nMem0 = pParse->nMem;
+  nTab0 = pParse->nTab;
+  nLabel0 = pParse->nLabel;
+  nConst0 = pParse->pConstExpr ? pParse->pConstExpr->nExpr : 0;
+  pIdxEpr0 = pParse->pIdxEpr;
+  pIdxPartExpr0 = pParse->pIdxPartExpr;
+  cookieMask0 = pParse->cookieMask;
+  writeMask0 = pParse->writeMask;
+  pParse->nQueryLoop = (LogEst)katWherePlanNQ;
+  katWherePlanOn = 1;
+  pWInfo = sqlite3WhereBegin(pParse, p->pSrc, p->pWhere, pOrderBy, p->pEList, p, wctrlFlags, iAuxArg);
+  katWherePlanOn = 0;
+  if( pWInfo ) sqlite3WhereEnd(pWInfo);
+  v->nOp = nOp0;
+  pParse->nMem = nMem0;
+  pParse->nTab = nTab0;
+  pParse->nLabel = nLabel0;
+  if( pParse->pConstExpr ) pParse->pConstExpr->nExpr = nConst0;
+  pParse->pIdxEpr = pIdxEpr0;
+  pParse->pIdxPartExpr = pIdxPartExpr0;
+  pParse->nQueryLoop = 0;
+  pParse->cookieMask = cookieMask0;
+  pParse->writeMask = writeMask0;
+  DbMaskZero(v->btreeMask);
+  v->lockMask = 0;
+}
+
 static void katCodegenSelect(Parse *pParse, Select *p){
   Vdbe *v;
   SrcList *pSrc = p->pSrc;
@@ -525,6 +648,10 @@ static void katCodegenSelect(Parse *pParse, Select *p){
   }
   if( katCodegenMode & 64 ){
     katWhereAnalysis(pParse, p);
+    return;
+  }
+  if( katCodegenMode & 128 ){
+    katWherePlan(pParse, p);
     return;
   }
   if( p->pPrior || (p->selFlags & (SF_Aggregate|SF_Distinct)) || p->pWin || p->pGroupBy || p->pHaving

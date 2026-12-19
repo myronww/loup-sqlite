@@ -10,8 +10,9 @@
 # bits: 1 codes the WHERE clause with sqlite3ExprIfTrue (else sqlite3ExprIfFalse), 2 the result columns with
 # SQLITE_ECEL_FACTOR (else SQLITE_ECEL_DUP), 4 turns off the factoring of constants (SQLITE_FactorOutConst),
 # 8 records expr.c's analysis of the SELECT in place of coding it, 16 records sqlite3FirstAvailableRegister
-# after coding it, 32 allows the internal test functions (DBFLAG_InternalFunc), and 64 records the analysis of
-# the WHERE clause (whereexpr.c, E16 s1) in place of coding the SELECT.
+# after coding it, 32 allows the internal test functions (DBFLAG_InternalFunc), 64 records the analysis of
+# the WHERE clause (whereexpr.c, E16 s1) in place of coding the SELECT, and 128 its plan (where.c's planner,
+# E16 s2; whereBeginPlan below).
 #
 # As tests/resolve_test.lpscr does, the port takes the case's rows of sqlite_schema and meta values as its main
 # database; C's main database is a file, which OP_OpenEphemeral finds its VFS through (db->pVfs): here an empty
@@ -26,7 +27,11 @@ from sqlite.parse.tokens import (TK_AND);
 from sqlite.compile.prepare import (installCompiler);
 from sqlite.compile.select import (setSelectCodegen);
 from sqlite.compile.build import (setCodegenMode);
-from sqlite.compile.whereint import (WhereClause, WhereInfo, createMask, TERM_ORINFO, TERM_ANDINFO);
+from sqlite.compile.whereint import (WhereClause, WhereInfo, WhereLoop, createMask, TERM_ORINFO, TERM_ANDINFO,
+                                     WHERE_GROUPBY, WHERE_SORTBYGROUP, WHERE_WANT_DISTINCT, WHERE_USE_LIMIT,
+                                     WHERE_ONEPASS_DESIRED);
+from sqlite.compile.where import (WherePath, whereBeginPlan, whereInfoFree, setWherePathHook);
+from sqlite.util.util import (logEst);
 from sqlite.compile.whereexpr import (whereClauseInit, whereSplit, whereTabFuncArgs, whereExprAnalyze, whereAddLimit,
                                       whereClauseClear);
 from sqlite.compile.objects import (Select, Expr, EP_IntValue, EP_TokenOnly, EP_xIsSelect, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, SF_Aggregate, SF_Distinct, JT_LEFT, JT_RIGHT, SQLITE_JUMPIFNULL,
@@ -34,7 +39,7 @@ from sqlite.compile.objects import (Select, Expr, EP_IntValue, EP_TokenOnly, EP_
 from sqlite.compile.expr import (getVdbe, codeVerifySchema, exprIfTrue, exprIfFalse, exprCodeExprList,
                                  exprNeedsNoAffinityChange, exprIsConstantOrGroupBy, exprIsTableConstant,
                                  exprImpliesNonNullRow, exprCoveredByIndex, exprIsSingleTableConstraint,
-                                 exprImpliesExpr, selectExprHeight, firstAvailableRegister);
+                                 exprImpliesExpr, selectExprHeight, firstAvailableRegister, exprIsInteger);
 from sqlite.vdbe.vdbeint import (Vdbe, VDBE_READY_STATE);
 from sqlite.vdbe.opcodes import (OP_OpenRead, OP_Rewind, OP_ResultRow, OP_Next, OP_Transaction, OP_Function,
                                  OP_PureFunc, opcodeName);
@@ -118,8 +123,28 @@ func textOf(z: list[uint8]): string {
     return s;
 }
 
+# The value of the lower-case hexadecimal s.
+func hexValue(s: string): int {
+    let digits = "0123456789abcdef";
+    var v = 0;
+    for (i in 0..s.len()) {
+        var d = 0;
+        while (d < 16 && digits[d : d + 1] != s[i : i + 1]) {
+            d += 1;
+        }
+        v = v * 16 + d;
+    }
+    return v;
+}
+
 # The statement's mode (C: katCodegenMode).
 var gMode: int = 0;
+# The WHERE_* flags of a mode-128 statement, and the LogEst of the outer loops it is planned in
+# ("stmt 128 <hex> <n>")
+var gPlanFlags: int = 0;
+var gPlanNQ: int = 0;
+# Whether the plan is being recorded (C: katWherePlanOn)
+var gPlanOn: bool = false;
 
 func bit(b: bool): string {
     return if (b) { "1" } else { "0" };
@@ -352,6 +377,170 @@ safe func whereAnalysis(pParse: Parse, p: Select): void {
     }
 }
 
+# A loop of the plan (C: katDumpLoop): "iTab iSortIdx rSetup rRun nOut wsFlags prereq maskSelf nLTerm nSkip nEq
+# nBtm nTop nDistinctCol index terms", a term as its position in the WHERE clause, - for none, ? if elsewhere.
+func loopLine(pWInfo: WhereInfo, p: WhereLoop): string {
+    var s = str(p.iTab) + " " + str(p.iSortIdx) + " " + str(p.rSetup) + " " + str(p.rRun) + " " + str(p.nOut)
+            + " " + hexOf(p.wsFlags as uint64) + " " + hexOf(p.prereq) + " " + hexOf(p.maskSelf) + " "
+            + str(p.nLTerm) + " " + str(p.nSkip) + " " + str(p.nEq) + " " + str(p.nBtm) + " " + str(p.nTop) + " "
+            + str(p.nDistinctCol) + " ";
+    match (p.pIndex) {
+        Some(x) => {
+            s = s + textOf(x.zName);
+        }
+        None => {
+            s = s + "-";
+        }
+    }
+    for (i in 0..p.nLTerm) {
+        match (p.aLTerm[i]) {
+            None => {
+                s = s + " -";
+            }
+            Some(t) => {
+                var k = 0;
+                while (k < pWInfo.sWC.nTerm && pWInfo.sWC.a[k] != t) {
+                    k += 1;
+                }
+                if (k < pWInfo.sWC.nTerm) {
+                    s = s + " " + str(k);
+                } else {
+                    s = s + " ?";
+                }
+            }
+        }
+    }
+    return s;
+}
+
+# The paths wherePathSolver ends with, while the plan is recorded (C: katPathHook): "P nRowEst nPath", then
+# per path "q i maskLoop revLoop nRow rCost rUnsorted isOrdered" and the position in pLoops of each loop.
+func pathHook(pWInfo: WhereInfo, nRowEst: int, aPath: list[WherePath], nPath: int): void {
+    if (!gPlanOn) {
+        return;
+    }
+    treeviewOutS("  P " + str(nRowEst) + " " + str(nPath) + "\n");
+    for (ii in 0..nPath) {
+        let p = aPath[ii];
+        var line = "  q " + str(ii) + " " + hexOf(p.maskLoop) + " " + hexOf(p.revLoop) + " " + str(p.nRow) + " "
+                   + str(p.rCost) + " " + str(p.rUnsorted) + " " + str(p.isOrdered);
+        for (i in 0..pWInfo.nLevel) {
+            var k = -1;
+            match (p.aLoop[i]) {
+                Some(l) => {
+                    k = 0;
+                    while (k < pWInfo.pLoops.len() && pWInfo.pLoops[k] != l) {
+                        k += 1;
+                    }
+                    if (k == pWInfo.pLoops.len()) {
+                        k = -1;
+                    }
+                }
+                None => {}
+            }
+            line = line + " " + str(k);
+        }
+        treeviewOutS(line + "\n");
+    }
+}
+
+# The plan as C's katWherePlanHook writes it: the WhereInfo, its levels, every loop it kept, and the WHERE
+# clause after planning.
+func dumpPlan(pParse: Parse, w: WhereInfo): void {
+    treeviewOutS("  W " + str(w.nLevel) + " " + str(w.nOBSat) + " " + str(w.eDistinct) + " "
+                 + hexOf(w.wctrlFlags as uint64) + " " + str(w.bOrderedInnerLoop) + " " + str(w.sorted)
+                 + " " + str(w.nRowOut) + " " + hexOf(w.revMask) + " " + str(w.eOnePass) + " "
+                 + str(pParse.nQueryLoop) + "\n");
+    for (i in 0..w.nLevel) {
+        let l = w.a[i];
+        treeviewOutS("  l " + str(i) + " " + str(l.iFrom) + " " + str(l.iTabCur) + " "
+                     + loopLine(w, l.pWLoop.unwrap()) + "\n");
+    }
+    for (i in 0..w.pLoops.len()) {
+        treeviewOutS("  a " + str(i) + " " + loopLine(w, w.pLoops[i]) + "\n");
+    }
+    dumpWhereClause(w.sWC, "w");
+}
+
+# The plan of the SELECT (C: katWherePlan): whereBeginPlan with the flags sqlite3Select would give it, inside
+# outer loops of LogEst gPlanNQ, with the paths of its solver and then the plan recorded. C then codes the
+# loops; the code, registers, cursors, labels and constants coded since are dropped, as C drops them, and
+# nQueryLoop goes back to 0.
+safe func wherePlan(pParse0: Parse, p: Select): void {
+    let pParse = pParse0;
+    let vo = getVdbe(pParse);
+    if (vo == None) {
+        return;
+    }
+    let v = vo.unwrap();
+    let nOp0 = v.aOp.len();
+    let nMem0 = pParse.nMem;
+    let nTab0 = pParse.nTab;
+    let nLabel0 = v.nLabel;
+    var nConst0 = 0;
+    match (pParse.pConstExpr) {
+        Some(c) => {
+            nConst0 = c.a.len();
+        }
+        None => {}
+    }
+    var pOrderBy = p.pOrderBy;
+    var wctrlFlags = gPlanFlags;
+    var iAuxArg = 0;
+    if (p.pGroupBy != None) {
+        pOrderBy = p.pGroupBy;
+        wctrlFlags = wctrlFlags | WHERE_GROUPBY;
+        if (p.pOrderBy != None) {
+            wctrlFlags = wctrlFlags | WHERE_SORTBYGROUP;
+        }
+    }
+    if ((p.selFlags & SF_Distinct) != 0) {
+        wctrlFlags = wctrlFlags | WHERE_WANT_DISTINCT;
+    }
+    match (p.pLimit) {
+        Some(lim) => {
+            let (isInt, n) = exprIsInteger(lim.pLeft.unwrap());
+            if (isInt && n > 0) {
+                wctrlFlags = wctrlFlags | WHERE_USE_LIMIT;
+                iAuxArg = logEst(n as uint64);
+            }
+        }
+        None => {}
+    }
+    if ((wctrlFlags & WHERE_ONEPASS_DESIRED) != 0) {
+        iAuxArg = pParse.nTab;
+    }
+    let sel: Option[Select] = Some(p);
+    pParse.nQueryLoop = gPlanNQ;
+    gPlanOn = true;
+    let pWInfoo = whereBeginPlan(pParse, p.pSrc.unwrap(), p.pWhere, pOrderBy, p.pEList, sel, wctrlFlags, iAuxArg);
+    gPlanOn = false;
+    match (pWInfoo) {
+        Some(w) => {
+            dumpPlan(pParse, w);
+            whereInfoFree(w);
+        }
+        None => {}
+    }
+    pParse.nQueryLoop = 0;
+    while (v.aOp.len() > nOp0) {
+        v.aOp.pop();
+    }
+    v.nOp = nOp0;
+    pParse.nMem = nMem0;
+    pParse.nTab = nTab0;
+    v.nLabel = nLabel0;
+    match (pParse.pConstExpr) {
+        Some(c0) => {
+            let c = c0;
+            while (c.a.len() > nConst0) {
+                c.a.pop();
+            }
+        }
+        None => {}
+    }
+}
+
 # The oracle's program for a SELECT that sqlite3SelectPrep has prepared (C: katCodegenSelect in
 # oracle/kat/ast-hooks.h): a loop over the rows of each table of its FROM clause, the outer table first, in
 # which the WHERE clause is coded with sqlite3ExprIfFalse (or sqlite3ExprIfTrue, mode bit 1) and the result
@@ -367,6 +556,10 @@ safe func codegenSelect(pParse0: Parse, p: Select): void {
     }
     if ((gMode & 64) != 0) {
         whereAnalysis(pParse, p);
+        return;
+    }
+    if ((gMode & 128) != 0) {
+        wherePlan(pParse, p);
         return;
     }
     let pEList = p.pEList.unwrap();
@@ -596,6 +789,7 @@ func test_codegen_kat(): void {
         installCompiler();
         setSelectCodegen(true, codegenSelect);
         setCodegenMode(true);
+        setWherePathHook(true, pathHook);
     }
     let lines = katLines("codegen.kat");
     var nCase = 0;
@@ -617,7 +811,14 @@ func test_codegen_kat(): void {
         i += 2;
         let db = openCase(rows, dbLine, kv.unwrap());
         while (i + 3 < lines.len() && lines[i].startsWith("stmt ")) {
-            let mode = decimal(lines[i][5 : lines[i].len()]);
+            let fields = lines[i].split(" ");
+            let mode = decimal(fields[1]);
+            gPlanFlags = 0;
+            gPlanNQ = 0;
+            if (fields.len() > 3) {
+                gPlanFlags = hexValue(fields[2]);
+                gPlanNQ = decimal(fields[3]);
+            }
             let q = lines[i + 1].split(" ");
             let r = lines[i + 2].split(" ");
             let e = lines[i + 3];
@@ -652,8 +853,9 @@ func test_codegen_kat(): void {
     safe {
         setSelectCodegen(false, codegenSelect);
         setCodegenMode(false);
+        setWherePathHook(false, pathHook);
     }
-    expectEq(nCase, 1, "cases");
-    expectEq(nStmt, 204, "statements");
-    expectEq(nRun, 110, "programs run");
+    expectEq(nCase, 2, "cases");
+    expectEq(nStmt, 315, "statements");
+    expectEq(nRun, 221, "programs run");
 }
