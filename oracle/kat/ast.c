@@ -297,7 +297,7 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
     printf("\n");
     sqlite3DbFree(db, z);
     if( pOp->opcode==OP_OpenRead || pOp->opcode==OP_Transaction || pOp->opcode==OP_Function
-     || pOp->opcode==OP_PureFunc ){
+     || pOp->opcode==OP_PureFunc || pOp->opcode==OP_AggStep || pOp->opcode==OP_AggFinal ){
       canRun = 0;
     }
   }
@@ -1646,7 +1646,20 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE t3(p, q BLOB, r ANY); "
     "CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; "
     "CREATE UNIQUE INDEX t3pq ON t3(p, q); "
-    "CREATE TABLE t4(m INT NOT NULL, n INT NOT NULL); ",
+    "CREATE TABLE t4(m INT NOT NULL, n INT NOT NULL); "
+    "CREATE TABLE t5(e INT, f INT, g TEXT); "
+    "CREATE INDEX t5ef ON t5(e+f, g); "
+    "CREATE TABLE t7(e INT, f INT, g TEXT); "
+    "CREATE INDEX t7gef ON t7(g, e*f); "
+    "CREATE TABLE t6(u INT, w INT); "
+    "CREATE INDEX t6uw ON t6(u, w); "
+    "CREATE TABLE wr2(k TEXT PRIMARY KEY, v INT, w TEXT) WITHOUT ROWID; "
+    "CREATE INDEX wr2v ON wr2(v); "
+    "CREATE TABLE g(a INT, b INT); "
+    "CREATE INDEX gab ON g(a, b); "
+    "ANALYZE g; "
+    "DELETE FROM sqlite_stat1; "
+    "INSERT INTO sqlite_stat1 VALUES('g', 'gab', '10000 1000 2'); ",
     {
       /* without FROM: these run */
       "|select 1",
@@ -1760,6 +1773,98 @@ static const ResolveCase aCodegenCase[] = {
       /* errors */
       "|select nosuch from t1",
       "|select * from nosuch",
+      /* aggregates (E15 s1 part B): their functions' bodies come with E19, so none runs */
+      "|select count(*)",
+      "|select sum(1), max(2), min(3, 4)",
+      "|select 1 group by 1",
+      "|select count(*) from t1",
+      "|select count(*) from wr",
+      "|select count(*) from t4",
+      "|select count(*) from t1 not indexed",
+      "|explain query plan select count(*) from t1",
+      "|explain query plan select count(*) from wr",
+      "|explain query plan select count(*) from t4",
+      "|select count(*) from t2 where x > 1",
+      "|select count(*), count(a) from t1",
+      "|select count(*) from t1, t2",
+      "|select count(distinct x) from t2",
+      "|select count(distinct z) from t2",
+      "|explain query plan select count(distinct z) from t2",
+      "|select count(distinct a, b) from t1",
+      "|select count(x), sum(c) from t1, t2",
+      "|select min(c) from t1",
+      "|select max(c) from t1",
+      "|select min(a) from t1",
+      "|select min(m) from t4",
+      "|select max(x) from t2 where x < 10",
+      "|select max(a) from t1 where a < 5",
+      "|select max(c), min(c) from t1",
+      "|select min(c+1) from t1",
+      "|select a, max(c) from t1",
+      "|select a, sum(c) from t1",
+      "|select b, min(y) from t1, t2",
+      "|select avg(d), total(d) from t1 where c = 1",
+      "|select sum(c) from t1 having sum(c) > 0",
+      "|select count(*) from t1 having 1",
+      "|select c, count(*) from t1 group by c",
+      "|select z, count(*) from t2 group by z",
+      "|explain query plan select z, count(*) from t2 group by z",
+      "|select b, c, sum(d) from t1 group by b, c",
+      "|select x, y, sum(z) from t2 group by x",
+      "|select z, y, count(*) from t2 group by z",
+      "|select a, b from t1 group by a",
+      "|select v, count(*) from wr group by v",
+      "|select c, count(*) from t1 group by c order by c",
+      "|select z, count(*) from t2 group by z order by z",
+      "|select z, count(*) from t2 group by z order by z desc",
+      "|select z, count(*) from t2 group by z order by count(*)",
+      "|select sum(c), b from t1 group by b order by sum(c) desc limit 3",
+      "|select z, count(*) from t2 group by z having z > 1",
+      "|select z, count(*) from t2 group by z having count(*) > 1",
+      "|select z from t2 group by z having count(*) > 1 and z < 5 and 1",
+      "|select count(*) from t1 group by a having a > 2",
+      "|select x, count(distinct z) from t2 group by x",
+      "|select z, count(distinct x) from t2 group by z",
+      "|select distinct y from t2 order by y",
+      "|select distinct c from t1 order by c",
+      "|select distinct b, c from t1 order by b, c",
+      "|explain query plan select distinct z from t2 order by z",
+      "|select distinct count(*) from t2 group by z",
+      "|select z, count(*) from t2 group by z limit 2",
+      "|select z, count(*) from t2 group by z order by 2 limit 1 offset 1",
+      "|select group_concat(b, ',' order by c) from t1",
+      "|select group_concat(b order by b) from t1",
+      "|select group_concat(distinct b order by b) from t1",
+      "|select max(c order by d) from t1",
+      "|select json_group_array(c order by d) from t1",
+      "|select x, group_concat(y order by z desc) from t2 group by x",
+      "|select count(*) filter (where c > 1) from t1",
+      "|select a, max(c) filter (where d > 0) from t1",
+      "|select a, sum(c) filter (where d > 0), max(d) from t1",
+      "|select e+f, count(*) from t5 group by e+f",
+      "|select g, sum(e+f) from t5 group by g",
+      "|select e+f, sum(e+f) from t5 where e+f > 0 group by e+f, g",
+      "|select count(*) from t5 where e+f = 3",
+      "|select a from t1 group by sum(c)",
+      "|select sum(max(c)) from t1",
+      "|select z from t2 group by z having false",
+      "|select max(c) from t1 having max(c) > 0",
+      "|select sum(c) from t1 order by 1",
+      "|select g, sum(e*f) from t7 group by g",
+      "|select g, max(e*f) from t7 where g > 'a' group by g",
+      "|explain query plan select group_concat(b, ',' order by c) from t1",
+      "|select json_group_array(c order by c) from t1",
+      "|select json_group_object(b, c order by d) from t1",
+      "|select sum(abs(1)), count(length('x')) from t1",
+      "|select count(*) from wr not indexed",
+      "|select count(*) from t6",
+      "|explain query plan select count(*) from t6",
+      "|select count(*) from wr2",
+      "|explain query plan select count(*) from wr2",
+      "|select c, count(distinct d) from t1 group by c",
+      "|select distinct a from g order by a",
+      "|select distinct a, b from g order by a, b",
+      "|select a, count(*) from g group by a",
       0
     }
   },

@@ -4,12 +4,13 @@
 # (E11), and preparing one to be coded (E12): sqlite3SelectPrep expands it (the tables, views, subqueries and
 # common table expressions of its FROM clauses, the joins' ON and USING clauses, and the "*" of its result
 # lists), resolves its names (resolve.c) and gives the tables of its subqueries their column types.
-# sqlite3Select, the SELECT's code generator (selectCode), comes with E15. s1 part A ports the SELECT that is not
-# an aggregate: the result row and its destinations (selectInnerLoop), DISTINCT, the ORDER BY sorter, LIMIT and
-# OFFSET, the result columns' names and types, OUTER JOIN strength reduction and constant propagation. Aggregates
-# (part B), subqueries, views and compound SELECTs (s2) and window functions (E17) panic until they come. The
-# parser's entry point (select) still records its call (decision 0006) unless setSelectCode turns the coder on,
-# which the codegen oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
+# sqlite3Select, the SELECT's code generator (selectCode), comes with E15. s1 ports the SELECT of one query: the
+# result row and its destinations (selectInnerLoop), DISTINCT, the ORDER BY sorter, LIMIT and OFFSET, the result
+# columns' names and types, OUTER JOIN strength reduction and constant propagation (part A), and aggregates with
+# and without GROUP BY, HAVING, count(*) and the min/max optimization (part B). Subqueries, views and compound
+# SELECTs (s2) and window functions (E17) panic until they come. The parser's entry point (select) still records
+# its call (decision 0006) unless setSelectCode turns the coder on, which the codegen oracle's mode 4096 does: the
+# other known-answer tests record what the parser asked for.
 #
 # resolve.c and build.c call back into this module (sqlite3SelectPrep, sqlite3ResultSetOfSelect, ...): those
 # calls go through sqlite.compile.hooks, which sqlite.compile.prepare's installCompiler() fills in.
@@ -21,9 +22,10 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_COLUMN, SQLITE_SELECT,
                            SQLITE_READ);
 from sqlite.db import (Sqlite3, schemaToIndex, SQLITE_FullColNames, SQLITE_ShortColNames, SQLITE_EnableView,
-                       SQLITE_PropagateConst, SQLITE_SimplifyJoin);
+                       SQLITE_PropagateConst, SQLITE_SimplifyJoin, SQLITE_MinMaxOpt, SQLITE_GroupByOrder);
 from sqlite.parse.tokens import (TK_SELECT, TK_ASTERISK, TK_ALL, TK_INTERSECT, TK_EXCEPT, TK_UNION, TK_DOT, TK_ID,
-                                 TK_COLUMN, TK_FUNCTION, TK_EQ, TK_CAST, TK_AND, TK_GE, TK_IS, TK_NULL);
+                                 TK_COLUMN, TK_FUNCTION, TK_EQ, TK_CAST, TK_AND, TK_GE, TK_IS, TK_NULL,
+                                 TK_AGG_COLUMN, TK_AGG_FUNCTION, TK_IF_NULL_ROW, TK_INTEGER);
 from sqlite.parse.token import (Token, tokenText, tokenInit, noToken);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgTok, inRenameObject, takeTabRef);
 from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprListItem, Expr, With, Cte, CteUse,
@@ -42,18 +44,23 @@ from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprList
                                     SF_UFSrcCheck, SQLITE_ECEL_DUP, SQLITE_ECEL_OMITREF, SQLITE_ECEL_REF,
                                     SQLITE_NULLEQ, SRT_Coroutine, SRT_DistFifo, SRT_DistQueue, SRT_EphemTab,
                                     SRT_Except, SRT_Exists, SRT_Fifo, SRT_Mem, SRT_Queue, SRT_Set, SRT_Table,
-                                    SRT_Union, SRT_Upfrom);
+                                    SRT_Union, SRT_Upfrom, AggInfo, NC_InAggFunc, NC_UAggInfo, EP_WinFunc, EP_Skip,
+                                    EP_Unlikely, EP_Distinct, EP_IsFalse, EP_xIsSelect, aggInfoColumnReg,
+                                    aggInfoFuncReg, SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_COUNT, KEYINFO_ORDER_BIGNULL,
+                                    KEYINFO_ORDER_DESC, SQLITE_JUMPIFNULL, primaryKeyIndex, hasRowid,
+                                    isPrimaryKeyIndex);
 from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFunction, exprSetErrorOffset,
                                  isTrueOrFalse, exprSkipCollateAndLikely, selectDup, exprAffinity, exprDataType,
                                  exprCollSeq, rowidAlias, exprCode, exprCodeExprList, exprCodeMove,
                                  exprCompareCollSeq, exprDup, exprImpliesNonNullRow, exprIsConstant, exprIsInteger,
                                  exprListCompare, exprListDup, exprNNCollSeq, getTempRange, getTempReg, getVdbe,
-                                 releaseTempRange, releaseTempReg);
+                                 releaseTempRange, releaseTempReg, exprAnalyzeAggList, exprAnalyzeAggregates,
+                                 exprIfFalse, exprCanBeNull, exprIsConstantOrGroupBy, codeVerifySchema);
 from sqlite.compile.walker import (NameContext, Walker, walkSelect, exprWalkNoop, selectWalkNoop, WRC_Continue,
                                    WRC_Prune, WRC_Abort, walkExpr);
-from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName);
-from sqlite.compile.build import (locateTableItem, viewGetColumnNames, srcListAssignCursors,
-                                  srcListAppendFromTerm, affinityType, columnSetColl);
+from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName, exprCopyAll);
+from sqlite.compile.build import (locateTableItem, viewGetColumnNames, srcListAssignCursors, srcListAppendFromTerm,
+                                  affinityType, columnSetColl, keyInfoOfIndex, tableLock);
 from sqlite.compile.auth import (authCheck);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.ctype import (isDigit);
@@ -65,23 +72,28 @@ from sqlite.util.treeview import (recCall, recSelect, recInt, srcItemName);
 from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4KeyInfo, changeOpcode,
                                  changeP2, changeP4Coll, changeP4KeyInfo, changeP5, changeToNoop, currentAddr,
                                  explainPop, getOp, jumpHere, makeLabel, resolveLabel, setColName, setNumCols,
-                                 vdbeExplain, vdbeGoto);
+                                 vdbeExplain, vdbeGoto, appendP4Func, addOp4Coll, jumpHereOrPopInst);
 from sqlite.btree.btreeint import (BTREE_UNORDERED);
 from sqlite.vdbe.vdbeint import (COLNAME_COLUMN, COLNAME_DATABASE, COLNAME_DECLTYPE, COLNAME_NAME, COLNAME_TABLE);
-from sqlite.vdbe.record import (keyInfoAlloc);
+from sqlite.vdbe.record import (keyInfoAlloc, KeyInfo, keyInfoRef);
 from sqlite.vdbe.opcodes import (OP_AddImm, OP_Column, OP_Compare, OP_Copy, OP_DecrJumpZero, OP_Delete, OP_Eq,
                                  OP_Explain, OP_Found, OP_Gosub, OP_IdxDelete, OP_IdxInsert, OP_IdxLE, OP_IfNot,
                                  OP_IfNotZero, OP_IfPos, OP_Insert, OP_Integer, OP_IsNull, OP_Jump, OP_Last,
                                  OP_MakeRecord, OP_MustBeInt, OP_Ne, OP_NewRowid, OP_Next, OP_Null, OP_OffsetLimit,
                                  OP_Once, OP_OpenEphemeral, OP_OpenPseudo, OP_ResetSorter, OP_ResultRow, OP_Return,
                                  OP_SCopy, OP_Sequence, OP_SequenceTest, OP_Sort, OP_SorterData, OP_SorterInsert,
-                                 OP_SorterNext, OP_SorterOpen, OP_SorterSort, OP_Yield);
-from sqlite.compile.wherecode import (whereBegin, whereEnd, whereOrderByLimitOptLabel);
+                                 OP_SorterNext, OP_SorterOpen, OP_SorterSort, OP_Yield, OP_AggStep, OP_AggFinal,
+                                 OP_Count, OP_CollSeq, OP_SetSubtype, OP_GetSubtype, OP_Rewind, OP_OpenRead,
+                                 OP_Close, OP_If);
+from sqlite.compile.wherecode import (whereBegin, whereEnd, whereOrderByLimitOptLabel, whereMinMaxOptEarlyOut);
 from sqlite.compile.where import (whereBreakLabel, whereContinueLabel, whereIsDistinct, whereIsOrdered,
-                                  whereOutputRowCount);
+                                  whereOutputRowCount, whereIsSorted);
 from sqlite.compile.whereint import (WHERE_DISTINCT_NOOP, WHERE_DISTINCT_ORDERED, WHERE_DISTINCT_UNIQUE,
-                                     WHERE_DISTINCT_UNORDERED, WHERE_WANT_DISTINCT);
+                                     WHERE_DISTINCT_UNORDERED, WHERE_WANT_DISTINCT, WHERE_ORDERBY_NORMAL,
+                                     WHERE_ORDERBY_MIN, WHERE_ORDERBY_MAX, WHERE_DISTINCTBY, WHERE_GROUPBY,
+                                     WHERE_SORTBYGROUP, WHERE_AGG_DISTINCT);
 from sqlite.vdbe.vdbemem import (xdelTransient);
+from sqlite.collseq import (CollSeq);
 
 # A new SELECT. A missing result list is "*"; a missing FROM clause an empty one.
 # C: sqlite3SelectNew
@@ -2667,6 +2679,1076 @@ safe func propagateConstants(pParse: Parse, p: Select): int {
     return nChng;
 }
 
+# ---- Aggregates (E15 s1 part B) ----
+
+# Analyze the arguments to aggregate functions. Create new pAggInfo.aCol[] entries for any column references that
+# are found. The aCol[] entries in AggInfo prior to nAccumulator are columns that are referenced directly from the
+# result set or ORDER BY or HAVING; the entries after are only arguments of aggregate functions.
+# C: analyzeAggFuncArgs
+safe func analyzeAggFuncArgs(pAggInfo: AggInfo, pNC0: NameContext): void {
+    let pNC = pNC0;
+    pNC.ncFlags = pNC.ncFlags | NC_InAggFunc;
+    for (i in 0..pAggInfo.aFunc.len()) {
+        let pExpr = pAggInfo.aFunc[i].pFExpr.unwrap();
+        exprAnalyzeAggList(pNC, pExpr.pList);
+        match (pExpr.pLeft) {
+            Some(pLeft) => {
+                exprAnalyzeAggList(pNC, pLeft.pList);
+            }
+            None => {}
+        }
+        if ((pExpr.flags & EP_WinFunc) != 0) {
+            exprAnalyzeAggregates(pNC, pExpr.pWin.unwrap().pFilter);
+        }
+    }
+    pNC.ncFlags = pNC.ncFlags & bnot NC_InAggFunc;
+}
+
+# An index on expressions is being used in the inner loop of an aggregate query with a GROUP BY clause. This
+# routine attempts to adjust the AggInfo object to take advantage of index and to perhaps use the index as a
+# covering index.
+# C: optimizeAggregateUseOfIndexedExpr
+safe func optimizeAggregateUseOfIndexedExpr(pParse: Parse, pSelect: Select, pAggInfo0: AggInfo,
+                                            pNC: NameContext): void {
+    let pAggInfo = pAggInfo0;
+    while (pAggInfo.aCol.len() > pAggInfo.nAccumulator) {
+        pAggInfo.aCol.pop();
+    }
+    if (pAggInfo.nSortingColumn > 0) {
+        var mx = pSelect.pGroupBy.unwrap().a.len() - 1;
+        for (j in 0..pAggInfo.aCol.len()) {
+            let k = pAggInfo.aCol[j].iSorterColumn;
+            if (k > mx) {
+                mx = k;
+            }
+        }
+        pAggInfo.nSortingColumn = mx + 1;
+    }
+    analyzeAggFuncArgs(pAggInfo, pNC);
+}
+
+# Walker callback for aggregateConvertIndexedExprRefToColumn().
+# C: aggregateIdxEprRefToColCallback
+safe func aggregateIdxEprRefToColCallback(pWalker: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    match (pExpr.pAggInfo) {
+        Some(pAggInfo) => {
+            if (pExpr.op == TK_AGG_COLUMN || pExpr.op == TK_AGG_FUNCTION || pExpr.op == TK_IF_NULL_ROW) {
+                return WRC_Continue;
+            }
+            if (pExpr.iAgg >= pAggInfo.aCol.len()) {
+                return WRC_Continue;
+            }
+            let pCol = pAggInfo.aCol[pExpr.iAgg];
+            pExpr.op = TK_AGG_COLUMN;
+            pExpr.iTable = pCol.iTable;
+            pExpr.iColumn = pCol.iColumn;
+            pExpr.flags = pExpr.flags & bnot (EP_Skip | EP_Collate | EP_Unlikely);
+            return WRC_Prune;
+        }
+        None => {}
+    }
+    return WRC_Continue;
+}
+
+# Convert every pAggInfo.aFunc[].pExpr such that any node within those expressions that matches a term of the
+# pAggInfo.aCol[] array is converted into a TK_AGG_COLUMN that reads that column.
+# C: aggregateConvertIndexedExprRefToColumn
+safe func aggregateConvertIndexedExprRefToColumn(pAggInfo: AggInfo): void {
+    let w = Walker();
+    w.xExprCallback = aggregateIdxEprRefToColCallback;
+    for (i in 0..pAggInfo.aFunc.len()) {
+        walkExpr(w, pAggInfo.aFunc[i].pFExpr);
+    }
+}
+
+# Allocate a block of registers so that there is one register for each pAggInfo.aCol[] and pAggInfo.aFunc[]
+# entry in pAggInfo. The first register is stored in pAggInfo.iFirstReg.
+# C: assignAggregateRegisters
+safe func assignAggregateRegisters(pParse0: Parse, pAggInfo0: AggInfo): void {
+    let pParse = pParse0;
+    let pAggInfo = pAggInfo0;
+    pAggInfo.iFirstReg = pParse.nMem + 1;
+    pParse.nMem += pAggInfo.aCol.len() + pAggInfo.aFunc.len();
+}
+
+# Generate code that will reset the AggInfo object to its initial state: the accumulator registers become NULL,
+# and the ephemeral tables of DISTINCT and ORDER BY aggregates are opened.
+# C: resetAccumulator
+safe func resetAccumulator(pParse: Parse, pAggInfo: AggInfo): void {
+    let v = pParse.pVdbe.unwrap();
+    let nReg = pAggInfo.aFunc.len() + pAggInfo.aCol.len();
+    if (nReg == 0) {
+        return;
+    }
+    if (pParse.nErr != 0) {
+        return;
+    }
+    addOp3(v, OP_Null, 0, pAggInfo.iFirstReg, pAggInfo.iFirstReg + nReg - 1);
+    for (i in 0..pAggInfo.aFunc.len()) {
+        let pFunc = pAggInfo.aFunc[i];
+        let pE = pFunc.pFExpr.unwrap();
+        let zName = pFunc.pFunc.unwrap().zName;
+        if (pFunc.iDistinct >= 0) {
+            var nList = 0;
+            match (pE.pList) {
+                Some(l) => {
+                    nList = l.a.len();
+                }
+                None => {}
+            }
+            if (nList != 1) {
+                errorMsg(pParse, "DISTINCT aggregates must have exactly one argument", []);
+                pFunc.iDistinct = -1;
+            } else {
+                let pKeyInfo = keyInfoFromExprList(pParse, pE.pList.unwrap(), 0, 0);
+                pFunc.iDistAddr = addOp4KeyInfo(v, OP_OpenEphemeral, pFunc.iDistinct, 0, 0, pKeyInfo);
+                vdbeExplain(pParse, false, "USE TEMP B-TREE FOR %s(DISTINCT)", [PrintfArg.Text(zName)]);
+            }
+        }
+        if (pFunc.iOBTab >= 0) {
+            let pOBList = pE.pLeft.unwrap().pList.unwrap();
+            var nExtra = 0;
+            if (!pFunc.bOBUnique) {
+                # One extra column for the OP_Sequence
+                nExtra += 1;
+            }
+            if (pFunc.bOBPayload) {
+                # extra columns for the function arguments
+                nExtra += pE.pList.unwrap().a.len();
+            }
+            if (pFunc.bUseSubtype) {
+                nExtra += pE.pList.unwrap().a.len();
+            }
+            let pKeyInfo = keyInfoFromExprList(pParse, pOBList, 0, nExtra);
+            if (!pFunc.bOBUnique && pParse.nErr == 0) {
+                match (pKeyInfo) {
+                    Some(k0) => {
+                        let k = k0;
+                        k.nKeyField += 1;
+                    }
+                    None => {}
+                }
+            }
+            addOp4KeyInfo(v, OP_OpenEphemeral, pFunc.iOBTab, pOBList.a.len() + nExtra, 0, pKeyInfo);
+            vdbeExplain(pParse, false, "USE TEMP B-TREE FOR %s(ORDER BY)", [PrintfArg.Text(zName)]);
+        }
+    }
+}
+
+# Invoke the OP_AggFinalize opcode for every aggregate function in the AggInfo structure. For an ORDER BY
+# aggregate, the calls to OP_AggStep were deferred: its inputs were stored in the ephemeral table pF.iOBTab, and
+# are extracted here in ORDER BY order for the calls to OP_AggStep before the OP_AggFinal.
+# C: finalizeAggFunctions
+safe func finalizeAggFunctions(pParse: Parse, pAggInfo: AggInfo): void {
+    let v = pParse.pVdbe.unwrap();
+    for (i in 0..pAggInfo.aFunc.len()) {
+        let pF = pAggInfo.aFunc[i];
+        let pFExpr = pF.pFExpr.unwrap();
+        let pList = pFExpr.pList;
+        if (pF.iOBTab >= 0) {
+            let nArg = pList.unwrap().a.len();
+            let regAgg = getTempRange(pParse, nArg);
+            var nKey = 0;
+            if (pF.bOBPayload) {
+                nKey = pFExpr.pLeft.unwrap().pList.unwrap().a.len();
+                if (!pF.bOBUnique) {
+                    nKey += 1;
+                }
+            }
+            let iTop = addOp1(v, OP_Rewind, pF.iOBTab);
+            var j = nArg - 1;
+            while (j >= 0) {
+                addOp3(v, OP_Column, pF.iOBTab, nKey + j, regAgg + j);
+                j -= 1;
+            }
+            if (pF.bUseSubtype) {
+                let regSubtype = getTempReg(pParse);
+                var iBaseCol = nKey + nArg;
+                if (!pF.bOBPayload && !pF.bOBUnique) {
+                    iBaseCol += 1;
+                }
+                j = nArg - 1;
+                while (j >= 0) {
+                    addOp3(v, OP_Column, pF.iOBTab, iBaseCol + j, regSubtype);
+                    addOp2(v, OP_SetSubtype, regSubtype, regAgg + j);
+                    j -= 1;
+                }
+                releaseTempReg(pParse, regSubtype);
+            }
+            addOp3(v, OP_AggStep, 0, regAgg, aggInfoFuncReg(pAggInfo, i));
+            match (pF.pFunc) {
+                Some(f) => {
+                    appendP4Func(v, f);
+                }
+                None => {}
+            }
+            changeP5(v, nArg);
+            addOp2(v, OP_Next, pF.iOBTab, iTop + 1);
+            jumpHere(v, iTop);
+            releaseTempRange(pParse, regAgg, nArg);
+        }
+        var nList = 0;
+        match (pList) {
+            Some(l) => {
+                nList = l.a.len();
+            }
+            None => {}
+        }
+        addOp2(v, OP_AggFinal, aggInfoFuncReg(pAggInfo, i), nList);
+        match (pF.pFunc) {
+            Some(f) => {
+                appendP4Func(v, f);
+            }
+            None => {}
+        }
+    }
+}
+
+# Generate code that will update the accumulator memory cells for an aggregate based on the current cursor
+# position.
+#
+# If regAcc is non-zero and there are no min() or max() aggregates in pAggInfo, then only populate the
+# pAggInfo.nAccumulator accumulator registers if regAcc contains 0.
+# C: updateAccumulator
+safe func updateAccumulator(pParse0: Parse, regAcc: int, pAggInfo0: AggInfo, eDistinctType: int): void {
+    let pParse = pParse0;
+    let pAggInfo = pAggInfo0;
+    let v = pParse.pVdbe.unwrap();
+    var regHit = 0;
+    var addrHitTest = 0;
+    if (pParse.nErr != 0) {
+        return;
+    }
+    pAggInfo.directMode = true;
+    for (i in 0..pAggInfo.aFunc.len()) {
+        let pF = pAggInfo.aFunc[i];
+        let pFExpr = pF.pFExpr.unwrap();
+        let funcFlags = pF.pFunc.unwrap().funcFlags;
+        var nArg = 0;
+        var addrNext = 0;
+        var regAgg = 0;
+        var regAggSz = 0;
+        var regDistinct = 0;
+        let pList = pFExpr.pList;
+        if ((pFExpr.flags & EP_WinFunc) != 0) {
+            let pFilter = pFExpr.pWin.unwrap().pFilter;
+            if (pAggInfo.nAccumulator != 0 && (funcFlags & SQLITE_FUNC_NEEDCOLL) != 0 && regAcc != 0) {
+                # If regAcc==0, there there exists some min() or max() function without a FILTER clause that will
+                # ensure the magnet registers are populated.
+                if (regHit == 0) {
+                    pParse.nMem += 1;
+                    regHit = pParse.nMem;
+                }
+                # If this is the first row of the group (regAcc contains 0), clear the "magnet" register regHit
+                # so that the accumulator registers are populated if the FILTER clause jumps over the the
+                # invocation of min() or max() altogether. Or, if this is not the first row (regAcc contains 1),
+                # set the magnet register so that the accumulators are not populated unless the min()/max() is
+                # invoked and indicates that they should be.
+                addOp2(v, OP_Copy, regAcc, regHit);
+            }
+            addrNext = makeLabel(pParse);
+            exprIfFalse(pParse, pFilter, addrNext, SQLITE_JUMPIFNULL);
+        }
+        if (pF.iOBTab >= 0) {
+            # Instead of invoking AggStep, we must push the arguments that would have been passed to AggStep onto
+            # the sorting table.
+            let l = pList.unwrap();
+            nArg = l.a.len();
+            let pOBList = pFExpr.pLeft.unwrap().pList.unwrap();
+            regAggSz = pOBList.a.len();
+            if (!pF.bOBUnique) {
+                # One register for OP_Sequence
+                regAggSz += 1;
+            }
+            if (pF.bOBPayload) {
+                regAggSz += nArg;
+            }
+            if (pF.bUseSubtype) {
+                regAggSz += nArg;
+            }
+            # One extra register to hold result of MakeRecord
+            regAggSz += 1;
+            regAgg = getTempRange(pParse, regAggSz);
+            regDistinct = regAgg;
+            exprCodeExprList(pParse, pOBList, regAgg, 0, SQLITE_ECEL_DUP);
+            var jj = pOBList.a.len();
+            if (!pF.bOBUnique) {
+                addOp2(v, OP_Sequence, pF.iOBTab, regAgg + jj);
+                jj += 1;
+            }
+            if (pF.bOBPayload) {
+                regDistinct = regAgg + jj;
+                exprCodeExprList(pParse, l, regDistinct, 0, SQLITE_ECEL_DUP);
+                jj += nArg;
+            }
+            if (pF.bUseSubtype) {
+                let regBase = if (pF.bOBPayload) { regDistinct } else { regAgg };
+                for (kk in 0..nArg) {
+                    addOp2(v, OP_GetSubtype, regBase + kk, regAgg + jj);
+                    jj += 1;
+                }
+            }
+        } else {
+            match (pList) {
+                Some(l) => {
+                    nArg = l.a.len();
+                    regAgg = getTempRange(pParse, nArg);
+                    regDistinct = regAgg;
+                    exprCodeExprList(pParse, l, regAgg, 0, SQLITE_ECEL_DUP);
+                }
+                None => {
+                    nArg = 0;
+                    regAgg = 0;
+                }
+            }
+        }
+        if (pF.iDistinct >= 0 && pList != None) {
+            if (addrNext == 0) {
+                addrNext = makeLabel(pParse);
+            }
+            pF.iDistinct = codeDistinct(pParse, eDistinctType, pF.iDistinct, addrNext, pList.unwrap(), regDistinct);
+        }
+        if (pF.iOBTab >= 0) {
+            # Insert a new record into the ORDER BY table
+            addOp3(v, OP_MakeRecord, regAgg, regAggSz - 1, regAgg + regAggSz - 1);
+            addOp4Int(v, OP_IdxInsert, pF.iOBTab, regAgg + regAggSz - 1, regAgg, regAggSz - 1);
+            releaseTempRange(pParse, regAgg, regAggSz);
+        } else {
+            # Invoke the AggStep function
+            if ((funcFlags & SQLITE_FUNC_NEEDCOLL) != 0) {
+                var pColl: Option[CollSeq] = None;
+                let l = pList.unwrap();
+                var j = 0;
+                while (pColl == None && j < nArg) {
+                    pColl = exprCollSeq(pParse, l.a[j].pExpr.unwrap());
+                    j += 1;
+                }
+                if (pColl == None) {
+                    pColl = pParse.db.pDfltColl;
+                }
+                if (regHit == 0 && pAggInfo.nAccumulator != 0) {
+                    pParse.nMem += 1;
+                    regHit = pParse.nMem;
+                }
+                addOp4Coll(v, OP_CollSeq, regHit, 0, 0, pColl);
+            }
+            addOp3(v, OP_AggStep, 0, regAgg, aggInfoFuncReg(pAggInfo, i));
+            match (pF.pFunc) {
+                Some(f) => {
+                    appendP4Func(v, f);
+                }
+                None => {}
+            }
+            changeP5(v, nArg);
+            releaseTempRange(pParse, regAgg, nArg);
+        }
+        if (addrNext != 0) {
+            resolveLabel(pParse, v, addrNext);
+        }
+    }
+    if (regHit == 0 && pAggInfo.nAccumulator != 0) {
+        regHit = regAcc;
+    }
+    if (regHit != 0) {
+        addrHitTest = addOp1(v, OP_If, regHit);
+    }
+    for (i in 0..pAggInfo.nAccumulator) {
+        exprCode(pParse, pAggInfo.aCol[i].pCExpr, aggInfoColumnReg(pAggInfo, i));
+    }
+    pAggInfo.directMode = false;
+    if (addrHitTest != 0) {
+        jumpHereOrPopInst(v, addrHitTest);
+    }
+}
+
+# Analyze the aggregate function pFunc, the only one of a query without GROUP BY or HAVING. If it is min(x) or
+# max(x), return WHERE_ORDERBY_MIN or WHERE_ORDERBY_MAX with an ORDER BY of x (ascending, NULLs last, for min;
+# descending for max) for the WHERE loop to deliver the row the function wants first. Otherwise
+# WHERE_ORDERBY_NORMAL and None.
+# C: minMaxQuery
+safe func minMaxQuery(db: Sqlite3, pFunc: Expr): (int, Option[ExprList]) {
+    var eRet = WHERE_ORDERBY_NORMAL;
+    var sortFlags = 0;
+    match (pFunc.pList) {
+        Some(pEList) => {
+            if (pEList.a.len() != 1 || (pFunc.flags & EP_WinFunc) != 0
+                || (db.dbOptFlags & SQLITE_MinMaxOpt) != 0) {
+                return (eRet, None);
+            }
+            let zFunc = pFunc.zToken.unwrap();
+            if (strICmp(zFunc, textBytes("min")) == 0) {
+                eRet = WHERE_ORDERBY_MIN;
+                if (exprCanBeNull(pEList.a[0].pExpr.unwrap())) {
+                    sortFlags = KEYINFO_ORDER_BIGNULL;
+                }
+            } else if (strICmp(zFunc, textBytes("max")) == 0) {
+                eRet = WHERE_ORDERBY_MAX;
+                sortFlags = KEYINFO_ORDER_DESC;
+            } else {
+                return (eRet, None);
+            }
+            let pOrderBy = exprListDup(Some(pEList), 0);
+            match (pOrderBy) {
+                Some(ob) => {
+                    ob.a[0].sortFlags = sortFlags;
+                }
+                None => {}
+            }
+            return (eRet, pOrderBy);
+        }
+        None => {}
+    }
+    return (eRet, None);
+}
+
+# The select statement passed as the first argument is an aggregate query. If it is a query of the form
+#
+#     SELECT count(*) FROM <tbl>
+#
+# where <tbl> is an ordinary table, return that table; otherwise None.
+# C: isSimpleCount
+safe func isSimpleCount(p: Select, pAggInfo: AggInfo): Option[Table] {
+    let pSrc = p.pSrc.unwrap();
+    let pEList = p.pEList.unwrap();
+    if (p.pWhere != None || pEList.a.len() != 1 || pSrc.a.len() != 1 || pSrc.a[0].pSelect != None
+        || pAggInfo.aFunc.len() != 1 || p.pHaving != None) {
+        return None;
+    }
+    if (!isOrdinaryTable(pSrc.a[0].pTab.unwrap())) {
+        return None;
+    }
+    let pExpr = pEList.a[0].pExpr.unwrap();
+    if (pExpr.op != TK_AGG_FUNCTION) {
+        return None;
+    }
+    match (pExpr.pAggInfo) {
+        Some(a) => {
+            if (a != pAggInfo) {
+                return None;
+            }
+        }
+        None => {
+            return None;
+        }
+    }
+    if ((pAggInfo.aFunc[0].pFunc.unwrap().funcFlags & SQLITE_FUNC_COUNT) == 0) {
+        return None;
+    }
+    if ((pExpr.flags & (EP_Distinct | EP_WinFunc)) != 0) {
+        return None;
+    }
+    return pSrc.a[0].pTab;
+}
+
+# Add a single OP_Explain instruction to the VDBE to explain a simple count(*) query ("SELECT count(*) FROM
+# pTab").
+# C: explainSimpleCount
+safe func explainSimpleCount(pParse: Parse, pTab: Table, pIdx: Option[Index]): void {
+    if (pParse.explain == 2) {
+        var bCover = false;
+        var zIdx: list[uint8] = [];
+        match (pIdx) {
+            Some(x) => {
+                bCover = hasRowid(pTab) || !isPrimaryKeyIndex(x);
+                zIdx = x.zName;
+            }
+            None => {}
+        }
+        let zUsing = if (bCover) { " USING COVERING INDEX " } else { "" };
+        if (!bCover) {
+            zIdx = [];
+        }
+        vdbeExplain(pParse, false, "SCAN %s%s%s",
+                    [PrintfArg.Text(pTab.zName), PrintfArg.Text(textBytes(zUsing)), PrintfArg.Text(zIdx)]);
+    }
+}
+
+# C: ExprAlwaysFalse
+safe func exprAlwaysFalse(e: Expr): bool {
+    return (e.flags & (EP_OuterON | EP_IsFalse)) == EP_IsFalse;
+}
+
+# sqlite3WalkExpr() callback used by havingToWhere().
+#
+# If the node passed to the callback is a TK_AND node, return WRC_Continue to tell sqlite3WalkExpr() to iterate
+# through it's children. Otherwise, if pExpr is a constant or depends only on the GROUP BY terms, move it to the
+# WHERE clause: its node becomes the constant 1 and the WHERE clause gets the term.
+# C: havingToWhereExprCb
+safe func havingToWhereExprCb(pWalker0: Walker, pExpr0: Expr): int {
+    let pWalker = pWalker0;
+    let pExpr = pExpr0;
+    if (pExpr.op != TK_AND) {
+        let pS = pWalker.pSelect.unwrap();
+        let pParse = pWalker.pParse.unwrap();
+        # This routine is called before the HAVING clause of the current SELECT is analyzed for aggregates. So if
+        # pExpr.pAggInfo is set here, it indicates that the expression is a correlated reference to a column from
+        # an outer aggregate query, or an aggregate function that belongs to an outer query. Do not move the
+        # expression to the WHERE clause in this obscure case, as doing so may corrupt the outer Select
+        # statements AggInfo structure.
+        if (exprIsConstantOrGroupBy(pParse, Some(pExpr), pS.pGroupBy.unwrap()) && !exprAlwaysFalse(pExpr)
+            && pExpr.pAggInfo == None) {
+            let db = pParse.db;
+            let pNew = exprStr(db, TK_INTEGER, Some(textBytes("1")));
+            let pWhere = pS.pWhere;
+            # SWAP(Expr, *pNew, *pExpr)
+            let temp = Expr(0);
+            exprCopyAll(temp, pNew);
+            exprCopyAll(pNew, pExpr);
+            exprCopyAll(pExpr, temp);
+            pS.pWhere = exprAnd(pParse, pWhere, Some(pNew));
+            pWalker.eCode = 1;
+        }
+        return WRC_Prune;
+    }
+    return WRC_Continue;
+}
+
+# Move all terms of the HAVING clause of p that do not refer to aggregates (constants, and those that depend
+# only on the GROUP BY terms) into the WHERE clause, where they filter rows before they are grouped.
+# C: havingToWhere
+safe func havingToWhere(pParse: Parse, p: Select): void {
+    let sWalker = Walker();
+    let oParse: Option[Parse] = Some(pParse);
+    sWalker.pParse = oParse;
+    sWalker.xExprCallback = havingToWhereExprCb;
+    let oSelect: Option[Select] = Some(p);
+    sWalker.pSelect = oSelect;
+    walkExpr(sWalker, p.pHaving);
+}
+
+# The ORDER BY of the min/max optimization: minMaxQuery of the only aggregate function of a query without GROUP
+# BY or HAVING, else WHERE_ORDERBY_NORMAL and None.
+# Part of C's sqlite3Select.
+safe func selectMinMax(db: Sqlite3, p: Select, pAggInfo: AggInfo): (int, Option[ExprList]) {
+    if (p.pGroupBy == None && p.pHaving == None && pAggInfo.aFunc.len() == 1) {
+        return minMaxQuery(db, pAggInfo.aFunc[0].pFExpr.unwrap());
+    }
+    return (WHERE_ORDERBY_NORMAL, None);
+}
+
+# For a GROUP BY query whose only aggregate function is a DISTINCT one: the GROUP BY terms followed by the
+# function's argument, for the WHERE loop to deliver the rows distinct; else None.
+# Part of C's sqlite3Select.
+safe func groupByDistinctList(pParse: Parse, pGroupBy: ExprList, pAggInfo: AggInfo): Option[ExprList] {
+    if (pAggInfo.aFunc.len() != 1 || pAggInfo.aFunc[0].iDistinct < 0) {
+        return None;
+    }
+    match (pAggInfo.aFunc[0].pFExpr) {
+        Some(pFExpr) => {
+            if ((pFExpr.flags & EP_xIsSelect) == 0) {
+                match (pFExpr.pList) {
+                    Some(pList) => {
+                        let pExpr = exprDup(pParse.db, pList.a[0].pExpr, 0);
+                        let pDistinct = exprListDup(Some(pGroupBy), 0);
+                        return exprListAppend(pParse, pDistinct, pExpr);
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+# The index that "SELECT count(*) FROM pTab" counts the entries of: the one with the lowest scan cost, or None
+# for the table itself. Do not do a full scan of an unordered index (2011-04-15), nor count the entries in a
+# partial index (2013-10-03).
+# Part of C's sqlite3Select.
+safe func simpleCountIndex(pTab: Table, notIndexed: bool): Option[Index] {
+    var pBest: Option[Index] = None;
+    if (!hasRowid(pTab)) {
+        pBest = primaryKeyIndex(pTab);
+    }
+    if (!notIndexed) {
+        var pIdxOpt = pTab.pIndex;
+        while (pIdxOpt != None) {
+            match (pIdxOpt) {
+                Some(pIdx) => {
+                    pIdxOpt = pIdx.pNext;
+                    var better = true;
+                    match (pBest) {
+                        Some(b) => {
+                            better = pIdx.szIdxRow < b.szIdxRow;
+                        }
+                        None => {}
+                    }
+                    if (pIdx.bUnordered == 0 && pIdx.szIdxRow < pTab.szTabRow && pIdx.pPartIdxWhere == None
+                        && better) {
+                        pBest = Some(pIdx);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    return pBest;
+}
+
+# The aggregate query with a GROUP BY clause, after its aggregates are analyzed: the loop that delivers the rows
+# in GROUP BY order (through a sorter when no index delivers them so), the comparison of each row's GROUP BY
+# terms with the previous row's, and the subroutines that output a group's row and reset the accumulators.
+# Returns 1 where C goes to select_end (the WHERE loop could not be planned), else 0.
+# Part of C's sqlite3Select.
+safe func selectCodeGroupBy(pParse0: Parse, p: Select, pDest: SelectDest, pTabList: SrcList, pWhere: Option[Expr],
+                            pGroupBy: ExprList, pHaving: Option[Expr], sSort0: SortCtx, sDistinct: DistinctCtx,
+                            pAggInfo0: AggInfo, sNC: NameContext, addrEnd: int, orderByGrp: bool): int {
+    let pParse = pParse0;
+    let sSort = sSort0;
+    let pAggInfo = pAggInfo0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    var eDist = WHERE_DISTINCT_NOOP;
+    var groupBySort = false;
+    var sortPTab = 0;
+    var sortOut = 0;
+    let nGroupBy = pGroupBy.a.len();
+
+    let pDistinct = groupByDistinctList(pParse, pGroupBy, pAggInfo);
+    let distFlag = if (pDistinct != None) { WHERE_WANT_DISTINCT | WHERE_AGG_DISTINCT } else { 0 };
+
+    # If there is a GROUP BY clause we might need a sorting index to implement it. Allocate that sorting index
+    # now. If it turns out that we do not need it after all, the OP_SorterOpen instruction will be converted into
+    # a Noop.
+    pAggInfo.sortingIdx = pParse.nTab;
+    pParse.nTab += 1;
+    let pKeyInfo = keyInfoFromExprList(pParse, pGroupBy, 0, pAggInfo.aCol.len());
+    let addrSortingIdx = addOp4KeyInfo(v, OP_SorterOpen, pAggInfo.sortingIdx, pAggInfo.nSortingColumn, 0,
+                                       pKeyInfo);
+
+    # Initialize memory locations used by GROUP BY aggregate processing
+    pParse.nMem += 1;
+    let iUseFlag = pParse.nMem;
+    pParse.nMem += 1;
+    let iAbortFlag = pParse.nMem;
+    pParse.nMem += 1;
+    let regOutputRow = pParse.nMem;
+    var addrOutputRow = makeLabel(pParse);
+    pParse.nMem += 1;
+    let regReset = pParse.nMem;
+    let addrReset = makeLabel(pParse);
+    let iAMem = pParse.nMem + 1;
+    pParse.nMem += nGroupBy;
+    let iBMem = pParse.nMem + 1;
+    pParse.nMem += nGroupBy;
+    addOp2(v, OP_Integer, 0, iAbortFlag);
+    addOp3(v, OP_Null, 0, iAMem, iAMem + nGroupBy - 1);
+
+    # Begin a loop that will extract all source rows in GROUP BY order. This might involve two separate loops with
+    # an OP_Sort in between, or it might be a single loop that uses an index to extract information in the right
+    # order to begin with.
+    addOp2(v, OP_Gosub, regReset, addrReset);
+    var wctrlFlags = if (sDistinct.isTnct == 2) { WHERE_DISTINCTBY } else { WHERE_GROUPBY };
+    if (orderByGrp) {
+        wctrlFlags = wctrlFlags | WHERE_SORTBYGROUP;
+    }
+    let pWInfoOpt = whereBegin(pParse, pTabList, pWhere, Some(pGroupBy), pDistinct, Some(p), wctrlFlags | distFlag,
+                               0);
+    match (pWInfoOpt) {
+        None => {
+            return 1;
+        }
+        Some(pWInfo) => {
+            if (pParse.pIdxEpr != None) {
+                optimizeAggregateUseOfIndexedExpr(pParse, p, pAggInfo, sNC);
+            }
+            assignAggregateRegisters(pParse, pAggInfo);
+            eDist = whereIsDistinct(pWInfo);
+            if (whereIsOrdered(pWInfo) == nGroupBy) {
+                # The optimizer is able to deliver rows in group by order so we do not have to sort. The
+                # OP_OpenEphemeral table will be cancelled later because we still need to use the pKeyInfo
+                groupBySort = false;
+            } else {
+                # Rows are coming out in undetermined order. We have to push each row into a sorting index,
+                # terminate the first loop, then loop over the sorting index in order to get the output in sorted
+                # order
+                let zUsage = if (sDistinct.isTnct != 0 && (p.selFlags & SF_Distinct) == 0) { "DISTINCT" }
+                             else { "GROUP BY" };
+                vdbeExplain(pParse, false, "USE TEMP B-TREE FOR %s", [PrintfArg.Text(textBytes(zUsage))]);
+
+                groupBySort = true;
+                var nCol = nGroupBy;
+                var j = nGroupBy;
+                for (i in 0..pAggInfo.aCol.len()) {
+                    if (pAggInfo.aCol[i].iSorterColumn >= j) {
+                        nCol += 1;
+                        j += 1;
+                    }
+                }
+                let regBase = getTempRange(pParse, nCol);
+                exprCodeExprList(pParse, pGroupBy, regBase, 0, 0);
+                j = nGroupBy;
+                pAggInfo.directMode = true;
+                for (i in 0..pAggInfo.aCol.len()) {
+                    let pCol = pAggInfo.aCol[i];
+                    if (pCol.iSorterColumn >= j) {
+                        exprCode(pParse, pCol.pCExpr, j + regBase);
+                        j += 1;
+                    }
+                }
+                pAggInfo.directMode = false;
+                let regRecord = getTempReg(pParse);
+                addOp3(v, OP_MakeRecord, regBase, nCol, regRecord);
+                addOp2(v, OP_SorterInsert, pAggInfo.sortingIdx, regRecord);
+                releaseTempReg(pParse, regRecord);
+                releaseTempRange(pParse, regBase, nCol);
+                whereEnd(pWInfo);
+                sortPTab = pParse.nTab;
+                pParse.nTab += 1;
+                pAggInfo.sortingIdxPTab = sortPTab;
+                sortOut = getTempReg(pParse);
+                addOp3(v, OP_OpenPseudo, sortPTab, sortOut, nCol);
+                addOp2(v, OP_SorterSort, pAggInfo.sortingIdx, addrEnd);
+                pAggInfo.useSortingIdx = true;
+            }
+
+            # If there are entries in pAgggInfo.aFunc[] that contain subexpressions that are indexed (and that were
+            # previously identified and tagged in optimizeAggregateUseOfIndexedExpr()) then those subexpressions
+            # must now be converted into a TK_AGG_COLUMN node so that the value is correctly pulled from the index
+            # rather than being recomputed.
+            if (pParse.pIdxEpr != None) {
+                aggregateConvertIndexedExprRefToColumn(pAggInfo);
+            }
+
+            # If the index or temporary table used by the GROUP BY sort will naturally deliver rows in the order
+            # required by the ORDER BY clause, cancel the ephemeral table open coded earlier.
+            #
+            # This is an optimization - the correct answer should result regardless. Use the SQLITE_GroupByOrder
+            # flag with SQLITE_TESTCTRL_OPTIMIZER to disable this optimization for testing purposes.
+            if (orderByGrp && (db.dbOptFlags & SQLITE_GroupByOrder) == 0
+                && (groupBySort || whereIsSorted(pWInfo) != 0)) {
+                sSort.pOrderBy = None;
+                changeToNoop(v, sSort.addrSortIndex);
+            }
+
+            # Evaluate the current GROUP BY terms and store in b0, b1, b2... (b0 is memory location iBMem+0, b1
+            # is iBMem+1, and so forth) Then compare the current GROUP BY terms against the GROUP BY terms from
+            # the previous row currently stored in a0, a1, a2...
+            let addrTopOfLoop = currentAddr(v);
+            if (groupBySort) {
+                addOp3(v, OP_SorterData, pAggInfo.sortingIdx, sortOut, sortPTab);
+            }
+            for (j in 0..nGroupBy) {
+                if (groupBySort) {
+                    addOp3(v, OP_Column, sortPTab, j, iBMem + j);
+                } else {
+                    pAggInfo.directMode = true;
+                    exprCode(pParse, pGroupBy.a[j].pExpr, iBMem + j);
+                }
+            }
+            addOp4KeyInfo(v, OP_Compare, iAMem, iBMem, nGroupBy, keyInfoRef(pKeyInfo));
+            let addr1 = currentAddr(v);
+            addOp3(v, OP_Jump, addr1 + 1, 0, addr1 + 1);
+
+            # Generate code that runs whenever the GROUP BY changes. Changes in the GROUP BY are detected by the
+            # previous code block. If there were no changes, this block is skipped.
+            #
+            # This code copies current group by terms in b0,b1,b2,... over to a0,a1,a2. It then calls the output
+            # subroutine and resets the aggregate accumulator registers in preparation for the next GROUP BY
+            # batch.
+            exprCodeMove(pParse, iBMem, iAMem, nGroupBy);
+            addOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
+            addOp2(v, OP_IfPos, iAbortFlag, addrEnd);
+            addOp2(v, OP_Gosub, regReset, addrReset);
+
+            # Update the aggregate accumulators based on the content of the current row
+            jumpHere(v, addr1);
+            updateAccumulator(pParse, iUseFlag, pAggInfo, eDist);
+            addOp2(v, OP_Integer, 1, iUseFlag);
+
+            # End of the loop
+            if (groupBySort) {
+                addOp2(v, OP_SorterNext, pAggInfo.sortingIdx, addrTopOfLoop);
+            } else {
+                whereEnd(pWInfo);
+                changeToNoop(v, addrSortingIdx);
+            }
+        }
+    }
+
+    # Output the final row of result
+    addOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
+
+    # Jump over the subroutines
+    vdbeGoto(v, addrEnd);
+
+    # Generate a subroutine that outputs a single row of the result set. This subroutine first looks at the
+    # iUseFlag. If iUseFlag is less than or equal to zero, the subroutine is a no-op. If the processing calls for
+    # the query to abort, this subroutine increments the iAbortFlag memory location before returning in order to
+    # signal the caller to abort.
+    let addrSetAbort = currentAddr(v);
+    addOp2(v, OP_Integer, 1, iAbortFlag);
+    addOp1(v, OP_Return, regOutputRow);
+    resolveLabel(pParse, v, addrOutputRow);
+    addrOutputRow = currentAddr(v);
+    addOp2(v, OP_IfPos, iUseFlag, addrOutputRow + 2);
+    addOp1(v, OP_Return, regOutputRow);
+    finalizeAggFunctions(pParse, pAggInfo);
+    exprIfFalse(pParse, pHaving, addrOutputRow + 1, SQLITE_JUMPIFNULL);
+    let oSort: Option[SortCtx] = Some(sSort);
+    let oDistinct: Option[DistinctCtx] = Some(sDistinct);
+    selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, addrOutputRow + 1, addrSetAbort);
+    addOp1(v, OP_Return, regOutputRow);
+
+    # Generate a subroutine that will reset the group-by accumulator
+    resolveLabel(pParse, v, addrReset);
+    resetAccumulator(pParse, pAggInfo);
+    addOp2(v, OP_Integer, 0, iUseFlag);
+    addOp1(v, OP_Return, regReset);
+
+    if (distFlag != 0 && eDist != WHERE_DISTINCT_NOOP) {
+        let pF = pAggInfo.aFunc[0];
+        fixDistinctOpenEph(pParse, eDist, pF.iDistinct, pF.iDistAddr);
+    }
+    return 0;
+}
+
+# The aggregate query without GROUP BY, after its aggregates are analyzed: its one row of output. "SELECT
+# count(*) FROM <tbl>" counts the entries of the table or of one of its indexes (OP_Count); otherwise a loop
+# updates the accumulators, which is the min/max optimization's loop when minMaxFlag says so. Returns 1 where C
+# goes to select_end (the WHERE loop could not be planned), else 0.
+# Part of C's sqlite3Select.
+safe func selectCodeAggNoGroupBy(pParse0: Parse, p: Select, pDest: SelectDest, pTabList: SrcList,
+                                 pWhere: Option[Expr], pHaving: Option[Expr], sSort0: SortCtx, pAggInfo0: AggInfo,
+                                 addrEnd: int, minMaxFlag: int, pMinMaxOrderBy: Option[ExprList]): int {
+    let pParse = pParse0;
+    let sSort = sSort0;
+    let pAggInfo = pAggInfo0;
+    let v = pParse.pVdbe.unwrap();
+    match (isSimpleCount(p, pAggInfo)) {
+        Some(pTab) => {
+            # If isSimpleCount() returns a pointer to a Table structure, then the SQL statement is of the form:
+            #
+            #   SELECT count(*) FROM <tbl>
+            #
+            # where the Table structure returned represents table <tbl>.
+            #
+            # This statement is so common that it is optimized specially. The OP_Count instruction is executed
+            # either on the intkey table that contains the data for table <tbl> or on one of its indexes. It is
+            # better to execute the op on an index, as indexes are almost always spread across less pages than
+            # their corresponding tables.
+            let iDb = schemaToIndex(pParse.db, pTab.pSchema);
+            # Cursor to scan b-tree
+            let iCsr = pParse.nTab;
+            pParse.nTab += 1;
+            # Root page of scanned b-tree
+            var iRoot = pTab.tnum;
+            codeVerifySchema(pParse, iDb);
+            tableLock(pParse, iDb, pTab.tnum, 0, pTab.zName);
+
+            # Search for the index that has the lowest scan cost. In practice the KeyInfo structure will not be
+            # used. It is only passed to keep OP_OpenRead happy.
+            let pBest = simpleCountIndex(pTab, p.pSrc.unwrap().a[0].notIndexed);
+            var pKeyInfo: Option[KeyInfo] = None;
+            match (pBest) {
+                Some(b) => {
+                    iRoot = b.tnum;
+                    pKeyInfo = keyInfoOfIndex(pParse, b);
+                }
+                None => {}
+            }
+
+            # Open a read-only cursor, execute the OP_Count, close the cursor.
+            addOp4Int(v, OP_OpenRead, iCsr, iRoot, iDb, 1);
+            if (pKeyInfo != None) {
+                changeP4KeyInfo(v, -1, pKeyInfo);
+            }
+            assignAggregateRegisters(pParse, pAggInfo);
+            addOp2(v, OP_Count, iCsr, aggInfoFuncReg(pAggInfo, 0));
+            addOp1(v, OP_Close, iCsr);
+            explainSimpleCount(pParse, pTab, pBest);
+        }
+        None => {
+            # "populate accumulators" flag
+            var regAcc = 0;
+            var pDistinct: Option[ExprList] = None;
+            var distFlag = 0;
+
+            # If there are accumulator registers but no min() or max() functions without FILTER clauses, allocate
+            # register regAcc. Register regAcc will contain 0 the first time the inner loop runs, and 1
+            # thereafter. The code generated by updateAccumulator() uses this to ensure that the accumulator
+            # registers are (a) updated only once if there are no min() or max functions or (b) always updated
+            # for the first row visited by the aggregate, so that they are updated at least once even if the
+            # FILTER clause means the min() or max() function visits zero rows.
+            let nFunc = pAggInfo.aFunc.len();
+            if (pAggInfo.nAccumulator != 0) {
+                var i = 0;
+                while (i < nFunc) {
+                    let pF = pAggInfo.aFunc[i];
+                    if ((pF.pFExpr.unwrap().flags & EP_WinFunc) == 0
+                        && (pF.pFunc.unwrap().funcFlags & SQLITE_FUNC_NEEDCOLL) != 0) {
+                        break;
+                    }
+                    i += 1;
+                }
+                if (i == nFunc) {
+                    pParse.nMem += 1;
+                    regAcc = pParse.nMem;
+                    addOp2(v, OP_Integer, 0, regAcc);
+                }
+            } else if (nFunc == 1 && pAggInfo.aFunc[0].iDistinct >= 0) {
+                pDistinct = pAggInfo.aFunc[0].pFExpr.unwrap().pList;
+                if (pDistinct != None) {
+                    distFlag = WHERE_WANT_DISTINCT | WHERE_AGG_DISTINCT;
+                }
+            }
+            assignAggregateRegisters(pParse, pAggInfo);
+
+            # This case runs if the aggregate has no GROUP BY clause. The processing is much simpler since there
+            # is only a single row of output.
+            resetAccumulator(pParse, pAggInfo);
+
+            # If this query is a candidate for the min/max optimization, then minMaxFlag will have been
+            # previously set to either WHERE_ORDERBY_MIN or WHERE_ORDERBY_MAX and pMinMaxOrderBy will be an
+            # appropriate ORDER BY expression for the optimization.
+            let pWInfoOpt = whereBegin(pParse, pTabList, pWhere, pMinMaxOrderBy, pDistinct, Some(p),
+                                       minMaxFlag | distFlag, 0);
+            match (pWInfoOpt) {
+                None => {
+                    return 1;
+                }
+                Some(pWInfo) => {
+                    let eDist = whereIsDistinct(pWInfo);
+                    updateAccumulator(pParse, regAcc, pAggInfo, eDist);
+                    if (eDist != WHERE_DISTINCT_NOOP && nFunc > 0) {
+                        let pF = pAggInfo.aFunc[0];
+                        fixDistinctOpenEph(pParse, eDist, pF.iDistinct, pF.iDistAddr);
+                    }
+                    if (regAcc != 0) {
+                        addOp2(v, OP_Integer, 1, regAcc);
+                    }
+                    if (minMaxFlag != 0) {
+                        whereMinMaxOptEarlyOut(v, pWInfo);
+                    }
+                    whereEnd(pWInfo);
+                    finalizeAggFunctions(pParse, pAggInfo);
+                }
+            }
+        }
+    }
+
+    sSort.pOrderBy = None;
+    exprIfFalse(pParse, pHaving, addrEnd, SQLITE_JUMPIFNULL);
+    selectInnerLoop(pParse, p, -1, None, None, pDest, addrEnd, addrEnd);
+    return 0;
+}
+
+# The part of sqlite3Select for a query with aggregate functions or a GROUP BY clause, or both, which C has
+# inline: the analysis of its aggregates (an AggInfo), then the query with GROUP BY (selectCodeGroupBy) or
+# without (selectCodeAggNoGroupBy). Terms of HAVING that need no aggregate move to the WHERE clause pWhere0.
+# Returns 1 where C goes to select_end, else 0.
+# Part of C's sqlite3Select.
+safe func selectCodeAggregate(pParse0: Parse, p0: Select, pDest: SelectDest, pTabList: SrcList,
+                              pWhere0: Option[Expr], pGroupByOpt: Option[ExprList], pHaving: Option[Expr],
+                              sSort: SortCtx, sDistinct: DistinctCtx): int {
+    let pParse = pParse0;
+    let p = p0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    var pWhere = pWhere0;
+    # True if the GROUP BY and ORDER BY are the same
+    var orderByGrp = false;
+
+    # Remove any and all aliases between the result set and the GROUP BY clause.
+    match (pGroupByOpt) {
+        Some(pGroupBy) => {
+            let pEList = p.pEList.unwrap();
+            for (k in 0..pEList.a.len()) {
+                pEList.a[k].iAlias = 0;
+            }
+            for (k in 0..pGroupBy.a.len()) {
+                pGroupBy.a[k].iAlias = 0;
+            }
+            if (p.nSelectRow > 66) {
+                p.nSelectRow = 66;
+            }
+
+            # If there is both a GROUP BY and an ORDER BY clause and they are identical, then it may be possible
+            # to disable the ORDER BY clause on the grounds that the GROUP BY will cause elements to come out in
+            # the correct order. It also may not - the GROUP BY might use a database index that causes rows to be
+            # grouped together as required but not actually sorted. Either way, record the fact that the ORDER BY
+            # and GROUP BY clauses are the same by setting the orderByGrp variable.
+            match (sSort.pOrderBy) {
+                Some(pOrderBy) => {
+                    if (pGroupBy.a.len() == pOrderBy.a.len()) {
+                        # The GROUP BY processing doesn't care whether rows are delivered in ASC or DESC order -
+                        # only that each group is returned contiguously. So set the ASC/DESC flags in the GROUP BY
+                        # to match those in the ORDER BY to maximize the chances of rows being delivered in an
+                        # order that makes the ORDER BY redundant.
+                        for (ii in 0..pGroupBy.a.len()) {
+                            pGroupBy.a[ii].sortFlags = pOrderBy.a[ii].sortFlags & KEYINFO_ORDER_DESC;
+                        }
+                        if (exprListCompare(Some(pGroupBy), Some(pOrderBy), -1) == 0) {
+                            orderByGrp = true;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {
+            p.nSelectRow = 0;
+        }
+    }
+
+    # Create a label to jump to when we want to abort the query
+    let addrEnd = makeLabel(pParse);
+
+    # Convert TK_COLUMN nodes into TK_AGG_COLUMN and make entries in sAggInfo for all TK_AGG_FUNCTION nodes in
+    # expressions of the SELECT statement.
+    let pAggInfo = AggInfo();
+    pAggInfo.selId = p.selId;
+    let sNC = NameContext(pParse);
+    let oSrc: Option[SrcList] = Some(pTabList);
+    sNC.pSrcList = oSrc;
+    let oInfo: Option[AggInfo] = Some(pAggInfo);
+    sNC.pAggInfo = oInfo;
+    sNC.ncFlags = NC_UAggInfo;
+    match (pGroupByOpt) {
+        Some(pGroupBy) => {
+            pAggInfo.nSortingColumn = pGroupBy.a.len();
+        }
+        None => {
+            pAggInfo.nSortingColumn = 0;
+        }
+    }
+    pAggInfo.pGroupBy = pGroupByOpt;
+    exprAnalyzeAggList(sNC, p.pEList);
+    exprAnalyzeAggList(sNC, sSort.pOrderBy);
+    if (pHaving != None) {
+        if (pGroupByOpt != None) {
+            havingToWhere(pParse, p);
+            pWhere = p.pWhere;
+        }
+        exprAnalyzeAggregates(sNC, pHaving);
+    }
+    pAggInfo.nAccumulator = pAggInfo.aCol.len();
+    let mm = selectMinMax(db, p, pAggInfo);
+    let minMaxFlag = mm.0;
+    let pMinMaxOrderBy = mm.1;
+    analyzeAggFuncArgs(pAggInfo, sNC);
+
+    # Processing for aggregates with GROUP BY is very different and much more complex than aggregates without a
+    # GROUP BY.
+    match (pGroupByOpt) {
+        Some(pGroupBy) => {
+            if (selectCodeGroupBy(pParse, p, pDest, pTabList, pWhere, pGroupBy, pHaving, sSort, sDistinct, pAggInfo,
+                                  sNC, addrEnd, orderByGrp) != 0) {
+                return 1;
+            }
+        }
+        None => {
+            if (selectCodeAggNoGroupBy(pParse, p, pDest, pTabList, pWhere, pHaving, sSort, pAggInfo, addrEnd,
+                                       minMaxFlag, pMinMaxOrderBy) != 0) {
+                return 1;
+            }
+        }
+    }
+    resolveLabel(pParse, v, addrEnd);
+    return 0;
+}
+
 # Generate byte-code for the SELECT statement given in the p argument.
 #
 # The results are returned according to the SelectDest structure. See comments in sqliteInt.h for further
@@ -2677,8 +3759,8 @@ safe func propagateConstants(pParse: Parse, p: Select): int {
 #
 # This routine does NOT free the Select structure passed in. The calling function needs to do that.
 #
-# So far (E15 s1 part A) a SELECT that is not an aggregate (part B), whose FROM clause has no subqueries or views
-# and that is not compound (E15 s2), without window functions (E17), and not the SELECT of an UPDATE FROM (E14).
+# So far (E15 s1) a SELECT whose FROM clause has no subqueries or views and that is not compound (E15 s2), without
+# window functions (E17), and not the SELECT of an UPDATE FROM (E14).
 # C: sqlite3Select
 pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     let pParse = pParse0;
@@ -2825,8 +3907,9 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
 
     # Various elements of the SELECT copied into local variables for convenience
     let pEList = p.pEList.unwrap();
-    let pWhere = p.pWhere;
+    var pWhere = p.pWhere;
     var pGroupBy = p.pGroupBy;
+    let pHaving = p.pHaving;
     let sDistinct = DistinctCtx();
     sDistinct.isTnct = if ((p.selFlags & SF_Distinct) != 0) { 1 } else { 0 };
 
@@ -2853,9 +3936,6 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         # set. Hence, isTnct represents the original setting of the SF_Distinct flag, not the current setting
         sDistinct.isTnct = 2;
         isAgg = true;
-    }
-    if (isAgg || pGroupBy != None) {
-        panic("select: aggregates and GROUP BY come with E15 s1 part B");
     }
 
     # If there is an ORDER BY clause, then create an ephemeral index to do the sorting. But this sorting ephemeral
@@ -2919,49 +3999,57 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         sDistinct.eTnctType = WHERE_DISTINCT_NOOP;
     }
 
-    # No aggregate functions and no GROUP BY clause
-    let wctrlFlags = (if (sDistinct.isTnct != 0) { WHERE_WANT_DISTINCT } else { 0 }) | (p.selFlags & SF_FixedLimit);
+    if (!isAgg && pGroupBy == None) {
+        # No aggregate functions and no GROUP BY clause
+        let wctrlFlags = (if (sDistinct.isTnct != 0) { WHERE_WANT_DISTINCT } else { 0 })
+                         | (p.selFlags & SF_FixedLimit);
 
-    # Begin the database scan.
-    let pWInfoOpt = whereBegin(pParse, pTabList, pWhere, sSort.pOrderBy, Some(pEList), Some(p), wctrlFlags,
-                               p.nSelectRow);
-    match (pWInfoOpt) {
-        None => {
+        # Begin the database scan.
+        let pWInfoOpt = whereBegin(pParse, pTabList, pWhere, sSort.pOrderBy, Some(pEList), Some(p), wctrlFlags,
+                                   p.nSelectRow);
+        match (pWInfoOpt) {
+            None => {
+                explainPop(pParse);
+                return 1;
+            }
+            Some(pWInfo) => {
+                if (whereOutputRowCount(pWInfo) < p.nSelectRow) {
+                    p.nSelectRow = whereOutputRowCount(pWInfo);
+                }
+                if (sDistinct.isTnct != 0 && whereIsDistinct(pWInfo) != 0) {
+                    sDistinct.eTnctType = whereIsDistinct(pWInfo);
+                }
+                match (sSort.pOrderBy) {
+                    Some(pOrderBy) => {
+                        sSort.nOBSat = whereIsOrdered(pWInfo);
+                        sSort.labelOBLopt = whereOrderByLimitOptLabel(pWInfo);
+                        if (sSort.nOBSat == pOrderBy.a.len()) {
+                            sSort.pOrderBy = None;
+                        }
+                    }
+                    None => {}
+                }
+
+                # If sorting index that was created by a prior OP_OpenEphemeral instruction ended up not being needed,
+                # then change the OP_OpenEphemeral into an OP_Noop.
+                if (sSort.addrSortIndex >= 0 && sSort.pOrderBy == None) {
+                    changeToNoop(v, sSort.addrSortIndex);
+                }
+
+                # Use the standard inner loop.
+                let oSort: Option[SortCtx] = Some(sSort);
+                let oDistinct: Option[DistinctCtx] = Some(sDistinct);
+                selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, whereContinueLabel(pWInfo),
+                                whereBreakLabel(pWInfo));
+
+                # End the database scan loop.
+                whereEnd(pWInfo);
+            }
+        }
+    } else {
+        if (selectCodeAggregate(pParse, p, pDest, pTabList, pWhere, pGroupBy, pHaving, sSort, sDistinct) != 0) {
             explainPop(pParse);
             return 1;
-        }
-        Some(pWInfo) => {
-            if (whereOutputRowCount(pWInfo) < p.nSelectRow) {
-                p.nSelectRow = whereOutputRowCount(pWInfo);
-            }
-            if (sDistinct.isTnct != 0 && whereIsDistinct(pWInfo) != 0) {
-                sDistinct.eTnctType = whereIsDistinct(pWInfo);
-            }
-            match (sSort.pOrderBy) {
-                Some(pOrderBy) => {
-                    sSort.nOBSat = whereIsOrdered(pWInfo);
-                    sSort.labelOBLopt = whereOrderByLimitOptLabel(pWInfo);
-                    if (sSort.nOBSat == pOrderBy.a.len()) {
-                        sSort.pOrderBy = None;
-                    }
-                }
-                None => {}
-            }
-
-            # If sorting index that was created by a prior OP_OpenEphemeral instruction ended up not being needed,
-            # then change the OP_OpenEphemeral into an OP_Noop.
-            if (sSort.addrSortIndex >= 0 && sSort.pOrderBy == None) {
-                changeToNoop(v, sSort.addrSortIndex);
-            }
-
-            # Use the standard inner loop.
-            let oSort: Option[SortCtx] = Some(sSort);
-            let oDistinct: Option[DistinctCtx] = Some(sDistinct);
-            selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, whereContinueLabel(pWInfo),
-                            whereBreakLabel(pWInfo));
-
-            # End the database scan loop.
-            whereEnd(pWInfo);
         }
     }
 
