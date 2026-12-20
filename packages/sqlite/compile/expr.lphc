@@ -6,17 +6,16 @@
 # needs and which cannot live in sqlite.compile.window without an import cycle), and what name resolution and
 # sqlite3SelectPrep need (E12 s1): the affinity, data type and collating sequence of an expression. Then, in
 # expr.c's order, its code generation (E12 s2): comparisons and vectors, the IN operator, coding expressions and
-# jumps on them, and the temporary registers; and the analysis the planner and select.c use (E12 s2): constants
-# per table and per group, implication between terms, coverage by an index. With it are the functions of other C files that it calls and that
-# cannot live in their own modules without an import cycle: select.c's sqlite3GetVdbe, build.c's
-# sqlite3CodeVerifySchema and sqlite3HaltConstraint, update.c's sqlite3ColumnDefault, and vtab.c's
+# jumps on them, and the temporary registers; and the analysis the planner and select.c use (E12 s2): constants per
+# table and per group, implication between terms, coverage by an index. With it are the functions of other C files
+# that it calls and that cannot live in their own modules without an import cycle: select.c's sqlite3GetVdbe,
+# build.c's sqlite3CodeVerifySchema and sqlite3HaltConstraint, update.c's sqlite3ColumnDefault, and vtab.c's
 # sqlite3VtabOverloadFunction (whose virtual tables come with E23).
 #
-# Not here yet: the code of subqueries (sqlite3CodeSubselect, the SELECT of IN, sqlite3FindInIndex on an existing
-# table or index), with select.c (E15 s2). Each panics where it is due. The expressions
-# of indexes (pIdxEpr, pIdxPartExpr) are read here and made by sqlite.compile.where (E16 s3). Not compiled in this
-# configuration, so not here: sqlite3ExprContainsSubquery (SQLITE_ENABLE_CURSOR_HINTS) and sqlite3NoTempsInRange
-# (SQLITE_DEBUG).
+# The code of subqueries (sqlite3CodeSubselect, sqlite3CodeRhsOfIN) calls sqlite3Select through
+# sqlite.compile.hooks. The expressions of indexes (pIdxEpr, pIdxPartExpr) are read here and made by
+# sqlite.compile.where (E16 s3). Not compiled in this configuration, so not here: sqlite3ExprContainsSubquery
+# (SQLITE_ENABLE_CURSOR_HINTS) and sqlite3NoTempsInRange (SQLITE_DEBUG).
 #
 # C frees parse trees explicitly (sqlite3ExprDelete, sqlite3ExprListDelete, ...); here ARC does, so those calls
 # are left out of the translation, as are sqlite3ParserAddCleanup and sqlite3ExprDeferredDelete. Allocation
@@ -33,7 +32,7 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_CONSTRAINT_TRIGGER, SQLITE_UTF8, SQLITE_LIMIT_EXPR_DEPTH,
                            SQLITE_LIMIT_FUNCTION_ARG, SQLITE_LIMIT_VARIABLE_NUMBER, SQLITE_LIMIT_COLUMN,
                            SQLITE_SUBTYPE);
-from sqlite.db import (Sqlite3, SQLITE_TrustedSchema, SQLITE_FactorOutConst);
+from sqlite.db import (Sqlite3, SQLITE_TrustedSchema, SQLITE_FactorOutConst, schemaToIndex);
 from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, TK_SELECT_COLUMN, TK_VECTOR,
                                  TK_REGISTER, TK_COLLATE, TK_TRUEFALSE, TK_ID, TK_COLUMN, TK_AGG_FUNCTION,
                                  TK_AGG_COLUMN, TK_IF_NULL_ROW, TK_DOT, TK_RAISE, TK_VARIABLE, TK_NULL, TK_AND,
@@ -41,7 +40,7 @@ from sqlite.parse.tokens import (TK_INTEGER, TK_FUNCTION, TK_ORDER, TK_SELECT, T
                                  TK_IN, TK_CAST, TK_TRIGGER, TK_CASE, TK_CONCAT, TK_EQ, TK_NE, TK_LT, TK_LE, TK_GT,
                                  TK_GE, TK_IS, TK_ISNOT, TK_OR, TK_PLUS, TK_STAR, TK_MINUS, TK_REM, TK_BITAND,
                                  TK_BITOR, TK_SLASH, TK_LSHIFT, TK_RSHIFT, TK_BITNOT, TK_NOT, TK_ISNULL, TK_NOTNULL,
-                                 TK_EXISTS, TK_BETWEEN, TK_SPAN);
+                                 TK_EXISTS, TK_BETWEEN, TK_SPAN, TK_LIMIT, TK_ERROR);
 from sqlite.parse.token import (Token, tokenText);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgExpr, recordErrorOffsetOfExpr);
 from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdListItem, SrcList, SrcItem, Select,
@@ -67,7 +66,9 @@ from sqlite.compile.objects import (Expr, ExprList, ExprListItem, IdList, IdList
                                     IN_INDEX_NOOP_OK, IN_INDEX_MEMBERSHIP, IN_INDEX_LOOP, affinityOfType,
                                     columnExpr, primaryKeyIndex, tableColumnToIndex, tableColumnToStorage,
                                     isVirtual, hasRowid, AggInfo, AggInfoCol, AggInfoFunc, aggInfoColumnReg,
-                                    aggInfoFuncReg, NC_InAggFunc, EP_NoReduce);
+                                    aggInfoFuncReg, NC_InAggFunc, EP_NoReduce, IN_INDEX_INDEX_ASC,
+                                    IN_INDEX_INDEX_DESC, isUniqueIndex, selectDestInit, SRT_Set, SRT_Mem,
+                                    SRT_Exists);
 from sqlite.collseq import (CollSeq, isBinary);
 from sqlite.compile.callback import (findFunction, findCollSeq, getCollSeq, checkCollSeq);
 from sqlite.compile.walker import (Walker, RefSrcList, walkExpr, walkExprList, walkSelect, selectWalkFail,
@@ -77,7 +78,7 @@ from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
 from sqlite.util.ctype import (isQuote, isDigit, isXdigit, isSpace);
 from sqlite.util.util import (dequote, getInt32, atoi64, strICmp, strNICmp, atoF, decOrHexToI64, hexToBlob);
 from sqlite.vdbe.vdbeint import (Vdbe, P4_STATIC, P4_DYNAMIC);
-from sqlite.vdbe.record import (keyInfoAlloc);
+from sqlite.vdbe.record import (keyInfoAlloc, keyInfoUnref);
 from sqlite.vdbe.vdbemem import (valueFromExpr);
 from sqlite.vdbe.opcodes import (OP_Halt, OP_RealAffinity, OP_Integer, OP_ElseEq, OP_ZeroOrNull, OP_NotNull,
                                  OP_Goto, OP_Not, OP_Rewind, OP_Column, OP_Once, OP_Gosub, OP_OpenDup,
@@ -86,13 +87,15 @@ from sqlite.vdbe.opcodes import (OP_Halt, OP_RealAffinity, OP_Integer, OP_ElseEq
                                  OP_NotFound, OP_Found, OP_Next, OP_Real, OP_Int64, OP_IfNullRow, OP_Rowid,
                                  OP_VColumn, OP_Move, OP_Null, OP_Blob, OP_Variable, OP_Cast, OP_Subtract,
                                  OP_IsTrue, OP_CollSeq, OP_AddImm, OP_ClrSubtype, OP_Param, OP_SCopy, OP_If,
-                                 OP_IfNot);
+                                 OP_IfNot, OP_OpenRead);
 from sqlite.vdbe.vdbeaux import (vdbeCreate, addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4Coll,
                                  addOp4Int64, addOp4Real, addFunctionCall, makeLabel, resolveLabel, jumpHere,
-                                 currentAddr, changeP3, changeP5, changeToNoop, changeP4KeyInfo, appendP4Mem, getLastOp,
-                                 vdbeGoto, loadString, typeofColumn, mayAbort);
+                                 currentAddr, changeP3, changeP5, changeToNoop, changeP4KeyInfo, appendP4Mem,
+                                 getLastOp, vdbeGoto, loadString, typeofColumn, mayAbort, vdbeExplain);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.util.vlist import (vlistAdd, vlistNumToName, vlistNameToNum);
+from sqlite.compile.cursor import (tableLock, openTable, setP4KeyInfo);
+from sqlite.compile.hooks import (hookSelect);
 
 # C: SQLITE_DIGIT_SEPARATOR
 const DIGIT_SEPARATOR: int = 0x5F;
@@ -2375,20 +2378,22 @@ safe func inRhsIsConstant(pParse: Parse, pIn0: Expr): bool {
 }
 
 # Chooses how to search the right side of the IN operator pX: a list compared one value at a time
-# (IN_INDEX_NOOP, allowed by IN_INDEX_NOOP_OK), or an ephemeral b-tree coded here (IN_INDEX_EPH); an existing
-# table or index comes with E15. (eType, cursor or -1, rRhsHasNull, aiMap): with wantRhsHasNull, rRhsHasNull is
-# a register that is non-zero if the right side may hold a NULL, else 0; aiMap maps the fields of the left side
-# to the columns of the b-tree.
+# (IN_INDEX_NOOP, allowed by IN_INDEX_NOOP_OK), the table or an index of the SELECT of "x IN (SELECT ...)"
+# (IN_INDEX_ROWID, IN_INDEX_INDEX_ASC or IN_INDEX_INDEX_DESC), or an ephemeral b-tree coded here (IN_INDEX_EPH).
+# (eType, cursor or -1, rRhsHasNull, aiMap): with wantRhsHasNull, rRhsHasNull is a register that is non-zero if
+# the right side may hold a NULL, else 0; aiMap maps the fields of the left side to the columns of the b-tree.
 # C: sqlite3FindInIndex (prRhsHasNull NULL for !wantRhsHasNull)
 pub safe func findInIndex(pParse0: Parse, pX: Expr, inFlags: int, wantRhsHasNull: bool): (int, int, int, list[int]) {
     let pParse = pParse0;
     getVdbe(pParse);
     let v = pParse.pVdbe.unwrap();
     var eType = 0;
+    let mustBeUnique = (inFlags & IN_INDEX_LOOP) != 0;
     var iTab = pParse.nTab;
     pParse.nTab += 1;
     var prRhsHasNull = wantRhsHasNull;
     var rRhsHasNull = 0;
+    var aiMap: list[int] = [];
 
     # If the RHS of this IN(...) operator is a SELECT, and if it matters whether or not the SELECT result
     # contains NULL values, check whether or not NULL is actually possible (it may not be, for example, due to
@@ -2408,8 +2413,18 @@ pub safe func findInIndex(pParse0: Parse, pX: Expr, inFlags: int, wantRhsHasNull
 
     # Check to see if an existing table or index can be used to satisfy the query. This is preferable to
     # generating a new ephemeral table.
-    if (pParse.nErr == 0 && isCandidateForInOpt(pX) != None) {
-        panic("expr: sqlite3FindInIndex on a table or index for IN (SELECT ...) comes with E15");
+    var pCand: Option[Select] = None;
+    if (pParse.nErr == 0) {
+        pCand = isCandidateForInOpt(pX);
+    }
+    match (pCand) {
+        Some(p) => {
+            let (e, r, m) = findInExistingIndex(pParse, pX, p, iTab, mustBeUnique, prRhsHasNull);
+            eType = e;
+            rRhsHasNull = r;
+            aiMap = m;
+        }
+        None => {}
     }
 
     # If no preexisting index is available for the IN clause and IN_INDEX_NOOP is an allowed reply and the RHS
@@ -2442,10 +2457,150 @@ pub safe func findInIndex(pParse0: Parse, pX: Expr, inFlags: int, wantRhsHasNull
         pParse.nQueryLoop = savedNQueryLoop;
     }
 
-    var aiMap: list[int] = [];
-    let n = exprVectorSize(pX.pLeft.unwrap());
-    for (i in 0..n) { aiMap.push(i); }
+    if (eType != IN_INDEX_INDEX_ASC && eType != IN_INDEX_INDEX_DESC) {
+        aiMap = [];
+        let n = exprVectorSize(pX.pLeft.unwrap());
+        for (i in 0..n) {
+            aiMap.push(i);
+        }
+    }
     return (eType, iTab, rRhsHasNull, aiMap);
+}
+
+# The part of sqlite3FindInIndex that searches the table of "x IN (SELECT ...)", p, on cursor iTab: by rowid for
+# "x IN (SELECT rowid FROM table)", else with an index of the table whose columns are the SELECT's, if the IN
+# operator compares with their affinity and collating sequence (and, for mustBeUnique, the index is unique over
+# them). Returns the IN_INDEX_* (0 if neither does), the register of the NULL test for prRhsHasNull (or 0), and
+# the map of the left side's fields to the index's columns.
+# C: sqlite3FindInIndex
+safe func findInExistingIndex(pParse0: Parse, pX: Expr, p: Select, iTab: int, mustBeUnique: bool,
+                              prRhsHasNull: bool): (int, int, list[int]) {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let db = pParse.db;
+    let pEList = p.pEList.unwrap();
+    let nExpr = pEList.a.len();
+    let pTab = p.pSrc.unwrap().a[0].pTab.unwrap();
+    var eType = 0;
+    var rRhsHasNull = 0;
+    var aiMap: list[int] = [];
+    for (i in 0..nExpr) {
+        aiMap.push(0);
+    }
+
+    # Code an OP_Transaction and OP_TableLock for <table>.
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    codeVerifySchema(pParse, iDb);
+    tableLock(pParse, iDb, pTab.tnum, 0, pTab.zName);
+
+    if (nExpr == 1 && pEList.a[0].pExpr.unwrap().iColumn < 0) {
+        # The "x IN (SELECT rowid FROM table)" case
+        let iAddr = addOp0(v, OP_Once);
+        openTable(pParse, iTab, iDb, pTab, OP_OpenRead);
+        eType = IN_INDEX_ROWID;
+        vdbeExplain(pParse, false, "USING ROWID SEARCH ON TABLE %s FOR IN-OPERATOR", [PrintfArg.Text(pTab.zName)]);
+        jumpHere(v, iAddr);
+        return (eType, rRhsHasNull, aiMap);
+    }
+
+    # Check that the affinity that will be used to perform each comparison is the same as the affinity of each
+    # column in table on the RHS of the IN operator. If it not, it is not possible to use any index of the RHS
+    # table. sqlite3CompareAffinity() only returns TEXT if one side or the other has no affinity and the other
+    # side is TEXT, so a TEXT comparison is one with the column's own affinity, as a BLOB one is.
+    var affinity_ok = true;
+    var i = 0;
+    while (i < nExpr && affinity_ok) {
+        let pLhs = vectorFieldSubexpr(pX.pLeft.unwrap(), i);
+        let iCol = pEList.a[i].pExpr.unwrap().iColumn;
+        let idxaff = tableColumnAffinity(pTab, iCol);
+        let cmpaff = compareAffinity(pLhs, idxaff);
+        if (cmpaff != SQLITE_AFF_BLOB && cmpaff != SQLITE_AFF_TEXT) {
+            affinity_ok = isNumericAffinity(idxaff);
+        }
+        i += 1;
+    }
+    if (!affinity_ok) {
+        return (eType, rRhsHasNull, aiMap);
+    }
+
+    # Search for an existing index that will work for this IN operator
+    var pIdxOpt = pTab.pIndex;
+    while (eType == 0 && pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        pIdxOpt = pIdx.pNext;
+        if (pIdx.nColumn < nExpr) {
+            continue;
+        }
+        if (pIdx.pPartIdxWhere != None) {
+            continue;
+        }
+        # Maximum nColumn is BMS-2, not BMS-1, so that we can compute BITMASK(nExpr) without overflowing
+        if (pIdx.nColumn >= 64 - 1) {
+            continue;
+        }
+        if (mustBeUnique) {
+            if (pIdx.nKeyCol > nExpr || (pIdx.nColumn > nExpr && !isUniqueIndex(pIdx))) {
+                # This index is not unique over the IN RHS columns
+                continue;
+            }
+        }
+
+        # Columns of index used so far
+        var colUsed = 0;
+        i = 0;
+        while (i < nExpr) {
+            let pLhs = vectorFieldSubexpr(pX.pLeft.unwrap(), i);
+            let pRhs = pEList.a[i].pExpr.unwrap();
+            let pReq = binaryCompareCollSeq(pParse, pLhs, Some(pRhs));
+            var j = 0;
+            while (j < nExpr) {
+                if (pIdx.aiColumn[j] != pRhs.iColumn) {
+                    j += 1;
+                    continue;
+                }
+                var collOk = true;
+                match (pReq) {
+                    Some(c) => {
+                        collOk = strICmp(c.zName, pIdx.azColl[j]) == 0;
+                    }
+                    None => {}
+                }
+                if (collOk) {
+                    break;
+                }
+                j += 1;
+            }
+            if (j == nExpr) {
+                break;
+            }
+            let mCol = 1 << j;
+            # Each column used only once
+            if ((mCol & colUsed) != 0) {
+                break;
+            }
+            colUsed = colUsed | mCol;
+            aiMap[i] = j;
+            i += 1;
+        }
+
+        if (colUsed == (1 << nExpr) - 1) {
+            # If we reach this point, that means the index pIdx is usable
+            let iAddr = addOp0(v, OP_Once);
+            vdbeExplain(pParse, false, "USING INDEX %s FOR IN-OPERATOR", [PrintfArg.Text(pIdx.zName)]);
+            addOp3(v, OP_OpenRead, iTab, pIdx.tnum, iDb);
+            setP4KeyInfo(pParse, pIdx);
+            eType = IN_INDEX_INDEX_ASC + pIdx.aSortOrder[0];
+            if (prRhsHasNull) {
+                pParse.nMem += 1;
+                rRhsHasNull = pParse.nMem;
+                if (nExpr == 1) {
+                    setHasNullFlag(v, iTab, rRhsHasNull);
+                }
+            }
+            jumpHere(v, iAddr);
+        }
+    }
+    return (eType, rRhsHasNull, aiMap);
 }
 
 # The affinities the comparisons of the IN operator pExpr use, one per field of its left side (C allocates it
@@ -2487,7 +2642,7 @@ pub safe func vectorErrorMsg(pParse: Parse, pExpr: Expr): void {
 
 # Codes the right side of the IN operator pExpr into an ephemeral index b-tree on cursor iTab: once, as a
 # subroutine, unless it must be evaluated each time (a correlated subquery, a list with a non-constant term, or
-# a trigger's program). The SELECT of "x IN (SELECT ...)" comes with E15.
+# a trigger's program).
 # C: sqlite3CodeRhsOfIN
 pub safe func codeRhsOfIN(pParse0: Parse, pExpr0: Expr, iTab: int): void {
     let pParse = pParse0;
@@ -2505,6 +2660,9 @@ pub safe func codeRhsOfIN(pParse0: Parse, pExpr0: Expr, iTab: int): void {
         # have been invoked yet, so invoke it now as a subroutine.
         if ((pExpr.flags & EP_Subrtn) != 0) {
             addrOnce = addOp0(v, OP_Once);
+            if ((pExpr.flags & EP_xIsSelect) != 0) {
+                vdbeExplain(pParse, false, "REUSE LIST SUBQUERY %d", [PrintfArg.Int(pExpr.pSelect.unwrap().selId)]);
+            }
             addOp2(v, OP_Gosub, pExpr.subRegReturn, pExpr.subAddr);
             addOp2(v, OP_OpenDup, iTab, pExpr.iTable);
             jumpHere(v, addrOnce);
@@ -2529,7 +2687,33 @@ pub safe func codeRhsOfIN(pParse0: Parse, pExpr0: Expr, iTab: int): void {
     let pKeyInfo = keyInfoAlloc(pParse.db, nVal, 1);
 
     if ((pExpr.flags & EP_xIsSelect) != 0) {
-        panic("expr: sqlite3CodeRhsOfIN for IN (SELECT ...) comes with E15");
+        # Case 1:     expr IN (SELECT ...)
+        #
+        # Generate code to write the results of the select into the temporary table allocated and opened above.
+        let pSelect = pExpr.pSelect.unwrap();
+        let pEList = pSelect.pEList.unwrap();
+        let zCorr = if (addrOnce != 0) { "" } else { "CORRELATED " };
+        vdbeExplain(pParse, true, "%sLIST SUBQUERY %d",
+                    [PrintfArg.Text(textBytes(zCorr)), PrintfArg.Int(pSelect.selId)]);
+
+        # If the LHS and RHS of the IN operator do not match, that error will have been caught long before we
+        # reach this point.
+        if (pEList.a.len() == nVal) {
+            let dest = selectDestInit(SRT_Set, iTab);
+            dest.zAffSdst = Some(exprINAffinity(pParse, pExpr));
+            pSelect.iLimit = 0;
+            let pCopy = selectDup(Some(pSelect), 0).unwrap();
+            let rc = hookSelect(pParse, pCopy, dest);
+            if (rc != 0) {
+                keyInfoUnref(pKeyInfo);
+                return;
+            }
+            let k = pKeyInfo.unwrap();
+            for (i in 0..nVal) {
+                let p = vectorFieldSubexpr(pLeft, i);
+                k.aColl[i] = binaryCompareCollSeq(pParse, p, pEList.a[i].pExpr);
+            }
+        }
     } else if (pExpr.pList != None) {
         # Case 2:     expr IN (exprlist)
         #
@@ -2587,11 +2771,102 @@ pub safe func codeRhsOfIN(pParse0: Parse, pExpr0: Expr, iTab: int): void {
     }
 }
 
-# Codes a scalar subquery or EXISTS: the register of its result. Subquery code generation comes with E15.
+# Codes a scalar subquery (TK_SELECT) or an EXISTS, pX: the register of the first column of its first row, or
+# of 1 if an EXISTS finds a row, else 0; 0 after an error. The code is a subroutine, run once unless the
+# subquery is correlated (EP_VarSelect), and called where it was coded already. The query is coded with LIMIT
+# 1: any limit X it had becomes X<>0. (C names pX pExpr, which here is the name of sqlite3PExpr.)
 # C: sqlite3CodeSubselect
-pub safe func codeSubselect(pParse: Parse, pExpr: Expr): int {
+pub safe func codeSubselect(pParse0: Parse, pX0: Expr): int {
+    let pParse = pParse0;
+    let pX = pX0;
+    let v = pParse.pVdbe.unwrap();
     if (pParse.nErr != 0) { return 0; }
-    panic("expr: sqlite3CodeSubselect (subquery code generation) comes with E15");
+    let pSel = pX.pSelect.unwrap();
+
+    # If this routine has already been coded, then invoke it as a subroutine.
+    if ((pX.flags & EP_Subrtn) != 0) {
+        vdbeExplain(pParse, false, "REUSE SUBQUERY %d", [PrintfArg.Int(pSel.selId)]);
+        addOp2(v, OP_Gosub, pX.subRegReturn, pX.subAddr);
+        return pX.iTable;
+    }
+
+    # Begin coding the subroutine
+    pX.flags = pX.flags | EP_Subrtn;
+    pParse.nMem += 1;
+    pX.subRegReturn = pParse.nMem;
+    pX.subAddr = addOp2(v, OP_BeginSubrtn, 0, pX.subRegReturn) + 1;
+
+    # The evaluation of the EXISTS/SELECT must be repeated every time it is encountered if any of the following
+    # is true:
+    #    *  The right-hand side is a correlated subquery
+    #    *  The right-hand side is an expression list containing variables
+    #    *  We are inside a trigger
+    # If all of the above are false, then we can run this code just once save the results, and reuse the same
+    # result on subsequent invocations.
+    var addrOnce = 0;
+    if ((pX.flags & EP_VarSelect) == 0) {
+        addrOnce = addOp0(v, OP_Once);
+    }
+
+    # For a SELECT, generate code to put the values for all columns of the first row into an array of registers
+    # and return the index of the first register.
+    #
+    # If this is an EXISTS, write an integer 0 (not exists) or 1 (exists) into a register and return that
+    # register number.
+    #
+    # In both cases, the query is augmented with "LIMIT 1". Any preexisting limit is discarded in place of the
+    # new LIMIT 1.
+    let zCorr = if (addrOnce != 0) { "" } else { "CORRELATED " };
+    vdbeExplain(pParse, true, "%sSCALAR SUBQUERY %d",
+                [PrintfArg.Text(textBytes(zCorr)), PrintfArg.Int(pSel.selId)]);
+    var nReg = 1;
+    if (pX.op == TK_SELECT) {
+        nReg = pSel.pEList.unwrap().a.len();
+    }
+    let dest = selectDestInit(0, pParse.nMem + 1);
+    pParse.nMem += nReg;
+    if (pX.op == TK_SELECT) {
+        dest.eDest = SRT_Mem;
+        dest.iSdst = dest.iSDParm;
+        dest.nSdst = nReg;
+        addOp3(v, OP_Null, 0, dest.iSDParm, dest.iSDParm + nReg - 1);
+    } else {
+        dest.eDest = SRT_Exists;
+        addOp2(v, OP_Integer, 0, dest.iSDParm);
+    }
+    match (pSel.pLimit) {
+        Some(pLim0) => {
+            # The subquery already has a limit. If the pre-existing limit is X then make the new limit X<>0 so
+            # that the new limit is either 1 or 0
+            let pLim = pLim0;
+            let db = pParse.db;
+            let pZero = exprStr(db, TK_INTEGER, Some(textBytes("0")));
+            pZero.affExpr = SQLITE_AFF_NUMERIC;
+            pLim.pLeft = pExpr(pParse, TK_NE, exprDup(db, pLim.pLeft, 0), Some(pZero));
+        }
+        None => {
+            # If there is no pre-existing limit add a limit of 1
+            let pLimit = exprStr(pParse.db, TK_INTEGER, Some(textBytes("1")));
+            pSel.pLimit = pExpr(pParse, TK_LIMIT, Some(pLimit), None);
+        }
+    }
+    pSel.iLimit = 0;
+    if (hookSelect(pParse, pSel, dest) != 0) {
+        pX.op2 = pX.op;
+        pX.op = TK_ERROR;
+        return 0;
+    }
+    let rReg = dest.iSDParm;
+    pX.iTable = rReg;
+    pX.vvaFlags = pX.vvaFlags | EP_NoReduce;
+    if (addrOnce != 0) {
+        jumpHere(v, addrOnce);
+    }
+
+    # Subroutine return
+    addOp3(v, OP_Return, pX.subRegReturn, pX.subAddr, 1);
+    clearTempRegCache(pParse);
+    return rReg;
 }
 
 # Checks that the IN operator pIn has as many fields on its left as columns on its right: 1, with an error in
