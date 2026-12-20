@@ -7,10 +7,12 @@
 # sqlite3Select, the SELECT's code generator (selectCode), comes with E15. s1 ports the SELECT of one query: the
 # result row and its destinations (selectInnerLoop), DISTINCT, the ORDER BY sorter, LIMIT and OFFSET, the result
 # columns' names and types, OUTER JOIN strength reduction and constant propagation (part A), and aggregates with
-# and without GROUP BY, HAVING, count(*) and the min/max optimization (part B). Subqueries, views and compound
-# SELECTs (s2) and window functions (E17) panic until they come. The parser's entry point (select) still records
-# its call (decision 0006) unless setSelectCode turns the coder on, which the codegen oracle's mode 4096 does: the
-# other known-answer tests record what the parser asked for.
+# and without GROUP BY, HAVING, count(*) and the min/max optimization (part B). s2 part B ports compound SELECTs
+# (multiSelect): UNION ALL, UNION, EXCEPT and INTERSECT through temporary tables, the merge of co-routines for
+# a compound with an ORDER BY (multiSelectOrderBy) and the rows of a VALUES clause. Subqueries and views in FROM
+# and common table expressions (s2 part C) and window functions (E17) panic until they come. The parser's entry
+# point (select) still records its call (decision 0006) unless setSelectCode turns the coder on, which the codegen
+# oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
 #
 # resolve.c and build.c call back into this module (sqlite3SelectPrep, sqlite3ResultSetOfSelect, ...): those
 # calls go through sqlite.compile.hooks, which sqlite.compile.prepare's installCompiler() fills in.
@@ -20,9 +22,10 @@
 # Virtual tables come with E23.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_COLUMN, SQLITE_SELECT,
-                           SQLITE_READ);
+                           SQLITE_READ, SQLITE_NOMEM);
 from sqlite.db import (Sqlite3, schemaToIndex, SQLITE_FullColNames, SQLITE_ShortColNames, SQLITE_EnableView,
-                       SQLITE_PropagateConst, SQLITE_SimplifyJoin, SQLITE_MinMaxOpt, SQLITE_GroupByOrder);
+                       SQLITE_PropagateConst, SQLITE_SimplifyJoin, SQLITE_MinMaxOpt, SQLITE_GroupByOrder,
+                       SQLITE_BalancedMerge);
 from sqlite.parse.tokens import (TK_SELECT, TK_ASTERISK, TK_ALL, TK_INTERSECT, TK_EXCEPT, TK_UNION, TK_DOT, TK_ID,
                                  TK_COLUMN, TK_FUNCTION, TK_EQ, TK_CAST, TK_AND, TK_GE, TK_IS, TK_NULL,
                                  TK_AGG_COLUMN, TK_AGG_FUNCTION, TK_IF_NULL_ROW, TK_INTEGER);
@@ -48,17 +51,20 @@ from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprList
                                     EP_Unlikely, EP_Distinct, EP_IsFalse, EP_xIsSelect, aggInfoColumnReg,
                                     aggInfoFuncReg, SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_COUNT, KEYINFO_ORDER_BIGNULL,
                                     KEYINFO_ORDER_DESC, SQLITE_JUMPIFNULL, primaryKeyIndex, hasRowid,
-                                    isPrimaryKeyIndex);
+                                    isPrimaryKeyIndex, SF_UsesEphemeral, SF_MultiValue, EP_IntValue, OPFLAG_PERMUTE,
+                                    SelectDest);
 from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFunction, exprSetErrorOffset,
                                  isTrueOrFalse, exprSkipCollateAndLikely, selectDup, exprAffinity, exprDataType,
                                  exprCollSeq, rowidAlias, exprCode, exprCodeExprList, exprCodeMove,
                                  exprCompareCollSeq, exprDup, exprImpliesNonNullRow, exprIsConstant, exprIsInteger,
                                  exprListCompare, exprListDup, exprNNCollSeq, getTempRange, getTempReg, getVdbe,
                                  releaseTempRange, releaseTempReg, exprAnalyzeAggList, exprAnalyzeAggregates,
-                                 exprIfFalse, exprCanBeNull, exprIsConstantOrGroupBy, codeVerifySchema);
+                                 exprIfFalse, exprCanBeNull, exprIsConstantOrGroupBy, codeVerifySchema,
+                                 exprAddCollateString);
 from sqlite.compile.walker import (NameContext, Walker, walkSelect, exprWalkNoop, selectWalkNoop, WRC_Continue,
                                    WRC_Prune, WRC_Abort, walkExpr);
-from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName, exprCopyAll);
+from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName, exprCopyAll,
+                                    resolveOrderGroupBy);
 from sqlite.compile.build import (locateTableItem, viewGetColumnNames, srcListAssignCursors, srcListAppendFromTerm,
                                   affinityType, columnSetColl);
 from sqlite.compile.auth import (authCheck);
@@ -67,15 +73,16 @@ from sqlite.util.ctype import (isDigit);
 from sqlite.util.hash import (Hash);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
 from sqlite.util.random import (randomness);
-from sqlite.util.util import (strNICmp, strICmp, strIHash, strlen30, logEst);
+from sqlite.util.util import (strNICmp, strICmp, strIHash, strlen30, logEst, logEstAdd);
 from sqlite.util.treeview import (recCall, recSelect, recInt, srcItemName);
 from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4KeyInfo, changeOpcode,
                                  changeP2, changeP4Coll, changeP4KeyInfo, changeP5, changeToNoop, currentAddr,
                                  explainPop, getOp, jumpHere, makeLabel, resolveLabel, setColName, setNumCols,
-                                 vdbeExplain, vdbeGoto, appendP4Func, addOp4Coll, jumpHereOrPopInst);
+                                 vdbeExplain, vdbeGoto, appendP4Func, addOp4Coll, jumpHereOrPopInst, addOp4IntArray,
+                                 endCoroutine);
 from sqlite.btree.btreeint import (BTREE_UNORDERED);
 from sqlite.vdbe.vdbeint import (COLNAME_COLUMN, COLNAME_DATABASE, COLNAME_DECLTYPE, COLNAME_NAME, COLNAME_TABLE);
-from sqlite.vdbe.record import (keyInfoAlloc, KeyInfo, keyInfoRef);
+from sqlite.vdbe.record import (keyInfoAlloc, KeyInfo, keyInfoRef, keyInfoUnref);
 from sqlite.vdbe.opcodes import (OP_AddImm, OP_Column, OP_Compare, OP_Copy, OP_DecrJumpZero, OP_Delete, OP_Eq,
                                  OP_Explain, OP_Found, OP_Gosub, OP_IdxDelete, OP_IdxInsert, OP_IdxLE, OP_IfNot,
                                  OP_IfNotZero, OP_IfPos, OP_Insert, OP_Integer, OP_IsNull, OP_Jump, OP_Last,
@@ -84,7 +91,7 @@ from sqlite.vdbe.opcodes import (OP_AddImm, OP_Column, OP_Compare, OP_Copy, OP_D
                                  OP_SCopy, OP_Sequence, OP_SequenceTest, OP_Sort, OP_SorterData, OP_SorterInsert,
                                  OP_SorterNext, OP_SorterOpen, OP_SorterSort, OP_Yield, OP_AggStep, OP_AggFinal,
                                  OP_Count, OP_CollSeq, OP_SetSubtype, OP_GetSubtype, OP_Rewind, OP_OpenRead,
-                                 OP_Close, OP_If);
+                                 OP_Close, OP_If, OP_InitCoroutine, OP_Permutation, OP_RowData, OP_NotFound);
 from sqlite.compile.wherecode import (whereBegin, whereEnd, whereOrderByLimitOptLabel, whereMinMaxOptEarlyOut);
 from sqlite.compile.where import (whereBreakLabel, whereContinueLabel, whereIsDistinct, whereIsOrdered,
                                   whereOutputRowCount, whereIsSorted);
@@ -132,7 +139,17 @@ pub safe func selectNew(pParse0: Parse, pEList0: Option[ExprList], pSrc0: Option
 # C: findRightmost
 func findRightmost(p0: Select): Select {
     var p = p0;
-    while (p.pNext != None) { p = p.pNext.unwrap(); }
+    var bDone = false;
+    while (!bDone) {
+        match (p.pNext) {
+            Some(q) => {
+                p = q;
+            }
+            None => {
+                bDone = true;
+            }
+        }
+    }
     return p;
 }
 
@@ -407,9 +424,15 @@ safe func processJoin(pParse: Parse, p0: Select): int {
 # The name of a compound operator.
 # C: sqlite3SelectOpName
 pub func selectOpName(id: int): string {
-    if (id == TK_ALL) { return "UNION ALL"; }
-    if (id == TK_INTERSECT) { return "INTERSECT"; }
-    if (id == TK_EXCEPT) { return "EXCEPT"; }
+    if (id == TK_ALL) {
+        return "UNION ALL";
+    }
+    if (id == TK_INTERSECT) {
+        return "INTERSECT";
+    }
+    if (id == TK_EXCEPT) {
+        return "EXCEPT";
+    }
     return "UNION";
 }
 
@@ -3750,6 +3773,752 @@ safe func selectCodeAggregate(pParse0: Parse, p0: Select, pDest: SelectDest, pTa
     return 0;
 }
 
+# ---- Compound SELECTs (E15 s2 part B) ----
+
+# A copy of the SelectDest p.
+# C: the struct assignment dest = *pDest
+safe func selectDestCopy(p: SelectDest): SelectDest {
+    let d = SelectDest();
+    d.eDest = p.eDest;
+    d.iSDParm = p.iSDParm;
+    d.iSDParm2 = p.iSDParm2;
+    d.iSdst = p.iSdst;
+    d.nSdst = p.nSdst;
+    d.zAffSdst = p.zAffSdst;
+    d.pOrderBy = p.pOrderBy;
+    return d;
+}
+
+# Whether the compound SELECT p has an anchor: a term, p or one to its left, that is not recursive.
+# C: hasAnchor
+safe func hasAnchor(p0: Select): bool {
+    var p = p0;
+    while ((p.selFlags & SF_Recursive) != 0) {
+        match (p.pPrior) {
+            Some(q) => {
+                p = q;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+# The appropriate collating sequence for the iCol-th column of the result set for the compound-select statement
+# p. Return None if the column has no default collating sequence.
+#
+# The collating sequence for the compound select is taken from the left-most term of the select that has a
+# collating sequence.
+# C: multiSelectCollSeq
+safe func multiSelectCollSeq(pParse: Parse, p: Select, iCol: int): Option[CollSeq] {
+    var pRet: Option[CollSeq] = None;
+    match (p.pPrior) {
+        Some(pPrior) => {
+            pRet = multiSelectCollSeq(pParse, pPrior, iCol);
+        }
+        None => {}
+    }
+    # iCol must be less than p.pEList.nExpr. Otherwise an error would have been thrown during name resolution and
+    # we would not have gotten this far
+    let pEList = p.pEList.unwrap();
+    if (pRet == None && iCol < pEList.a.len()) {
+        pRet = exprCollSeq(pParse, pEList.a[iCol].pExpr.unwrap());
+    }
+    return pRet;
+}
+
+# The select statement passed as the second parameter is a compound SELECT with an ORDER BY clause. This function
+# allocates and returns a KeyInfo structure suitable for implementing the ORDER BY, with nExtra more columns. The
+# ORDER BY terms without a COLLATE get one, the collating sequence of their result column, so that the subqueries
+# to the left and to the right use the correct collation.
+# C: multiSelectOrderByKeyInfo
+safe func multiSelectOrderByKeyInfo(pParse: Parse, p: Select, nExtra: int): Option[KeyInfo] {
+    let pOrderBy = p.pOrderBy.unwrap();
+    let nOrderBy = pOrderBy.a.len();
+    let db = pParse.db;
+    let pRetOpt = keyInfoAlloc(db, nOrderBy + nExtra, 1);
+    match (pRetOpt) {
+        Some(pRet) => {
+            for (i in 0..nOrderBy) {
+                let pItem = pOrderBy.a[i];
+                let pTerm = pItem.pExpr.unwrap();
+                var pColl: Option[CollSeq] = None;
+                if ((pTerm.flags & EP_Collate) != 0) {
+                    pColl = exprCollSeq(pParse, pTerm);
+                } else {
+                    pColl = multiSelectCollSeq(pParse, p, pItem.iOrderByCol - 1);
+                    if (pColl == None) {
+                        pColl = db.pDfltColl;
+                    }
+                    pItem.pExpr = exprAddCollateString(pParse, pItem.pExpr, pColl.unwrap().zName);
+                }
+                pRet.aColl[i] = pColl;
+                pRet.aSortFlags[i] = pItem.sortFlags;
+            }
+        }
+        None => {}
+    }
+    return pRetOpt;
+}
+
+# Handle the special case of a compound-select that originates from a VALUES clause. By handling this as a
+# special case, we avoid deep recursion, and thus do not need to enforce the SQLITE_LIMIT_COMPOUND_SELECT on a
+# VALUES clause.
+#
+# Because the Select object originates from a VALUES clause:
+#   (1) There is no LIMIT or OFFSET or else there is a LIMIT of exactly 1
+#   (2) All terms are UNION ALL
+#   (3) There is no ORDER BY clause
+#
+# The "LIMIT of exactly 1" case of condition (1) comes about when a VALUES clause occurs within IN, as in
+# "x IN (VALUES(1),(2))". Returns -1 when a row has a window function, for multiSelect to code it as a compound.
+# C: multiSelectValues
+safe func multiSelectValues(pParse: Parse, p0: Select, pDest: SelectDest): int {
+    var p = p0;
+    var nRow = 1;
+    let bShowAll = p.pLimit == None;
+    var bLeftmost = false;
+    while (!bLeftmost) {
+        if (p.pWin != None) {
+            return -1;
+        }
+        match (p.pPrior) {
+            Some(pPrior) => {
+                p = pPrior;
+                if (bShowAll) {
+                    nRow += 1;
+                }
+            }
+            None => {
+                bLeftmost = true;
+            }
+        }
+    }
+    let zS = if (nRow == 1) { "" } else { "S" };
+    vdbeExplain(pParse, false, "SCAN %d CONSTANT ROW%s", [PrintfArg.Int(nRow), PrintfArg.Text(textBytes(zS))]);
+    var oRow: Option[Select] = Some(p);
+    var bDone = false;
+    while (!bDone) {
+        match (oRow) {
+            Some(pRow) => {
+                selectInnerLoop(pParse, pRow, -1, None, None, pDest, 1, 1);
+                if (!bShowAll) {
+                    bDone = true;
+                } else {
+                    pRow.nSelectRow = nRow;
+                    oRow = pRow.pNext;
+                }
+            }
+            None => {
+                bDone = true;
+            }
+        }
+    }
+    return 0;
+}
+
+# Code a compound SELECT without an ORDER BY: the SELECTs to the left of p (p.pPrior), then p, then the code that
+# combines them (UNION ALL, UNION, EXCEPT or INTERSECT), into dest. The part of multiSelect after the VALUES
+# clause, ORDER BY and recursive CTE cases; it returns at C's "goto multi_select_end".
+# C: multiSelect
+safe func multiSelectCompound(pParse0: Parse, p0: Select, dest0: SelectDest): int {
+    let pParse = pParse0;
+    let p = p0;
+    let dest = dest0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    # A reference to the SELECT to the left, kept while p.pPrior is cleared
+    let oPrior: Option[Select] = p.pPrior;
+    let pPrior = oPrior.unwrap();
+    var rc = SQLITE_OK;
+
+    if (pPrior.pPrior == None) {
+        vdbeExplain(pParse, true, "COMPOUND QUERY", []);
+        vdbeExplain(pParse, true, "LEFT-MOST SUBQUERY", []);
+    }
+
+    # Generate code for the left and right SELECT statements.
+    if (p.op == TK_ALL) {
+        var addr = 0;
+        pPrior.iLimit = p.iLimit;
+        pPrior.iOffset = p.iOffset;
+        pPrior.pLimit = p.pLimit;
+        rc = selectCode(pParse, pPrior, dest);
+        pPrior.pLimit = None;
+        if (rc != 0) {
+            return rc;
+        }
+        p.pPrior = None;
+        p.iLimit = pPrior.iLimit;
+        p.iOffset = pPrior.iOffset;
+        if (p.iLimit != 0) {
+            addr = addOp1(v, OP_IfNot, p.iLimit);
+            if (p.iOffset != 0) {
+                addOp3(v, OP_OffsetLimit, p.iLimit, p.iOffset + 1, p.iOffset);
+            }
+        }
+        vdbeExplain(pParse, true, "UNION ALL", []);
+        rc = selectCode(pParse, p, dest);
+        p.pPrior = oPrior;
+        p.nSelectRow = logEstAdd(p.nSelectRow, pPrior.nSelectRow);
+        match (p.pLimit) {
+            Some(pLimit) => {
+                let (isInt, nLimit) = exprIsInteger(pLimit.pLeft.unwrap());
+                if (isInt && nLimit > 0 && p.nSelectRow > logEst(nLimit as uint64)) {
+                    p.nSelectRow = logEst(nLimit as uint64);
+                }
+            }
+            None => {}
+        }
+        if (addr != 0) {
+            jumpHere(v, addr);
+        }
+    } else if (p.op == TK_EXCEPT || p.op == TK_UNION) {
+        # The cursor number of the temp table holding the result
+        var unionTab = 0;
+        # The SRT_ operation to apply to prior selects
+        let priorOp = SRT_Union;
+        if (dest.eDest == priorOp) {
+            # We can reuse a temporary table generated by a SELECT to our right.
+            unionTab = dest.iSDParm;
+        } else {
+            # We will need to create our own temporary table to hold the intermediate results.
+            unionTab = pParse.nTab;
+            pParse.nTab += 1;
+            p.addrOpenEphm0 = addOp2(v, OP_OpenEphemeral, unionTab, 0);
+            let pRight = findRightmost(p);
+            pRight.selFlags = pRight.selFlags | SF_UsesEphemeral;
+        }
+
+        # Code the SELECT statements to our left
+        let uniondest = selectDestInit(priorOp, unionTab);
+        rc = selectCode(pParse, pPrior, uniondest);
+        if (rc != 0) {
+            return rc;
+        }
+
+        # Code the current SELECT statement
+        let op = if (p.op == TK_EXCEPT) { SRT_Except } else { SRT_Union };
+        p.pPrior = None;
+        let pLimit: Option[Expr] = p.pLimit;
+        p.pLimit = None;
+        uniondest.eDest = op;
+        vdbeExplain(pParse, true, "%s USING TEMP B-TREE", [PrintfArg.Text(textBytes(selectOpName(p.op)))]);
+        rc = selectCode(pParse, p, uniondest);
+        p.pPrior = oPrior;
+        p.pOrderBy = None;
+        if (p.op == TK_UNION) {
+            p.nSelectRow = logEstAdd(p.nSelectRow, pPrior.nSelectRow);
+        }
+        p.pLimit = pLimit;
+        p.iLimit = 0;
+        p.iOffset = 0;
+
+        # Convert the data in the temporary table into whatever form it is that we currently need.
+        if (dest.eDest != priorOp && !db.mallocFailed) {
+            let iBreak = makeLabel(pParse);
+            let iCont = makeLabel(pParse);
+            computeLimitRegisters(pParse, p, iBreak);
+            addOp2(v, OP_Rewind, unionTab, iBreak);
+            let iStart = currentAddr(v);
+            selectInnerLoop(pParse, p, unionTab, None, None, dest, iCont, iBreak);
+            resolveLabel(pParse, v, iCont);
+            addOp2(v, OP_Next, unionTab, iStart);
+            resolveLabel(pParse, v, iBreak);
+            addOp2(v, OP_Close, unionTab, 0);
+        }
+    } else {
+        # INTERSECT is different from the others since it requires two temporary tables. Hence it has its own
+        # case. Begin by allocating the tables we will need.
+        let tab1 = pParse.nTab;
+        pParse.nTab += 1;
+        let tab2 = pParse.nTab;
+        pParse.nTab += 1;
+        p.addrOpenEphm0 = addOp2(v, OP_OpenEphemeral, tab1, 0);
+        let pRight = findRightmost(p);
+        pRight.selFlags = pRight.selFlags | SF_UsesEphemeral;
+
+        # Code the SELECTs to our left into temporary table "tab1".
+        let intersectdest = selectDestInit(SRT_Union, tab1);
+        rc = selectCode(pParse, pPrior, intersectdest);
+        if (rc != 0) {
+            return rc;
+        }
+
+        # Code the current SELECT into temporary table "tab2"
+        p.addrOpenEphm1 = addOp2(v, OP_OpenEphemeral, tab2, 0);
+        p.pPrior = None;
+        let pLimit: Option[Expr] = p.pLimit;
+        p.pLimit = None;
+        intersectdest.iSDParm = tab2;
+        vdbeExplain(pParse, true, "%s USING TEMP B-TREE", [PrintfArg.Text(textBytes(selectOpName(p.op)))]);
+        rc = selectCode(pParse, p, intersectdest);
+        p.pPrior = oPrior;
+        if (p.nSelectRow > pPrior.nSelectRow) {
+            p.nSelectRow = pPrior.nSelectRow;
+        }
+        p.pLimit = pLimit;
+
+        # Generate code to take the intersection of the two temporary tables.
+        if (rc == 0) {
+            let iBreak = makeLabel(pParse);
+            let iCont = makeLabel(pParse);
+            computeLimitRegisters(pParse, p, iBreak);
+            addOp2(v, OP_Rewind, tab1, iBreak);
+            let r1 = getTempReg(pParse);
+            let iStart = addOp2(v, OP_RowData, tab1, r1);
+            addOp4Int(v, OP_NotFound, tab2, iCont, r1, 0);
+            releaseTempReg(pParse, r1);
+            selectInnerLoop(pParse, p, tab1, None, None, dest, iCont, iBreak);
+            resolveLabel(pParse, v, iCont);
+            addOp2(v, OP_Next, tab1, iStart);
+            resolveLabel(pParse, v, iBreak);
+            addOp2(v, OP_Close, tab2, 0);
+            addOp2(v, OP_Close, tab1, 0);
+        }
+    }
+
+    if (p.pNext == None) {
+        explainPop(pParse);
+    }
+    if (pParse.nErr != 0) {
+        return rc;
+    }
+
+    # Compute collating sequences used by temporary tables needed to implement the compound select. Attach the
+    # KeyInfo structure to all temporary tables.
+    #
+    # This section is run by the right-most SELECT statement only. SELECT statements to the left always skip this
+    # part. The right-most SELECT might also skip this part if it has no ORDER BY clause and no temp tables are
+    # required.
+    if ((p.selFlags & SF_UsesEphemeral) != 0) {
+        let nCol = p.pEList.unwrap().a.len();
+        let pKeyInfoOpt = keyInfoAlloc(db, nCol, 1);
+        match (pKeyInfoOpt) {
+            Some(pKeyInfo) => {
+                for (i in 0..nCol) {
+                    var pColl = multiSelectCollSeq(pParse, p, i);
+                    if (pColl == None) {
+                        pColl = db.pDfltColl;
+                    }
+                    pKeyInfo.aColl[i] = pColl;
+                }
+            }
+            None => {
+                return SQLITE_NOMEM;
+            }
+        }
+        var oLoop: Option[Select] = Some(p);
+        while (oLoop != None) {
+            let pLoop = oLoop.unwrap();
+            # If [0] is unused then [1] is also unused. So we can always safely abort as soon as the first unused
+            # slot is found
+            if (pLoop.addrOpenEphm0 >= 0) {
+                changeP2(v, pLoop.addrOpenEphm0, nCol);
+                changeP4KeyInfo(v, pLoop.addrOpenEphm0, keyInfoRef(pKeyInfoOpt));
+                pLoop.addrOpenEphm0 = -1;
+                if (pLoop.addrOpenEphm1 >= 0) {
+                    changeP2(v, pLoop.addrOpenEphm1, nCol);
+                    changeP4KeyInfo(v, pLoop.addrOpenEphm1, keyInfoRef(pKeyInfoOpt));
+                    pLoop.addrOpenEphm1 = -1;
+                }
+            }
+            oLoop = pLoop.pPrior;
+        }
+        keyInfoUnref(pKeyInfoOpt);
+    }
+    return rc;
+}
+
+# This routine is called to process a compound query form from two or more separate queries using UNION, UNION
+# ALL, EXCEPT, or INTERSECT.
+#
+# "p" points to the right-most of the two queries. The query on the left is p.pPrior. The left query could also
+# be a compound query. The pPrior chain is followed recursively.
+#
+# Any ORDER BY or LIMIT clause applies to the result of the compound as a whole, so only the right-most SELECT
+# may have one (the parser puts it there). The left SELECTs are coded first, then p, then the result is
+# combined into pDest: through a temporary table for UNION and EXCEPT, two for INTERSECT, and directly for
+# UNION ALL. A compound with an ORDER BY is a merge of co-routines instead (multiSelectOrderBy).
+#
+# Notice that because of the way SQLite parses compound SELECTs, the individual selects always group from left
+# to right.
+# C: multiSelect
+safe func multiSelect(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
+    let pParse = pParse0;
+    let p = p0;
+    let pDest = pDest0;
+    let dest = selectDestCopy(pDest);
+    let v = pParse.pVdbe.unwrap();
+
+    # Create the destination temporary table if necessary
+    if (dest.eDest == SRT_EphemTab) {
+        addOp2(v, OP_OpenEphemeral, dest.iSDParm, p.pEList.unwrap().a.len());
+        dest.eDest = SRT_Table;
+    }
+
+    # Special handling for a compound-select that originates as a VALUES clause.
+    var rc = -1;
+    if ((p.selFlags & SF_MultiValue) != 0) {
+        rc = multiSelectValues(pParse, p, dest);
+    }
+    if (rc < 0) {
+        if ((p.selFlags & SF_Recursive) != 0 && hasAnchor(p)) {
+            panic("select: recursive common table expressions (generateWithRecursiveQuery) come with E15 s2 C");
+        }
+
+        # Compound SELECTs that have an ORDER BY clause are handled separately.
+        if (p.pOrderBy != None) {
+            return multiSelectOrderBy(pParse, p, pDest);
+        }
+        rc = multiSelectCompound(pParse, p, dest);
+    }
+
+    # multi_select_end:
+    pDest.iSdst = dest.iSdst;
+    pDest.nSdst = dest.nSdst;
+    return rc;
+}
+
+# Code an output subroutine for a coroutine implementation of a SELECT statement.
+#
+# The data to be output is contained in pIn.iSdst. There are pIn.nSdst columns to be output. pDest is where the
+# output should be sent.
+#
+# regReturn is the number of the register holding the subroutine return address.
+#
+# If regPrev>0 then it is the first register in a vector that records the previous output. mem[regPrev] is a
+# flag that is false if there has been no previous output. If regPrev>0 then code is generated to suppress
+# duplicates. pKeyInfo is used for comparing keys.
+#
+# If the LIMIT found in p.iLimit is reached, jump immediately to iBreak.
+# C: generateOutputSubroutine
+safe func generateOutputSubroutine(pParse: Parse, p: Select, pIn: SelectDest, pDest0: SelectDest,
+                                   regReturn: int, regPrev: int, pKeyInfo: Option[KeyInfo], iBreak: int): int {
+    let pDest = pDest0;
+    let v = pParse.pVdbe.unwrap();
+    let addr = currentAddr(v);
+    let iContinue = makeLabel(pParse);
+
+    # Suppress duplicates for UNION, EXCEPT, and INTERSECT
+    if (regPrev != 0) {
+        let addr1 = addOp1(v, OP_IfNot, regPrev);
+        let addr2 = addOp4KeyInfo(v, OP_Compare, pIn.iSdst, regPrev + 1, pIn.nSdst, keyInfoRef(pKeyInfo));
+        addOp3(v, OP_Jump, addr2 + 2, iContinue, addr2 + 2);
+        jumpHere(v, addr1);
+        addOp3(v, OP_Copy, pIn.iSdst, regPrev + 1, pIn.nSdst - 1);
+        addOp2(v, OP_Integer, 1, regPrev);
+    }
+    if (pParse.db.mallocFailed) {
+        return 0;
+    }
+
+    # Suppress the first OFFSET entries if there is an OFFSET clause
+    codeOffset(v, p.iOffset, iContinue);
+
+    let eDest = pDest.eDest;
+    if (eDest == SRT_EphemTab) {
+        # Store the result as data using a unique key.
+        let r1 = getTempReg(pParse);
+        let r2 = getTempReg(pParse);
+        addOp3(v, OP_MakeRecord, pIn.iSdst, pIn.nSdst, r1);
+        addOp2(v, OP_NewRowid, pDest.iSDParm, r2);
+        addOp3(v, OP_Insert, pDest.iSDParm, r1, r2);
+        changeP5(v, OPFLAG_APPEND);
+        releaseTempReg(pParse, r2);
+        releaseTempReg(pParse, r1);
+    } else if (eDest == SRT_Set) {
+        # If we are creating a set for an "expr IN (SELECT ...)".
+        let r1 = getTempReg(pParse);
+        addOp4(v, OP_MakeRecord, pIn.iSdst, pIn.nSdst, r1, pDest.zAffSdst, pIn.nSdst);
+        addOp4Int(v, OP_IdxInsert, pDest.iSDParm, r1, pIn.iSdst, pIn.nSdst);
+        releaseTempReg(pParse, r1);
+    } else if (eDest == SRT_Mem) {
+        # If this is a scalar select that is part of an expression, then store the results in the appropriate
+        # memory cell and break out of the scan loop. Note that the select might return multiple columns if it is
+        # the RHS of a row-value IN operator.
+        exprCodeMove(pParse, pIn.iSdst, pDest.iSDParm, pIn.nSdst);
+        # The LIMIT clause will jump out of the loop for us
+    } else if (eDest == SRT_Coroutine) {
+        # The results are stored in a sequence of registers starting at pDest.iSdst. Then the co-routine yields.
+        if (pDest.iSdst == 0) {
+            pDest.iSdst = getTempRange(pParse, pIn.nSdst);
+            pDest.nSdst = pIn.nSdst;
+        }
+        exprCodeMove(pParse, pIn.iSdst, pDest.iSdst, pIn.nSdst);
+        addOp1(v, OP_Yield, pDest.iSDParm);
+    } else {
+        # If none of the above, then the result destination must be SRT_Output. This routine is never called with
+        # any other destination other than the ones handled above or SRT_Output.
+        #
+        # For SRT_Output, results are stored in a sequence of registers. Then the OP_ResultRow opcode is used to
+        # cause sqlite3_step() to return the next row of result.
+        addOp2(v, OP_ResultRow, pIn.iSdst, pIn.nSdst);
+    }
+
+    # Jump to the end of the loop if the LIMIT is reached.
+    if (p.iLimit != 0) {
+        addOp2(v, OP_DecrJumpZero, p.iLimit, iBreak);
+    }
+
+    # Generate the subroutine return
+    resolveLabel(pParse, v, iContinue);
+    addOp1(v, OP_Return, regReturn);
+    return addr;
+}
+
+# Alternative compound select code generator for cases when there is an ORDER BY clause.
+#
+# We assume a query of the following form:
+#
+#      <selectA>  <operator>  <selectB>  ORDER BY <orderbylist>
+#
+# <operator> is one of UNION ALL, UNION, EXCEPT, or INTERSECT. The idea is to code two subroutines, coroutines
+# really, that run selectA and selectB in parallel, each delivering its rows in ORDER BY order, and to merge the
+# two streams: outA and outB output the current row of A or B, and the operator decides which rows are output
+# and which are skipped:
+#
+#     Operator     A<B          A==B         A>B          EofA         EofB
+#     UNION ALL    outA, nextA  outA, nextA  outB, nextB  outB, nextB  outA, nextA
+#     UNION        outA, nextA  nextA        outB, nextB  outB, nextB  outA, nextA
+#     EXCEPT       outA, nextA  nextA        nextB        halt         outA, nextA
+#     INTERSECT    nextA        outA, nextA  nextB        halt         halt
+#
+# Duplicates are removed (for every operator but UNION ALL) by remembering the last row output and comparing
+# each new one with it. The ORDER BY is extended to cover every result column (but for UNION ALL), and its terms
+# get the collating sequences of their columns. With more than three SELECTs joined by UNION ALL or UNION, the
+# compound is split in the middle (balanced merge) rather than at its last term.
+# C: multiSelectOrderBy
+safe func multiSelectOrderBy(pParse0: Parse, p0: Select, pDest: SelectDest): int {
+    let pParse = pParse0;
+    let p = p0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    let labelEnd = makeLabel(pParse);
+    let labelCmpr = makeLabel(pParse);
+
+    # Patch up the ORDER BY clause
+    let op = p.op;
+    var pOrderBy = p.pOrderBy.unwrap();
+    var nOrderBy = pOrderBy.a.len();
+
+    # For operators other than UNION ALL we have to make sure that the ORDER BY clause covers every term of the
+    # result set. Add terms to the ORDER BY clause as necessary.
+    if (op != TK_ALL) {
+        let nExpr = p.pEList.unwrap().a.len();
+        var i = 1;
+        while (!db.mallocFailed && i <= nExpr) {
+            var j = 0;
+            while (j < nOrderBy && pOrderBy.a[j].iOrderByCol != i) {
+                j += 1;
+            }
+            if (j == nOrderBy) {
+                let pNew = exprStr(db, TK_INTEGER, None);
+                pNew.flags = pNew.flags | EP_IntValue;
+                pNew.iValue = i;
+                let oNew: Option[Expr] = Some(pNew);
+                p.pOrderBy = exprListAppend(pParse, p.pOrderBy, oNew);
+                match (p.pOrderBy) {
+                    Some(pList) => {
+                        pOrderBy = pList;
+                        pOrderBy.a[nOrderBy].iOrderByCol = i;
+                        nOrderBy += 1;
+                    }
+                    None => {}
+                }
+            }
+            i += 1;
+        }
+    }
+
+    # Compute the comparison permutation and keyinfo that is used with the permutation used to determine if the
+    # next row of results comes from selectA or selectB. Also add explicit collations to the ORDER BY clause terms
+    # so that when the subqueries to the right and the left are evaluated, they use the correct collation.
+    var aPermute: list[int] = [nOrderBy];
+    for (i in 0..nOrderBy) {
+        aPermute.push(pOrderBy.a[i].iOrderByCol - 1);
+    }
+    let pKeyMerge = multiSelectOrderByKeyInfo(pParse, p, 1);
+
+    # Allocate a range of temporary registers and the KeyInfo needed for the logic that removes duplicate result
+    # rows when the operator is UNION, EXCEPT, or INTERSECT (but not UNION ALL).
+    var regPrev = 0;
+    var pKeyDup: Option[KeyInfo] = None;
+    if (op != TK_ALL) {
+        let nExpr = p.pEList.unwrap().a.len();
+        regPrev = pParse.nMem + 1;
+        pParse.nMem += nExpr + 1;
+        addOp2(v, OP_Integer, 0, regPrev);
+        pKeyDup = keyInfoAlloc(db, nExpr, 1);
+        match (pKeyDup) {
+            Some(pKey) => {
+                for (i in 0..nExpr) {
+                    pKey.aColl[i] = multiSelectCollSeq(pParse, p, i);
+                    pKey.aSortFlags[i] = 0;
+                }
+            }
+            None => {}
+        }
+    }
+
+    # Separate the left and the right query from one another
+    var nSelect = 1;
+    if ((op == TK_ALL || op == TK_UNION) && (db.dbOptFlags & SQLITE_BalancedMerge) == 0) {
+        var pS = p;
+        while (pS.pPrior != None && pS.op == op) {
+            nSelect += 1;
+            pS = pS.pPrior.unwrap();
+        }
+    }
+    var pSplit = p;
+    if (nSelect > 3) {
+        var i = 2;
+        while (i < nSelect) {
+            pSplit = pSplit.pPrior.unwrap();
+            i += 2;
+        }
+    }
+    # References to the two halves, kept while the links between them are cleared
+    let oPrior: Option[Select] = pSplit.pPrior;
+    let pPrior = oPrior.unwrap();
+    let oSplit: Option[Select] = pPrior.pNext;
+    pSplit.pPrior = None;
+    pPrior.pNext = None;
+    pPrior.pOrderBy = exprListDup(Some(pOrderBy), 0);
+    resolveOrderGroupBy(pParse, p, p.pOrderBy, "ORDER");
+    resolveOrderGroupBy(pParse, pPrior, pPrior.pOrderBy, "ORDER");
+
+    # Compute the limit registers
+    computeLimitRegisters(pParse, p, labelEnd);
+    var regLimitA = 0;
+    var regLimitB = 0;
+    if (p.iLimit != 0 && op == TK_ALL) {
+        pParse.nMem += 1;
+        regLimitA = pParse.nMem;
+        pParse.nMem += 1;
+        regLimitB = pParse.nMem;
+        addOp2(v, OP_Copy, if (p.iOffset != 0) { p.iOffset + 1 } else { p.iLimit }, regLimitA);
+        addOp2(v, OP_Copy, regLimitA, regLimitB);
+    }
+    p.pLimit = None;
+
+    pParse.nMem += 1;
+    let regAddrA = pParse.nMem;
+    pParse.nMem += 1;
+    let regAddrB = pParse.nMem;
+    pParse.nMem += 1;
+    let regOutA = pParse.nMem;
+    pParse.nMem += 1;
+    let regOutB = pParse.nMem;
+    let destA = selectDestInit(SRT_Coroutine, regAddrA);
+    let destB = selectDestInit(SRT_Coroutine, regAddrB);
+
+    vdbeExplain(pParse, true, "MERGE (%s)", [PrintfArg.Text(textBytes(selectOpName(p.op)))]);
+
+    # Generate a coroutine to evaluate the SELECT statement to the left of the compound operator - the "A" select.
+    let addrSelectA = currentAddr(v) + 1;
+    var addr1 = addOp3(v, OP_InitCoroutine, regAddrA, 0, addrSelectA);
+    pPrior.iLimit = regLimitA;
+    vdbeExplain(pParse, true, "LEFT", []);
+    selectCode(pParse, pPrior, destA);
+    endCoroutine(pParse, v, regAddrA);
+    jumpHere(v, addr1);
+
+    # Generate a coroutine to evaluate the SELECT statement on the right - the "B" select
+    let addrSelectB = currentAddr(v) + 1;
+    addr1 = addOp3(v, OP_InitCoroutine, regAddrB, 0, addrSelectB);
+    let savedLimit = p.iLimit;
+    let savedOffset = p.iOffset;
+    p.iLimit = regLimitB;
+    p.iOffset = 0;
+    vdbeExplain(pParse, true, "RIGHT", []);
+    selectCode(pParse, p, destB);
+    p.iLimit = savedLimit;
+    p.iOffset = savedOffset;
+    endCoroutine(pParse, v, regAddrB);
+
+    # Generate a subroutine that outputs the current row of the A select as the next output row of the compound
+    # select.
+    let addrOutA = generateOutputSubroutine(pParse, p, destA, pDest, regOutA, regPrev, pKeyDup, labelEnd);
+
+    # Generate a subroutine that outputs the current row of the B select as the next output row of the compound
+    # select.
+    var addrOutB = 0;
+    if (op == TK_ALL || op == TK_UNION) {
+        addrOutB = generateOutputSubroutine(pParse, p, destB, pDest, regOutB, regPrev, pKeyDup, labelEnd);
+    }
+    keyInfoUnref(pKeyDup);
+
+    # Generate a subroutine to run when the results from select A are exhausted and only data in select B remains.
+    var addrEofA = labelEnd;
+    var addrEofANoB = labelEnd;
+    if (op != TK_EXCEPT && op != TK_INTERSECT) {
+        addrEofA = addOp2(v, OP_Gosub, regOutB, addrOutB);
+        addrEofANoB = addOp2(v, OP_Yield, regAddrB, labelEnd);
+        vdbeGoto(v, addrEofA);
+        p.nSelectRow = logEstAdd(p.nSelectRow, pPrior.nSelectRow);
+    }
+
+    # Generate a subroutine to run when the results from select B are exhausted and only data in select A remains.
+    var addrEofB = addrEofA;
+    if (op == TK_INTERSECT) {
+        if (p.nSelectRow > pPrior.nSelectRow) {
+            p.nSelectRow = pPrior.nSelectRow;
+        }
+    } else {
+        addrEofB = addOp2(v, OP_Gosub, regOutA, addrOutA);
+        addOp2(v, OP_Yield, regAddrA, labelEnd);
+        vdbeGoto(v, addrEofB);
+    }
+
+    # Generate code to handle the case of A<B
+    var addrAltB = addOp2(v, OP_Gosub, regOutA, addrOutA);
+    addOp2(v, OP_Yield, regAddrA, addrEofA);
+    vdbeGoto(v, labelCmpr);
+
+    # Generate code to handle the case of A==B
+    var addrAeqB = addrAltB;
+    if (op == TK_INTERSECT) {
+        addrAltB += 1;
+    } else if (op != TK_ALL) {
+        addrAeqB = addOp2(v, OP_Yield, regAddrA, addrEofA);
+        vdbeGoto(v, labelCmpr);
+    }
+
+    # Generate code to handle the case of A>B
+    let addrAgtB = currentAddr(v);
+    if (op == TK_ALL || op == TK_UNION) {
+        addOp2(v, OP_Gosub, regOutB, addrOutB);
+    }
+    addOp2(v, OP_Yield, regAddrB, addrEofB);
+    vdbeGoto(v, labelCmpr);
+
+    # This code runs once to initialize everything.
+    jumpHere(v, addr1);
+    addOp2(v, OP_Yield, regAddrA, addrEofANoB);
+    addOp2(v, OP_Yield, regAddrB, addrEofB);
+
+    # Implement the main merge loop
+    resolveLabel(pParse, v, labelCmpr);
+    addOp4IntArray(v, OP_Permutation, 0, 0, 0, aPermute);
+    addOp4KeyInfo(v, OP_Compare, destA.iSdst, destB.iSdst, nOrderBy, pKeyMerge);
+    changeP5(v, OPFLAG_PERMUTE);
+    addOp3(v, OP_Jump, addrAltB, addrAeqB, addrAgtB);
+
+    # Jump to the this point in order to terminate the query.
+    resolveLabel(pParse, v, labelEnd);
+
+    # Put the two halves of the compound back together
+    pSplit.pPrior = oPrior;
+    pPrior.pNext = oSplit;
+    pPrior.pOrderBy = None;
+
+    explainPop(pParse);
+    return if (pParse.nErr != 0) { 1 } else { 0 };
+}
+
 # Generate byte-code for the SELECT statement given in the p argument.
 #
 # The results are returned according to the SelectDest structure. See comments in sqliteInt.h for further
@@ -3760,8 +4529,9 @@ safe func selectCodeAggregate(pParse0: Parse, p0: Select, pDest: SelectDest, pTa
 #
 # This routine does NOT free the Select structure passed in. The calling function needs to do that.
 #
-# So far (E15 s1) a SELECT whose FROM clause has no subqueries or views and that is not compound (E15 s2), without
-# window functions (E17), and not the SELECT of an UPDATE FROM (E14).
+# So far (E15 s1 and s2 part B) a SELECT, compound or not, whose FROM clauses have no subqueries or views and that
+# has no recursive common table expression (E15 s2 part C), without window functions (E17), and not the SELECT of
+# an UPDATE FROM (E14).
 # C: sqlite3Select
 pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     let pParse = pParse0;
@@ -3866,7 +4636,11 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
 
     # Handle compound SELECT statements using the separate multiSelect() procedure.
     if (p.pPrior != None) {
-        panic("select: compound SELECTs (multiSelect) come with E15 s2");
+        let rc = multiSelect(pParse, p, pDest);
+        if (p.pNext == None) {
+            explainPop(pParse);
+        }
+        return rc;
     }
 
     # Do the WHERE-clause constant propagation optimization if this is a join. No need to speed time on this
