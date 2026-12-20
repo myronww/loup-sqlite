@@ -750,7 +750,7 @@ static void katCodegenSelect(Parse *pParse, Select *p){
 }
 
 static int katSelect(Parse *pParse, Select *p, SelectDest *pDest){
-  if( KAT_PASS(pParse) ) return sqlite3Select(pParse, p, pDest);
+  if( KAT_PASS(pParse) || (katCodegenMode & 4096) ) return sqlite3Select(pParse, p, pDest);
   recCall("sqlite3Select");
   if( (katResolve || katCodegen) && p!=0 && pParse->nErr==0
    && sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0)==SQLITE_OK ){

@@ -301,6 +301,24 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
       canRun = 0;
     }
   }
+  if( katCodegenMode & 4096 ){
+    /* The result columns' names: COLNAME_NAME, _DECLTYPE, _DATABASE, _TABLE and _COLUMN, '!' for none (of the
+    ** SELECT's columns: EXPLAIN's own column names are not stored in aColName) */
+    int j;
+    for(i=0; i<v->nResAlloc; i++){
+      printf("c %d", i);
+      for(j=0; j<COLNAME_N; j++){
+        const char *zName = (const char*)sqlite3_value_text(&v->aColName[i + j*v->nResAlloc]);
+        printf(" ");
+        if( zName ){
+          hexBytes(zName, strlen(zName));
+        }else{
+          printf("!");
+        }
+      }
+      printf("\n");
+    }
+  }
   if( canRun ){
     int rc;
     while( (rc = sqlite3_step((sqlite3_stmt*)v))==SQLITE_ROW ){
@@ -1618,6 +1636,133 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* sqlite3Select (E15 s1): '|' codes the SELECT with the real sqlite3Select and dumps the result columns'
+  ** names; '#' turns full_column_names on and '_' short_column_names off. SELECTs without FROM run. */
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c INT, d REAL); "
+    "CREATE INDEX t1b ON t1(b); "
+    "CREATE INDEX t1cd ON t1(c, d); "
+    "CREATE TABLE t2(x INT, y TEXT COLLATE nocase, z); "
+    "CREATE INDEX t2x ON t2(x); "
+    "CREATE TABLE t3(p, q BLOB, r ANY); "
+    "CREATE TABLE wr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; "
+    "CREATE UNIQUE INDEX t3pq ON t3(p, q); "
+    "CREATE TABLE t4(m INT NOT NULL, n INT NOT NULL); ",
+    {
+      /* without FROM: these run */
+      "|select 1",
+      "|select 1 as one, 'x', 2+3, null, x'0102', 1.5",
+      "|select 1 limit 0",
+      "|select 1 limit 1",
+      "|select 1 limit 1 offset 1",
+      "|select 1 limit 2 offset 0",
+      "|select 1 limit -1 offset -1",
+      "|select 1 limit 1+1",
+      "|select 1 limit ?1",
+      "|select 1 limit 1 offset ?1",
+      "|select 7 where 0",
+      "|select 7 where 1",
+      "|select 5 order by 1",
+      "|select 5, 6 order by 2 desc, 1",
+      "|select 5 order by 1 limit 1",
+      "|select 5 order by 1 limit 0",
+      "|select 5 order by 1 limit 3 offset 1",
+      "|select distinct 3",
+      "|select distinct 3, 4 order by 2",
+      "|select distinct 3 limit 1",
+      "|select distinct 3 limit 1 offset 1",
+      /* one table */
+      "|select * from t1",
+      "|select a, b from t1 where b = 'x'",
+      "|select b from t1 order by b",
+      "|select b from t1 order by c",
+      "|select c, d from t1 order by c desc, d",
+      "|select b, c from t1 order by b, c",
+      "|select b, c from t1 where b > 'a' order by b, c",
+      "|select c, d, b from t1 order by c, b",
+      "|select * from t1 order by b limit 5",
+      "|select * from t1 order by c limit 3 offset 2",
+      "|select c, b from t1 order by c, b limit 3",
+      "|select c, b from t1 order by c, b limit 3 offset 1",
+      "|select * from t1 limit 4 offset 2",
+      "|select b, a, c from t1 order by a desc limit 2",
+      "|select d from t1 order by d, c, b",
+      "|select distinct b from t1",
+      "|select distinct z from t2",
+      "|select distinct a, b from t1",
+      "|select distinct c from t1",
+      "|select distinct z, x from t2 order by z",
+      "|select distinct p, q from t3",
+      "|select distinct q from t3",
+      "|select distinct b, c from t1 order by c",
+      "|select distinct z from t2 limit 2 offset 1",
+      "|select x from t2 where x = 5 and y = x",
+      "|select k, v from wr order by v limit 10",
+      "|select k, v from wr where k > 'm' order by k",
+      "|select rowid, _rowid_, oid from t3",
+      "|select a as 'my col', b, c+1, t2.x, t2.*, * from t1, t2",
+      "|select t1.a, t1.b as bb, (b), -c from t1",
+      "|select * from t3 where p = q and q = 4 and r = p",
+      /* joins */
+      "|select * from t1, t2 where t1.c = 7 and t2.x = t1.c",
+      "|select * from t1, t2 where t1.c = t2.x and t2.x = 'a' and t1.b = t1.c",
+      "|select * from t1 left join t2 on t1.a=t2.x where t2.x > 3",
+      "|select * from t1 left join t2 on t1.a=t2.x where t2.z is null",
+      "|select * from t1 left join t2 on t1.a=t2.x",
+      "|select * from t1 left join t2 on t1.a=t2.x and t2.x = 3 where t1.c = 2 and t1.d = t1.c",
+      "|select * from t1 left join t2 on t1.a=t2.x where coalesce(t2.x, 1) > 3",
+      "|select * from t1 left join t2 on t1.a=t2.x left join t3 on t3.p = t2.x where t3.q > 0",
+      "|select t1.a, t2.* from t1 join t2 on t2.x = t1.a order by t2.y",
+      "|select * from t1 cross join t2 where t1.a = t2.x order by t1.b, t2.y",
+      "|select distinct t1.b, t2.y from t1, t2 where t1.a = t2.x",
+      /* ORDER BY partly satisfied by an index, with a LIMIT; DESC sort keys */
+      "|select b, c from t1 order by b, c limit 3",
+      "|select b, c from t1 order by b, c limit 3 offset 2",
+      "|select b, c, d from t1 where b > 'a' order by b, c, d limit 3",
+      "|select b, d from t1 order by d desc",
+      "|select b, c from t1 order by b desc, c desc",
+      "|select b, c from t1 order by b desc, c limit 2",
+      "|select t1.b, t2.x from t1, t2 where t2.x > t1.c order by t1.b, t2.x limit 5",
+      "|select t1.c, t2.x from t1, t2 where t2.x = t1.d order by t1.c, t2.x limit 5",
+      "|select t1.a, t2.x from t1 join t2 on t2.x >= t1.a order by t1.a, t2.x limit 4",
+      "|select * from t2, t1 where t1.b = t2.y order by t1.b, t1.a limit 3",
+      "|select t1.b, t2.x, t2.y from t1, t2 where t2.x = t1.d order by t2.x limit 5",
+      "|select abs(-3), b, upper('x') from t1",
+      /* EXPLAIN QUERY PLAN */
+      "|explain query plan select distinct c from t1",
+      "|explain query plan select distinct b, d from t1",
+      "|explain query plan select c, b from t1 order by c, b",
+      "|explain query plan select c, b, a from t1 order by c, b, a",
+      "|explain query plan select b from t1 order by d",
+      /* constant propagation */
+      "|select * from t1 where a = -c and c = 4 and d > a",
+      "|select * from t1 where 4 = c and d = c",
+      "|select * from t2 where y = 'a' and z = y",
+      "|select * from t1 where c = 4 and c = 5 and d = c",
+      "|select * from t3, t1 where t3.q = 4 and t1.b = t3.q",
+      "|select * from t3, t1 where t3.q = 4 and t1.d = t3.q and t1.b > t3.q",
+      "|select * from t1, t2 where t1.c = t2.x and t2.x = 3 and t1.d = t2.x + 1",
+      /* outer joins against NOT NULL columns, RIGHT JOIN */
+      "|select * from t1 left join t4 on t4.m = t1.a where t4.n > 0 and t4.m is not null",
+      "|select t4.n is null, t4.m in (1, 2) from t1 left join t4 on t4.m = t1.a where t4.n > 0",
+      "|select * from t1 left join t4 on t4.m = t1.a and t4.n = 2 where t4.n is not null",
+      "|select * from t1 right join t2 on t1.a = t2.x where t1.b = 'a'",
+      "|select * from t1 right join t2 on t1.a = t2.x where t1.b = 'a' and t2.x = t1.c",
+      "|select * from t1 full join t4 on t4.m = t1.a where t4.n > 0",
+      "|select * from t1 full join t4 on t4.m = t1.a where t1.c > 0",
+      "|select * from t4 left join t1 on t4.m = t1.a right join t2 on t2.x = t4.n where t1.c > 0",
+      /* column names */
+      "#|select a, b, t2.x, c+1, a as aa from t1, t2",
+      "_|select a, b, t2.x, c+1, a as aa, rowid from t1, t2",
+      "#_|select a, b, x from t1, t2",
+      "#|select a, rowid, k from t1, wr",
+      "_|select 1, 'a', ?1",
+      "|select * from t1 where a = ?1",
+      /* errors */
+      "|select nosuch from t1",
+      "|select * from nosuch",
+      0
+    }
+  },
 };
 
 /* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
@@ -1758,6 +1903,9 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='!' ){ mode |= 512; zSql++; continue; }
       if( zSql[0]=='%' ){ mode |= 1024; zSql++; continue; }
       if( zSql[0]=='$' ){ mode |= 2048; zSql++; continue; }
+      if( zSql[0]=='|' ){ mode |= 4096; zSql++; continue; }
+      if( zSql[0]=='#' ){ mode |= 8192; zSql++; continue; }
+      if( zSql[0]=='_' ){ mode |= 16384; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -1776,6 +1924,8 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     if( mode & 32 ) db->mDbFlags |= DBFLAG_InternalFunc;
     if( mode & 1024 ) db->nAnalysisLimit = 100;
     if( mode & 2048 ) db->dbOptFlags |= SQLITE_Stat4;
+    if( mode & 8192 ) db->flags |= SQLITE_FullColNames;
+    if( mode & 16384 ) db->flags &= ~(u64)SQLITE_ShortColNames;
     if( mode & (128|256) ){
       printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
     }else{
@@ -1787,6 +1937,8 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     db->dbOptFlags = savedOpt;
     db->mDbFlags &= ~(u32)DBFLAG_InternalFunc;
     db->nAnalysisLimit = 0;
+    db->flags &= ~(u64)SQLITE_FullColNames;
+    db->flags |= SQLITE_ShortColNames;
   }
   katCodegen = 0;
   katCodegenMode = 0;
