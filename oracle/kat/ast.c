@@ -2180,6 +2180,21 @@ static const ResolveCase aCodegenCase[] = {
       "|select * from (select * from (select x from t2 limit 3) union all select e from t5)",
       "|select * from t1 left join t4 on t4.m = t1.a, (select x from t2 union all select e from t5) as s"
       " where s.x = t1.a",
+      /* VALUES as a co-routine (sqlite3MultiValues) */
+      "|values (1, 'a'), (2, 'b'), (3, 'c')",
+      "|values (1, 2), (3)",
+      "|values (cast(1 as text)), (2), (3)",
+      "|values (1), (random())",
+      "|values (1), (2), (random()), (4)",
+      "|values (1), (2), (random()), (4), (5)",
+      "|with x as (select 1) values (1), (2)",
+      "|select * from (values (1, 'x'), (2, 'y')) where column1 > 1",
+      "|explain query plan select * from (values (1, 'x'), (2, 'y'), (3, 'z'))",
+      "|select * from t1 where a in (values (1), (2), (3 + 4))",
+      "|select * from t1, (values (1), (2)) as v where t1.a = v.column1",
+      "|values (1), (2) union all values (3), (4)",
+      "|select (values (1, 2), (3, 4))",
+      "|values (x'01', 1.5, null), (x'02', 2.5, 'z')",
       0
     }
   },

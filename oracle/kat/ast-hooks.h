@@ -1,8 +1,9 @@
 /* The hooks of the AST oracle (oracle/kat/ast.c, decision 0006). patch-ast.py includes this file in its copy of
 ** the amalgamation just before yy_reduce, and makes the grammar's actions call these hooks in place of the code
 ** generators that the port has not reached yet. A hook records its call and its arguments as text, as the
-** port's stubs do (packages/sqlite/util/treeview.lphc), and generates no code. sqlite3MultiValues always takes
-** its UNION ALL way (the co-routine comes with E14), and sqlite3MultiValuesEnd then has nothing to do.
+** port's stubs do (packages/sqlite/util/treeview.lphc), and generates no code. sqlite3MultiValues takes its
+** UNION ALL way, and sqlite3MultiValuesEnd then has nothing to do, except in the codegen oracle's mode 4096,
+** where both are C's own and a VALUES clause may become a co-routine, as the port's do while its coder is on.
 **
 ** The hooks own nothing: the actions free what they pass, as they do after the real calls, except where a real
 ** code generator takes ownership. Those hooks free what they were given.
@@ -958,13 +959,13 @@ static void katVtabArgExtend(Parse *pParse, Token *p){
   recTok("p", p);
 }
 
-/* sqlite3MultiValues, its UNION ALL way only (see the comment at the top) */
+/* sqlite3MultiValues, its UNION ALL way only, except in mode 4096 (see the comment at the top) */
 static void katMultiValuesEnd(Parse *pParse, Select *pVal){
-  if( KAT_PASS(pParse) ){ sqlite3MultiValuesEnd(pParse, pVal); return; }
+  if( KAT_PASS(pParse) || (katCodegenMode & 4096) ){ sqlite3MultiValuesEnd(pParse, pVal); return; }
   (void)pParse; (void)pVal;
 }
 static Select *katMultiValues(Parse *pParse, Select *pLeft, ExprList *pRow){
-  if( KAT_PASS(pParse) ) return sqlite3MultiValues(pParse, pLeft, pRow);
+  if( KAT_PASS(pParse) || (katCodegenMode & 4096) ) return sqlite3MultiValues(pParse, pLeft, pRow);
   Select *pSelect = 0;
   int f = SF_Values | SF_MultiValue;
   if( pLeft->pSrc->nSrc ){

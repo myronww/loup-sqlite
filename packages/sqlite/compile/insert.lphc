@@ -4,46 +4,187 @@
 # multi-row VALUES clause. sqlite3Insert, the INSERT's code generator, comes with E18: until then it is a stub
 # that records its call (decision 0006).
 #
-# sqlite3MultiValues codes the rows of a VALUES clause in a co-routine when it can (E14 brings the
-# co-routine); until then it always takes its other way, a compound SELECT of UNION ALL, which C takes when
-# the co-routine cannot be used. The oracle does the same (oracle/kat/ast-hooks.h). sqlite3MultiValuesEnd ends
-# the co-routine, so there is nothing for it to do.
+# sqlite3MultiValues codes the rows of a VALUES clause in a co-routine when it can, and sqlite3MultiValuesEnd
+# ends it. The co-routine is coded only while the coder of a SELECT is on (setSelectCode, the codegen oracle's
+# mode 4096): otherwise the parser's calls are recorded (decision 0006), and the VALUES clause always takes C's
+# other way, a compound SELECT of UNION ALL, as the oracle's hooks do (oracle/kat/ast-hooks.h).
 
-from sqlite.parse.tokens import (TK_ALL);
-from sqlite.parse.context import (Parse);
-from sqlite.compile.objects import (Select, ExprList, SrcList, IdList, Upsert, SF_Values, SF_MultiValue);
-from sqlite.compile.select import (selectNew);
+from sqlite.parse.tokens import (TK_ALL, TK_SELECT);
+from sqlite.parse.context import (Parse, PARSE_MODE_NORMAL);
+from sqlite.compile.objects import (Select, ExprList, SrcList, IdList, Upsert, SF_Values, SF_MultiValue,
+                                    SRT_Coroutine, selectDestInit, SrcItem);
+from sqlite.compile.select import (selectNew, selectCode, selectCodeOn, selectWrongNumTermsError);
 from sqlite.util.treeview import (recCall, recInt, recSrcList, recSelect, recIdList, recUpsert, recWith);
+from sqlite.db import (DBFLAG_SchemaKnownOk);
+from sqlite.vdbe.opcodes import (OP_InitCoroutine, OP_Yield);
+from sqlite.vdbe.vdbeaux import (currentAddr, addOp1, addOp3, jumpHere, endCoroutine);
+from sqlite.compile.expr import (exprAffinity, exprIsConstant, exprCodeExprList, getVdbe);
+from sqlite.compile.build import (readSchema);
 
-# Adds the row pRow to the VALUES clause pLeft.
-# C: sqlite3MultiValues (its UNION ALL way, see the module comment)
-pub safe func multiValues(pParse: Parse, pLeft0: Select, pRow: Option[ExprList]): Option[Select] {
-    let pLeft = pLeft0;
-    var f = SF_Values | SF_MultiValue;
-    if (pLeft.pSrc.unwrap().a.len() > 0) {
-        multiValuesEnd(pParse, Some(pLeft));
-        f = SF_Values;
-    } else if (pLeft.pPrior != None) {
-        # In this case set the SF_MultiValue flag only if it was set on pLeft
-        f = f & pLeft.selFlags;
+# Whether every expression of pRow is constant (C: exprListIsConstant).
+safe func exprListIsConstant(pParse: Parse, pRow: ExprList): bool {
+    for (ii in 0..pRow.a.len()) {
+        if (!exprIsConstant(Some(pParse), pRow.a[ii].pExpr)) {
+            return false;
+        }
     }
-    let pSelect = selectNew(pParse, pRow, None, None, None, None, None, f, None);
-    pLeft.selFlags = pLeft.selFlags & (bnot SF_MultiValue);
-    match (pSelect) {
-        Some(s0) => {
-            let s = s0;
-            s.op = TK_ALL;
-            s.pPrior = Some(pLeft);
-            return pSelect;
+    return true;
+}
+
+# Whether every expression of pRow is constant and has no affinity (C: exprListIsNoAffinity).
+safe func exprListIsNoAffinity(pParse: Parse, pRow: ExprList): bool {
+    if (!exprListIsConstant(pParse, pRow)) {
+        return false;
+    }
+    for (ii in 0..pRow.a.len()) {
+        if (exprAffinity(pRow.a[ii].pExpr.unwrap()) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+# This function is called by the parser for the second and subsequent rows of a multi-row VALUES clause. Argument
+# pLeft is the part of the VALUES clause that has already been parsed, pRow is the new row. Return a Select
+# object that represents the VALUES clause with the new row added.
+#
+# There are two ways in which this may be achieved - by coding the rows into a co-routine as they are parsed, or
+# by adding pRow to a compound SELECT of UNION ALL. The co-routine is used unless (a) the statement has a WITH
+# clause, (b) the schema is being read, (c) a value of pRow is not constant, (d) the first row (pLeft) has a
+# value with an affinity, or (e) the parse is a special one (as of a virtual table's declaration). Until the
+# coder of a SELECT is turned on (setSelectCode), the compound is always used and nothing is coded: the oracle
+# does the same (oracle/kat/ast-hooks.h).
+#
+# The co-routine is a SELECT whose FROM clause has one term, the first row, coded as a co-routine that yields
+# each row as it is parsed (SrcItem.viaCoroutine, with addrFillSub, regReturn and regResult set).
+# C: sqlite3MultiValues
+pub safe func multiValues(pParse0: Parse, pLeft0: Select, pRow: Option[ExprList]): Option[Select] {
+    let pParse = pParse0;
+    let pLeft = pLeft0;
+    let pRowList = pRow.unwrap();
+    let nLeftSrc = pLeft.pSrc.unwrap().a.len();
+    if (!selectCodeOn()
+        || pParse.bHasWith != 0
+        || pParse.db.initBusy != 0
+        || !exprListIsConstant(pParse, pRowList)
+        || (nLeftSrc == 0 && !exprListIsNoAffinity(pParse, pLeft.pEList.unwrap()))
+        || pParse.eParseMode != PARSE_MODE_NORMAL) {
+        # The co-routine method cannot be used. Fall back to UNION ALL.
+        var f = SF_Values | SF_MultiValue;
+        if (nLeftSrc > 0) {
+            multiValuesEnd(pParse, Some(pLeft));
+            f = SF_Values;
+        } else if (pLeft.pPrior != None) {
+            # In this case set the SF_MultiValue flag only if it was set on pLeft
+            f = f & pLeft.selFlags;
+        }
+        let pSelect = selectNew(pParse, pRow, None, None, None, None, None, f, None);
+        pLeft.selFlags = pLeft.selFlags & (bnot SF_MultiValue);
+        match (pSelect) {
+            Some(s0) => {
+                let s = s0;
+                s.op = TK_ALL;
+                s.pPrior = Some(pLeft);
+                return pSelect;
+            }
+            None => {}
+        }
+        return Some(pLeft);
+    }
+
+    # The SrcItem that reads from the co-routine, made here so that it outlives the blocks below
+    let pNewItem = SrcItem();
+    var oItem: Option[SrcItem] = None;
+    var oResult: Option[Select] = Some(pLeft);
+    if (nLeftSrc == 0) {
+        # Co-routine has not yet been started and the special Select object that accesses the co-routine has not
+        # yet been created. This block does both those things.
+        let v = getVdbe(pParse).unwrap();
+        let oRet = selectNew(pParse, None, None, None, None, None, None, 0, None);
+
+        # Ensure the database schema has been read. This is to ensure we have the correct text encoding.
+        if ((pParse.db.mDbFlags & DBFLAG_SchemaKnownOk) == 0) {
+            readSchema(pParse);
+        }
+
+        match (oRet) {
+            Some(pRet) => {
+                let oPrior: Option[Select] = pLeft.pPrior;
+                let oLeft: Option[Select] = Some(pLeft);
+                pRet.pSrc.unwrap().a.push(pNewItem);
+                pRet.pPrior = oPrior;
+                pRet.op = pLeft.op;
+                pLeft.pPrior = None;
+                pLeft.op = TK_SELECT;
+                pNewItem.pSelect = oLeft;
+                pNewItem.viaCoroutine = true;
+                pNewItem.addrFillSub = currentAddr(v) + 1;
+                pParse.nMem += 1;
+                pNewItem.regReturn = pParse.nMem;
+                pNewItem.iCursor = -1;
+                pNewItem.nRow = 2;
+                addOp3(v, OP_InitCoroutine, pNewItem.regReturn, 0, pNewItem.addrFillSub);
+                let dest = selectDestInit(SRT_Coroutine, pNewItem.regReturn);
+
+                # Allocate registers for the output of the co-routine. Do so so that there are two unused
+                # registers immediately before those used by the co-routine. This allows the code in
+                # sqlite3Insert() to use these registers directly, instead of copying the output of the co-routine
+                # to a separate array for processing.
+                dest.iSdst = pParse.nMem + 3;
+                dest.nSdst = pLeft.pEList.unwrap().a.len();
+                pParse.nMem += 2 + dest.nSdst;
+
+                pLeft.selFlags = pLeft.selFlags | SF_MultiValue;
+                selectCode(pParse, pLeft, dest);
+                pNewItem.regResult = dest.iSdst;
+                oItem = Some(pNewItem);
+                oResult = oRet;
+            }
+            None => {}
+        }
+    } else {
+        match (pLeft.pSrc) {
+            Some(pSrc) => {
+                let pItem = pSrc.a[0];
+                pItem.nRow += 1;
+                oItem = Some(pItem);
+            }
+            None => {}
+        }
+    }
+
+    if (pParse.nErr == 0) {
+        match (oItem) {
+            Some(p) => {
+                let pSub = p.pSelect.unwrap();
+                if (pSub.pEList.unwrap().a.len() != pRowList.a.len()) {
+                    selectWrongNumTermsError(pParse, pSub);
+                } else {
+                    exprCodeExprList(pParse, pRowList, p.regResult, 0, 0);
+                    addOp1(pParse.pVdbe.unwrap(), OP_Yield, p.regReturn);
+                }
+            }
+            None => {}
+        }
+    }
+    return oResult;
+}
+
+# Ends the co-routine of a VALUES clause, if it has one.
+# C: sqlite3MultiValuesEnd
+pub safe func multiValuesEnd(pParse: Parse, pVal: Option[Select]): void {
+    match (pVal) {
+        Some(s) => {
+            let pSrc = s.pSrc.unwrap();
+            if (pSrc.a.len() > 0) {
+                let pItem = pSrc.a[0];
+                let v = pParse.pVdbe.unwrap();
+                endCoroutine(pParse, v, pItem.regReturn);
+                jumpHere(v, pItem.addrFillSub - 1);
+            }
         }
         None => {}
     }
-    return Some(pLeft);
-}
-
-# Ends the co-routine of a VALUES clause: none here (see the module comment).
-# C: sqlite3MultiValuesEnd
-pub safe func multiValuesEnd(pParse: Parse, pVal: Option[Select]): void {
 }
 
 # C: sqlite3Insert (E18)
