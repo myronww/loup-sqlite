@@ -14,7 +14,8 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE, SQLITE_NOMEM, SQLITE_CORRUPT, SQLITE_LIMIT_COLUMN,
                            SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_NO_VTAB, SQLITE_INSERT, SQLITE_CREATE_TABLE,
                            SQLITE_CREATE_TEMP_TABLE, SQLITE_CREATE_VIEW, SQLITE_CREATE_TEMP_VIEW,
-                           SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX);
+                           SQLITE_CREATE_INDEX, SQLITE_CREATE_TEMP_INDEX, SQLITE_CONSTRAINT_PRIMARYKEY,
+                           SQLITE_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_ROWID);
 from sqlite.db import (Sqlite3, EXTRA_SCHEMA_CHECKS, SQLITE_WriteSchema, SQLITE_Defensive, DBFLAG_SchemaChange,
                        DBFLAG_SchemaKnownOk, schemaToIndex, schemaTableName, dbHasProperty, dbSetProperty, dbIsNamed, findDbName, writableSchema);
 from sqlite.mem.malloc import (oomFault);
@@ -22,7 +23,7 @@ from sqlite.parse.token import (Token, tokenText, tokenInit, tokenWithN);
 from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgTok, inRenameObject, inSpecialParse,
                                   PARSE_MODE_DECLARE_VTAB, PARSE_MODE_NORMAL, releaseTabRefs);
-from sqlite.compile.objects import (setIdxColl, idxCollNamed);
+from sqlite.compile.objects import (setIdxColl, idxCollNamed, isPrimaryKeyIndex, SQLITE_JUMPIFNULL, Index, Table);
 from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem, SrcList, OnOrUsing, Select,
                                     Cte, With, JT_LTORJ, JT_RIGHT, SF_NestedFrom, SQLITE_MAX_SRCLIST, Table, Column,
                                     Index, FKey, FKeyCol, Schema, EP_Skip, EP_Immutable, EXPRDUP_REDUCE, SF_View, SQLITE_SO_DESC,
@@ -41,9 +42,11 @@ from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem,
 from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, exprListAppend, exprListSetName,
                                  exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
                                  exprIsConstantOrFunction, pExpr, getVdbe, exprCode, parseToplevel,
-                                 codeVerifySchema);
-from sqlite.vdbe.opcodes import (OP_Halt, OP_Transaction);
-from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady);
+                                 codeVerifySchema, haltConstraint);
+from sqlite.vdbe.opcodes import (OP_Halt, OP_Transaction, OP_OpenRead, OP_Null, OP_Rewind, OP_Column, OP_Ne,
+                                 OP_Rowid, OP_AddImm, OP_Copy, OP_Goto, OP_Next, OP_Integer, OP_Close);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady, loadString,
+                                 addOpList, getOp);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
 from sqlite.compile.resolve import (resolveSelfReference);
@@ -53,9 +56,11 @@ from sqlite.compile.hooks import (hookInit, hookResultSetOfSelect, hookColumnsFr
 from sqlite.compile.walker import (Walker, walkExprList, selectWalkNoop, WRC_Continue);
 from sqlite.util.bytes import (ByteBuf, textBytes, fromList, getByte);
 from sqlite.util.ctype import (isSpace, isDigit, toLower);
-from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.util.printf import (PrintfArg, mprintfInternal, StrAccum);
 from sqlite.util.util import (strICmp, strNICmp, strIHash, dequote, dequoteToken, getInt32, logEst);
 from sqlite.util.treeview import (recCall, recInt, recTok, recStr, recExpr, recExprList, recSelect, recSrcList);
+from sqlite.vdbe.vdbeint import (P4_DYNAMIC, P5_ConstraintUnique);
+from sqlite.compile.cursor import (openTable);
 
 # ---- FROM clauses ----
 
@@ -391,8 +396,8 @@ pub safe func setCodegenMode(bOn: bool): void {
 # OP_Init jumps to), the constants factored out of its loops, and a jump back to its start; then makes it ready
 # to run. A statement with errors gets no program: SQLITE_ERROR.
 #
-# Not here yet: RETURNING (E17), the virtual tables' OP_VBegin (E23), AUTOINCREMENT (E17), and the table locks
-# of shared-cache mode, which a connection that is not shared never takes.
+# Not here yet: RETURNING (E14 s2) and the virtual tables' OP_VBegin (E23); nor the table locks of shared-cache
+# mode, which a connection that is not shared never takes.
 # C: sqlite3FinishCoding
 safe func codeFinish(pParse0: Parse): void {
     let pParse = pParse0;
@@ -434,6 +439,11 @@ safe func codeFinish(pParse0: Parse): void {
                     if (db.initBusy == 0) { changeP5(v, 1); }
                 }
                 iDb += 1;
+            }
+
+            # Initialize any AUTOINCREMENT data structures required.
+            if (pParse.pAinc != None) {
+                autoincrementBegin(pParse);
             }
 
             # Code constant expressions that were factored out of inner loops.
@@ -491,6 +501,114 @@ pub safe func beginWriteOperation(pParse: Parse, setStatement: int, iDb: int): v
     codeVerifySchema(pToplevel, iDb);
     pToplevel.writeMask = pToplevel.writeMask | (1 << iDb);
     pToplevel.isMultiWrite = pToplevel.isMultiWrite | setStatement;
+}
+
+# Notes that the statement may change more than one row, or change a row and then fail: if it fails part way,
+# a statement journal undoes what it did.
+# C: sqlite3MultiWrite
+pub safe func multiWrite(pParse: Parse): void {
+    let pToplevel = parseToplevel(pParse);
+    pToplevel.isMultiWrite = 1;
+}
+
+# Codes the OP_Halt of a UNIQUE or PRIMARY KEY constraint that index pIdx fails, handled as onError says: its
+# message names the index's columns ("t1.a, t1.b"), or the index itself when it has expressions.
+# C: sqlite3UniqueConstraint
+pub safe func uniqueConstraint(pParse: Parse, onError: int, pIdx: Index): void {
+    let pTab = pIdx.pTable.unwrap();
+    let errMsg = StrAccum(0, pParse.db.aLimit[SQLITE_LIMIT_LENGTH]);
+    if (pIdx.aColExpr != None) {
+        errMsg.appendf("index '%q'", [PrintfArg.Text(pIdx.zName)]);
+    } else {
+        for (j in 0..pIdx.nKeyCol) {
+            let zCol = pTab.aCol[pIdx.aiColumn[j]].zCnName;
+            if (j != 0) {
+                errMsg.appendAll(textBytes(", "));
+            }
+            errMsg.appendAll(pTab.zName);
+            errMsg.appendAll(textBytes("."));
+            errMsg.appendAll(zCol);
+        }
+    }
+    let zErr = errMsg.finish();
+    haltConstraint(pParse,
+                   if (isPrimaryKeyIndex(pIdx)) { SQLITE_CONSTRAINT_PRIMARYKEY } else { SQLITE_CONSTRAINT_UNIQUE },
+                   onError, zErr, P4_DYNAMIC, P5_ConstraintUnique);
+}
+
+# Codes the OP_Halt of a rowid that is already in table pTab, handled as onError says.
+# C: sqlite3RowidConstraint
+pub safe func rowidConstraint(pParse: Parse, onError: int, pTab: Table): void {
+    var zMsg: Option[list[uint8]] = None;
+    var rc = 0;
+    let lim = pParse.db.aLimit[SQLITE_LIMIT_LENGTH];
+    if (pTab.iPKey >= 0) {
+        zMsg = mprintfInternal(lim, "%s.%s",
+                               [PrintfArg.Text(pTab.zName), PrintfArg.Text(pTab.aCol[pTab.iPKey].zCnName)]);
+        rc = SQLITE_CONSTRAINT_PRIMARYKEY;
+    } else {
+        zMsg = mprintfInternal(lim, "%s.rowid", [PrintfArg.Text(pTab.zName)]);
+        rc = SQLITE_CONSTRAINT_ROWID;
+    }
+    haltConstraint(pParse, rc, onError, zMsg, P4_DYNAMIC, P5_ConstraintUnique);
+}
+
+# Codes, at the top of the program, the reading of the sqlite_sequence row of each table with AUTOINCREMENT that
+# the statement writes (insert.c's autoIncBegin lists them in pParse.pAinc): register regCtr gets the largest
+# rowid the table has had, 0 if it has no row, regCtr+1 the rowid of the row and regCtr+2 a copy of the value.
+# It lives here, beside sqlite3FinishCoding, its only caller.
+# C: sqlite3AutoincrementBegin (insert.c)
+safe func autoincrementBegin(pParse0: Parse): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    var pOpt = pParse.pAinc;
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        let pDb = db.aDb[p.iDb];
+        let memId = p.regCtr;
+        openTable(pParse, 0, p.iDb, pDb.pSchema.pSeqTab.unwrap(), OP_OpenRead);
+        loadString(v, memId - 1, p.pTab.zName);
+        let aOp = addOpList(v, 12, [OP_Null, 0, 0, 0,
+                                    OP_Rewind, 0, 10, 0,
+                                    OP_Column, 0, 0, 0,
+                                    OP_Ne, 0, 9, 0,
+                                    OP_Rowid, 0, 0, 0,
+                                    OP_Column, 0, 1, 0,
+                                    OP_AddImm, 0, 0, 0,
+                                    OP_Copy, 0, 0, 0,
+                                    OP_Goto, 0, 11, 0,
+                                    OP_Next, 0, 2, 0,
+                                    OP_Integer, 0, 0, 0,
+                                    OP_Close, 0, 0, 0], 0);
+        if (aOp < 0) {
+            break;
+        }
+        let op0 = getOp(v, aOp);
+        op0.p2 = memId;
+        op0.p3 = memId + 2;
+        let op2 = getOp(v, aOp + 2);
+        op2.p3 = memId;
+        let op3 = getOp(v, aOp + 3);
+        op3.p1 = memId - 1;
+        op3.p3 = memId;
+        op3.p5 = SQLITE_JUMPIFNULL;
+        let op4 = getOp(v, aOp + 4);
+        op4.p2 = memId + 1;
+        let op5 = getOp(v, aOp + 5);
+        op5.p3 = memId;
+        let op6 = getOp(v, aOp + 6);
+        op6.p1 = memId;
+        let op7 = getOp(v, aOp + 7);
+        op7.p2 = memId + 2;
+        op7.p1 = memId;
+        let op10 = getOp(v, aOp + 10);
+        op10.p2 = memId;
+        if (pParse.nTab == 0) {
+            pParse.nTab = 1;
+        }
+        pOpt = p.pNext;
+    }
 }
 
 # C: sqlite3BeginTransaction (E16)

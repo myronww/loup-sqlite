@@ -1,25 +1,60 @@
 @mode(host.native)
 
-# sqlite.compile.insert: insert.c (SQLite 3.46.0), the parts the parser needs (E11): the rows of a
-# multi-row VALUES clause. sqlite3Insert, the INSERT's code generator, comes with E18: until then it is a stub
-# that records its call (decision 0006).
+# sqlite.compile.insert: insert.c (SQLite 3.46.0): the rows of a multi-row VALUES clause (E11), and sqlite3Insert,
+# the INSERT's code generator, with its AUTOINCREMENT counters and the transfer optimization (E14 s1). The
+# constraint checks and the coding of the row that INSERT and UPDATE share are in sqlite.compile.dml. INSERT is
+# coded while setInsertCode is on (the codegen oracle's mode 32768); otherwise the parser's call is recorded
+# (decision 0006). Triggers (E18), virtual tables (E23), RETURNING and DO UPDATE (E14 s2) are not ported yet: a
+# statement that needs them panics.
 #
 # sqlite3MultiValues codes the rows of a VALUES clause in a co-routine when it can, and sqlite3MultiValuesEnd
 # ends it. The co-routine is coded only while the coder of a SELECT is on (setSelectCode, the codegen oracle's
 # mode 4096): otherwise the parser's calls are recorded (decision 0006), and the VALUES clause always takes C's
 # other way, a compound SELECT of UNION ALL, as the oracle's hooks do (oracle/kat/ast-hooks.h).
 
-from sqlite.parse.tokens import (TK_ALL, TK_SELECT);
-from sqlite.parse.context import (Parse, PARSE_MODE_NORMAL);
+from sqlite.parse.tokens import (TK_ALL, TK_SELECT, TK_ASTERISK, TK_INSERT, TK_NULL);
+from sqlite.parse.context import (Parse, PARSE_MODE_NORMAL, errorMsg);
 from sqlite.compile.objects import (Select, ExprList, SrcList, IdList, Upsert, SF_Values, SF_MultiValue,
-                                    SRT_Coroutine, selectDestInit, SrcItem);
+                                    SRT_Coroutine, selectDestInit, SrcItem, TF_Autoincrement, hasRowid, isVirtual,
+                                    isView, isOrdinaryTable, Table, Index, Expr, AutoincInfo, OPFLAG_APPEND,
+                                    XN_EXPR, SF_Distinct, COLFLAG_GENERATED, columnExpr, TF_Strict, columnColl,
+                                    OE_None, OE_Abort, OE_Rollback, OE_Default, OPFLAG_USESEEKRESULT,
+                                    OPFLAG_PREFORMAT, OPFLAG_NCHANGE, OPFLAG_LASTROWID, OPFLAG_BULKCSR,
+                                    SQLITE_IDXTYPE_PRIMARYKEY, isPrimaryKeyIndex, TF_OOOHidden, TF_HasStored,
+                                    EU4_IDX, COLFLAG_STORED, COLFLAG_VIRTUAL, TF_HasGenerated, TF_HasHidden,
+                                    COLFLAG_NOINSERT, TRIGGER_BEFORE, exprHasProperty, EP_Subquery);
 from sqlite.compile.select import (selectNew, selectCode, selectCodeOn, selectWrongNumTermsError);
-from sqlite.util.treeview import (recCall, recInt, recSrcList, recSelect, recIdList, recUpsert, recWith);
-from sqlite.db import (DBFLAG_SchemaKnownOk);
-from sqlite.vdbe.opcodes import (OP_InitCoroutine, OP_Yield);
-from sqlite.vdbe.vdbeaux import (currentAddr, addOp1, addOp3, jumpHere, endCoroutine);
-from sqlite.compile.expr import (exprAffinity, exprIsConstant, exprCodeExprList, getVdbe);
-from sqlite.compile.build import (readSchema);
+from sqlite.util.treeview import (recCall, recInt, recSrcList, recSelect, recIdList, recUpsert, recWith,
+                                  srcItemName);
+from sqlite.db import (DBFLAG_SchemaKnownOk, DBFLAG_Vacuum, DBFLAG_VacuumInto, SQLITE_ForeignKeys, SQLITE_CountRows,
+                       schemaToIndex);
+from sqlite.vdbe.opcodes import (OP_InitCoroutine, OP_Yield, OP_MemMax, OP_Le, OP_OpenWrite, OP_NotNull,
+                                 OP_NewRowid, OP_MakeRecord, OP_Insert, OP_Close, OP_OpenRead, OP_Null, OP_Rewind,
+                                 OP_Goto, OP_Rowid, OP_NotExists, OP_SeekEnd, OP_RowData, OP_RowCell, OP_Next,
+                                 OP_IdxInsert, OP_Halt, OP_OpenEphemeral, OP_Integer, OP_Copy, OP_SoftNull,
+                                 OP_Column, OP_SCopy, OP_IsNull, OP_MustBeInt, OP_AddImm);
+from sqlite.vdbe.vdbeaux import (currentAddr, addOp1, addOp3, jumpHere, endCoroutine, addOpList, getOp, addOp0,
+                                 addOp2, changeP4Table, changeP5, countChanges, vdbeExplain, makeLabel,
+                                 hasSubProgram, resolveLabel, vdbeGoto);
+from sqlite.compile.expr import (exprAffinity, exprIsConstant, exprCodeExprList, getVdbe, parseToplevel, getTempReg,
+                                 releaseTempReg, exprCompare, exprListCompare, codeVerifySchema, isRowid,
+                                 exprCodeFactorable, exprCodeTarget, exprCode);
+from sqlite.compile.build import (readSchema, locateTableItem, rowidConstraint, viewGetColumnNames,
+                                  beginWriteOperation, hasExplicitNulls);
+from sqlite.consts import (SQLITE_OK, SQLITE_CORRUPT_SEQUENCE, SQLITE_INSERT);
+from sqlite.compile.cursor import (openTable, tableLock, setP4KeyInfo);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbeint import (P4_TABLE);
+from sqlite.util.bytes import (textBytes);
+from sqlite.compile.dml import (codeWithoutRowidPreupdate, isReadOnly, openTableAndIndices, computeGeneratedColumns,
+                                generateConstraintChecks, completeInsertion, codeChangeCount, srcListLookup);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.trigger import (triggersExist);
+from sqlite.compile.walker import (NameContext);
+from sqlite.compile.resolve import (resolveExprListNames);
+from sqlite.compile.upsert import (upsertAnalyzeTarget);
+from sqlite.compile.fkey import (fkCheck);
+from sqlite.util.printf import (PrintfArg);
 
 # Whether every expression of pRow is constant (C: exprListIsConstant).
 safe func exprListIsConstant(pParse: Parse, pRow: ExprList): bool {
@@ -187,9 +222,596 @@ pub safe func multiValuesEnd(pParse: Parse, pVal: Option[Select]): void {
     }
 }
 
-# C: sqlite3Insert (E18)
+# ---- AUTOINCREMENT
+
+# Notes that the statement writes pTab, if it has AUTOINCREMENT: its sqlite_sequence row is read when the program
+# starts (sqlite.compile.build's autoincrementBegin) and written when it ends (autoincrementEnd). Returns the
+# register that holds the largest rowid (regCtr), or 0. A missing or malformed sqlite_sequence is
+# SQLITE_CORRUPT_SEQUENCE.
+# C: autoIncBegin
+safe func autoIncBegin(pParse0: Parse, iDb: int, pTab: Table): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if ((pTab.tabFlags & TF_Autoincrement) == 0 || (db.mDbFlags & DBFLAG_Vacuum) != 0) {
+        return 0;
+    }
+    let pToplevel = parseToplevel(pParse);
+
+    # Verify that the sqlite_sequence table exists and is an ordinary rowid table with exactly two columns.
+    # Ticket d8dc2b3a58cd5dc2918a1d4acb 2018-05-23
+    var bBad = true;
+    match (db.aDb[iDb].pSchema.pSeqTab) {
+        Some(pSeqTab) => {
+            bBad = !hasRowid(pSeqTab) || isVirtual(pSeqTab) || pSeqTab.nCol() != 2;
+        }
+        None => {}
+    }
+    if (bBad) {
+        pParse.nErr += 1;
+        pParse.rc = SQLITE_CORRUPT_SEQUENCE;
+        return 0;
+    }
+
+    let oTab: Option[Table] = Some(pTab);
+    var pInfo = pToplevel.pAinc;
+    while (pInfo != None) {
+        let p = pInfo.unwrap();
+        let oP: Option[Table] = Some(p.pTab);
+        if (oP == oTab) {
+            return p.regCtr;
+        }
+        pInfo = p.pNext;
+    }
+    let pNew = AutoincInfo(pTab);
+    pNew.pNext = pToplevel.pAinc;
+    pNew.iDb = iDb;
+    # Register to hold name of table
+    pToplevel.nMem += 1;
+    # Max rowid register
+    pToplevel.nMem += 1;
+    pNew.regCtr = pToplevel.nMem;
+    # Rowid in sqlite_sequence + orig max val
+    pToplevel.nMem += 2;
+    let oNew: Option[AutoincInfo] = Some(pNew);
+    pToplevel.pAinc = oNew;
+    return pNew.regCtr;
+}
+
+# Codes keeping in register memId (if not 0) the largest rowid of the AUTOINCREMENT table: that of the new row
+# in regRowid, if larger.
+# C: autoIncStep
+safe func autoIncStep(pParse: Parse, memId: int, regRowid: int): void {
+    if (memId > 0) {
+        addOp2(pParse.pVdbe.unwrap(), OP_MemMax, memId, regRowid);
+    }
+}
+
+# Codes, at the end of the statement, writing the largest rowid of each AUTOINCREMENT table it wrote back into
+# that table's row of sqlite_sequence, when it grew.
+# C: sqlite3AutoincrementEnd and autoIncrementEnd
+pub safe func autoincrementEnd(pParse: Parse): void {
+    if (pParse.pAinc == None) {
+        return;
+    }
+    let v = pParse.pVdbe.unwrap();
+    let db = pParse.db;
+    var pOpt = pParse.pAinc;
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        let pDb = db.aDb[p.iDb];
+        let memId = p.regCtr;
+        let iRec = getTempReg(pParse);
+        addOp3(v, OP_Le, memId + 2, currentAddr(v) + 7, memId);
+        openTable(pParse, 0, p.iDb, pDb.pSchema.pSeqTab.unwrap(), OP_OpenWrite);
+        let aOp = addOpList(v, 5, [OP_NotNull, 0, 2, 0,
+                                   OP_NewRowid, 0, 0, 0,
+                                   OP_MakeRecord, 0, 2, 0,
+                                   OP_Insert, 0, 0, 0,
+                                   OP_Close, 0, 0, 0], 0);
+        if (aOp < 0) {
+            break;
+        }
+        let op0 = getOp(v, aOp);
+        op0.p1 = memId + 1;
+        let op1 = getOp(v, aOp + 1);
+        op1.p2 = memId + 1;
+        let op2 = getOp(v, aOp + 2);
+        op2.p1 = memId - 1;
+        op2.p3 = iRec;
+        let op3 = getOp(v, aOp + 3);
+        op3.p2 = iRec;
+        op3.p3 = memId + 1;
+        op3.p5 = OPFLAG_APPEND;
+        releaseTempReg(pParse, iRec);
+        pOpt = p.pNext;
+    }
+}
+
+# ---- INSERT
+
+# Whether the program coded so far opens table pTab or one of its indexes for reading, in database iDb: then
+# the INSERT ... SELECT reads the table it writes, and its rows go into a temporary table first.
+# C: readsTable (a virtual table's OP_VOpen comes with E23)
+safe func readsTable(p: Parse, iDb: int, pTab: Table): bool {
+    let v = p.pVdbe.unwrap();
+    let iEnd = currentAddr(v);
+    if (isVirtual(pTab)) {
+        panic("insert: INSERT into a virtual table comes with E23");
+    }
+    var i = 1;
+    while (i < iEnd) {
+        let pOp = getOp(v, i);
+        if (pOp.opcode == OP_OpenRead && pOp.p3 == iDb) {
+            let tnum = pOp.p2;
+            if (tnum == pTab.tnum) {
+                return true;
+            }
+            var pIndex = pTab.pIndex;
+            while (pIndex != None) {
+                let x = pIndex.unwrap();
+                if (tnum == x.tnum) {
+                    return true;
+                }
+                pIndex = x.pNext;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+# Whether index pSrc can give its entries to index pDest as they are: the same columns, expressions, sort orders,
+# collations, conflict resolution and WHERE clause.
+# C: xferCompatibleIndex
+safe func xferCompatibleIndex(pDest: Index, pSrc: Index): bool {
+    if (pDest.nKeyCol != pSrc.nKeyCol || pDest.nColumn != pSrc.nColumn) {
+        # Different number of columns
+        return false;
+    }
+    if (pDest.onError != pSrc.onError) {
+        # Different conflict resolution strategies
+        return false;
+    }
+    for (i in 0..pSrc.nKeyCol) {
+        if (pSrc.aiColumn[i] != pDest.aiColumn[i]) {
+            # Different columns indexed
+            return false;
+        }
+        if (pSrc.aiColumn[i] == XN_EXPR) {
+            if (exprCompare(None, pSrc.aColExpr.unwrap().a[i].pExpr, pDest.aColExpr.unwrap().a[i].pExpr, -1) != 0) {
+                # Different expressions in the index
+                return false;
+            }
+        }
+        if (pSrc.aSortOrder[i] != pDest.aSortOrder[i]) {
+            # Different sort orders
+            return false;
+        }
+        if (strICmp(pSrc.azColl[i], pDest.azColl[i]) != 0) {
+            # Different collating sequences
+            return false;
+        }
+    }
+    if (exprCompare(None, pSrc.pPartIdxWhere, pDest.pPartIdxWhere, -1) != 0) {
+        # Different WHERE clauses
+        return false;
+    }
+    # If no test above fails then the indices must be compatible
+    return true;
+}
+
+# The index of pSrc that can give its entries to pDestIdx (xferCompatibleIndex), if any.
+safe func xferSourceIndex(pSrc: Table, pDestIdx: Index): Option[Index] {
+    var pSrcIdx = pSrc.pIndex;
+    while (pSrcIdx != None) {
+        let x = pSrcIdx.unwrap();
+        if (xferCompatibleIndex(pDestIdx, x)) {
+            break;
+        }
+        pSrcIdx = x.pNext;
+    }
+    return pSrcIdx;
+}
+
+# Whether two DEFAULT expressions are the same, as their text: both absent, or both with the same span.
+# C: the test of the default values in xferOptimization
+safe func xferSameDefault(pDestExpr: Option[Expr], pSrcExpr: Option[Expr]): bool {
+    match (pDestExpr) {
+        Some(d) => {
+            match (pSrcExpr) {
+                Some(s) => {
+                    return d.zToken == s.zToken;
+                }
+                None => {
+                    return false;
+                }
+            }
+        }
+        None => {
+            return pSrcExpr == None;
+        }
+    }
+}
+
+# Codes INSERT INTO pDest SELECT * FROM tab2 as a copy of tab2's records, when the tables are compatible: the
+# same columns (affinities, collations, NOT NULL, defaults and generated columns), a compatible index of tab2 for
+# each index of pDest, the same CHECK constraints. When the copy is only right if pDest is empty (it has indexes
+# but no INTEGER PRIMARY KEY, or a UNIQUE index, or the conflict resolution is not ABORT or ROLLBACK), the code
+# copies only then, and otherwise falls through to the ordinary INSERT, and false is returned. Returns true when
+# the copy is all that is needed, false when nothing (or the copy for an empty table only) was coded.
+# C: xferOptimization
+safe func xferOptimization(pParse0: Parse, pDest: Table, pSelect: Select, onError0: int, iDbDest: int): bool {
+    let pParse = pParse0;
+    let db = pParse.db;
+    var onError = onError0;
+    if (pParse.pWith != None || pSelect.pWith != None) {
+        # Do not attempt to process this query if there are an WITH clauses attached to it. Proceeding may
+        # generate a false "no such table: xxx" error if pSelect reads from a CTE named "xxx".
+        return false;
+    }
+    if (isVirtual(pDest)) {
+        # tab1 must not be a virtual table
+        return false;
+    }
+    if (onError == OE_Default) {
+        if (pDest.iPKey >= 0) {
+            onError = pDest.keyConf;
+        }
+        if (onError == OE_Default) {
+            onError = OE_Abort;
+        }
+    }
+    let pSrcList = pSelect.pSrc.unwrap();
+    if (pSrcList.a.len() != 1) {
+        # FROM clause must have exactly one term
+        return false;
+    }
+    if (pSrcList.a[0].pSelect != None) {
+        # FROM clause cannot contain a subquery
+        return false;
+    }
+    if (pSelect.pWhere != None) {
+        # SELECT may not have a WHERE clause
+        return false;
+    }
+    if (pSelect.pOrderBy != None) {
+        # SELECT may not have an ORDER BY clause
+        return false;
+    }
+    # Do not need to test for a HAVING clause. If HAVING is present but there is no ORDER BY, we will get an
+    # error.
+    if (pSelect.pGroupBy != None) {
+        # SELECT may not have a GROUP BY clause
+        return false;
+    }
+    if (pSelect.pLimit != None) {
+        # SELECT may not have a LIMIT clause
+        return false;
+    }
+    if (pSelect.pPrior != None) {
+        # SELECT may not be a compound query
+        return false;
+    }
+    if ((pSelect.selFlags & SF_Distinct) != 0) {
+        # SELECT may not be DISTINCT
+        return false;
+    }
+    let pEList = pSelect.pEList.unwrap();
+    if (pEList.a.len() != 1) {
+        # The result set must have exactly one column
+        return false;
+    }
+    if (pEList.a[0].pExpr.unwrap().op != TK_ASTERISK) {
+        # The result set must be the special operator "*"
+        return false;
+    }
+
+    # At this point we have established that the statement is of the correct syntactic form to participate in
+    # this optimization. Now we have to check the semantics.
+    match (locateTableItem(pParse, 0, pSrcList.a[0])) {
+        Some(pSrc) => {
+            return xferTables(pParse, pDest, pSrc, onError, iDbDest);
+        }
+        None => {
+            # FROM clause does not contain a real table
+            return false;
+        }
+    }
+}
+
+# The rest of xferOptimization, once the SELECT is "SELECT * FROM pSrc".
+# C: xferOptimization
+safe func xferTables(pParse0: Parse, pDest: Table, pSrc: Table, onError: int, iDbDest: int): bool {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (pSrc.tnum == pDest.tnum && pSrc.pSchema == pDest.pSchema) {
+        # tab1 and tab2 may not be the same table
+        return false;
+    }
+    if (hasRowid(pDest) != hasRowid(pSrc)) {
+        # source and destination must both be WITHOUT ROWID or not
+        return false;
+    }
+    if (!isOrdinaryTable(pSrc)) {
+        # tab2 may not be a view or virtual table
+        return false;
+    }
+    if (pDest.nCol() != pSrc.nCol()) {
+        # Number of columns must be the same in tab1 and tab2
+        return false;
+    }
+    if (pDest.iPKey != pSrc.iPKey) {
+        # Both tables must have the same INTEGER PRIMARY KEY
+        return false;
+    }
+    if ((pDest.tabFlags & TF_Strict) != 0 && (pSrc.tabFlags & TF_Strict) == 0) {
+        # Cannot feed from a non-strict into a strict table
+        return false;
+    }
+    for (i in 0..pDest.nCol()) {
+        let pDestCol = pDest.aCol[i];
+        let pSrcCol = pSrc.aCol[i];
+        # Even if tables t1 and t2 have identical schemas, if they contain generated columns, then this statement
+        # is semantically incorrect: INSERT INTO t2 SELECT * FROM t1. The SELECT returns the generated columns'
+        # values, which the INSERT wants omitted. Nevertheless, this is a useful notational shorthand for a bulk
+        # transfer, but only if both tables have the exact same expressions for generated columns.
+        if ((pDestCol.colFlags & COLFLAG_GENERATED) != (pSrcCol.colFlags & COLFLAG_GENERATED)) {
+            # Both columns have the same generated-column type
+            return false;
+        }
+        if ((pDestCol.colFlags & COLFLAG_GENERATED) != 0) {
+            if (exprCompare(None, columnExpr(pSrc, pSrcCol), columnExpr(pDest, pDestCol), -1) != 0) {
+                # Different generator expressions
+                return false;
+            }
+        }
+        if (pDestCol.affinity != pSrcCol.affinity) {
+            # Affinity must be the same on all columns
+            return false;
+        }
+        if (strICmpOpt(columnColl(pDestCol), columnColl(pSrcCol)) != 0) {
+            # Collating sequence must be the same on all columns
+            return false;
+        }
+        if (pDestCol.notNull != 0 && pSrcCol.notNull == 0) {
+            # tab2 must be NOT NULL if tab1 is
+            return false;
+        }
+        # Default values for second and subsequent columns need to match.
+        if ((pDestCol.colFlags & COLFLAG_GENERATED) == 0 && i > 0) {
+            if (!xferSameDefault(columnExpr(pDest, pDestCol), columnExpr(pSrc, pSrcCol))) {
+                # Default values must be the same for all columns
+                return false;
+            }
+        }
+    }
+    var destHasUniqueIdx = false;
+    var pDestIdx = pDest.pIndex;
+    while (pDestIdx != None) {
+        let d = pDestIdx.unwrap();
+        if (d.onError != OE_None) {
+            destHasUniqueIdx = true;
+        }
+        match (xferSourceIndex(pSrc, d)) {
+            Some(pSrcIdx) => {
+                if (pSrcIdx.tnum == d.tnum && pSrc.pSchema == pDest.pSchema) {
+                    # Corrupt schema - two indexes on the same btree
+                    return false;
+                }
+            }
+            None => {
+                # pDestIdx has no corresponding index in pSrc
+                return false;
+            }
+        }
+        pDestIdx = d.pNext;
+    }
+    if (pDest.pCheck != None && (db.mDbFlags & DBFLAG_Vacuum) == 0
+        && exprListCompare(pSrc.pCheck, pDest.pCheck, -1) != 0) {
+        # Tables have different CHECK constraints. Ticket #2252
+        return false;
+    }
+    # Disallow the transfer optimization if the destination table contains any foreign key constraints. This is
+    # more restrictive than necessary. But the main beneficiary of the transfer optimization is the VACUUM
+    # command, and the VACUUM command disables foreign key constraints.
+    if ((db.flags & SQLITE_ForeignKeys) != 0 && pDest.pFKey != None) {
+        return false;
+    }
+    if ((db.flags & SQLITE_CountRows) != 0) {
+        # xfer opt does not play well with PRAGMA count_changes
+        return false;
+    }
+
+    # If we get this far, it means that the xfer optimization is at least a possibility, though it might only
+    # work if the destination table (tab1) is initially empty.
+    let iDbSrc = schemaToIndex(db, pSrc.pSchema);
+    let v = pParse.pVdbe.unwrap();
+    codeVerifySchema(pParse, iDbSrc);
+    let iSrc = pParse.nTab;
+    pParse.nTab += 1;
+    let iDest = pParse.nTab;
+    pParse.nTab += 1;
+    let regAutoinc = autoIncBegin(pParse, iDbDest, pDest);
+    let regData = getTempReg(pParse);
+    addOp2(v, OP_Null, 0, regData);
+    let regRowid = getTempReg(pParse);
+    openTable(pParse, iDest, iDbDest, pDest, OP_OpenWrite);
+    var addr1 = 0;
+    var emptyDestTest = 0;
+    var emptySrcTest = 0;
+    let bVacuum = (db.mDbFlags & DBFLAG_Vacuum) != 0;
+    if (!bVacuum
+        && ((pDest.iPKey < 0 && pDest.pIndex != None) || destHasUniqueIdx
+            || (onError != OE_Abort && onError != OE_Rollback))) {
+        # In some circumstances, we are able to run the xfer optimization only if the destination table is
+        # initially empty. Unless the DBFLAG_Vacuum flag is set, this block generates code to make that
+        # determination: (1) there is no INTEGER PRIMARY KEY but there are indices, (2) the destination has a
+        # unique index, or (3) onError is something other than OE_Abort and OE_Rollback.
+        addr1 = addOp2(v, OP_Rewind, iDest, 0);
+        emptyDestTest = addOp0(v, OP_Goto);
+        jumpHere(v, addr1);
+    }
+    if (hasRowid(pSrc)) {
+        openTable(pParse, iSrc, iDbSrc, pSrc, OP_OpenRead);
+        emptySrcTest = addOp2(v, OP_Rewind, iSrc, 0);
+        if (pDest.iPKey >= 0) {
+            addr1 = addOp2(v, OP_Rowid, iSrc, regRowid);
+            if (!bVacuum) {
+                let addr2 = addOp3(v, OP_NotExists, iDest, 0, regRowid);
+                rowidConstraint(pParse, onError, pDest);
+                jumpHere(v, addr2);
+            }
+            autoIncStep(pParse, regAutoinc, regRowid);
+        } else if (pDest.pIndex == None && (db.mDbFlags & DBFLAG_VacuumInto) == 0) {
+            addr1 = addOp2(v, OP_NewRowid, iDest, regRowid);
+        } else {
+            addr1 = addOp2(v, OP_Rowid, iSrc, regRowid);
+        }
+        var insFlags = 0;
+        if (bVacuum) {
+            addOp1(v, OP_SeekEnd, iDest);
+            insFlags = OPFLAG_APPEND | OPFLAG_USESEEKRESULT | OPFLAG_PREFORMAT;
+        } else {
+            insFlags = OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND | OPFLAG_PREFORMAT;
+        }
+        # SQLITE_ENABLE_PREUPDATE_HOOK: the preupdate hook needs the record
+        if (!bVacuum) {
+            addOp3(v, OP_RowData, iSrc, regData, 1);
+            insFlags = insFlags & bnot OPFLAG_PREFORMAT;
+        } else {
+            addOp3(v, OP_RowCell, iDest, iSrc, regRowid);
+        }
+        addOp3(v, OP_Insert, iDest, regData, regRowid);
+        if (!bVacuum) {
+            changeP4Table(v, -1, Some(pDest), P4_TABLE);
+        }
+        changeP5(v, insFlags);
+        addOp2(v, OP_Next, iSrc, addr1);
+        addOp2(v, OP_Close, iSrc, 0);
+        addOp2(v, OP_Close, iDest, 0);
+    } else {
+        tableLock(pParse, iDbDest, pDest.tnum, 1, pDest.zName);
+        tableLock(pParse, iDbSrc, pSrc.tnum, 0, pSrc.zName);
+    }
+    pDestIdx = pDest.pIndex;
+    while (pDestIdx != None) {
+        let d = pDestIdx.unwrap();
+        var idxInsFlags = 0;
+        match (xferSourceIndex(pSrc, d)) {
+            Some(pSrcIdx) => {
+                addOp3(v, OP_OpenRead, iSrc, pSrcIdx.tnum, iDbSrc);
+                setP4KeyInfo(pParse, pSrcIdx);
+                addOp3(v, OP_OpenWrite, iDest, d.tnum, iDbDest);
+                setP4KeyInfo(pParse, d);
+                changeP5(v, OPFLAG_BULKCSR);
+                addr1 = addOp2(v, OP_Rewind, iSrc, 0);
+                if (bVacuum) {
+                    # This INSERT command is part of a VACUUM operation, which guarantees that the destination
+                    # table is empty. If all indexed columns use collation sequence BINARY, then it can also be
+                    # assumed that the index will be populated by inserting keys in strictly sorted order: an
+                    # OP_SeekEnd before each OP_IdxInsert is then faster than seeking.
+                    var i = 0;
+                    while (i < pSrcIdx.nColumn) {
+                        if (strICmp(textBytes("BINARY"), pSrcIdx.azColl[i]) != 0) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if (i == pSrcIdx.nColumn) {
+                        idxInsFlags = OPFLAG_USESEEKRESULT | OPFLAG_PREFORMAT;
+                        addOp1(v, OP_SeekEnd, iDest);
+                        addOp2(v, OP_RowCell, iDest, iSrc);
+                    }
+                } else if (!hasRowid(pSrc) && d.idxType == SQLITE_IDXTYPE_PRIMARYKEY) {
+                    idxInsFlags = idxInsFlags | OPFLAG_NCHANGE;
+                }
+                if (idxInsFlags != (OPFLAG_USESEEKRESULT | OPFLAG_PREFORMAT)) {
+                    addOp3(v, OP_RowData, iSrc, regData, 1);
+                    if (!bVacuum && !hasRowid(pDest) && isPrimaryKeyIndex(d)) {
+                        codeWithoutRowidPreupdate(pParse, pDest, iDest, regData);
+                    }
+                }
+                addOp2(v, OP_IdxInsert, iDest, regData);
+                changeP5(v, idxInsFlags | OPFLAG_APPEND);
+                addOp2(v, OP_Next, iSrc, addr1 + 1);
+                jumpHere(v, addr1);
+                addOp2(v, OP_Close, iSrc, 0);
+                addOp2(v, OP_Close, iDest, 0);
+            }
+            None => {}
+        }
+        pDestIdx = d.pNext;
+    }
+    if (emptySrcTest != 0) {
+        jumpHere(v, emptySrcTest);
+    }
+    releaseTempReg(pParse, regRowid);
+    releaseTempReg(pParse, regData);
+    if (emptyDestTest != 0) {
+        autoincrementEnd(pParse);
+        addOp2(v, OP_Halt, SQLITE_OK, 0);
+        jumpHere(v, emptyDestTest);
+        addOp2(v, OP_Close, iDest, 0);
+        return false;
+    }
+    return true;
+}
+
+# C: sqlite3_stricmp of two names either of which may be NULL (which sorts first)
+safe func strICmpOpt(a: Option[list[uint8]], b: Option[list[uint8]]): int {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => {
+                    return strICmp(x, y);
+                }
+                None => {
+                    return 1;
+                }
+            }
+        }
+        None => {
+            return if (b == None) { 0 } else { -1 };
+        }
+    }
+}
+
+# The name of the first term of a FROM clause in a message: its alias, else its name.
+# C: %S of printf.c (etSRCITEM without the "!" flag)
+safe func srcItemLabel(pItem: SrcItem): list[uint8] {
+    match (pItem.zAlias) {
+        Some(a) => {
+            return a;
+        }
+        None => {}
+    }
+    return srcItemName(pItem);
+}
+
+# Whether the parser's call of sqlite3Insert codes the statement (setInsertCode): the codegen oracle's mode 32768
+# does. Otherwise the call is recorded (decision 0006).
+var gInsertCode: bool = false;
+
+pub safe func setInsertCode(bOn: bool): void {
+    gInsertCode = bOn;
+}
+
+# The parser's call of sqlite3Insert: INSERT INTO pTabList (pColumn) of the rows of pSelect (a single row of
+# VALUES, or None for DEFAULT VALUES, comes as the list of its values), with conflict resolution onError and the
+# ON CONFLICT clauses pUpsert. With setInsertCode on, the statement is coded (insertCode); otherwise the call is
+# recorded.
+# C: sqlite3Insert
 pub safe func insert(pParse: Parse, pTabList: Option[SrcList], pSelect: Option[Select], pColumn: Option[IdList],
                      onError: int, pUpsert: Option[Upsert]): void {
+    if (gInsertCode) {
+        match (pTabList) {
+            Some(pSrc) => {
+                insertCode(pParse, pSrc, pSelect, pColumn, onError, pUpsert);
+            }
+            None => {}
+        }
+        return;
+    }
     recCall("sqlite3Insert");
     recSrcList("pTabList", pTabList);
     recSelect("pSelect", pSelect);
@@ -197,4 +819,609 @@ pub safe func insert(pParse: Parse, pTabList: Option[SrcList], pSelect: Option[S
     recInt("onError", onError);
     recUpsert("pUpsert", pUpsert);
     recWith("pParse->pWith", pParse.pWith);
+}
+
+# Codes an INSERT. A single row of VALUES becomes the list of its values; then the table is looked up.
+# C: sqlite3Insert
+safe func insertCode(pParse: Parse, pTabList: SrcList, pSelect0: Option[Select], pColumn: Option[IdList],
+                     onError: int, pUpsert: Option[Upsert]): void {
+    if (pParse.nErr != 0) {
+        return;
+    }
+
+    # If the Select object is really just a simple VALUES() list with a single row (the common case) then keep
+    # that one row of values and discard the other (unused) parts of the pSelect object
+    var pSelect = pSelect0;
+    var pList: Option[ExprList] = None;
+    var bOneRow = false;
+    match (pSelect) {
+        Some(s) => {
+            if ((s.selFlags & SF_Values) != 0 && s.pPrior == None) {
+                pList = s.pEList;
+                s.pEList = None;
+                bOneRow = true;
+            }
+        }
+        None => {}
+    }
+    if (bOneRow) {
+        pSelect = None;
+    }
+
+    # Locate the table into which we will be inserting new information.
+    match (srcListLookup(pParse, pTabList)) {
+        Some(pTab) => {
+            insertInto(pParse, pTabList, pTab, pSelect, pList, pColumn, onError, pUpsert);
+        }
+        None => {}
+    }
+}
+
+# Codes an INSERT into pTab, the table of pTabList, of the rows of pSelect, or of the single row pList (DEFAULT
+# VALUES when both are None). The program is one of four templates. The 1st inserts a single row of values. The
+# 2nd copies the records of another table (xferOptimization). The 3rd runs the SELECT as a co-routine and inserts
+# each row it yields:
+#
+#         X <- A
+#         goto B
+#      A: setup for the SELECT
+#         loop over the rows in the SELECT
+#           load values into registers R..R+n
+#           yield X
+#         end loop
+#         cleanup after the SELECT
+#         end-coroutine X
+#      B: open write cursor to <table> and its indices
+#      C: yield X, at EOF goto D
+#         insert the select result into <table> from R..R+n
+#         goto C
+#      D: cleanup
+#
+# The 4th, when the SELECT reads the table written (or there are triggers), first stores the rows in a
+# temporary table, then inserts them from there:
+#
+#      B: open temp table
+#      L: yield X, at EOF goto M
+#         insert row from R..R+n into temp table
+#         goto L
+#      M: open write cursor to <table> and its indices
+#         rewind temp table
+#      C: loop over rows of intermediate table
+#           transfer values form intermediate table into <table>
+#         end loop
+#      D: cleanup
+#
+# Triggers (E18 s1), virtual tables (E23) and RETURNING (E14 s2) are not here yet.
+# C: sqlite3Insert
+safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Option[Select],
+                     pList: Option[ExprList], pColumn: Option[IdList], onError: int, pUpsert: Option[Upsert]): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    if (authCheck(pParse, SQLITE_INSERT, Some(pTab.zName), None, Some(db.aDb[iDb].zDbSName)) != SQLITE_OK) {
+        return;
+    }
+    let withoutRowid = !hasRowid(pTab);
+
+    # Figure out if we have any triggers and if the table being inserted into is a view
+    let tmask = triggersExist(pParse, pTab, TK_INSERT);
+    let bTrigger = tmask != 0;
+    let bView = isView(pTab);
+
+    # If pTab is really a view, make sure it has been initialized. viewGetColumnNames is a no-op if pTab is not a
+    # view.
+    if (viewGetColumnNames(pParse, pTab) != 0) {
+        return;
+    }
+
+    # Cannot insert into a read-only table.
+    if (isReadOnly(pParse, pTab, bTrigger)) {
+        return;
+    }
+
+    # Allocate a VDBE
+    if (getVdbe(pParse) == None) {
+        return;
+    }
+    let v = pParse.pVdbe.unwrap();
+    if (pParse.nested == 0) {
+        countChanges(v);
+    }
+    beginWriteOperation(pParse, if (pSelect != None || bTrigger) { 1 } else { 0 }, iDb);
+
+    # If the statement is of the form INSERT INTO <table1> SELECT * FROM <table2>; then special optimizations can
+    # be applied that make the transfer very fast and which reduce fragmentation of indices. This is the 2nd
+    # template.
+    if (pColumn == None && !bTrigger) {
+        match (pSelect) {
+            Some(s) => {
+                if (xferOptimization(pParse, pTab, s, onError, iDb)) {
+                    insertEnd(pParse, v, 0);
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+
+    # If this is an AUTOINCREMENT table, look up the sequence number in the sqlite_sequence table and store it in
+    # memory cell regAutoinc.
+    let regAutoinc = autoIncBegin(pParse, iDb, pTab);
+
+    # Allocate a block registers to hold the rowid and the values for all columns of the new row.
+    var regIns = pParse.nMem + 1;
+    var regRowid = regIns;
+    pParse.nMem += pTab.nCol() + 1;
+    if (isVirtual(pTab)) {
+        regRowid += 1;
+        pParse.nMem += 1;
+    }
+    var regData = regRowid + 1;
+
+    # If the INSERT statement included an IDLIST term, then make sure all elements of the IDLIST really are
+    # columns of the table and remember the column indices.
+    #
+    # If the table has an INTEGER PRIMARY KEY column and that column is named in the IDLIST, then record in the
+    # ipkColumn variable the index into IDLIST of the primary key column. ipkColumn is the index of the primary
+    # key as it appears in IDLIST, not as is appears in the original table. (The index of the INTEGER PRIMARY
+    # KEY in the original table is pTab.iPKey.) After this loop, if ipkColumn==(-1), that means that integer
+    # primary key is unspecified, and hence the table is either WITHOUT ROWID or it will automatically generated
+    # an integer primary key.
+    #
+    # bIdListInOrder is true if the columns in IDLIST are in storage order. This enables an optimization that
+    # avoids shuffling the columns into storage order. False negatives are harmless, but false positives will
+    # cause database corruption.
+    var ipkColumn = -1;
+    var bIdListInOrder = (pTab.tabFlags & (TF_OOOHidden | TF_HasStored)) == 0;
+    match (pColumn) {
+        Some(pCol) => {
+            pCol.eU4 = EU4_IDX;
+            for (i in 0..pCol.a.len()) {
+                pCol.a[i].idx = -1;
+            }
+            for (i in 0..pCol.a.len()) {
+                let zName = pCol.a[i].zName.unwrap();
+                var j = 0;
+                while (j < pTab.nCol()) {
+                    if (strICmp(zName, pTab.aCol[j].zCnName) == 0) {
+                        pCol.a[i].idx = j;
+                        if (i != j) {
+                            bIdListInOrder = false;
+                        }
+                        if (j == pTab.iPKey) {
+                            ipkColumn = i;
+                        }
+                        if ((pTab.aCol[j].colFlags & (COLFLAG_STORED | COLFLAG_VIRTUAL)) != 0) {
+                            errorMsg(pParse, "cannot INSERT into generated column \"%s\"",
+                                     [PrintfArg.Text(pTab.aCol[j].zCnName)]);
+                            return;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if (j >= pTab.nCol()) {
+                    if (isRowid(zName) && !withoutRowid) {
+                        ipkColumn = i;
+                        bIdListInOrder = false;
+                    } else {
+                        errorMsg(pParse, "table %s has no column named %s",
+                                 [PrintfArg.Text(srcItemLabel(pTabList.a[0])), PrintfArg.Text(zName)]);
+                        pParse.checkSchema = 1;
+                        return;
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+
+    # Figure out how many columns of data are supplied. If the data is coming from a SELECT statement, then
+    # generate a co-routine that produces a single row of the SELECT on each invocation. The co-routine is the
+    # common header to the 3rd and 4th templates.
+    var dest = selectDestInit(0, 0);
+    var nColumn = 0;
+    var regFromSelect = 0;
+    var useTempTable = false;
+    var srcTab = 0;
+    match (pSelect) {
+        Some(pSel) => {
+            # Data is coming from a SELECT or from a multi-row VALUES clause. Generate a co-routine to run the
+            # SELECT.
+            let pSrc = pSel.pSrc.unwrap();
+            if (pSrc.a.len() == 1 && pSrc.a[0].viaCoroutine && pSel.pPrior == None) {
+                let pItem = pSrc.a[0];
+                dest.iSDParm = pItem.regReturn;
+                regFromSelect = pItem.regResult;
+                nColumn = pItem.pSelect.unwrap().pEList.unwrap().a.len();
+                vdbeExplain(pParse, false, "SCAN %s", [PrintfArg.Text(srcItemLabel(pItem))]);
+                if (bIdListInOrder && nColumn == pTab.nCol()) {
+                    regData = regFromSelect;
+                    regRowid = regData - 1;
+                    regIns = regRowid - (if (isVirtual(pTab)) { 1 } else { 0 });
+                }
+            } else {
+                pParse.nMem += 1;
+                let regYield = pParse.nMem;
+                let addrTop = currentAddr(v) + 1;
+                addOp3(v, OP_InitCoroutine, regYield, 0, addrTop);
+                dest = selectDestInit(SRT_Coroutine, regYield);
+                dest.iSdst = if (bIdListInOrder) { regData } else { 0 };
+                dest.nSdst = pTab.nCol();
+                let rc = selectCode(pParse, pSel, dest);
+                regFromSelect = dest.iSdst;
+                if (rc != 0 || pParse.nErr != 0) {
+                    return;
+                }
+                endCoroutine(pParse, v, regYield);
+                # label B:
+                jumpHere(v, addrTop - 1);
+                nColumn = pSel.pEList.unwrap().a.len();
+            }
+
+            # Set useTempTable to TRUE if the result of the SELECT statement should be written into a temporary
+            # table (template 4). Set to FALSE if each output row of the SELECT can be written directly into the
+            # destination table (template 3).
+            #
+            # A temp table must be used if the table being updated is also one of the tables being read by the
+            # SELECT statement. Also use a temp table in the case of row triggers.
+            if (bTrigger || readsTable(pParse, iDb, pTab)) {
+                useTempTable = true;
+            }
+
+            if (useTempTable) {
+                # Invoke the coroutine to extract information from the SELECT and add it to a transient table
+                # srcTab. The code generated here is from the 4th template.
+                srcTab = pParse.nTab;
+                pParse.nTab += 1;
+                let regRec = getTempReg(pParse);
+                let regTempRowid = getTempReg(pParse);
+                addOp2(v, OP_OpenEphemeral, srcTab, nColumn);
+                let addrL = addOp1(v, OP_Yield, dest.iSDParm);
+                addOp3(v, OP_MakeRecord, regFromSelect, nColumn, regRec);
+                addOp2(v, OP_NewRowid, srcTab, regTempRowid);
+                addOp3(v, OP_Insert, srcTab, regRec, regTempRowid);
+                vdbeGoto(v, addrL);
+                jumpHere(v, addrL);
+                releaseTempReg(pParse, regRec);
+                releaseTempReg(pParse, regTempRowid);
+            }
+        }
+        None => {
+            # This is the case if the data for the INSERT is coming from a single-row VALUES clause
+            let sNC = NameContext(pParse);
+            srcTab = -1;
+            match (pList) {
+                Some(l) => {
+                    nColumn = l.a.len();
+                    if (resolveExprListNames(sNC, pList) != 0) {
+                        return;
+                    }
+                }
+                None => {
+                    nColumn = 0;
+                }
+            }
+        }
+    }
+
+    # If there is no IDLIST term but the table has an integer primary key, the set the ipkColumn variable to the
+    # integer primary key column index in the original table definition.
+    if (pColumn == None && nColumn > 0) {
+        ipkColumn = pTab.iPKey;
+        if (ipkColumn >= 0 && (pTab.tabFlags & TF_HasGenerated) != 0) {
+            var i = ipkColumn - 1;
+            while (i >= 0) {
+                if ((pTab.aCol[i].colFlags & COLFLAG_GENERATED) != 0) {
+                    ipkColumn -= 1;
+                }
+                i -= 1;
+            }
+        }
+
+        # Make sure the number of columns in the source data matches the number of columns to be inserted into
+        # the table.
+        var nHidden = 0;
+        if ((pTab.tabFlags & (TF_HasGenerated | TF_HasHidden)) != 0) {
+            for (i in 0..pTab.nCol()) {
+                if ((pTab.aCol[i].colFlags & COLFLAG_NOINSERT) != 0) {
+                    nHidden += 1;
+                }
+            }
+        }
+        if (nColumn != pTab.nCol() - nHidden) {
+            errorMsg(pParse, "table %s has %d columns but %d values were supplied",
+                     [PrintfArg.Text(srcItemLabel(pTabList.a[0])), PrintfArg.Int(pTab.nCol() - nHidden),
+                      PrintfArg.Int(nColumn)]);
+            return;
+        }
+    }
+    match (pColumn) {
+        Some(pCol) => {
+            if (nColumn != pCol.a.len()) {
+                errorMsg(pParse, "%d values for %d columns", [PrintfArg.Int(nColumn), PrintfArg.Int(pCol.a.len())]);
+                return;
+            }
+        }
+        None => {}
+    }
+
+    # Initialize the count of rows to be inserted
+    var regRowCount = 0;
+    if ((db.flags & SQLITE_CountRows) != 0 && pParse.nested == 0 && pParse.pTriggerTab == None
+        && !pParse.bReturning) {
+        pParse.nMem += 1;
+        regRowCount = pParse.nMem;
+        addOp2(v, OP_Integer, 0, regRowCount);
+    }
+
+    # If this is not a view, open the table and and all indices
+    var iDataCur = 0;
+    var iIdxCur = 0;
+    var aRegIdx: list[int] = [];
+    if (!bView) {
+        let r = openTableAndIndices(pParse, pTab, OP_OpenWrite, 0, -1, None);
+        iDataCur = r.1;
+        iIdxCur = r.2;
+        var pIdxOpt = pTab.pIndex;
+        for (i in 0..r.0) {
+            let pIdx = pIdxOpt.unwrap();
+            pParse.nMem += 1;
+            aRegIdx.push(pParse.nMem);
+            pParse.nMem += pIdx.nColumn;
+            pIdxOpt = pIdx.pNext;
+        }
+        # Register to store the table record
+        pParse.nMem += 1;
+        aRegIdx.push(pParse.nMem);
+    }
+    match (pUpsert) {
+        Some(pUp) => {
+            if (isVirtual(pTab)) {
+                errorMsg(pParse, "UPSERT not implemented for virtual table \"%s\"", [PrintfArg.Text(pTab.zName)]);
+                return;
+            }
+            if (bView) {
+                errorMsg(pParse, "cannot UPSERT a view", []);
+                return;
+            }
+            if (hasExplicitNulls(pParse, pUp.pUpsertTarget)) {
+                return;
+            }
+            pTabList.a[0].iCursor = iDataCur;
+            var pNx: Option[Upsert] = pUpsert;
+            while (pNx != None) {
+                let nx = pNx.unwrap();
+                nx.pUpsertSrc = Some(pTabList);
+                nx.regData = regData;
+                nx.iDataCur = iDataCur;
+                nx.iIdxCur = iIdxCur;
+                if (nx.pUpsertTarget != None) {
+                    if (upsertAnalyzeTarget(pParse, pTabList, nx, pUp) != 0) {
+                        return;
+                    }
+                }
+                pNx = nx.pNextUpsert;
+            }
+        }
+        None => {}
+    }
+
+    # This is the top of the main insertion loop
+    var addrInsTop = 0;
+    var addrCont = 0;
+    if (useTempTable) {
+        # This block codes the top of loop only. The complete loop is the following pseudocode (template 4):
+        #
+        #         rewind temp table, if empty goto D
+        #      C: loop over rows of intermediate table
+        #           transfer values form intermediate table into <table>
+        #         end loop
+        #      D: ...
+        addrInsTop = addOp1(v, OP_Rewind, srcTab);
+        addrCont = currentAddr(v);
+    } else if (pSelect != None) {
+        # This block codes the top of loop only. The complete loop is the following pseudocode (template 3):
+        #
+        #      C: yield X, at EOF goto D
+        #         insert the select result into <table> from R..R+n
+        #         goto C
+        #      D: ...
+        #
+        # (sqlite3VdbeReleaseRegisters is SQLITE_DEBUG's.)
+        addrCont = addOp1(v, OP_Yield, dest.iSDParm);
+        addrInsTop = addrCont;
+        if (ipkColumn >= 0) {
+            # tag-20191021-001: If the INTEGER PRIMARY KEY is being generated by the SELECT, go ahead and copy the
+            # value into the rowid slot now, so that the value does not get overwritten by a NULL at
+            # tag-20191021-002.
+            addOp2(v, OP_Copy, regFromSelect + ipkColumn, regRowid);
+        }
+    }
+
+    # Compute data for ordinary columns of the new entry. Values are written in storage order into registers
+    # starting with regData. Only ordinary columns are computed in this loop. The rowid (if there is one) is
+    # computed later and generated columns are computed after the rowid since they might depend on the value of
+    # the rowid.
+    var nHidden = 0;
+    var iRegStore = regData - 1;
+    for (i in 0..pTab.nCol()) {
+        iRegStore += 1;
+        if (i == pTab.iPKey) {
+            # tag-20191021-002: References to the INTEGER PRIMARY KEY are filled using the rowid. So put a NULL in
+            # the IPK slot of the record to avoid using excess space. The file format definition requires this
+            # extra NULL - we cannot optimize further by skipping the column completely
+            addOp1(v, OP_SoftNull, iRegStore);
+            continue;
+        }
+        let colFlags = pTab.aCol[i].colFlags;
+        if ((colFlags & COLFLAG_NOINSERT) != 0) {
+            nHidden += 1;
+            if ((colFlags & COLFLAG_VIRTUAL) != 0) {
+                # Virtual columns do not participate in OP_MakeRecord. So back up iRegStore by one slot to
+                # compensate for the iRegStore++ of the next column
+                iRegStore -= 1;
+                continue;
+            } else if ((colFlags & COLFLAG_STORED) != 0) {
+                # Stored columns are computed later. But if there are BEFORE triggers, the slots used for stored
+                # columns will be OP_Copy-ed to a second block of registers, so the register needs to be
+                # initialized to NULL to avoid an uninitialized register read
+                if ((tmask & TRIGGER_BEFORE) != 0) {
+                    addOp1(v, OP_SoftNull, iRegStore);
+                }
+                continue;
+            } else if (pColumn == None) {
+                # Hidden columns that are not explicitly named in the INSERT get there default value
+                exprCodeFactorable(pParse, columnExpr(pTab, pTab.aCol[i]), iRegStore);
+                continue;
+            }
+        }
+        var k = 0;
+        match (pColumn) {
+            Some(pCol) => {
+                var j = 0;
+                while (j < pCol.a.len() && pCol.a[j].idx != i) {
+                    j += 1;
+                }
+                if (j >= pCol.a.len()) {
+                    # A column not named in the insert column list gets its default value
+                    exprCodeFactorable(pParse, columnExpr(pTab, pTab.aCol[i]), iRegStore);
+                    continue;
+                }
+                k = j;
+            }
+            None => {
+                if (nColumn == 0) {
+                    # This is INSERT INTO ... DEFAULT VALUES. Load the default value.
+                    exprCodeFactorable(pParse, columnExpr(pTab, pTab.aCol[i]), iRegStore);
+                    continue;
+                }
+                k = i - nHidden;
+            }
+        }
+
+        if (useTempTable) {
+            addOp3(v, OP_Column, srcTab, k, iRegStore);
+        } else if (pSelect != None) {
+            if (regFromSelect != regData) {
+                addOp2(v, OP_SCopy, regFromSelect + k, iRegStore);
+            }
+        } else {
+            let pX = pList.unwrap().a[k].pExpr;
+            let y = exprCodeTarget(pParse, pX, iRegStore);
+            if (y != iRegStore) {
+                addOp2(v, if (exprHasProperty(pX.unwrap(), EP_Subquery)) { OP_Copy } else { OP_SCopy }, y,
+                       iRegStore);
+            }
+        }
+    }
+
+    # Run the BEFORE and INSTEAD OF triggers, if there are any
+    let endOfLoop = makeLabel(pParse);
+    if ((tmask & TRIGGER_BEFORE) != 0) {
+        panic("insert: BEFORE and INSTEAD OF triggers come with E18 s1");
+    }
+
+    var appendFlag = false;
+    if (!bView) {
+        if (isVirtual(pTab)) {
+            # The row that the VUpdate opcode will delete: none
+            addOp2(v, OP_Null, 0, regIns);
+        }
+        if (ipkColumn >= 0) {
+            # Compute the new rowid
+            if (useTempTable) {
+                addOp3(v, OP_Column, srcTab, ipkColumn, regRowid);
+            } else if (pSelect != None) {
+                # Rowid already initialized at tag-20191021-001
+            } else {
+                let pIpk = pList.unwrap().a[ipkColumn].pExpr;
+                if (pIpk.unwrap().op == TK_NULL && !isVirtual(pTab)) {
+                    addOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+                    appendFlag = true;
+                } else {
+                    exprCode(pParse, pIpk, regRowid);
+                }
+            }
+            # If the PRIMARY KEY expression is NULL, then use OP_NewRowid to generate a unique primary key value.
+            if (!appendFlag) {
+                if (!isVirtual(pTab)) {
+                    let addr1 = addOp1(v, OP_NotNull, regRowid);
+                    addOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+                    jumpHere(v, addr1);
+                } else {
+                    let addr1 = currentAddr(v);
+                    addOp2(v, OP_IsNull, regRowid, addr1 + 2);
+                }
+                addOp1(v, OP_MustBeInt, regRowid);
+            }
+        } else if (isVirtual(pTab) || withoutRowid) {
+            addOp2(v, OP_Null, 0, regRowid);
+        } else {
+            addOp3(v, OP_NewRowid, iDataCur, regRowid, regAutoinc);
+            appendFlag = true;
+        }
+        autoIncStep(pParse, regAutoinc, regRowid);
+
+        # Compute the new value for generated columns after all other columns have already been computed. This
+        # must be done after computing the ROWID in case one of the generated columns is derived from the INTEGER
+        # PRIMARY KEY.
+        if ((pTab.tabFlags & TF_HasGenerated) != 0) {
+            computeGeneratedColumns(pParse, regRowid + 1, pTab);
+        }
+
+        # Generate code to check constraints and generate index keys and do the insertion.
+        if (isVirtual(pTab)) {
+            panic("insert: INSERT into a virtual table comes with E23");
+        }
+        let isReplace = generateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur, regIns, 0,
+                                                 ipkColumn >= 0, onError, endOfLoop, None, pUpsert);
+        if ((db.flags & SQLITE_ForeignKeys) != 0) {
+            fkCheck(pParse, pTab, 0, regIns);
+        }
+
+        # Set the OPFLAG_USESEEKRESULT flag if either (a) there are no REPLACE constraints or (b) there are no
+        # triggers and this table is not a parent table in a foreign key constraint. It is safe to set the flag in
+        # the second case as if any REPLACE constraint is hit, an OP_Delete or OP_IdxDelete instruction will be
+        # executed on each cursor that is disturbed. And these instructions both clear the VdbeCursor.seekResult
+        # variable, disabling the OPFLAG_USESEEKRESULT functionality.
+        let bUseSeek = !isReplace || !hasSubProgram(v);
+        completeInsertion(pParse, pTab, iDataCur, iIdxCur, regIns, aRegIdx, 0, appendFlag, bUseSeek);
+    }
+
+    # Update the count of rows that are inserted
+    if (regRowCount != 0) {
+        addOp2(v, OP_AddImm, regRowCount, 1);
+    }
+
+    # The AFTER triggers come with E18 s1
+
+    # The bottom of the main insertion loop, if the data source is a SELECT statement.
+    resolveLabel(pParse, v, endOfLoop);
+    if (useTempTable) {
+        addOp2(v, OP_Next, srcTab, addrCont);
+        jumpHere(v, addrInsTop);
+        addOp1(v, OP_Close, srcTab);
+    } else if (pSelect != None) {
+        vdbeGoto(v, addrCont);
+        jumpHere(v, addrInsTop);
+    }
+    insertEnd(pParse, v, regRowCount);
+}
+
+# The end of an INSERT (C: insert_end): the update of sqlite_sequence for AUTOINCREMENT, and the count of the
+# rows inserted for PRAGMA count_changes, if regRowCount is not 0.
+# C: sqlite3Insert
+safe func insertEnd(pParse: Parse, v: Vdbe, regRowCount: int): void {
+    # Update the sqlite_sequence table by storing the content of the maximum rowid counter values recorded while
+    # inserting into autoincrement tables.
+    if (pParse.nested == 0 && pParse.pTriggerTab == None) {
+        autoincrementEnd(pParse);
+    }
+
+    # Return the number of rows inserted. If this routine is generating code because of a call to
+    # sqlite3NestedParse(), do not invoke the callback function.
+    if (regRowCount != 0) {
+        codeChangeCount(v, regRowCount, "rows inserted");
+    }
 }

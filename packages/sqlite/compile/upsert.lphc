@@ -1,10 +1,18 @@
 @mode(host.native)
 
-# sqlite.compile.upsert: upsert.c (SQLite 3.46.0), the part the parser needs (E11): making an ON CONFLICT
-# clause. Resolving and coding upserts come with E18.
+# sqlite.compile.upsert: upsert.c (SQLite 3.46.0): making an ON CONFLICT clause (the parser's part, E11), and
+# matching each clause's target to the constraint it names and finding the clause that applies to a constraint
+# (E14 s1). sqlite3UpsertDoUpdate codes an UPDATE and comes with E14 s2.
 
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR);
 from sqlite.db import (Sqlite3);
-from sqlite.compile.objects import (Expr, ExprList, Upsert);
+from sqlite.parse.tokens import (TK_COLUMN, TK_COLLATE);
+from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.compile.objects import (Expr, ExprList, Upsert, Index, SrcList, hasRowid, XN_ROWID, XN_EXPR, OE_None);
+from sqlite.compile.walker import (NameContext);
+from sqlite.compile.resolve import (resolveExprListNames, resolveExprNames);
+from sqlite.compile.expr import (exprCompare);
+from sqlite.util.printf import (PrintfArg, mprintf);
 
 # A new ON CONFLICT clause, before pNext.
 # C: sqlite3UpsertNew
@@ -18,4 +26,189 @@ pub safe func upsertNew(db: Sqlite3, pTarget: Option[ExprList], pTargetWhere: Op
     pNew.isDoUpdate = if (pSet != None) { 1 } else { 0 };
     pNew.pNextUpsert = pNext;
     return Some(pNew);
+}
+
+# The ON CONFLICT clause of pUpsert0 and the clauses after it that applies to index pIdx (None: the INTEGER
+# PRIMARY KEY): the first that names it, or the first without a target. None if none applies.
+# C: sqlite3UpsertOfIndex
+pub safe func upsertOfIndex(pUpsert0: Option[Upsert], pIdx: Option[Index]): Option[Upsert] {
+    var pUpsert = pUpsert0;
+    while (true) {
+        match (pUpsert) {
+            Some(u) => {
+                if (u.pUpsertTarget == None || u.pUpsertIdx == pIdx) {
+                    break;
+                }
+                pUpsert = u.pNextUpsert;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    return pUpsert;
+}
+
+# Whether the clause after pUpsert that is not a duplicate is for the INTEGER PRIMARY KEY, or has no target, or
+# there is none.
+# C: sqlite3UpsertNextIsIPK
+pub safe func upsertNextIsIPK(pUpsert: Upsert): bool {
+    var pNext = pUpsert.pNextUpsert;
+    while (true) {
+        match (pNext) {
+            Some(n) => {
+                if (n.pUpsertTarget == None) {
+                    return true;
+                }
+                if (n.pUpsertIdx == None) {
+                    return true;
+                }
+                if (n.isDup == 0) {
+                    return false;
+                }
+                pNext = n.pNextUpsert;
+            }
+            None => {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+# Whether index pIdx is the UNIQUE constraint that the conflict target pTarget of clause pUpsert names: the same
+# number of terms, each matching a key column of the index (its collation included) in some order, and for a
+# partial index the same WHERE clause. sCol0 and sCol1 stand for a key column that is a column of the table, as
+# "column COLLATE name", to compare with the target's terms.
+# C: the loop over the indexes in sqlite3UpsertAnalyzeTarget
+safe func upsertIndexMatches(pParse: Parse, pUpsert: Upsert, pTarget: ExprList, pIdx: Index, iCursor: int,
+                             sCol00: Expr, sCol10: Expr): bool {
+    let sCol0 = sCol00;
+    let sCol1 = sCol10;
+    if (pIdx.onError == OE_None) {
+        return false;
+    }
+    if (pTarget.a.len() != pIdx.nKeyCol) {
+        return false;
+    }
+    if (pIdx.pPartIdxWhere != None) {
+        if (pUpsert.pUpsertTargetWhere == None) {
+            return false;
+        }
+        if (exprCompare(Some(pParse), pUpsert.pUpsertTargetWhere, pIdx.pPartIdxWhere, iCursor) != 0) {
+            return false;
+        }
+    }
+    let nn = pIdx.nKeyCol;
+    for (ii in 0..nn) {
+        sCol0.zToken = Some(pIdx.azColl[ii]);
+        var pExpr: Option[Expr] = None;
+        if (pIdx.aiColumn[ii] == XN_EXPR) {
+            let pE = pIdx.aColExpr.unwrap().a[ii].pExpr;
+            if (pE.unwrap().op != TK_COLLATE) {
+                sCol0.pLeft = pE;
+                pExpr = Some(sCol0);
+            } else {
+                pExpr = pE;
+            }
+        } else {
+            sCol0.pLeft = Some(sCol1);
+            sCol1.iColumn = pIdx.aiColumn[ii];
+            pExpr = Some(sCol0);
+        }
+        var jj = 0;
+        while (jj < nn) {
+            if (exprCompare(None, pTarget.a[jj].pExpr, pExpr, iCursor) < 2) {
+                # Column ii of the index matches column jj of target
+                break;
+            }
+            jj += 1;
+        }
+        if (jj >= nn) {
+            # The target contains no match for column ii of the index
+            return false;
+        }
+    }
+    return true;
+}
+
+# Resolves the names of the conflict targets of the ON CONFLICT clauses from pUpsert0 on (to the clause without a
+# target, which comes last), and finds the constraint each names: the rowid (pUpsertIdx stays None) or a UNIQUE
+# index of the table of pTabList (pUpsertIdx). A target that names none is an error. A clause whose index an
+# earlier clause of pAll already names is marked isDup. Returns SQLITE_OK or an error code.
+# C: sqlite3UpsertAnalyzeTarget
+pub safe func upsertAnalyzeTarget(pParse: Parse, pTabList: SrcList, pUpsert0: Upsert, pAll: Upsert): int {
+    let sNC = NameContext(pParse);
+    sNC.pSrcList = Some(pTabList);
+    # A COLLATE operator over a column of the table, for matching the key columns of an index
+    let sCol0 = Expr(TK_COLLATE);
+    let sCol1 = Expr(TK_COLUMN);
+    let oAll: Option[Upsert] = Some(pAll);
+    var nClause = 0;
+    var pCur: Option[Upsert] = Some(pUpsert0);
+    while (pCur != None) {
+        let pUpsert = pCur.unwrap();
+        if (pUpsert.pUpsertTarget == None) {
+            break;
+        }
+        var rc = resolveExprListNames(sNC, pUpsert.pUpsertTarget);
+        if (rc != 0) {
+            return rc;
+        }
+        rc = resolveExprNames(sNC, pUpsert.pUpsertTargetWhere);
+        if (rc != 0) {
+            return rc;
+        }
+
+        # Check to see if the conflict target matches the rowid.
+        let pTab = pTabList.a[0].pTab.unwrap();
+        let pTarget = pUpsert.pUpsertTarget.unwrap();
+        let iCursor = pTabList.a[0].iCursor;
+        var bRowid = false;
+        if (hasRowid(pTab) && pTarget.a.len() == 1) {
+            let pTerm = pTarget.a[0].pExpr.unwrap();
+            bRowid = pTerm.op == TK_COLUMN && pTerm.iColumn == XN_ROWID;
+        }
+        if (!bRowid) {
+            # Initialize sCol0..1 to be an expression parse tree for a single column of an index. The sCol0 node
+            # will be the TK_COLLATE operator and sCol1 will be the TK_COLUMN operator. Set the TK_COLLATE
+            # operator collation and the TK_COLUMN iColumn as each index column is compared.
+            sCol0.pLeft = Some(sCol1);
+            sCol1.iTable = iCursor;
+
+            # Check for matches against other indexes
+            var pIdxOpt = pTab.pIndex;
+            while (pIdxOpt != None) {
+                let pIdx = pIdxOpt.unwrap();
+                if (upsertIndexMatches(pParse, pUpsert, pTarget, pIdx, iCursor, sCol0, sCol1)) {
+                    pUpsert.pUpsertIdx = pIdxOpt;
+                    if (upsertOfIndex(oAll, pIdxOpt) != pCur) {
+                        # Really this should be an error. The isDup ON CONFLICT clause will never fire. But this
+                        # problem was not discovered until three years after upsert was added, and so we silently
+                        # ignore the problem to prevent breaking applications.
+                        pUpsert.isDup = 1;
+                    }
+                    break;
+                }
+                pIdxOpt = pIdx.pNext;
+            }
+            if (pUpsert.pUpsertIdx == None) {
+                var zWhich: list[uint8] = [];
+                if (nClause != 0 || pUpsert.pNextUpsert != None) {
+                    match (mprintf("%r ", [PrintfArg.Int(nClause + 1)])) {
+                        Some(z) => {
+                            zWhich = z;
+                        }
+                        None => {}
+                    }
+                }
+                errorMsg(pParse, "%sON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+                         [PrintfArg.Text(zWhich)]);
+                return SQLITE_ERROR;
+            }
+        }
+        pCur = pUpsert.pNextUpsert;
+        nClause += 1;
+    }
+    return SQLITE_OK;
 }

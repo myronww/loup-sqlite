@@ -281,7 +281,8 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
   }
   canRun = v->eVdbeState==VDBE_READY_STATE;
   if( canRun ){
-    printf("p %d %d %d %d %d %x\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar, v->expmask);
+    printf("p %d %d %d %d %d %x %d\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar, v->expmask,
+           (int)v->usesStmtJournal);
   }else{
     printf("p %d %d\n", v->nOp, (int)v->eVdbeState);
   }
@@ -969,8 +970,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** with katCodegen set: the hook of sqlite3Select prepares the SELECT and codes it (katCodegenSelect in
 ** ast-hooks.h), and the hook of sqlite3FinishCoding finishes the program. After the q, r and e lines of the
 ** statement come its program and, when it can run, its rows (katDumpProgram):
-**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar> <hex expmask>, for a program that is ready] ("p none": no
-**     program)
+**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar> <hex expmask> <usesStmtJournal>, for a program that is
+**     ready] ("p none": no program)
 **   o <opcode> <p1> <p2> <p3> <p5> <hex P4|!>         (one per instruction, P4 as sqlite3VdbeDisplayP4 has it)
 **   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
 **   x end <rc> <hex message|!>
@@ -2198,6 +2199,244 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* INSERT (E14 s1): ':' codes the statement with the real sqlite3Insert, '<' turns PRAGMA count_changes on
+  ** (SQLITE_CountRows). i9 is a copy of i1, i10 of i3 and i12 of i11, for the transfer optimization. */
+  { "CREATE TABLE i1(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c INT DEFAULT 7, d REAL CHECK(d > 0), e BLOB); "
+    "CREATE UNIQUE INDEX i1b ON i1(b); "
+    "CREATE INDEX i1ce ON i1(c, e); "
+    "CREATE TABLE i2(x INTEGER PRIMARY KEY AUTOINCREMENT, y TEXT UNIQUE, z INT); "
+    "CREATE TABLE i3(p TEXT, q INT, r, PRIMARY KEY(p, q)) WITHOUT ROWID; "
+    "CREATE UNIQUE INDEX i3r ON i3(r); "
+    "CREATE TABLE i4(m INT NOT NULL ON CONFLICT REPLACE DEFAULT 0, n TEXT NOT NULL ON CONFLICT IGNORE, "
+    "  o INT UNIQUE ON CONFLICT REPLACE, p INT UNIQUE ON CONFLICT FAIL); "
+    "CREATE TABLE i5(a INT, b INT, c INT GENERATED ALWAYS AS (a + b) STORED, d INT AS (a * 2) VIRTUAL, e TEXT); "
+    "CREATE TABLE i6(a INT, b TEXT) STRICT; "
+    "CREATE TABLE i7(a INT, b INT, c INT); "
+    "CREATE UNIQUE INDEX i7ab ON i7(a, b) WHERE c > 0; "
+    "CREATE UNIQUE INDEX i7e ON i7(a + b); "
+    "CREATE TABLE i8(k INTEGER PRIMARY KEY ON CONFLICT REPLACE, v TEXT); "
+    "CREATE INDEX i8v ON i8(v); "
+    "CREATE TABLE i9(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c INT DEFAULT 7, d REAL CHECK(d > 0), e BLOB); "
+    "CREATE UNIQUE INDEX i9b ON i9(b); "
+    "CREATE INDEX i9ce ON i9(c, e); "
+    "CREATE TABLE i10(p TEXT, q INT, r, PRIMARY KEY(p, q)) WITHOUT ROWID; "
+    "CREATE UNIQUE INDEX i10r ON i10(r); "
+    "CREATE TABLE i11(a, b); "
+    "CREATE TABLE i12(a, b); "
+    "CREATE TABLE i13(a INT, b TEXT COLLATE nocase, c INT GENERATED ALWAYS AS (a * 3) STORED NOT NULL); "
+    "CREATE TABLE i14(w TEXT, x INT, y INT AS (x + 1), z INT, CHECK (z <> x)); "
+    "CREATE TABLE i15(a INT DEFAULT (1 + 2), b TEXT DEFAULT CURRENT_TIMESTAMP, c DEFAULT -5, d DEFAULT 'q'); "
+    "CREATE VIEW iv AS SELECT a, b FROM i1; "
+    "CREATE TABLE i16(g AS (k * 2), k INTEGER PRIMARY KEY, v); "
+    "CREATE TABLE i17(a INT, b AS (c + 1), c AS (a * 2)); "
+    "CREATE TABLE i18(a INT NOT NULL ON CONFLICT REPLACE DEFAULT 5, b AS (a + 1) STORED NOT NULL); "
+    "CREATE TABLE i19(a INT, b TEXT, c INT AS (a + 1) STORED) STRICT; "
+    "CREATE INDEX i19b ON i19(b); "
+    "CREATE TABLE i20(k INTEGER PRIMARY KEY NOT NULL, v); "
+    "CREATE TABLE i21(a INT, v AS (a * 2), b INT); "
+    "CREATE UNIQUE INDEX i21b ON i21(b); "
+    /* The transfer optimization's tests: x2 is a copy of x1, each other table differs from x1 in one way */
+    "CREATE TABLE x1(a INT, b TEXT); "
+    "CREATE TABLE x2(a INT, b TEXT); "
+    "CREATE TABLE x3(a INT, b TEXT) STRICT; "
+    "CREATE TABLE x4(a INT, b TEXT COLLATE nocase); "
+    "CREATE TABLE x5(a INT NOT NULL, b TEXT); "
+    "CREATE TABLE x6(a INT, b TEXT DEFAULT 'd'); "
+    "CREATE TABLE x7(a INT, b TEXT DEFAULT 'e'); "
+    "CREATE TABLE x8(a INT, b TEXT, CHECK (a > 0)); "
+    "CREATE TABLE x9(a INT, b TEXT, CHECK (a > 1)); "
+    "CREATE TABLE x10(a INT, b TEXT); CREATE INDEX x10a ON x10(a); "
+    "CREATE TABLE x11(a INT, b TEXT); CREATE INDEX x11a ON x11(a); "
+    "CREATE TABLE x12(a INT, b TEXT); CREATE INDEX x12b ON x12(b); "
+    "CREATE TABLE x13(a INT, b TEXT); CREATE INDEX x13a ON x13(a DESC); "
+    "CREATE TABLE x14(a INT, b TEXT); CREATE INDEX x14a ON x14(a COLLATE nocase); "
+    "CREATE TABLE x15(a INT, b TEXT); CREATE INDEX x15a ON x15(a) WHERE b > 'a'; "
+    "CREATE TABLE x16(a INT, b TEXT); CREATE UNIQUE INDEX x16a ON x16(a); "
+    "CREATE TABLE x17(a INT, b TEXT); CREATE INDEX x17e ON x17(a + 1); "
+    "CREATE TABLE x18(a INT, b TEXT); CREATE INDEX x18e ON x18(a + 2); "
+    "CREATE TABLE x19(a INT, b TEXT, c AS (a + 1)); "
+    "CREATE TABLE x20(a INT, b TEXT, c AS (a + 2)); "
+    "CREATE TABLE x21(a INT, b TEXT, c); "
+    "CREATE TABLE x22(a INTEGER PRIMARY KEY, b TEXT); "
+    "CREATE TABLE x23(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT); "
+    "CREATE TABLE x24(a INT, b REAL); "
+    "CREATE TABLE x25(a INT, b TEXT, PRIMARY KEY(a)) WITHOUT ROWID; "
+    "CREATE TABLE x26(a INT, b TEXT, PRIMARY KEY(a)) WITHOUT ROWID; "
+    "CREATE TABLE x27(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT); "
+    "CREATE TABLE x28(a INT); "
+    "CREATE TABLE x29(a INT); "
+    "CREATE TABLE x30(a INT, b TEXT); CREATE UNIQUE INDEX x30a ON x30(a); "
+    "CREATE TABLE x31(a INT, b TEXT, c AS (a + 1)); "
+    "CREATE TABLE x32(a INT, b TEXT DEFAULT 'd'); "
+    "CREATE TABLE x33(a INT, b TEXT, CHECK (a > 0)); "
+    "CREATE TABLE x34(a INT, b TEXT); CREATE INDEX x34e ON x34(a + 1);",
+    {
+      ":|insert into i1 values (1, 'x', 3, 1.5, x'00')",
+      ":|insert into i1(b, d) values ('y', 2.5)",
+      ":|insert into i1(d, b, a) values (1.0, 'z', null)",
+      ":|insert into i1(b, a) values ('n', 5)",
+      ":|insert into i1 default values",
+      ":|insert into i1 values (null, 'a', 1, 2, 3), (null, 'b', 4, 5, 6)",
+      ":|insert into i1(b, c) values ('m', abs(-1)), ('n', 2)",
+      ":|insert into i1 select * from i9",
+      ":|insert into i1 select a, b, c, d, e from i9 where a > 1",
+      ":|insert into i1(b, c, d, e, a) select b, c, d, e, a from i9",
+      ":|insert into i1(c, b) select * from i12",
+      ":|insert into i1 select * from i1",
+      ":|insert into i1(b) select b || 'x' from i1 where a < 3",
+      ":|insert or replace into i1 values (1, 'x', 3, 1.5, null)",
+      ":|insert or ignore into i1(b) values ('q')",
+      ":|insert or fail into i1(a, b) values (5, 'w')",
+      ":|insert or rollback into i1(b) values (null)",
+      ":|insert or abort into i1(b, d) values ('x', -1)",
+      ":|replace into i1(rowid, b) values (3, 'r')",
+      ":|insert into i1(oid, b) values (7, 'o')",
+      ":|insert into i1 as t(b) values ('al')",
+      ":|insert into i1 values ((select max(a) from i9), 'sub', 1, 1, 1)",
+      ":|insert into i2(y, z) values ('a', 1)",
+      ":|insert into i2 values (null, 'b', 2)",
+      ":|insert into i2 select null, b, c from i1",
+      ":|insert or replace into i2(x, y) values (1, 'c')",
+      ":|insert into i3 values ('k', 1, 'v')",
+      ":|insert or replace into i3 values ('k', 1, 'w')",
+      ":|insert into i3(r, p, q) values (1, 'a', 2)",
+      ":|insert into i3 select * from i10",
+      ":|insert into i4 values (null, null, 1, 2)",
+      ":|insert or abort into i4 values (1, 'x', 2, 3)",
+      ":|insert into i4(n) values ('d')",
+      ":|insert into i5(a, b, e) values (1, 2, 'z')",
+      ":|insert into i5 values (1, 2, 'q')",
+      ":|insert into i5(c) values (1)",
+      ":|insert into i6 values (1, 'a')",
+      ":|insert into i6 select a, b from i7",
+      ":|insert into i7 values (1, 2, 3)",
+      ":|insert or replace into i7 values (1, 2, 3)",
+      ":|insert into i8 values (1, 'a')",
+      ":|insert or fail into i8 values (1, 'a')",
+      ":|insert into i8(v) values ('b')",
+      ":|insert into i9 select * from i1",
+      ":|insert into i11 values (1, 2)",
+      ":|insert into i11 select * from i12",
+      ":|insert or ignore into i11 select * from i12",
+      ":|insert into i11 select * from i11",
+      ":|insert into i13 values (1, 'x')",
+      ":|insert or replace into i13(a) values (null)",
+      ":|insert into i14 values ('a', 1, 2)",
+      ":|insert or ignore into i14(w, x, z) values ('a', 1, 1)",
+      ":|insert into i15 default values",
+      ":|insert into i15(d) values (1)",
+      ":|with w(x) as (select 1) insert into i11 select x, x from w",
+      "<:|insert into i1(b) values ('cc')",
+      "<:|insert into i11 select * from i12",
+      "<:|insert into i1(b) select b from i9",
+      ":|insert into iv values (1, 'a')",
+      ":|insert into sqlite_master values (1, 2, 3, 4, 5)",
+      ":|insert into i1(zz) values (1)",
+      ":|insert into i1 values (1, 2)",
+      ":|insert into i1(a, b) values (1)",
+      ":|insert into nosuch values (1)",
+      ":|insert into i1 as t(zz) values (1)",
+      ":|insert into i1 select 1, 2",
+      ":|insert into i1(b) values ('u') on conflict do nothing",
+      ":|insert into i1(b) values ('u') on conflict(b) do nothing",
+      ":|insert into i1(a, b) values (1, 'u') on conflict(a) do nothing",
+      ":|insert into i1(a, b) values (1, 'u') on conflict(b) do nothing on conflict(a) do nothing",
+      ":|insert into i1(a, b) values (1, 'u') on conflict(rowid) do nothing on conflict(b) do nothing",
+      ":|insert into i1(a, b) values (1, 'u') on conflict(b) do nothing on conflict(b) do nothing",
+      ":|insert into i1(a, b) values (1, 'u') on conflict(b) do nothing on conflict do nothing",
+      ":|insert into i1(b) values ('u') on conflict(c) do nothing",
+      ":|insert into i1(b) values ('u') on conflict(b) do nothing on conflict(c) do nothing",
+      ":|insert into i1(b) values ('u') on conflict(b collate nocase) do nothing",
+      ":|insert into i1(b) values ('u') on conflict(b collate binary) do nothing",
+      ":|insert into i1(b) values ('u') on conflict(b nulls first) do nothing",
+      ":|insert into i1 as t(b) values ('u') on conflict(t.b) do nothing",
+      ":|insert into i1 select * from i9 where true on conflict do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict(a, b) where c > 0 do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict(b, a) where c > 0 do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict(a, b) do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict(a, b) where c > 1 do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict(a + b) do nothing",
+      ":|insert into i3 values ('k', 1, 'v') on conflict(p, q) do nothing",
+      ":|insert into i3 values ('k', 1, 'v') on conflict(r) do nothing",
+      ":|insert into i4 values (1, 'x', 2, 3) on conflict(o) do nothing",
+      ":|insert into i8 values (1, 'a') on conflict(k) do nothing",
+      ":|insert into iv values (1, 'a') on conflict do nothing",
+      ":|insert into x1 select * from x2",
+      ":|insert into x3 select * from x1",
+      ":|insert into x1 select * from x3",
+      ":|insert into x1 select * from x4",
+      ":|insert into x5 select * from x1",
+      ":|insert into x1 select * from x5",
+      ":|insert into x6 select * from x7",
+      ":|insert into x6 select * from x1",
+      ":|insert into x1 select * from x6",
+      ":|insert into x6 select * from x32",
+      ":|insert into x8 select * from x9",
+      ":|insert into x8 select * from x33",
+      ":|insert into x1 select * from x8",
+      ":|insert into x10 select * from x11",
+      ":|insert or abort into x1 select * from x2",
+      ":|insert or fail into x1 select * from x2",
+      ":|insert into x10 select * from x12",
+      ":|insert into x10 select * from x13",
+      ":|insert into x10 select * from x14",
+      ":|insert into x10 select * from x15",
+      ":|insert into x10 select * from x16",
+      ":|insert into x16 select * from x10",
+      ":|insert into x16 select * from x30",
+      ":|insert into x17 select * from x18",
+      ":|insert into x17 select * from x34",
+      ":|insert into x10 select * from x1",
+      ":|insert into x19 select * from x20",
+      ":|insert into x19 select * from x31",
+      ":|insert into x19 select * from x21",
+      ":|insert into x21 select * from x19",
+      ":|insert into x22 select * from x1",
+      ":|insert into x22 select * from x23",
+      ":|insert into x23 select * from x22",
+      ":|insert or replace into x22 select * from x23",
+      ":|insert into x1 select * from x24",
+      ":|insert into x25 select * from x26",
+      ":|insert or ignore into x25 select * from x26",
+      ":|insert into x25 select * from x1",
+      ":|insert into x1 select * from x25",
+      ":|insert into x27 select * from x22",
+      ":|insert or ignore into x27 select * from x22",
+      ":|insert into x1 select * from iv",
+      ":|insert into x1 select * from x2, x2 as z",
+      ":|insert into x1 select * from (select * from x2)",
+      ":|insert into x1 select * from x2 where a > 0",
+      ":|insert into x1 select * from x2 order by a",
+      ":|insert into x1 select * from x2 group by a",
+      ":|insert into x1 select * from x2 limit 1",
+      ":|insert into x1 select * from x2 union all select * from x2",
+      ":|insert into x1 select distinct * from x2",
+      ":|insert into x28 select a from x29",
+      ":|insert into x28 select * from x29",
+      ":|insert into x1 select x2.* from x2",
+      ":|with w as (select 1) insert into x1 select * from x2",
+      "<:|insert into x1 select * from x2",
+      ":|insert into i11(rowid, a) values (1, 2)",
+      ":|insert into x1(a, b) select * from x2",
+      ":|insert into i3(rowid, p) values (1, 'a')",
+      ":|explain query plan insert into i1 values (1, 'a', 1, 1, 1), (2, 'b', 2, 2, 2)",
+      ":|insert into i16 values (1, 'a')",
+      ":|insert into i17(a) values (1)",
+      ":|insert into i18 values (null)",
+      ":|insert into i19(a, b) values (1, 'x')",
+      ":|insert into i19 select a, b from i7",
+      ":|insert into i20 values (null, 1)",
+      ":|insert into i1(b) values ('u') on conflict(c, e) do nothing",
+      ":|insert into i21(a, b) values (1, 2)",
+      ":|insert into i1(b) select b from i1 where b > 'm'",
+      ":|insert into i1(b) values ((select b from i9))",
+      ":|insert into i7 values (1, 2, 3) on conflict(a, b) where (c > 0) collate nocase do nothing",
+      ":|insert into i1(b) select b from i9 where true on conflict(b) do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict((a + b) collate nocase) do nothing",
+      ":|insert into i7 values (1, 2, 3) on conflict((a + b) collate binary) do nothing",
+      0
+    }
+  },
 };
 
 /* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
@@ -2341,6 +2580,8 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='|' ){ mode |= 4096; zSql++; continue; }
       if( zSql[0]=='#' ){ mode |= 8192; zSql++; continue; }
       if( zSql[0]=='_' ){ mode |= 16384; zSql++; continue; }
+      if( zSql[0]==':' ){ mode |= 32768; zSql++; continue; }
+      if( zSql[0]=='<' ){ mode |= 65536; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -2361,6 +2602,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     if( mode & 2048 ) db->dbOptFlags |= SQLITE_Stat4;
     if( mode & 8192 ) db->flags |= SQLITE_FullColNames;
     if( mode & 16384 ) db->flags &= ~(u64)SQLITE_ShortColNames;
+    if( mode & 65536 ) db->flags |= SQLITE_CountRows;
     if( mode & (128|256) ){
       printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
     }else{
@@ -2374,6 +2616,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     db->nAnalysisLimit = 0;
     db->flags &= ~(u64)SQLITE_FullColNames;
     db->flags |= SQLITE_ShortColNames;
+    db->flags &= ~(u64)SQLITE_CountRows;
   }
   katCodegen = 0;
   katCodegenMode = 0;

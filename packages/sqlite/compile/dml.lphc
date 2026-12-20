@@ -1,0 +1,1165 @@
+@mode(host.native)
+
+# sqlite.compile.dml: the code generation that INSERT, UPDATE and DELETE share (E14), from delete.c and insert.c
+# (SQLite 3.46.0). From delete.c: finding the table a statement writes (sqlite3SrcListLookup), refusing a
+# read-only table or a view (sqlite3IsReadOnly), the row count of PRAGMA count_changes (sqlite3CodeChangeCount),
+# and deleting a row with its index entries (sqlite3GenerateRowDelete, sqlite3GenerateRowIndexDelete). From
+# insert.c: opening a table with its indexes (sqlite3OpenTableAndIndices), a table's affinities
+# (sqlite3TableAffinity), computing generated columns (sqlite3ComputeGeneratedColumns), the checks of the NOT NULL,
+# CHECK, UNIQUE and PRIMARY KEY constraints of a new row (sqlite3GenerateConstraintChecks), and writing the row
+# with its index entries (sqlite3CompleteInsertion). From build.c, the halts of a failed UNIQUE constraint and a
+# rowid that is taken are in sqlite.compile.build. These live here, below sqlite.compile.insert, .delete and
+# .update, because each of those calls the others' and Loup rejects import cycles.
+#
+# The build has SQLITE_ENABLE_PREUPDATE_HOOK (oracle/compile-options.txt): the row that a REPLACE of the rowid
+# replaces goes through an OP_Delete that only calls the hook, and a WITHOUT ROWID table's new row through an
+# OP_Insert that does the same. It does not have SQLITE_ENABLE_NULL_TRIM or SQLITE_DEBUG, so sqlite3SetMakeRecordP5,
+# sqlite3VdbeReleaseRegisters and sqlite3VdbeVerifyAbortable do nothing.
+#
+# Triggers (E18 s1) and foreign keys (E18 s2) are not here yet: the schema keeps no triggers until then
+# (triggersExist answers none) and foreign keys are off (sqlite.compile.fkey). ON CONFLICT DO UPDATE codes an
+# UPDATE, which comes with E14 s2, and so do UPDATE's arguments here (aiChng, regOldData).
+
+from sqlite.consts import (SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3, SQLITE_IgnoreChecks, SQLITE_RecTriggers, SQLITE_ForeignKeys, schemaToIndex,
+                       writableSchema);
+from sqlite.parse.tokens import (TK_COLUMN, TK_DELETE);
+from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.compile.objects import (Table, Column, Index, SrcList, Upsert, isVirtual, isView, hasRowid,
+                                    isPrimaryKeyIndex, primaryKeyIndex, tableColumnToStorage, tableColumnToIndex,
+                                    columnExpr, TF_Readonly, TF_Shadow, TF_Strict, TF_HasStored, TF_HasGenerated,
+                                    TF_HasNotNull, COLFLAG_VIRTUAL, COLFLAG_STORED, COLFLAG_GENERATED,
+                                    COLFLAG_NOTAVAIL, COLFLAG_BUSY, SQLITE_AFF_NONE, SQLITE_AFF_BLOB, OE_None,
+                                    OE_Rollback, OE_Abort, OE_Fail, OE_Ignore, OE_Replace, OE_Update, OE_Default,
+                                    XN_ROWID, XN_EXPR, SQLITE_JUMPIFNULL, SQLITE_NOTNULL, OPFLAG_NCHANGE,
+                                    OPFLAG_LASTROWID, OPFLAG_APPEND, OPFLAG_USESEEKRESULT, OPFLAG_ISNOOP,
+                                    OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE);
+from sqlite.compile.whereint import (ONEPASS_OFF, ONEPASS_SINGLE, ONEPASS_MULTI);
+from sqlite.compile.walker import (Walker, walkExpr, WRC_Continue);
+from sqlite.compile.expr import (exprCodeCopy, exprCodeGeneratedColumn, exprDup, exprIfTrue, exprIfFalseDup,
+                                 getTempReg, releaseTempReg, getTempRange, releaseTempRange, haltConstraint);
+from sqlite.compile.callback import (locateCollSeq);
+from sqlite.compile.cursor import (openTable, tableLock, setP4KeyInfo);
+from sqlite.compile.indexkey import (generateIndexKey, resolvePartIdxLabel);
+from sqlite.compile.build import (locateTableItem, deleteTable, readOnlyShadowTables, multiWrite, uniqueConstraint,
+                                  rowidConstraint);
+from sqlite.compile.select import (indexedByLookup);
+from sqlite.compile.trigger import (triggersExist);
+from sqlite.compile.upsert import (upsertOfIndex, upsertNextIsIPK);
+from sqlite.compile.fkey import (fkRequired, fkActions);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.util import (strICmp);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.vdbe.vdbeint import (Vdbe, P4_TABLE, P4_DYNAMIC, P4_TRANSIENT, P4_INT32, P4_COLLSEQ,
+                                 P5_ConstraintNotNull, P5_ConstraintCheck);
+from sqlite.vdbe.opcodes import (OP_OpenWrite, OP_FkCheck, OP_ResultRow, OP_Affinity, OP_TypeCheck, OP_MakeRecord,
+                                 OP_NotExists, OP_NotFound, OP_IdxDelete, OP_Delete, OP_NotNull, OP_HaltIfNull,
+                                 OP_IsNull, OP_Integer, OP_Eq, OP_Ne, OP_Goto, OP_AddImm, OP_Null, OP_IntCopy,
+                                 OP_SCopy, OP_NoConflict, OP_IdxRowid, OP_Column, OP_CursorLock, OP_CursorUnlock,
+                                 OP_IfNot, OP_IdxInsert, OP_Insert, OPFLG_JUMP, opcodeProperty);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4Coll, addOp4Table,
+                                 changeP4, changeP5, appendP4, appendP4Table, getOp, getLastOp, currentAddr,
+                                 jumpHere, makeLabel, resolveLabel, vdbeGoto, setNumCols, setColName, mayAbort);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+from sqlite.vdbe.vdbeint import (COLNAME_NAME);
+
+# ---- delete.c
+
+# The table that the first term of pSrc names, which INSERT, UPDATE and DELETE write, kept as the term's pTab. None
+# after an error, as when the term's INDEXED BY names no index of it.
+# C: sqlite3SrcListLookup
+pub safe func srcListLookup(pParse: Parse, pSrc: SrcList): Option[Table] {
+    let pItem = pSrc.a[0];
+    var pTab = locateTableItem(pParse, 0, pItem);
+    if (pItem.pTab != None) {
+        deleteTable(pItem.pTab);
+    }
+    pItem.pTab = pTab;
+    pItem.notCte = true;
+    match (pTab) {
+        Some(t) => {
+            t.nTabRef += 1;
+            if (pItem.isIndexedBy && indexedByLookup(pParse, pItem) != 0) {
+                pTab = None;
+            }
+        }
+        None => {}
+    }
+    return pTab;
+}
+
+# Whether pTab may not be written: a table of the schema itself (TF_Readonly) unless the schema is writable or the
+# statement is nested, or a shadow table of a virtual table while they are read-only.
+# C: tabIsReadOnly (vtabIsReadOnly comes with E23)
+safe func tabIsReadOnly(pParse: Parse, pTab: Table): bool {
+    if (isVirtual(pTab)) {
+        panic("dml: writing a virtual table comes with E23");
+    }
+    if ((pTab.tabFlags & (TF_Readonly | TF_Shadow)) == 0) {
+        return false;
+    }
+    let db = pParse.db;
+    if ((pTab.tabFlags & TF_Readonly) != 0) {
+        return !writableSchema(db) && pParse.nested == 0;
+    }
+    return readOnlyShadowTables(db);
+}
+
+# Whether pTab may not be written, with the error that says why: a read-only table, or a view without triggers
+# to write it (bTrigger: whether it has some, other than a RETURNING clause's alone).
+# C: sqlite3IsReadOnly
+pub safe func isReadOnly(pParse: Parse, pTab: Table, bTrigger: bool): bool {
+    if (tabIsReadOnly(pParse, pTab)) {
+        errorMsg(pParse, "table %s may not be modified", [PrintfArg.Text(pTab.zName)]);
+        return true;
+    }
+    if (isView(pTab) && !bTrigger) {
+        errorMsg(pParse, "cannot modify %s because it is a view", [PrintfArg.Text(pTab.zName)]);
+        return true;
+    }
+    return false;
+}
+
+# Codes the result row of PRAGMA count_changes: the count of register regCounter, in a column named zColName.
+# C: sqlite3CodeChangeCount
+pub safe func codeChangeCount(v: Vdbe, regCounter: int, zColName: string): void {
+    addOp0(v, OP_FkCheck);
+    addOp2(v, OP_ResultRow, regCounter, 1);
+    setNumCols(v, 1);
+    setColName(v, 0, COLNAME_NAME, Some(textBytes(zColName)), xdelStatic());
+}
+
+# Codes deleting the entries of the indexes of pTab for the row of cursor iDataCur: of each index whose register
+# in aRegIdx is not 0 (of each, when aRegIdx is None), but not of the PRIMARY KEY of a WITHOUT ROWID table, nor
+# of the index on cursor iIdxNoSeek, which is already at the entry.
+# C: sqlite3GenerateRowIndexDelete
+pub safe func generateRowIndexDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxCur: int,
+                                     aRegIdx: Option[list[int]], iIdxNoSeek: int): void {
+    let v = pParse.pVdbe.unwrap();
+    var pPk: Option[Index] = None;
+    if (!hasRowid(pTab)) {
+        pPk = primaryKeyIndex(pTab);
+    }
+    var r1 = -1;
+    var pPrior: Option[Index] = None;
+    var i = 0;
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        var bSkip = false;
+        match (aRegIdx) {
+            Some(a) => {
+                if (a[i] == 0) {
+                    bSkip = true;
+                }
+            }
+            None => {}
+        }
+        if (pIdxOpt == pPk) {
+            bSkip = true;
+        }
+        if (iIdxCur + i == iIdxNoSeek) {
+            bSkip = true;
+        }
+        if (!bSkip) {
+            let r = generateIndexKey(pParse, pIdx, iDataCur, 0, true, true, pPrior, r1);
+            r1 = r.0;
+            addOp3(v, OP_IdxDelete, iIdxCur + i, r1, if (pIdx.uniqNotNull != 0) { pIdx.nKeyCol } else { pIdx.nColumn });
+            # Cause IdxDelete to error if no entry found
+            changeP5(v, 1);
+            resolvePartIdxLabel(pParse, r.1);
+            pPrior = pIdxOpt;
+        }
+        i += 1;
+        pIdxOpt = pIdx.pNext;
+    }
+}
+
+# Codes deleting the row of pTab whose key is in registers iPk..iPk+nPk-1 (its rowid, or the PRIMARY KEY of a
+# WITHOUT ROWID table), with its index entries. With eMode ONEPASS_OFF, cursor iDataCur is first moved to the row,
+# which may be gone already; otherwise it is there. count makes the change count; onconf is the conflict
+# resolution of the triggers' statements. The index on cursor iIdxNoSeek is at the row's entry already.
+# C: sqlite3GenerateRowDelete (pTrigger comes with E18 s1)
+pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxCur: int, iPk: int, nPk: int,
+                                count: bool, onconf: int, eMode: int, iIdxNoSeek: int): void {
+    let v = pParse.pVdbe.unwrap();
+    # Seek cursor iCur to the row to delete. If this row no longer exists (this can happen if a trigger program has
+    # already deleted it), do not attempt to delete it or fire any DELETE triggers.
+    let iLabel = makeLabel(pParse);
+    let opSeek = if (hasRowid(pTab)) { OP_NotExists } else { OP_NotFound };
+    if (eMode == ONEPASS_OFF) {
+        addOp4Int(v, opSeek, iDataCur, iLabel, iPk, nPk);
+    }
+
+    # The OLD row of the triggers and foreign keys, and the BEFORE triggers, come with E18: fkRequired panics
+    # when foreign keys are on.
+    if (fkRequired(pParse, pTab)) {
+        panic("dml: the OLD row of a deleted row's triggers and foreign keys comes with E18");
+    }
+
+    # Delete the index and table entries. Skip this step if pTab is really a view (in which case the only effect
+    # of this call is to fire the INSTEAD OF triggers).
+    if (!isView(pTab)) {
+        var p5 = 0;
+        generateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, None, iIdxNoSeek);
+        addOp2(v, OP_Delete, iDataCur, if (count) { OPFLAG_NCHANGE } else { 0 });
+        if (pParse.nested == 0 || strICmp(pTab.zName, textBytes("sqlite_stat1")) == 0) {
+            appendP4Table(v, pTab, P4_TABLE);
+        }
+        if (eMode != ONEPASS_OFF) {
+            changeP5(v, OPFLAG_AUXDELETE);
+        }
+        if (iIdxNoSeek >= 0 && iIdxNoSeek != iDataCur) {
+            addOp1(v, OP_Delete, iIdxNoSeek);
+        }
+        if (eMode == ONEPASS_MULTI) {
+            p5 = p5 | OPFLAG_SAVEPOSITION;
+        }
+        changeP5(v, p5);
+    }
+
+    # Do any ON CASCADE, SET NULL or SET DEFAULT operations required to handle rows (possibly in other tables)
+    # that refer via a foreign key to the row just deleted. The AFTER triggers come with E18 s1.
+    fkActions(pParse, pTab, 0);
+
+    # Jump here if the row had already been deleted before any BEFORE trigger programs were invoked.
+    resolveLabel(pParse, v, iLabel);
+}
+
+# ---- insert.c
+
+# Codes opening cursors on pTab and its indexes, with opcode op (OP_OpenRead or OP_OpenWrite, with P5 p5 except
+# on a WITHOUT ROWID table's PRIMARY KEY): the table on cursor iBase (pParse.nTab when negative), its indexes on
+# those after it in their order. aToOpen (None: all) says which of the table (first) and its indexes to open.
+# Returns the number of indexes, the cursor of the table's data (its PRIMARY KEY index for a WITHOUT ROWID
+# table), and the cursor of the first index. A virtual table has no cursors here: -999.
+# C: sqlite3OpenTableAndIndices
+pub safe func openTableAndIndices(pParse0: Parse, pTab: Table, op: int, p50: int, iBase0: int,
+                                  aToOpen: Option[list[bool]]): (int, int, int) {
+    let pParse = pParse0;
+    if (isVirtual(pTab)) {
+        # This routine is a no-op for virtual tables. Leave the output variables set to illegal cursor numbers for
+        # improved error detection.
+        return (0, -999, -999);
+    }
+    let iDb = schemaToIndex(pParse.db, pTab.pSchema);
+    let v = pParse.pVdbe.unwrap();
+    var p5 = p50;
+    var iBase = iBase0;
+    if (iBase < 0) {
+        iBase = pParse.nTab;
+    }
+    var iDataCur = iBase;
+    iBase += 1;
+    var bOpenTab = true;
+    match (aToOpen) {
+        Some(a) => {
+            bOpenTab = a[0];
+        }
+        None => {}
+    }
+    if (hasRowid(pTab) && bOpenTab) {
+        openTable(pParse, iDataCur, iDb, pTab, op);
+    } else {
+        tableLock(pParse, iDb, pTab.tnum, if (op == OP_OpenWrite) { 1 } else { 0 }, pTab.zName);
+    }
+    let iIdxCur0 = iBase;
+    var i = 0;
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        let iIdxCur = iBase;
+        iBase += 1;
+        if (isPrimaryKeyIndex(pIdx) && !hasRowid(pTab)) {
+            iDataCur = iIdxCur;
+            p5 = 0;
+        }
+        var bOpen = true;
+        match (aToOpen) {
+            Some(a) => {
+                bOpen = a[i + 1];
+            }
+            None => {}
+        }
+        if (bOpen) {
+            addOp3(v, op, iIdxCur, pIdx.tnum, iDb);
+            setP4KeyInfo(pParse, pIdx);
+            changeP5(v, p5);
+        }
+        i += 1;
+        pIdxOpt = pIdx.pNext;
+    }
+    if (iBase > pParse.nTab) {
+        pParse.nTab = iBase;
+    }
+    return (i, iDataCur, iIdxCur0);
+}
+
+# The affinities of the columns of pTab that are stored (not VIRTUAL), in their order, without the BLOB (or
+# NONE) affinities at the end, which do nothing.
+# C: sqlite3TableAffinityStr
+pub safe func tableAffinityStr(pTab: Table): list[uint8] {
+    var zColAff: list[uint8] = [];
+    for (i in 0..pTab.nCol()) {
+        if ((pTab.aCol[i].colFlags & COLFLAG_VIRTUAL) == 0) {
+            zColAff.push(pTab.aCol[i].affinity as uint8);
+        }
+    }
+    var n = zColAff.len();
+    while (n > 0 && (zColAff[n - 1] as int) <= SQLITE_AFF_BLOB) {
+        n -= 1;
+    }
+    var zOut: list[uint8] = [];
+    for (j in 0..n) {
+        zOut.push(zColAff[j]);
+    }
+    return zOut;
+}
+
+# Codes applying the affinities of pTab's columns to the row in registers iReg and after (OP_Affinity), or with
+# iReg 0, to the record of the OP_MakeRecord just coded (its P4). A STRICT table's columns are checked instead
+# (OP_TypeCheck), placed before that OP_MakeRecord when iReg is 0.
+# C: sqlite3TableAffinity
+pub safe func tableAffinity(v: Vdbe, pTab0: Table, iReg: int): void {
+    let pTab = pTab0;
+    if ((pTab.tabFlags & TF_Strict) != 0) {
+        if (iReg == 0) {
+            # Move the previous opcode (which should be OP_MakeRecord) forward by one slot and insert a new
+            # OP_TypeCheck where the current OP_MakeRecord is found
+            appendP4Table(v, pTab, P4_TABLE);
+            let pPrev = getLastOp(v);
+            pPrev.opcode = OP_TypeCheck;
+            addOp3(v, OP_MakeRecord, pPrev.p1, pPrev.p2, pPrev.p3);
+        } else {
+            # Insert an isolated OP_Typecheck
+            addOp2(v, OP_TypeCheck, iReg, pTab.nNVCol);
+            appendP4Table(v, pTab, P4_TABLE);
+        }
+        return;
+    }
+    var zColAff: list[uint8] = [];
+    match (pTab.zColAff) {
+        Some(z) => {
+            zColAff = z;
+        }
+        None => {
+            zColAff = tableAffinityStr(pTab);
+            pTab.zColAff = Some(zColAff);
+        }
+    }
+    let i = zColAff.len();
+    if (i != 0) {
+        if (iReg != 0) {
+            addOp4(v, OP_Affinity, iReg, i, 0, Some(zColAff), i);
+        } else {
+            changeP4(v, -1, Some(zColAff), i);
+        }
+    }
+}
+
+# The walker's expression callback of computeGeneratedColumns: gathers into eCode the flags of the columns of
+# u.pTab that the expression reads.
+# C: exprColumnFlagUnion
+safe func exprColumnFlagUnion(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if (pExpr.op == TK_COLUMN && pExpr.iColumn >= 0) {
+        let pTab = pWalker.pTab.unwrap();
+        pWalker.eCode = pWalker.eCode | pTab.aCol[pExpr.iColumn].colFlags;
+    }
+    return WRC_Continue;
+}
+
+# Codes the values of the generated columns of pTab for the row in registers iRegStore and after, once the
+# affinities of the other columns are applied. A generated column may read others, so each is computed once
+# those it reads are: a column that is never ready is an error ("generated column loop").
+# C: sqlite3ComputeGeneratedColumns
+pub safe func computeGeneratedColumns(pParse0: Parse, iRegStore: int, pTab0: Table): void {
+    let pParse = pParse0;
+    let pTab = pTab0;
+    let v = pParse.pVdbe.unwrap();
+
+    # Before computing generated columns, first go through and make sure that appropriate affinity has been
+    # applied to the regular columns
+    tableAffinity(v, pTab, iRegStore);
+    if ((pTab.tabFlags & TF_HasStored) != 0) {
+        let pOp = getLastOp(v);
+        if (pOp.opcode == OP_Affinity) {
+            # Change the OP_Affinity argument to '@' (NONE) for all stored columns. '@' is the no-op affinity and
+            # those columns have not yet been computed.
+            match (pOp.p4z) {
+                Some(zP4) => {
+                    var zNew: list[uint8] = [];
+                    var ii = 0;
+                    var jj = 0;
+                    while (jj < zP4.len()) {
+                        if ((pTab.aCol[ii].colFlags & COLFLAG_VIRTUAL) != 0) {
+                            ii += 1;
+                            continue;
+                        }
+                        if ((pTab.aCol[ii].colFlags & COLFLAG_STORED) != 0) {
+                            zNew.push(SQLITE_AFF_NONE as uint8);
+                        } else {
+                            zNew.push(zP4[jj]);
+                        }
+                        jj += 1;
+                        ii += 1;
+                    }
+                    pOp.p4z = Some(zNew);
+                }
+                None => {}
+            }
+        } else if (pOp.opcode == OP_TypeCheck) {
+            # If an OP_TypeCheck was generated because the table is STRICT, then set the P3 operand to indicate
+            # that generated columns should not be checked
+            pOp.p3 = 1;
+        }
+    }
+
+    # Because there can be multiple generated columns that refer to one another, this is a two-pass algorithm.
+    # On the first pass, mark all generated columns as "not available".
+    for (i in 0..pTab.nCol()) {
+        let pCol = pTab.aCol[i];
+        if ((pCol.colFlags & COLFLAG_GENERATED) != 0) {
+            pCol.colFlags = pCol.colFlags | COLFLAG_NOTAVAIL;
+        }
+    }
+
+    let w = Walker();
+    w.pTab = Some(pTab);
+    w.xExprCallback = exprColumnFlagUnion;
+
+    # On the second pass, compute the value of each NOT-AVAILABLE column. Companion code in the TK_COLUMN case of
+    # exprCodeTarget computes dependencies and removes the COLFLAG_NOTAVAIL mark, as they are needed.
+    pParse.iSelfTab = -iRegStore;
+    var pRedo: Option[Column] = None;
+    while (true) {
+        var eProgress = false;
+        pRedo = None;
+        for (i in 0..pTab.nCol()) {
+            let pCol = pTab.aCol[i];
+            if ((pCol.colFlags & COLFLAG_NOTAVAIL) != 0) {
+                pCol.colFlags = pCol.colFlags | COLFLAG_BUSY;
+                w.eCode = 0;
+                walkExpr(w, columnExpr(pTab, pCol));
+                pCol.colFlags = pCol.colFlags & bnot COLFLAG_BUSY;
+                if ((w.eCode & COLFLAG_NOTAVAIL) != 0) {
+                    pRedo = Some(pCol);
+                    continue;
+                }
+                eProgress = true;
+                let x = tableColumnToStorage(pTab, i) + iRegStore;
+                exprCodeGeneratedColumn(pParse, pTab, pCol, x);
+                pCol.colFlags = pCol.colFlags & bnot COLFLAG_NOTAVAIL;
+            }
+        }
+        if (pRedo == None || !eProgress) {
+            break;
+        }
+    }
+    match (pRedo) {
+        Some(c) => {
+            errorMsg(pParse, "generated column loop on \"%s\"", [PrintfArg.Text(c.zCnName)]);
+        }
+        None => {}
+    }
+    pParse.iSelfTab = 0;
+}
+
+# Codes the OP_Insert of a WITHOUT ROWID table's new row that only calls the preupdate hook: the row goes into
+# the PRIMARY KEY index on cursor iCur through its OP_IdxInsert.
+# C: codeWithoutRowidPreupdate
+pub safe func codeWithoutRowidPreupdate(pParse: Parse, pTab: Table, iCur: int, regData: int): void {
+    let v = pParse.pVdbe.unwrap();
+    let r = getTempReg(pParse);
+    addOp2(v, OP_Integer, 0, r);
+    addOp4Table(v, OP_Insert, iCur, regData, r, Some(pTab), P4_TABLE);
+    changeP5(v, OPFLAG_ISNOOP);
+    releaseTempReg(pParse, r);
+}
+
+# ON CONFLICT DO UPDATE codes an UPDATE (update.c), which comes with E14 s2.
+# C: sqlite3UpsertDoUpdate
+safe func upsertDoUpdate(pParse: Parse, pUpsert: Option[Upsert], pTab: Table, pIdx: Option[Index],
+                         iCur: int): void {
+    panic("dml: ON CONFLICT DO UPDATE comes with E14 s2");
+}
+
+# Codes the checks of the constraints of pTab for the new row in registers regNewData (its rowid; for an UPDATE
+# regOldData holds the old row the same way, 0 for an INSERT) and after: NOT NULL, then CHECK, then the rowid
+# when pkChng says it may change (or is new), then UNIQUE and PRIMARY KEY, each handled as its ON CONFLICT
+# clause says (overrideError, when not OE_Default, overrides them; the ON CONFLICT clauses of an upsert pUpsert
+# apply to the constraints they name). OE_Ignore jumps to ignoreDest; OE_Replace deletes the rows in the way. The
+# record of each index whose register in aRegIdx is not 0 is made into that register, and the table's record
+# into the register after them, for completeInsertion. aiChng (UPDATE: E14 s2) says which columns change. Returns
+# whether a REPLACE may delete rows.
+#
+# UNIQUE and PRIMARY KEY constraints are checked in this order: those of ON CONFLICT DO UPDATE first, then
+# ABORT, FAIL, ROLLBACK and IGNORE, which must run before anything changes, then REPLACE: the indexes of
+# REPLACE are at the end of the table's list (sqlite3CreateIndex puts them there), and with targeted ON
+# CONFLICT clauses their indexes come first, in the clauses' order.
+# C: sqlite3GenerateConstraintChecks
+pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: list[int], iDataCur: int,
+                                       iIdxCur: int, regNewData: int, regOldData: int, pkChng: bool,
+                                       overrideError0: int, ignoreDest: int, aiChng: Option[list[int]],
+                                       pUpsert0: Option[Upsert]): bool {
+    let pParse = pParse0;
+    let isUpdate = regOldData != 0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    let nCol = pTab.nCol();
+    var overrideError = overrideError0;
+    var pUpsert = pUpsert0;
+    var onError = 0;
+    var seenReplace = false;
+    var pUpsertClause: Option[Upsert] = None;
+    var bAffinityDone = false;
+    var upsertIpkReturn = 0;
+    var upsertIpkDelay = 0;
+    var ipkTop = 0;
+    var ipkBottom = 0;
+    var regTrigCnt = 0;
+    var addrRecheck = 0;
+    var lblRecheckOk = 0;
+    var bTrigger = false;
+    var nReplaceTrig = 0;
+
+    # pPk is the PRIMARY KEY index for WITHOUT ROWID tables and None for normal rowid tables. nPkField is the
+    # number of key fields in the pPk index or 1 for a rowid table. In other words, nPkField is the number of
+    # fields in the true primary key of the table.
+    var pPk: Option[Index] = None;
+    var nPkField = 1;
+    if (!hasRowid(pTab)) {
+        pPk = primaryKeyIndex(pTab);
+        nPkField = pPk.unwrap().nKeyCol;
+    }
+
+    # Test all NOT NULL constraints.
+    if ((pTab.tabFlags & TF_HasNotNull) != 0) {
+        var b2ndPass = false;
+        var nSeenReplace = 0;
+        var nGenerated = 0;
+        while (true) {
+            for (i in 0..nCol) {
+                let pCol = pTab.aCol[i];
+                onError = pCol.notNull;
+                if (onError == OE_None) {
+                    continue;
+                }
+                if (i == pTab.iPKey) {
+                    # ROWID is never NULL
+                    continue;
+                }
+                let isGenerated = (pCol.colFlags & COLFLAG_GENERATED) != 0;
+                if (isGenerated && !b2ndPass) {
+                    # Generated columns processed on 2nd pass
+                    nGenerated += 1;
+                    continue;
+                }
+                var bUnchanged = false;
+                match (aiChng) {
+                    Some(a) => {
+                        bUnchanged = a[i] < 0 && !isGenerated;
+                    }
+                    None => {}
+                }
+                if (bUnchanged) {
+                    # Do not check NOT NULL on columns that do not change
+                    continue;
+                }
+                if (overrideError != OE_Default) {
+                    onError = overrideError;
+                } else if (onError == OE_Default) {
+                    onError = OE_Abort;
+                }
+                if (onError == OE_Replace) {
+                    if (b2ndPass || pCol.iDflt == 0) {
+                        # REPLACE becomes ABORT on the 2nd pass, and is ABORT if there is no DEFAULT value
+                        onError = OE_Abort;
+                    }
+                } else if (b2ndPass && !isGenerated) {
+                    continue;
+                }
+                let iReg = tableColumnToStorage(pTab, i) + regNewData + 1;
+                if (onError == OE_Replace) {
+                    let addr1 = addOp1(v, OP_NotNull, iReg);
+                    nSeenReplace += 1;
+                    exprCodeCopy(pParse, columnExpr(pTab, pCol), iReg);
+                    jumpHere(v, addr1);
+                } else if (onError == OE_Abort || onError == OE_Rollback || onError == OE_Fail) {
+                    if (onError == OE_Abort) {
+                        mayAbort(pParse);
+                    }
+                    let zMsg = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "%s.%s",
+                                               [PrintfArg.Text(pTab.zName), PrintfArg.Text(pCol.zCnName)]);
+                    addOp3(v, OP_HaltIfNull, SQLITE_CONSTRAINT_NOTNULL, onError, iReg);
+                    appendP4(v, zMsg, P4_DYNAMIC);
+                    changeP5(v, P5_ConstraintNotNull);
+                } else {
+                    addOp2(v, OP_IsNull, iReg, ignoreDest);
+                }
+            }
+            if (nGenerated == 0 && nSeenReplace == 0) {
+                # If there are no generated columns with NOT NULL constraints and no NOT NULL ON CONFLICT REPLACE
+                # constraints, then a single pass is sufficient
+                break;
+            }
+            if (b2ndPass) {
+                # Never need more than 2 passes
+                break;
+            }
+            b2ndPass = true;
+            if (nSeenReplace > 0 && (pTab.tabFlags & TF_HasGenerated) != 0) {
+                # If any NOT NULL ON CONFLICT REPLACE constraints fired on the first pass, recomputed values for
+                # all generated columns, as those values might depend on columns affected by the REPLACE.
+                computeGeneratedColumns(pParse, regNewData + 1, pTab);
+            }
+        }
+    }
+
+    # Test all CHECK constraints
+    match (pTab.pCheck) {
+        Some(pCheck) => {
+            if ((db.flags & SQLITE_IgnoreChecks) == 0) {
+                pParse.iSelfTab = -(regNewData + 1);
+                onError = if (overrideError != OE_Default) { overrideError } else { OE_Abort };
+                for (i in 0..pCheck.a.len()) {
+                    let pExpr = pCheck.a[i].pExpr;
+                    if (aiChng != None) {
+                        panic("dml: the CHECK constraints of an UPDATE come with E14 s2");
+                    }
+                    if (!bAffinityDone) {
+                        tableAffinity(v, pTab, regNewData + 1);
+                        bAffinityDone = true;
+                    }
+                    let allOk = makeLabel(pParse);
+                    let pCopy = exprDup(db, pExpr, 0);
+                    if (!db.mallocFailed) {
+                        exprIfTrue(pParse, pCopy, allOk, SQLITE_JUMPIFNULL);
+                    }
+                    if (onError == OE_Ignore) {
+                        vdbeGoto(v, ignoreDest);
+                    } else {
+                        let zName = pCheck.a[i].zEName;
+                        if (onError == OE_Replace) {
+                            # IMP: R-26383-51744
+                            onError = OE_Abort;
+                        }
+                        haltConstraint(pParse, SQLITE_CONSTRAINT_CHECK, onError, zName, P4_TRANSIENT,
+                                       P5_ConstraintCheck);
+                    }
+                    resolveLabel(pParse, v, allOk);
+                }
+                pParse.iSelfTab = 0;
+            }
+        }
+        None => {}
+    }
+
+    # The indexes in the order their UNIQUE constraints are checked (C: the IndexIterator), and the index of each
+    # in the table's list: the table's order, or with targeted ON CONFLICT clauses, their indexes first.
+    var aIdxOrder: list[Index] = [];
+    var aIxOrder: list[int] = [];
+    var bTargets = false;
+    var bDropUpsert = false;
+    match (pUpsert) {
+        Some(pU) => {
+            if (pU.pUpsertTarget == None) {
+                # There is just one ON CONFLICT clause and it has no constraint-target
+                if (pU.isDoUpdate == 0) {
+                    # A single ON CONFLICT DO NOTHING clause, without a constraint-target. Make all unique
+                    # constraint resolution be OE_Ignore
+                    overrideError = OE_Ignore;
+                    bDropUpsert = true;
+                } else {
+                    # A single ON CONFLICT DO UPDATE. Make all resolutions OE_Update
+                    overrideError = OE_Update;
+                }
+            } else if (pTab.pIndex != None) {
+                bTargets = true;
+            }
+        }
+        None => {}
+    }
+    if (bDropUpsert) {
+        pUpsert = None;
+    }
+    if (bTargets) {
+        # Run the indexes of the ON CONFLICT clauses first, in order, and then the others.
+        var bUsed: list[bool] = [];
+        var pX = pTab.pIndex;
+        while (pX != None) {
+            bUsed.push(false);
+            pX = pX.unwrap().pNext;
+        }
+        var pTerm = pUpsert;
+        while (pTerm != None) {
+            let t = pTerm.unwrap();
+            if (t.pUpsertTarget == None) {
+                break;
+            }
+            if (t.pUpsertIdx != None) {
+                var jj = 0;
+                var pIdx = pTab.pIndex;
+                while (pIdx != None && pIdx != t.pUpsertIdx) {
+                    pIdx = pIdx.unwrap().pNext;
+                    jj += 1;
+                }
+                if (!bUsed[jj]) {
+                    bUsed[jj] = true;
+                    match (pIdx) {
+                        Some(x) => {
+                            aIdxOrder.push(x);
+                            aIxOrder.push(jj);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            pTerm = t.pNextUpsert;
+        }
+        var jj = 0;
+        var pIdx = pTab.pIndex;
+        while (pIdx != None) {
+            match (pIdx) {
+                Some(x) => {
+                    if (!bUsed[jj]) {
+                        aIdxOrder.push(x);
+                        aIxOrder.push(jj);
+                    }
+                    pIdx = x.pNext;
+                }
+                None => {}
+            }
+            jj += 1;
+        }
+    } else {
+        var jj = 0;
+        var pIdx = pTab.pIndex;
+        while (pIdx != None) {
+            match (pIdx) {
+                Some(x) => {
+                    aIdxOrder.push(x);
+                    aIxOrder.push(jj);
+                    pIdx = x.pNext;
+                }
+                None => {}
+            }
+            jj += 1;
+        }
+    }
+
+    # Determine if it is possible that triggers (either explicitly coded triggers or FK resolution actions) might
+    # run as a result of deletes that happen when OE_Replace conflict resolution occurs. (Call these "replace
+    # triggers".) If any replace triggers run, we will need to recheck all of the uniqueness constraints after
+    # they have all run. But on the recheck, the resolution is OE_Abort instead of OE_Replace.
+    if ((db.flags & (SQLITE_RecTriggers | SQLITE_ForeignKeys)) != 0) {
+        var bReplaceTrig = false;
+        if ((db.flags & SQLITE_RecTriggers) != 0) {
+            bTrigger = triggersExist(pParse, pTab, TK_DELETE) != 0;
+            bReplaceTrig = bTrigger || fkRequired(pParse, pTab);
+        } else {
+            bReplaceTrig = fkRequired(pParse, pTab);
+        }
+        if (bReplaceTrig) {
+            # Replace triggers might exist. Allocate the counter and initialize it to zero.
+            pParse.nMem += 1;
+            regTrigCnt = pParse.nMem;
+            addOp2(v, OP_Integer, 0, regTrigCnt);
+            lblRecheckOk = makeLabel(pParse);
+            addrRecheck = lblRecheckOk;
+        }
+    }
+
+    # If rowid is changing, make sure the new rowid does not previously exist in the table.
+    if (pkChng && pPk == None) {
+        let addrRowidOk = makeLabel(pParse);
+
+        # Figure out what action to take in case of a rowid collision
+        onError = pTab.keyConf;
+        if (overrideError != OE_Default) {
+            onError = overrideError;
+        } else if (onError == OE_Default) {
+            onError = OE_Abort;
+        }
+
+        # figure out whether or not upsert applies in this case
+        if (pUpsert != None) {
+            pUpsertClause = upsertOfIndex(pUpsert, None);
+            match (pUpsertClause) {
+                Some(c) => {
+                    # DO NOTHING is the same as INSERT OR IGNORE
+                    onError = if (c.isDoUpdate == 0) { OE_Ignore } else { OE_Update };
+                }
+                None => {}
+            }
+            if (pUpsertClause != pUpsert) {
+                # The first ON CONFLICT clause has a conflict target other than the IPK. We have to jump ahead to
+                # that first ON CONFLICT clause and then come back here and deal with the IPK afterwards
+                upsertIpkDelay = addOp0(v, OP_Goto);
+            }
+        }
+
+        # If the response to a rowid conflict is REPLACE but the response to some other UNIQUE constraint is FAIL
+        # or IGNORE, then we need to defer the running of the rowid conflict checking until after the UNIQUE
+        # constraints have run.
+        if (onError == OE_Replace && onError != overrideError && pTab.pIndex != None && upsertIpkDelay == 0) {
+            ipkTop = addOp0(v, OP_Goto) + 1;
+        }
+
+        if (isUpdate) {
+            # pkChng does not mean that the rowid has changed, only that it might have changed. Skip the conflict
+            # logic below if the rowid is unchanged.
+            addOp3(v, OP_Eq, regNewData, addrRowidOk, regOldData);
+            changeP5(v, SQLITE_NOTNULL);
+        }
+
+        # Check to see if the new rowid already exists in the table. Skip the following conflict logic if it
+        # does not.
+        addOp3(v, OP_NotExists, iDataCur, addrRowidOk, regNewData);
+
+        if (onError == OE_Replace) {
+            # If there are DELETE triggers on this table and the recursive-triggers flag is set, call
+            # generateRowDelete to remove the conflicting row from the table. This will fire the triggers and
+            # remove both the table and index b-tree entries.
+            #
+            # Otherwise, if there are no triggers or the recursive-triggers flag is not set, but the table has
+            # one or more indexes, call generateRowIndexDelete. This removes the index b-tree entries only. The
+            # table b-tree entry will be replaced by the new entry when it is inserted.
+            #
+            # If either generateRowDelete or generateRowIndexDelete is called, also invoke multiWrite to
+            # indicate that this VDBE may require statement rollback (if the statement is aborted after the
+            # delete takes place).
+            if (regTrigCnt != 0) {
+                multiWrite(pParse);
+                generateRowDelete(pParse, pTab, iDataCur, iIdxCur, regNewData, 1, false, OE_Replace,
+                                  ONEPASS_SINGLE, -1);
+                # incr trigger cnt
+                addOp2(v, OP_AddImm, regTrigCnt, 1);
+                nReplaceTrig += 1;
+            } else {
+                # SQLITE_ENABLE_PREUPDATE_HOOK: this OP_Delete opcode fires the pre-update-hook only. It does
+                # not modify the b-tree. It is more efficient to let the coming OP_Insert replace the existing
+                # entry than it is to delete the existing entry and then insert a new one.
+                addOp2(v, OP_Delete, iDataCur, OPFLAG_ISNOOP);
+                appendP4Table(v, pTab, P4_TABLE);
+                if (pTab.pIndex != None) {
+                    multiWrite(pParse);
+                    generateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, None, -1);
+                }
+            }
+            seenReplace = true;
+        } else if (onError == OE_Update || onError == OE_Ignore) {
+            if (onError == OE_Update) {
+                upsertDoUpdate(pParse, pUpsert, pTab, None, iDataCur);
+            }
+            vdbeGoto(v, ignoreDest);
+        } else {
+            if (onError != OE_Rollback && onError != OE_Abort && onError != OE_Fail) {
+                onError = OE_Abort;
+            }
+            rowidConstraint(pParse, onError, pTab);
+        }
+        resolveLabel(pParse, v, addrRowidOk);
+        if (pUpsert != None && pUpsertClause != pUpsert) {
+            upsertIpkReturn = addOp0(v, OP_Goto);
+        } else if (ipkTop != 0) {
+            ipkBottom = addOp0(v, OP_Goto);
+            jumpHere(v, ipkTop - 1);
+        }
+    }
+
+    # Test all UNIQUE constraints by creating entries for each UNIQUE index and making sure that duplicate entries
+    # do not already exist. Compute the revised record entries for indices as we go.
+    #
+    # This loop also handles the case of the PRIMARY KEY index for a WITHOUT ROWID table.
+    for (k in 0..aIdxOrder.len()) {
+        let pIdx = aIdxOrder[k];
+        let pIdxOpt: Option[Index] = Some(pIdx);
+        let ix = aIxOrder[k];
+        if (aRegIdx[ix] == 0) {
+            # Skip indices that do not change
+            continue;
+        }
+        if (pUpsert != None) {
+            pUpsertClause = upsertOfIndex(pUpsert, pIdxOpt);
+            if (upsertIpkDelay != 0 && pUpsertClause == pUpsert) {
+                jumpHere(v, upsertIpkDelay);
+            }
+        }
+        let addrUniqueOk = makeLabel(pParse);
+        if (!bAffinityDone) {
+            tableAffinity(v, pTab, regNewData + 1);
+            bAffinityDone = true;
+        }
+        let iThisCur = iIdxCur + ix;
+
+        # Skip partial indices for which the WHERE clause is not true
+        if (pIdx.pPartIdxWhere != None) {
+            addOp2(v, OP_Null, 0, aRegIdx[ix]);
+            pParse.iSelfTab = -(regNewData + 1);
+            exprIfFalseDup(pParse, pIdx.pPartIdxWhere, addrUniqueOk, SQLITE_JUMPIFNULL);
+            pParse.iSelfTab = 0;
+        }
+
+        # Create a record for this index entry as it should appear after the insert or update. Store that record
+        # in the aRegIdx[ix] register
+        let regIdx = aRegIdx[ix] + 1;
+        for (i in 0..pIdx.nColumn) {
+            let iField = pIdx.aiColumn[i];
+            if (iField == XN_EXPR) {
+                pParse.iSelfTab = -(regNewData + 1);
+                exprCodeCopy(pParse, pIdx.aColExpr.unwrap().a[i].pExpr, regIdx + i);
+                pParse.iSelfTab = 0;
+            } else if (iField == XN_ROWID || iField == pTab.iPKey) {
+                addOp2(v, OP_IntCopy, regNewData, regIdx + i);
+            } else {
+                let x = tableColumnToStorage(pTab, iField) + regNewData + 1;
+                addOp2(v, OP_SCopy, x, regIdx + i);
+            }
+        }
+        addOp3(v, OP_MakeRecord, regIdx, pIdx.nColumn, aRegIdx[ix]);
+
+        # In an UPDATE operation, if this index is the PRIMARY KEY index of a WITHOUT ROWID table and there has
+        # been no change the primary key, then no collision is possible. The collision detection logic below can
+        # all be skipped.
+        if (isUpdate && pPk == pIdxOpt && !pkChng) {
+            resolveLabel(pParse, v, addrUniqueOk);
+            continue;
+        }
+
+        # Find out what action to take in case there is a uniqueness conflict
+        onError = pIdx.onError;
+        if (onError == OE_None) {
+            # pIdx is not a UNIQUE index
+            resolveLabel(pParse, v, addrUniqueOk);
+            continue;
+        }
+        if (overrideError != OE_Default) {
+            onError = overrideError;
+        } else if (onError == OE_Default) {
+            onError = OE_Abort;
+        }
+
+        # Figure out if the upsert clause applies to this index
+        match (pUpsertClause) {
+            Some(c) => {
+                # DO NOTHING is the same as INSERT OR IGNORE
+                onError = if (c.isDoUpdate == 0) { OE_Ignore } else { OE_Update };
+            }
+            None => {}
+        }
+
+        # With SQLITE_ENABLE_PREUPDATE_HOOK, C never omits the collision detection: the row must be deleted
+        # explicitly for the hook to see it.
+
+        # Check to see if the new index entry will be unique
+        let addrConflictCk = addOp4Int(v, OP_NoConflict, iThisCur, addrUniqueOk, regIdx, pIdx.nKeyCol);
+
+        # Generate code to handle collisions
+        let regR = if (pPk == pIdxOpt) { regIdx } else { getTempRange(pParse, nPkField) };
+        if (isUpdate || onError == OE_Replace) {
+            if (hasRowid(pTab)) {
+                addOp2(v, OP_IdxRowid, iThisCur, regR);
+                # Conflict only if the rowid of the existing index entry is different from old-rowid
+                if (isUpdate) {
+                    addOp3(v, OP_Eq, regR, addrUniqueOk, regOldData);
+                    changeP5(v, SQLITE_NOTNULL);
+                }
+            } else {
+                let pk = pPk.unwrap();
+                # Extract the PRIMARY KEY from the end of the index entry and store it in registers
+                # regR..regR+nPk-1
+                if (pPk != pIdxOpt) {
+                    for (i in 0..pk.nKeyCol) {
+                        let x = tableColumnToIndex(pIdx, pk.aiColumn[i]);
+                        addOp3(v, OP_Column, iThisCur, x, regR + i);
+                    }
+                }
+                if (isUpdate) {
+                    # If currently processing the PRIMARY KEY of a WITHOUT ROWID table, only conflict if the new
+                    # PRIMARY KEY values are actually different from the old.
+                    #
+                    # For a UNIQUE index, only conflict if the PRIMARY KEY values of the matched index row are
+                    # different from the original PRIMARY KEY values of this row before the update.
+                    var addrJump = currentAddr(v) + pk.nKeyCol;
+                    var op = OP_Ne;
+                    let regCmp = if (isPrimaryKeyIndex(pIdx)) { regIdx } else { regR };
+                    for (i in 0..pk.nKeyCol) {
+                        let pColl = locateCollSeq(pParse, pk.azColl[i]);
+                        if (i == pk.nKeyCol - 1) {
+                            addrJump = addrUniqueOk;
+                            op = OP_Eq;
+                        }
+                        let x = tableColumnToStorage(pTab, pk.aiColumn[i]);
+                        addOp4Coll(v, op, regOldData + 1 + x, addrJump, regCmp + i, pColl);
+                        changeP5(v, SQLITE_NOTNULL);
+                    }
+                }
+            }
+        }
+
+        # Generate code that executes if the new index entry is not unique
+        if (onError == OE_Rollback || onError == OE_Abort || onError == OE_Fail) {
+            uniqueConstraint(pParse, onError, pIdx);
+        } else if (onError == OE_Update || onError == OE_Ignore) {
+            if (onError == OE_Update) {
+                upsertDoUpdate(pParse, pUpsert, pTab, pIdxOpt, iIdxCur + ix);
+            }
+            vdbeGoto(v, ignoreDest);
+        } else {
+            # OE_Replace
+            var nConflictCk = currentAddr(v) - addrConflictCk;
+            if (regTrigCnt != 0) {
+                multiWrite(pParse);
+                nReplaceTrig += 1;
+            }
+            if (bTrigger && isUpdate) {
+                addOp1(v, OP_CursorLock, iDataCur);
+            }
+            generateRowDelete(pParse, pTab, iDataCur, iIdxCur, regR, nPkField, false, OE_Replace,
+                              if (pPk == pIdxOpt) { ONEPASS_SINGLE } else { ONEPASS_OFF }, iThisCur);
+            if (bTrigger && isUpdate) {
+                addOp1(v, OP_CursorUnlock, iDataCur);
+            }
+            if (regTrigCnt != 0) {
+                # incr trigger cnt, and bypass the recheck
+                addOp2(v, OP_AddImm, regTrigCnt, 1);
+                let addrBypass = addOp0(v, OP_Goto);
+
+                # Here we insert code that will be invoked after all constraint checks have run, if and only if
+                # one or more replace triggers fired.
+                resolveLabel(pParse, v, lblRecheckOk);
+                lblRecheckOk = makeLabel(pParse);
+                if (pIdx.pPartIdxWhere != None) {
+                    # Bypass the recheck if this partial index is not defined for the current row
+                    addOp2(v, OP_IsNull, regIdx - 1, lblRecheckOk);
+                }
+                # Copy the constraint check code from above, except change the constraint-ok jump destination to
+                # be the address of the next retest block
+                var addrCk = addrConflictCk;
+                while (nConflictCk > 0) {
+                    let x = getOp(v, addrCk);
+                    if (x.opcode != OP_IdxRowid) {
+                        let p2 = if ((opcodeProperty(x.opcode) & OPFLG_JUMP) != 0) { lblRecheckOk } else { x.p2 };
+                        if (x.p4type == P4_INT32) {
+                            addOp4Int(v, x.opcode, x.p1, p2, x.p3, x.p4i);
+                        } else if (x.p4type == P4_COLLSEQ) {
+                            addOp4Coll(v, x.opcode, x.p1, p2, x.p3, x.pColl);
+                        } else {
+                            addOp4(v, x.opcode, x.p1, p2, x.p3, x.p4z, x.p4type);
+                        }
+                        changeP5(v, x.p5);
+                    }
+                    nConflictCk -= 1;
+                    addrCk += 1;
+                }
+                # If the retest fails, issue an abort
+                uniqueConstraint(pParse, OE_Abort, pIdx);
+                # Terminate the recheck bypass
+                jumpHere(v, addrBypass);
+            }
+            seenReplace = true;
+        }
+        resolveLabel(pParse, v, addrUniqueOk);
+        if (regR != regIdx) {
+            releaseTempRange(pParse, regR, nPkField);
+        }
+        match (pUpsertClause) {
+            Some(c) => {
+                if (upsertIpkReturn != 0 && upsertNextIsIPK(c)) {
+                    vdbeGoto(v, upsertIpkDelay + 1);
+                    jumpHere(v, upsertIpkReturn);
+                    upsertIpkReturn = 0;
+                }
+            }
+            None => {}
+        }
+    }
+    let ix = aIdxOrder.len();
+
+    # If the IPK constraint is a REPLACE, run it last
+    if (ipkTop != 0) {
+        vdbeGoto(v, ipkTop);
+        jumpHere(v, ipkBottom);
+    }
+
+    # Recheck all uniqueness constraints after replace triggers have run
+    if (nReplaceTrig != 0) {
+        addOp2(v, OP_IfNot, regTrigCnt, lblRecheckOk);
+        if (pPk == None) {
+            if (isUpdate) {
+                addOp3(v, OP_Eq, regNewData, addrRecheck, regOldData);
+                changeP5(v, SQLITE_NOTNULL);
+            }
+            addOp3(v, OP_NotExists, iDataCur, addrRecheck, regNewData);
+            rowidConstraint(pParse, OE_Abort, pTab);
+        } else {
+            vdbeGoto(v, addrRecheck);
+        }
+        resolveLabel(pParse, v, lblRecheckOk);
+    }
+
+    # Generate the table record (sqlite3SetMakeRecordP5 is SQLITE_ENABLE_NULL_TRIM's)
+    if (hasRowid(pTab)) {
+        let regRec = aRegIdx[ix];
+        addOp3(v, OP_MakeRecord, regNewData + 1, pTab.nNVCol, regRec);
+        if (!bAffinityDone) {
+            tableAffinity(v, pTab, 0);
+        }
+    }
+    return seenReplace;
+}
+
+# Codes writing the new row of pTab that generateConstraintChecks made into records: each index's record (whose
+# register in aRegIdx is not 0) with an OP_IdxInsert, then, for a rowid table, the table's record (in the
+# register after them) with an OP_Insert, whose rowid is in regNewData. update_flags is 0 for an INSERT, else
+# OPFLAG_ISUPDATE (with OPFLAG_SAVEPOSITION) for an UPDATE; appendBias says the row is likely at the end, and
+# useSeekResult that the cursors are where the constraint checks left them.
+# C: sqlite3CompleteInsertion
+pub safe func completeInsertion(pParse: Parse, pTab: Table, iDataCur: int, iIdxCur: int, regNewData: int,
+                                aRegIdx: list[int], update_flags: int, appendBias: bool,
+                                useSeekResult: bool): void {
+    let v = pParse.pVdbe.unwrap();
+    var i = 0;
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        if (aRegIdx[i] != 0) {
+            if (pIdx.pPartIdxWhere != None) {
+                addOp2(v, OP_IsNull, aRegIdx[i], currentAddr(v) + 2);
+            }
+            var pik_flags = if (useSeekResult) { OPFLAG_USESEEKRESULT } else { 0 };
+            if (isPrimaryKeyIndex(pIdx) && !hasRowid(pTab)) {
+                pik_flags = pik_flags | OPFLAG_NCHANGE;
+                pik_flags = pik_flags | (update_flags & OPFLAG_SAVEPOSITION);
+                if (update_flags == 0) {
+                    codeWithoutRowidPreupdate(pParse, pTab, iIdxCur + i, aRegIdx[i]);
+                }
+            }
+            addOp4Int(v, OP_IdxInsert, iIdxCur + i, aRegIdx[i], aRegIdx[i] + 1,
+                      if (pIdx.uniqNotNull != 0) { pIdx.nKeyCol } else { pIdx.nColumn });
+            changeP5(v, pik_flags);
+        }
+        i += 1;
+        pIdxOpt = pIdx.pNext;
+    }
+    if (!hasRowid(pTab)) {
+        return;
+    }
+    var pik_flags = 0;
+    if (pParse.nested == 0) {
+        pik_flags = OPFLAG_NCHANGE;
+        pik_flags = pik_flags | (if (update_flags != 0) { update_flags } else { OPFLAG_LASTROWID });
+    }
+    if (appendBias) {
+        pik_flags = pik_flags | OPFLAG_APPEND;
+    }
+    if (useSeekResult) {
+        pik_flags = pik_flags | OPFLAG_USESEEKRESULT;
+    }
+    addOp3(v, OP_Insert, iDataCur, aRegIdx[i], regNewData);
+    if (pParse.nested == 0) {
+        appendP4Table(v, pTab, P4_TABLE);
+    }
+    changeP5(v, pik_flags);
+}
