@@ -1,19 +1,359 @@
 @mode(host.native)
 
-# sqlite.compile.delete: delete.c (SQLite 3.46.0). sqlite3DeleteFrom, the DELETE's code generator, comes with
-# E18: until then it is a stub that records its call (decision 0006).
+# sqlite.compile.delete: delete.c (SQLite 3.46.0): sqlite3DeleteFrom, the DELETE's code generator (E14 s2). The
+# deletion of one row and of its index entries (sqlite3GenerateRowDelete, sqlite3GenerateRowIndexDelete) is in
+# sqlite.compile.dml, which INSERT's REPLACE and UPDATE share. DELETE is coded while setDeleteCode is on (the
+# codegen oracle's mode 32768); otherwise the parser's call is recorded (decision 0006). SQLite is built without
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT. Triggers and the views they make
+# writable (sqlite3MaterializeView) wait for E18, virtual tables for E23, RETURNING for E14 s2.
 
+from sqlite.consts import (SQLITE_OK, SQLITE_DENY, SQLITE_DELETE);
+from sqlite.parse.tokens import (TK_DELETE);
 from sqlite.parse.context import (Parse);
-from sqlite.compile.objects import (Expr, ExprList, SrcList);
+from sqlite.compile.objects import (Expr, ExprList, SrcList, Table, Index, hasRowid, isView, isVirtual,
+                                    isPrimaryKeyIndex, primaryKeyIndex, NC_Subquery, OE_Default, OPFLAG_FORDELETE);
+from sqlite.compile.walker import (NameContext);
+from sqlite.compile.resolve import (resolveExprNames);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.expr import (getVdbe, exprCodeGetColumnOfTable);
+from sqlite.compile.cursor import (tableLock, setP4KeyInfo);
+from sqlite.compile.indexkey import (indexAffinityStr);
+from sqlite.compile.build import (beginWriteOperation, viewGetColumnNames, multiWrite);
+from sqlite.compile.whereint import (WhereInfo, WHERE_ONEPASS_DESIRED, WHERE_ONEPASS_MULTIROW, WHERE_DUPLICATES_OK,
+                                     ONEPASS_OFF, ONEPASS_SINGLE, ONEPASS_MULTI);
+from sqlite.compile.where import (whereOkOnePass, whereUsesDeferredSeek);
+from sqlite.compile.wherecode import (whereBegin, whereEnd);
+from sqlite.compile.trigger import (triggersExist);
+from sqlite.compile.fkey import (fkRequired);
+from sqlite.compile.dml import (srcListLookup, isReadOnly, generateRowDelete, openTableAndIndices,
+                                codeChangeCount);
+from sqlite.compile.insert import (autoincrementEnd);
+from sqlite.db import (SQLITE_CountRows, schemaToIndex);
+from sqlite.vdbe.opcodes import (OP_Integer, OP_Clear, OP_Null, OP_OpenEphemeral, OP_FinishSeek, OP_AddImm,
+                                 OP_MakeRecord, OP_IdxInsert, OP_RowSetAdd, OP_Once, OP_NotFound, OP_Rewind,
+                                 OP_RowData, OP_RowSetRead, OP_Next, OP_OpenWrite);
+from sqlite.vdbe.vdbeint import (P4_STATIC);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, countChanges, changeToNoop,
+                                 jumpHereOrPopInst, makeLabel, resolveLabel, jumpHere, vdbeGoto);
 from sqlite.util.treeview import (recCall, recSrcList, recExpr, recExprList, recWith);
 
-# C: sqlite3DeleteFrom (E18)
+# Whether the parser's call of sqlite3DeleteFrom codes the statement (setDeleteCode): the codegen oracle's mode
+# 32768 does. Otherwise the call is recorded (decision 0006).
+var gDeleteCode: bool = false;
+
+pub safe func setDeleteCode(bOn: bool): void {
+    gDeleteCode = bOn;
+}
+
+# The parser's call of sqlite3DeleteFrom: DELETE FROM pTabList WHERE pWhere. With setDeleteCode on, the
+# statement is coded (deleteCode); otherwise the call is recorded.
+# C: sqlite3DeleteFrom
 pub safe func deleteFrom(pParse: Parse, pTabList: Option[SrcList], pWhere: Option[Expr], pOrderBy: Option[ExprList],
                          pLimit: Option[Expr]): void {
+    if (gDeleteCode) {
+        match (pTabList) {
+            Some(pSrc) => {
+                deleteCode(pParse, pSrc, pWhere);
+            }
+            None => {}
+        }
+        return;
+    }
     recCall("sqlite3DeleteFrom");
     recSrcList("pTabList", pTabList);
     recExpr("pWhere", pWhere);
     recExprList("pOrderBy", pOrderBy);
     recExpr("pLimit", pLimit);
     recWith("pParse->pWith", pParse.pWith);
+}
+
+# Codes DELETE FROM pTabList (one table) WHERE pWhere.
+# C: sqlite3DeleteFrom
+safe func deleteCode(pParse: Parse, pTabList: SrcList, pWhere: Option[Expr]): void {
+    if (pParse.nErr != 0) {
+        return;
+    }
+    # Locate the table which we want to delete
+    match (srcListLookup(pParse, pTabList)) {
+        Some(pTab) => {
+            deleteRows(pParse, pTabList, pTab, pWhere);
+        }
+        None => {}
+    }
+}
+
+# Codes deleting the rows of pTab (the table of pTabList) for which pWhere is true: all of them at once (the
+# truncate optimization), or each in turn, found in one pass of the WHERE loop or collected first (a RowSet of
+# rowids, or an ephemeral table of the PRIMARY KEYs of a WITHOUT ROWID table) and then deleted.
+# C: sqlite3DeleteFrom
+safe func deleteRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pWhere: Option[Expr]): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+
+    # Figure out if we have any triggers and if the table being deleted from is a view
+    let bTrigger = triggersExist(pParse, pTab, TK_DELETE) != 0;
+    let bView = isView(pTab);
+    var bComplex = bTrigger || fkRequired(pParse, pTab);
+
+    # If pTab is really a view, make sure it has been initialized
+    if (viewGetColumnNames(pParse, pTab) != 0) {
+        return;
+    }
+    if (isReadOnly(pParse, pTab, bTrigger)) {
+        return;
+    }
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    let rcauth = authCheck(pParse, SQLITE_DELETE, Some(pTab.zName), None, Some(db.aDb[iDb].zDbSName));
+    if (rcauth == SQLITE_DENY) {
+        return;
+    }
+
+    # Assign cursor numbers to the table and all its indices
+    let iTabCur = pParse.nTab;
+    pTabList.a[0].iCursor = iTabCur;
+    pParse.nTab += 1;
+    var nIdx = 0;
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        pParse.nTab += 1;
+        nIdx += 1;
+        pIdxOpt = pIdx.pNext;
+    }
+
+    # A view is writable only through its INSTEAD OF triggers (isReadOnly refuses it without them), which come
+    # with E18, with the view's authorization context and sqlite3MaterializeView
+    if (bView) {
+        panic("delete: deleting from a view through its INSTEAD OF triggers comes with E18");
+    }
+
+    # Begin generating code
+    if (getVdbe(pParse) == None) {
+        return;
+    }
+    let v = pParse.pVdbe.unwrap();
+    if (pParse.nested == 0) {
+        countChanges(v);
+    }
+    beginWriteOperation(pParse, if (bComplex) { 1 } else { 0 }, iDb);
+
+    # Resolve the column names in the WHERE clause
+    let sNC = NameContext(pParse);
+    sNC.pSrcList = Some(pTabList);
+    if (resolveExprNames(sNC, pWhere) != 0) {
+        return;
+    }
+
+    # Initialize the counter of the number of rows deleted, if we are counting rows
+    var memCnt = 0;
+    if ((db.flags & SQLITE_CountRows) != 0 && pParse.nested == 0 && pParse.pTriggerTab == None
+        && !pParse.bReturning) {
+        pParse.nMem += 1;
+        memCnt = pParse.nMem;
+        addOp2(v, OP_Integer, 0, memCnt);
+    }
+
+    # Special case: A DELETE without a WHERE clause deletes everything. It is easier just to erase the whole
+    # table. With an authorizer that answers SQLITE_IGNORE, the rows are deleted one by one. The port has no
+    # pre-update hook (C: db->xPreUpdateCallback, never set in the oracle), which would also prevent it.
+    if (rcauth == SQLITE_OK && pWhere == None && !bComplex && !isVirtual(pTab)) {
+        tableLock(pParse, iDb, pTab.tnum, 1, pTab.zName);
+        let regCnt = if (memCnt != 0) { memCnt } else { -1 };
+        if (hasRowid(pTab)) {
+            addOp4(v, OP_Clear, pTab.tnum, iDb, regCnt, Some(pTab.zName), P4_STATIC);
+        }
+        var pIdxOpt2 = pTab.pIndex;
+        while (pIdxOpt2 != None) {
+            let pIdx = pIdxOpt2.unwrap();
+            if (isPrimaryKeyIndex(pIdx) && !hasRowid(pTab)) {
+                addOp3(v, OP_Clear, pIdx.tnum, iDb, regCnt);
+            } else {
+                addOp2(v, OP_Clear, pIdx.tnum, iDb);
+            }
+            pIdxOpt2 = pIdx.pNext;
+        }
+    } else {
+        var wcf = WHERE_ONEPASS_DESIRED | WHERE_DUPLICATES_OK;
+        if ((sNC.ncFlags & NC_Subquery) != 0) {
+            bComplex = true;
+        }
+        if (!bComplex) {
+            wcf = wcf | WHERE_ONEPASS_MULTIROW;
+        }
+        let pPk = if (hasRowid(pTab)) { None } else { primaryKeyIndex(pTab) };
+        var nPk = 1;
+        var iPk = 0;
+        var iRowSet = 0;
+        var iEphCur = 0;
+        var addrEphOpen = 0;
+        match (pPk) {
+            Some(pk) => {
+                # For a WITHOUT ROWID table, create an ephemeral table used to hold all primary keys for rows to
+                # be deleted
+                nPk = pk.nKeyCol;
+                iPk = pParse.nMem + 1;
+                pParse.nMem += nPk;
+                iEphCur = pParse.nTab;
+                pParse.nTab += 1;
+                addrEphOpen = addOp2(v, OP_OpenEphemeral, iEphCur, nPk);
+                setP4KeyInfo(pParse, pk);
+            }
+            None => {
+                # For a rowid table, initialize the RowSet to an empty set
+                pParse.nMem += 1;
+                iRowSet = pParse.nMem;
+                addOp2(v, OP_Null, 0, iRowSet);
+            }
+        }
+
+        # Construct a query to find the rowid or primary key for every row to be deleted, based on the WHERE
+        # clause. eOnePass is the strategy: ONEPASS_OFF, two passes, through the RowSet or the ephemeral table;
+        # ONEPASS_SINGLE, at most one row deleted; ONEPASS_MULTI, any number of rows deleted in one pass.
+        match (whereBegin(pParse, pTabList, pWhere, None, None, None, wcf, iTabCur + 1)) {
+            Some(pWInfo) => {
+                deleteLoop(pParse, pTab, pWInfo, pPk, nIdx, iTabCur, nPk, iPk, iRowSet, iEphCur, addrEphOpen,
+                           memCnt);
+            }
+            None => {
+                return;
+            }
+        }
+    }
+
+    # Update the sqlite_sequence table by storing the content of the maximum rowid counter values recorded while
+    # inserting into autoincrement tables
+    if (pParse.nested == 0 && pParse.pTriggerTab == None) {
+        autoincrementEnd(pParse);
+    }
+
+    # Return the number of rows that were deleted
+    if (memCnt != 0) {
+        codeChangeCount(v, memCnt, "rows deleted");
+    }
+}
+
+# Codes the body of the WHERE loop pWInfo that finds the rows to delete, and their deletion: in the loop for the
+# one-pass algorithm, else after it, from the RowSet iRowSet or the ephemeral table iEphCur of the PRIMARY KEYs
+# (pPk) of a WITHOUT ROWID table.
+# C: sqlite3DeleteFrom
+safe func deleteLoop(pParse0: Parse, pTab: Table, pWInfo: WhereInfo, pPk: Option[Index], nIdx: int, iTabCur: int,
+                     nPk: int, iPk: int, iRowSet: int, iEphCur: int, addrEphOpen: int, memCnt: int): void {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let r = whereOkOnePass(pWInfo);
+    let eOnePass = r.0;
+    let aiCurOnePass0 = r.1;
+    let aiCurOnePass1 = r.2;
+    if (eOnePass != ONEPASS_SINGLE) {
+        multiWrite(pParse);
+    }
+    if (whereUsesDeferredSeek(pWInfo) != 0) {
+        addOp1(v, OP_FinishSeek, iTabCur);
+    }
+
+    # Keep track of the number of rows to be deleted
+    if (memCnt != 0) {
+        addOp2(v, OP_AddImm, memCnt, 1);
+    }
+
+    # Extract the rowid or primary key for the current row
+    var iKey = 0;
+    match (pPk) {
+        Some(pk) => {
+            for (i in 0..nPk) {
+                exprCodeGetColumnOfTable(pParse, pTab, iTabCur, pk.aiColumn[i], iPk + i);
+            }
+            iKey = iPk;
+        }
+        None => {
+            pParse.nMem += 1;
+            iKey = pParse.nMem;
+            exprCodeGetColumnOfTable(pParse, pTab, iTabCur, -1, iKey);
+        }
+    }
+
+    var nKey = 0;
+    var aToOpen: list[bool] = [];
+    var addrBypass = 0;
+    if (eOnePass != ONEPASS_OFF) {
+        # For ONEPASS, no need to store the rowid/primary-key. There is only one, so just keep it in its
+        # register(s) and fall through to the delete code. OP_NotFound will use an unpacked key.
+        nKey = nPk;
+        for (j in 0..nIdx + 1) {
+            aToOpen.push(true);
+        }
+        aToOpen.push(false);
+        if (aiCurOnePass0 >= 0) {
+            aToOpen[aiCurOnePass0 - iTabCur] = false;
+        }
+        if (aiCurOnePass1 >= 0) {
+            aToOpen[aiCurOnePass1 - iTabCur] = false;
+        }
+        if (addrEphOpen != 0) {
+            changeToNoop(v, addrEphOpen);
+        }
+        addrBypass = makeLabel(pParse);
+    } else {
+        match (pPk) {
+            Some(pk) => {
+                # Add the PK key for this row to the temporary table. nKey 0 tells OP_NotFound to use a
+                # composite key.
+                pParse.nMem += 1;
+                iKey = pParse.nMem;
+                nKey = 0;
+                addOp4(v, OP_MakeRecord, iPk, nPk, iKey, Some(indexAffinityStr(pk)), nPk);
+                addOp4Int(v, OP_IdxInsert, iEphCur, iKey, iPk, nPk);
+            }
+            None => {
+                # Add the rowid of the row to be deleted to the RowSet. OP_DeferredSeek always uses a single
+                # rowid.
+                nKey = 1;
+                addOp2(v, OP_RowSetAdd, iRowSet, iKey);
+            }
+        }
+        whereEnd(pWInfo);
+    }
+
+    # Open cursors for the table we are deleting from and all its indices (a view, whose INSTEAD OF triggers
+    # are the statement's only effect, comes with E18)
+    var iAddrOnce = 0;
+    if (eOnePass == ONEPASS_MULTI) {
+        iAddrOnce = addOp0(v, OP_Once);
+    }
+    let oToOpen: Option[list[bool]] = if (eOnePass != ONEPASS_OFF) { Some(aToOpen) } else { None };
+    let ro = openTableAndIndices(pParse, pTab, OP_OpenWrite, OPFLAG_FORDELETE, iTabCur, oToOpen);
+    let iDataCur = ro.1;
+    let iIdxCur = ro.2;
+    if (eOnePass == ONEPASS_MULTI) {
+        jumpHereOrPopInst(v, iAddrOnce);
+    }
+
+    # Set up a loop over the rowids/primary-keys that were found in the where-clause loop above
+    var addrLoop = 0;
+    if (eOnePass != ONEPASS_OFF) {
+        if (aToOpen[iDataCur - iTabCur]) {
+            addOp4Int(v, OP_NotFound, iDataCur, addrBypass, iKey, nKey);
+        }
+    } else if (pPk != None) {
+        addrLoop = addOp1(v, OP_Rewind, iEphCur);
+        addOp2(v, OP_RowData, iEphCur, iKey);
+    } else {
+        addrLoop = addOp3(v, OP_RowSetRead, iRowSet, 0, iKey);
+    }
+
+    # Delete the row (a virtual table's OP_VUpdate comes with E23: isReadOnly refuses virtual tables until then)
+    generateRowDelete(pParse, pTab, iDataCur, iIdxCur, iKey, nKey, pParse.nested == 0, OE_Default, eOnePass,
+                      aiCurOnePass1);
+
+    # End of the loop over all rowids/primary-keys
+    if (eOnePass != ONEPASS_OFF) {
+        resolveLabel(pParse, v, addrBypass);
+        whereEnd(pWInfo);
+    } else if (pPk != None) {
+        addOp2(v, OP_Next, iEphCur, addrLoop + 1);
+        jumpHere(v, addrLoop);
+    } else {
+        vdbeGoto(v, addrLoop);
+        jumpHere(v, addrLoop);
+    }
 }

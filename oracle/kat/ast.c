@@ -281,8 +281,8 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
   }
   canRun = v->eVdbeState==VDBE_READY_STATE;
   if( canRun ){
-    printf("p %d %d %d %d %d %x %d\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar, v->expmask,
-           (int)v->usesStmtJournal);
+    printf("p %d %d %d %d %d %x %d %d\n", v->nOp, (int)v->eVdbeState, v->nMem, v->nCursor, v->nVar, v->expmask,
+           (int)v->usesStmtJournal, (int)v->changeCntOn);
   }else{
     printf("p %d %d\n", v->nOp, (int)v->eVdbeState);
   }
@@ -970,8 +970,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** with katCodegen set: the hook of sqlite3Select prepares the SELECT and codes it (katCodegenSelect in
 ** ast-hooks.h), and the hook of sqlite3FinishCoding finishes the program. After the q, r and e lines of the
 ** statement come its program and, when it can run, its rows (katDumpProgram):
-**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar> <hex expmask> <usesStmtJournal>, for a program that is
-**     ready] ("p none": no program)
+**   p <nOp> <eVdbeState> [<nMem> <nCursor> <nVar> <hex expmask> <usesStmtJournal> <changeCntOn>, for a
+**     program that is ready] ("p none": no program)
 **   o <opcode> <p1> <p2> <p3> <p5> <hex P4|!>         (one per instruction, P4 as sqlite3VdbeDisplayP4 has it)
 **   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
 **   x end <rc> <hex message|!>
@@ -2199,8 +2199,9 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
-  /* INSERT (E14 s1): ':' codes the statement with the real sqlite3Insert, '<' turns PRAGMA count_changes on
-  ** (SQLITE_CountRows). i9 is a copy of i1, i10 of i3 and i12 of i11, for the transfer optimization. */
+  /* INSERT and DELETE (E14): ':' codes the statement with the real sqlite3Insert or sqlite3DeleteFrom, '<' turns
+  ** PRAGMA count_changes on (SQLITE_CountRows). i9 is a copy of i1, i10 of i3 and i12 of i11, for the transfer
+  ** optimization. */
   { "CREATE TABLE i1(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c INT DEFAULT 7, d REAL CHECK(d > 0), e BLOB); "
     "CREATE UNIQUE INDEX i1b ON i1(b); "
     "CREATE INDEX i1ce ON i1(c, e); "
@@ -2269,7 +2270,8 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE x31(a INT, b TEXT, c AS (a + 1)); "
     "CREATE TABLE x32(a INT, b TEXT DEFAULT 'd'); "
     "CREATE TABLE x33(a INT, b TEXT, CHECK (a > 0)); "
-    "CREATE TABLE x34(a INT, b TEXT); CREATE INDEX x34e ON x34(a + 1);",
+    "CREATE TABLE x34(a INT, b TEXT); CREATE INDEX x34e ON x34(a + 1); "
+    "CREATE TABLE i22(a INT, b INT, c INT); CREATE INDEX i22ab ON i22(a, b); CREATE INDEX i22ac ON i22(a, c);",
     {
       ":|insert into i1 values (1, 'x', 3, 1.5, x'00')",
       ":|insert into i1(b, d) values ('y', 2.5)",
@@ -2434,6 +2436,43 @@ static const ResolveCase aCodegenCase[] = {
       ":|insert into i1(b) select b from i9 where true on conflict(b) do nothing",
       ":|insert into i7 values (1, 2, 3) on conflict((a + b) collate nocase) do nothing",
       ":|insert into i7 values (1, 2, 3) on conflict((a + b) collate binary) do nothing",
+      ":|delete from i11",
+      ":|delete from i1",
+      ":|delete from i3",
+      "<:|delete from i1",
+      "<:|delete from i3",
+      ":|delete from i1 where a = 1",
+      ":|delete from i1 where b = 'x'",
+      ":|delete from i1 where c > 1",
+      ":|delete from i1 where c = 1 and e = 2",
+      ":|delete from i1 where rowid between 1 and 5",
+      ":|delete from i11 where a > 1",
+      ":|delete from i1 where a in (select a from i9)",
+      ":|delete from i1 where a = (select max(a) from i9)",
+      ":|delete from i3 where q > 1",
+      ":|delete from i3 where p = 'k' and q = 1",
+      ":|delete from i3 where r in (select a from i9)",
+      ":|delete from i7 where c > 0",
+      ":|delete from i7 where a + b = 3",
+      ":|delete from i5 where d = 2",
+      ":|delete from i2 where x = 1",
+      ":|delete from i8 where v = 'a'",
+      ":|delete from x25 where b = 'x'",
+      ":|delete from x2 where a = 1 or b = 'x'",
+      ":|delete from i1 indexed by i1ce where c = 1",
+      ":|delete from i1 not indexed where b = 'x'",
+      ":|delete from main.i11 where a = 1",
+      ":|with w(k) as (select 1) delete from i8 where k in (select k from w)",
+      "<:|delete from i1 where c = 3",
+      "<:|delete from i3 where r in (select a from i9)",
+      "<:|delete from i11 where a > 1",
+      ":|delete from iv",
+      ":|delete from sqlite_master",
+      ":|delete from nosuch",
+      ":|delete from i1 where zz = 1",
+      ":|delete from i1 indexed by nosuch where c = 1",
+      ":|delete from i22 where c > 5",
+      ":|delete from i22 where rowid in (select a from i9)",
       0
     }
   },
