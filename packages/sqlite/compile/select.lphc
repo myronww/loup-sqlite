@@ -9,8 +9,10 @@
 # columns' names and types, OUTER JOIN strength reduction and constant propagation (part A), and aggregates with
 # and without GROUP BY, HAVING, count(*) and the min/max optimization (part B). s2 part B ports compound SELECTs
 # (multiSelect): UNION ALL, UNION, EXCEPT and INTERSECT through temporary tables, the merge of co-routines for
-# a compound with an ORDER BY (multiSelectOrderBy) and the rows of a VALUES clause. Subqueries and views in FROM
-# and common table expressions (s2 part C) and window functions (E17) panic until they come. The parser's entry
+# a compound with an ORDER BY (multiSelectOrderBy) and the rows of a VALUES clause. s2 part C ports subqueries and
+# views in FROM: flattening (flattenSubquery), WHERE terms pushed down into a subquery, unused result columns
+# NULLed, co-routines, materializations reused by a self-join or a CTE, and the count-of-view rewrite. Recursive
+# common table expressions (s2 part C) and window functions (E17) panic until they come. The parser's entry
 # point (select) still records its call (decision 0006) unless setSelectCode turns the coder on, which the codegen
 # oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
 #
@@ -25,10 +27,12 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_LENGTH, SQLITE_
                            SQLITE_READ, SQLITE_NOMEM);
 from sqlite.db import (Sqlite3, schemaToIndex, SQLITE_FullColNames, SQLITE_ShortColNames, SQLITE_EnableView,
                        SQLITE_PropagateConst, SQLITE_SimplifyJoin, SQLITE_MinMaxOpt, SQLITE_GroupByOrder,
-                       SQLITE_BalancedMerge);
+                       SQLITE_BalancedMerge, SQLITE_QueryFlattener, SQLITE_FlttnUnionAll, SQLITE_Coroutines,
+                       SQLITE_OmitOrderBy, SQLITE_PushDown, SQLITE_NullUnusedCols, SQLITE_CountOfView);
 from sqlite.parse.tokens import (TK_SELECT, TK_ASTERISK, TK_ALL, TK_INTERSECT, TK_EXCEPT, TK_UNION, TK_DOT, TK_ID,
                                  TK_COLUMN, TK_FUNCTION, TK_EQ, TK_CAST, TK_AND, TK_GE, TK_IS, TK_NULL,
-                                 TK_AGG_COLUMN, TK_AGG_FUNCTION, TK_IF_NULL_ROW, TK_INTEGER);
+                                 TK_AGG_COLUMN, TK_AGG_FUNCTION, TK_IF_NULL_ROW, TK_INTEGER, TK_TRUEFALSE,
+                                 TK_COLLATE, TK_PLUS);
 from sqlite.parse.token import (Token, tokenText, tokenInit, noToken);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgTok, inRenameObject, takeTabRef);
 from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprListItem, Expr, With, Cte, CteUse,
@@ -52,7 +56,8 @@ from sqlite.compile.objects import (Select, SrcList, SrcItem, ExprList, ExprList
                                     aggInfoFuncReg, SQLITE_FUNC_NEEDCOLL, SQLITE_FUNC_COUNT, KEYINFO_ORDER_BIGNULL,
                                     KEYINFO_ORDER_DESC, SQLITE_JUMPIFNULL, primaryKeyIndex, hasRowid,
                                     isPrimaryKeyIndex, SF_UsesEphemeral, SF_MultiValue, EP_IntValue, OPFLAG_PERMUTE,
-                                    SelectDest);
+                                    SelectDest, EP_IfNullRow, EP_TokenOnly, EP_Reduced, SF_MultiPart, SF_PushDown,
+                                    M10d_Yes, M10d_No, SF_UpdateFrom, SF_OrderByReqd);
 from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFunction, exprSetErrorOffset,
                                  isTrueOrFalse, exprSkipCollateAndLikely, selectDup, exprAffinity, exprDataType,
                                  exprCollSeq, rowidAlias, exprCode, exprCodeExprList, exprCodeMove,
@@ -60,13 +65,14 @@ from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFu
                                  exprListCompare, exprListDup, exprNNCollSeq, getTempRange, getTempReg, getVdbe,
                                  releaseTempRange, releaseTempReg, exprAnalyzeAggList, exprAnalyzeAggregates,
                                  exprIfFalse, exprCanBeNull, exprIsConstantOrGroupBy, codeVerifySchema,
-                                 exprAddCollateString);
+                                 exprAddCollateString, exprIsVector, vectorErrorMsg, exprTruthValue,
+                                 exprIsSingleTableConstraint, pExprAddSelect, selectExprHeight, clearTempRegCache);
 from sqlite.compile.walker import (NameContext, Walker, walkSelect, exprWalkNoop, selectWalkNoop, WRC_Continue,
                                    WRC_Prune, WRC_Abort, walkExpr);
 from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName, exprCopyAll,
-                                    resolveOrderGroupBy);
+                                    resolveOrderGroupBy, exprColUsed);
 from sqlite.compile.build import (locateTableItem, viewGetColumnNames, srcListAssignCursors, srcListAppendFromTerm,
-                                  affinityType, columnSetColl);
+                                  affinityType, columnSetColl, srcListEnlarge);
 from sqlite.compile.auth import (authCheck);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.ctype import (isDigit);
@@ -91,16 +97,17 @@ from sqlite.vdbe.opcodes import (OP_AddImm, OP_Column, OP_Compare, OP_Copy, OP_D
                                  OP_SCopy, OP_Sequence, OP_SequenceTest, OP_Sort, OP_SorterData, OP_SorterInsert,
                                  OP_SorterNext, OP_SorterOpen, OP_SorterSort, OP_Yield, OP_AggStep, OP_AggFinal,
                                  OP_Count, OP_CollSeq, OP_SetSubtype, OP_GetSubtype, OP_Rewind, OP_OpenRead,
-                                 OP_Close, OP_If, OP_InitCoroutine, OP_Permutation, OP_RowData, OP_NotFound);
+                                 OP_Close, OP_If, OP_InitCoroutine, OP_Permutation, OP_RowData, OP_NotFound,
+                                 OP_OpenDup, OP_Goto);
 from sqlite.compile.wherecode import (whereBegin, whereEnd, whereOrderByLimitOptLabel, whereMinMaxOptEarlyOut);
 from sqlite.compile.where import (whereBreakLabel, whereContinueLabel, whereIsDistinct, whereIsOrdered,
                                   whereOutputRowCount, whereIsSorted);
 from sqlite.compile.whereint import (WHERE_DISTINCT_NOOP, WHERE_DISTINCT_ORDERED, WHERE_DISTINCT_UNIQUE,
                                      WHERE_DISTINCT_UNORDERED, WHERE_WANT_DISTINCT, WHERE_ORDERBY_NORMAL,
                                      WHERE_ORDERBY_MIN, WHERE_ORDERBY_MAX, WHERE_DISTINCTBY, WHERE_GROUPBY,
-                                     WHERE_SORTBYGROUP, WHERE_AGG_DISTINCT);
+                                     WHERE_SORTBYGROUP, WHERE_AGG_DISTINCT, maskBit, BMS);
 from sqlite.vdbe.vdbemem import (xdelTransient);
-from sqlite.collseq import (CollSeq);
+from sqlite.collseq import (CollSeq, isBinary);
 from sqlite.compile.cursor import (tableLock, keyInfoOfIndex);
 
 # A new SELECT. A missing result list is "*"; a missing FROM clause an empty one.
@@ -3773,6 +3780,1412 @@ safe func selectCodeAggregate(pParse0: Parse, p0: Select, pDest: SelectDest, pTa
     return 0;
 }
 
+# ---- Subqueries and views in FROM (E15 s2 part C) ----
+
+# p's FROM clause, which sqlite3SelectPrep has made (C: p->pSrc).
+safe func selectSrc(p: Select): SrcList {
+    match (p.pSrc) {
+        Some(s) => {
+            return s;
+        }
+        None => {
+            panic("select: a SELECT without a FROM clause");
+        }
+    }
+}
+
+# An instance of the SubstContext object describes an substitution edit to be performed on a parse tree.
+#
+# All references to columns in table iTable are to be replaced by corresponding expressions in pEList.
+#
+# ## About "isOuterJoin":
+#
+# The isOuterJoin column indicates that the replacement will occur into a position in the parent that is NULL-able
+# due to an OUTER JOIN. Either the target is on the right-hand side of a LEFT JOIN, or the target is on the
+# left-hand side of a RIGHT JOIN, or the target is part of a FULL JOIN.
+#
+# When isOuterJoin is true, each replacement is wrapped in TK_IF_NULL_ROW, unless it is a column of the new table.
+# C: SubstContext
+class SubstContext {
+    # The parsing context
+    pub var pParse: Parse;
+    # Replace references to this table
+    pub var iTable: int = 0;
+    # New table number
+    pub var iNewTable: int = 0;
+    # Add TK_IF_NULL_ROW opcodes on each replacement
+    pub var isOuterJoin: bool = false;
+    # Replacement expressions
+    pub var pEList: Option[ExprList] = None;
+    # Collation sequences for replacement expr
+    pub var pCList: Option[ExprList] = None;
+
+    new(pParse: Parse) {
+        this.pParse = pParse;
+    }
+}
+
+# The copy of oCopy, an expression of the subquery's result, that replaces a reference to the subquery: under an
+# outer join, it is wrapped in TK_IF_NULL_ROW for the new table, unless it is a column of that table.
+# C: part of substExpr
+safe func substCopy(pSubst: SubstContext, oCopy: Option[Expr]): Option[Expr] {
+    let db = pSubst.pParse.db;
+    let pCopy = oCopy.unwrap();
+    if (pSubst.isOuterJoin && (pCopy.op != TK_COLUMN || pCopy.iTable != pSubst.iNewTable)) {
+        let ifNullRow = Expr(TK_IF_NULL_ROW);
+        ifNullRow.pLeft = oCopy;
+        ifNullRow.iTable = pSubst.iNewTable;
+        ifNullRow.iColumn = -99;
+        ifNullRow.flags = EP_IfNullRow;
+        return exprDup(db, Some(ifNullRow), 0);
+    }
+    return exprDup(db, oCopy, 0);
+}
+
+# Scan through the expression pExpr. Replace every reference to a column in table number iTable with a copy of
+# the iColumn-th entry in pEList. (But leave references to the ROWID column unchanged.)
+#
+# This routine is part of the flattening procedure. A subquery whose result set is defined by pEList appears as
+# entry in the FROM clause of a SELECT such that the VDBE cursor assigned to that FORM clause entry is iTable.
+# This routine makes the necessary changes to pExpr so that it refers directly to the source table of the
+# subquery rather the result set of the subquery.
+# C: substExpr
+safe func substExpr(pSubst: SubstContext, pExpr0: Option[Expr]): Option[Expr] {
+    match (pExpr0) {
+        None => {
+            return None;
+        }
+        Some(pExpr) => {
+            if (exprHasProperty(pExpr, EP_OuterON | EP_InnerON) && pExpr.w == pSubst.iTable) {
+                pExpr.w = pSubst.iNewTable;
+            }
+            if (pExpr.op == TK_COLUMN && pExpr.iTable == pSubst.iTable && !exprHasProperty(pExpr, EP_FixedCol)) {
+                let iColumn = pExpr.iColumn;
+                let oCopy: Option[Expr] = pSubst.pEList.unwrap().a[iColumn].pExpr;
+                if (exprIsVector(oCopy.unwrap())) {
+                    vectorErrorMsg(pSubst.pParse, oCopy.unwrap());
+                    return pExpr0;
+                }
+                let db = pSubst.pParse.db;
+                let oNew = substCopy(pSubst, oCopy);
+                if (db.mallocFailed) {
+                    return pExpr0;
+                }
+                let pNew = oNew.unwrap();
+                if (pSubst.isOuterJoin) {
+                    pNew.flags = pNew.flags | EP_CanBeNull;
+                }
+                if (exprHasProperty(pExpr, EP_OuterON | EP_InnerON)) {
+                    setJoinExpr(oNew, pExpr.w, pExpr.flags & (EP_OuterON | EP_InnerON));
+                }
+                if (pNew.op == TK_TRUEFALSE) {
+                    pNew.iValue = exprTruthValue(pNew);
+                    pNew.op = TK_INTEGER;
+                    pNew.flags = pNew.flags | EP_IntValue;
+                }
+
+                # Ensure that the expression now has an implicit collation sequence, just as it did when it was a
+                # column of a view or sub-query.
+                let pNat = exprCollSeq(pSubst.pParse, pNew);
+                let pColl = exprCollSeq(pSubst.pParse, pSubst.pCList.unwrap().a[iColumn].pExpr.unwrap());
+                var oResult: Option[Expr] = oNew;
+                if (pNat != pColl || (pNew.op != TK_COLUMN && pNew.op != TK_COLLATE)) {
+                    var zColl = textBytes("BINARY");
+                    match (pColl) {
+                        Some(c) => {
+                            zColl = c.zName;
+                        }
+                        None => {}
+                    }
+                    oResult = exprAddCollateString(pSubst.pParse, oNew, zColl);
+                }
+                let pResult = oResult.unwrap();
+                pResult.flags = pResult.flags & bnot EP_Collate;
+                return oResult;
+            }
+            if (pExpr.op == TK_IF_NULL_ROW && pExpr.iTable == pSubst.iTable) {
+                pExpr.iTable = pSubst.iNewTable;
+            }
+            pExpr.pLeft = substExpr(pSubst, pExpr.pLeft);
+            pExpr.pRight = substExpr(pSubst, pExpr.pRight);
+            if ((pExpr.flags & EP_xIsSelect) != 0) {
+                substSelect(pSubst, pExpr.pSelect, true);
+            } else {
+                substExprList(pSubst, pExpr.pList);
+            }
+            if (exprHasProperty(pExpr, EP_WinFunc)) {
+                let pWin = pExpr.pWin.unwrap();
+                pWin.pFilter = substExpr(pSubst, pWin.pFilter);
+                substExprList(pSubst, pWin.pPartition);
+                substExprList(pSubst, pWin.pOrderBy);
+            }
+            return pExpr0;
+        }
+    }
+}
+
+# substExpr of every expression of the list pList.
+# C: substExprList
+safe func substExprList(pSubst: SubstContext, pList: Option[ExprList]): void {
+    match (pList) {
+        Some(l) => {
+            for (i in 0..l.a.len()) {
+                l.a[i].pExpr = substExpr(pSubst, l.a[i].pExpr);
+            }
+        }
+        None => {}
+    }
+}
+
+# substExpr of every expression of the SELECT p (and, with doPrior, of the SELECTs to its left), its subqueries in
+# FROM and the arguments of its table-valued functions included.
+# C: substSelect
+safe func substSelect(pSubst: SubstContext, p0: Option[Select], doPrior: bool): void {
+    var oP: Option[Select] = p0;
+    var bMore = true;
+    while (bMore) {
+        match (oP) {
+            Some(p) => {
+                substExprList(pSubst, p.pEList);
+                substExprList(pSubst, p.pGroupBy);
+                substExprList(pSubst, p.pOrderBy);
+                p.pHaving = substExpr(pSubst, p.pHaving);
+                p.pWhere = substExpr(pSubst, p.pWhere);
+                let pSrc = selectSrc(p);
+                for (i in 0..pSrc.a.len()) {
+                    let pItem = pSrc.a[i];
+                    substSelect(pSubst, pItem.pSelect, true);
+                    if (pItem.isTabFunc) {
+                        substExprList(pSubst, pItem.pFuncArg);
+                    }
+                }
+                if (doPrior) {
+                    oP = p.pPrior;
+                } else {
+                    bMore = false;
+                }
+            }
+            None => {
+                bMore = false;
+            }
+        }
+    }
+}
+
+# This is a Walker expression callback. pExpr is a candidate expression to be replaced by a value. If pExpr is
+# equivalent to one of the columns named in pWalker.pSrcItem, then add it to the colUsed mask of that SrcItem.
+# C: recomputeColumnsUsedExpr
+safe func recomputeColumnsUsedExpr(pWalker: Walker, pExpr: Expr): int {
+    if (pExpr.op != TK_COLUMN) {
+        return WRC_Continue;
+    }
+    let pItem = pWalker.pSrcItem.unwrap();
+    if (pItem.iCursor != pExpr.iTable) {
+        return WRC_Continue;
+    }
+    if (pExpr.iColumn < 0) {
+        return WRC_Continue;
+    }
+    pItem.colUsed = pItem.colUsed | exprColUsed(pExpr);
+    return WRC_Continue;
+}
+
+# Recompute the SrcItem.colUsed mask of pSrcItem, a term of the FROM clause of pSelect.
+# C: recomputeColumnsUsed
+safe func recomputeColumnsUsed(pSelect: Select, pSrcItem0: SrcItem): void {
+    let pSrcItem = pSrcItem0;
+    if (pSrcItem.pTab == None) {
+        return;
+    }
+    let w = Walker();
+    w.xExprCallback = recomputeColumnsUsedExpr;
+    w.xSelectCallback = selectWalkNoop;
+    w.hasSelectCallback = true;
+    let oItem: Option[SrcItem] = Some(pSrcItem);
+    w.pSrcItem = oItem;
+    pSrcItem.colUsed = 0;
+    walkSelect(w, Some(pSelect));
+}
+
+# The map of cursor numbers of renumberCursors: a[0] is the number of cursors the map covers, a[i+1] the new
+# number of cursor i, or 0 (C: int *aCsrMap).
+class CsrMap {
+    pub var a: list[int] = [];
+
+    new() {}
+}
+
+# The new number of cursor iCsr, if the map has one (C: renumberCursorDoMapping).
+safe func renumberCursorDoMapping(pWalker: Walker, iCsr: int): int {
+    let aCsrMap = pWalker.aiCol;
+    if (iCsr < aCsrMap[0] && aCsrMap[iCsr + 1] > 0) {
+        return aCsrMap[iCsr + 1];
+    }
+    return iCsr;
+}
+
+# Expression walker callback used by renumberCursors() to update Expr objects to match newly assigned cursor
+# numbers.
+# C: renumberCursorsCb
+safe func renumberCursorsCb(pWalker: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    let op = pExpr.op;
+    if (op == TK_COLUMN || op == TK_IF_NULL_ROW) {
+        pExpr.iTable = renumberCursorDoMapping(pWalker, pExpr.iTable);
+    }
+    if (exprHasProperty(pExpr, EP_OuterON)) {
+        pExpr.w = renumberCursorDoMapping(pWalker, pExpr.w);
+    }
+    return WRC_Continue;
+}
+
+# Assign new cursor numbers to each of the items in pSrc. For each new cursor number assigned, set an entry in
+# the m.a[] array to map the old cursor number to the new one, unless the term is iExcept. The subqueries of the
+# terms are renumbered too.
+# C: srclistRenumberCursors
+safe func srclistRenumberCursors(pParse0: Parse, m0: CsrMap, pSrc: SrcList, iExcept: int): void {
+    let pParse = pParse0;
+    let m = m0;
+    for (i in 0..pSrc.a.len()) {
+        if (i != iExcept) {
+            let pItem = pSrc.a[i];
+            if (!pItem.isRecursive || m.a[pItem.iCursor + 1] == 0) {
+                m.a[pItem.iCursor + 1] = pParse.nTab;
+                pParse.nTab += 1;
+            }
+            pItem.iCursor = m.a[pItem.iCursor + 1];
+            var oP: Option[Select] = pItem.pSelect;
+            while (oP != None) {
+                let pS = oP.unwrap();
+                srclistRenumberCursors(pParse, m, selectSrc(pS), -1);
+                oP = pS.pPrior;
+            }
+        }
+    }
+}
+
+# Assign a new cursor number to each cursor in the FROM clause of the Select object passed as the second argument,
+# including all of its subqueries, except the term iExcept. Then update all expressions so that they refer to
+# the new cursor numbers.
+# C: renumberCursors
+safe func renumberCursors(pParse: Parse, p: Select, iExcept: int, m: CsrMap): void {
+    srclistRenumberCursors(pParse, m, selectSrc(p), iExcept);
+    let w = Walker();
+    w.aiCol = m.a;
+    w.xExprCallback = renumberCursorsCb;
+    w.xSelectCallback = selectWalkNoop;
+    w.hasSelectCallback = true;
+    walkSelect(w, Some(p));
+}
+
+# The result list of the left-most SELECT of the compound pSel0.
+# C: findLeftmostExprlist
+safe func findLeftmostExprlist(pSel0: Select): Option[ExprList] {
+    var pSel = pSel0;
+    var bDone = false;
+    while (!bDone) {
+        match (pSel.pPrior) {
+            Some(q) => {
+                pSel = q;
+            }
+            None => {
+                bDone = true;
+            }
+        }
+    }
+    return pSel.pEList;
+}
+
+# Return true if any of the result-set columns in the compound query have incompatible affinities on one or more
+# arms of the compound.
+# C: compoundHasDifferentAffinities
+safe func compoundHasDifferentAffinities(p: Select): bool {
+    let pList = p.pEList.unwrap();
+    for (ii in 0..pList.a.len()) {
+        let aff = exprAffinity(pList.a[ii].pExpr.unwrap());
+        var oSub1: Option[Select] = p.pPrior;
+        while (oSub1 != None) {
+            let pSub1 = oSub1.unwrap();
+            if (exprAffinity(pSub1.pEList.unwrap().a[ii].pExpr.unwrap()) != aff) {
+                return true;
+            }
+            oSub1 = pSub1.pPrior;
+        }
+    }
+    return false;
+}
+
+# The expression walker of sqlite3AggInfoPersistWalkerInit: an expression that an AggInfo refers to (as a column
+# or function it computes) is replaced there by a copy, which outlives the tree being deleted.
+# C: agginfoPersistExprCb
+safe func agginfoPersistExprCb(pWalker: Walker, pExpr: Expr): int {
+    if (!exprHasProperty(pExpr, EP_TokenOnly | EP_Reduced)) {
+        match (pExpr.pAggInfo) {
+            Some(pAggInfo) => {
+                let iAgg = pExpr.iAgg;
+                let db = pWalker.pParse.unwrap().db;
+                let oExpr: Option[Expr] = Some(pExpr);
+                if (pExpr.op != TK_AGG_FUNCTION) {
+                    if (iAgg < pAggInfo.aCol.len() && pAggInfo.aCol[iAgg].pCExpr == oExpr) {
+                        pAggInfo.aCol[iAgg].pCExpr = exprDup(db, oExpr, 0);
+                    }
+                } else {
+                    if (iAgg < pAggInfo.aFunc.len() && pAggInfo.aFunc[iAgg].pFExpr == oExpr) {
+                        pAggInfo.aFunc[iAgg].pFExpr = exprDup(db, oExpr, 0);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return WRC_Continue;
+}
+
+# Initialize a Walker object so that will persist AggInfo entries referenced by the tree that is walked.
+# C: sqlite3AggInfoPersistWalkerInit
+safe func aggInfoPersistWalkerInit(pWalker0: Walker, pParse: Parse): void {
+    let pWalker = pWalker0;
+    pWalker.pParse = Some(pParse);
+    pWalker.xExprCallback = agginfoPersistExprCb;
+    pWalker.xSelectCallback = selectWalkNoop;
+    pWalker.hasSelectCallback = true;
+}
+
+# This routine attempts to flatten subqueries as a performance optimization. This routine returns true if it
+# flattens and false if not.
+#
+# To understand the concept of flattening, consider the following query:
+#
+#     SELECT a FROM (SELECT x+y AS a FROM t1 WHERE z<100) WHERE a>5
+#
+# The default way of implementing this query is to execute the subquery first and store the results in a
+# temporary table, then run the outer query on that temporary table. This requires two passes over the data.
+# Furthermore, because the temporary table has no indices, the WHERE clause on the outer query cannot be
+# optimized.
+#
+# This routine attempts to rewrite queries such as the above into a single flat select, like this:
+#
+#     SELECT x+y AS a FROM t1 WHERE z<100 AND a>5
+#
+# The code generated for this simplification gives the same result but only has to scan the data once. And
+# because indices might exist on the table t1, a complete scan of the data might be avoided.
+#
+# Flattening is subject to the restrictions numbered in C's comment (1) to (28): among them, the subquery is not
+# an aggregate or DISTINCT, has no LIMIT where the outer query has a LIMIT, WHERE, DISTINCT or join, is not the
+# right operand of an outer join if it is itself a join, and a compound subquery is a UNION ALL of simple SELECTs
+# with the same affinities, flattened by copying the outer query for each of its terms (the "compound-subquery
+# flattening").
+#
+# In this routine, the "p" parameter is a pointer to the outer query. The subquery is p.pSrc.a[iFrom]. isAgg is
+# true if the outer query uses aggregates.
+#
+# If flattening is not attempted, this routine is a no-op and returns false. If flattening is attempted this
+# routine returns true.
+# C: flattenSubquery
+safe func flattenSubquery(pParse0: Parse, p0: Select, iFrom: int, isAgg: bool): bool {
+    let pParse = pParse0;
+    let p = p0;
+    let zSavedAuthContext = pParse.zAuthContext;
+    let db = pParse.db;
+    # The map of cursor numbers of a compound-subquery flattening into a join (C: aCsrMap, when not NULL)
+    let csrMap = CsrMap();
+    var bCsrMap = false;
+
+    # Check to see if flattening is permitted. Return false if not.
+    if ((db.dbOptFlags & SQLITE_QueryFlattener) != 0) {
+        return false;
+    }
+    var pSrc = selectSrc(p);
+    let pSubitem = pSrc.a[iFrom];
+    let iParent = pSubitem.iCursor;
+    # A reference to the subquery, kept while the FROM term is cleared (C: pSub1)
+    let oSub1: Option[Select] = pSubitem.pSelect;
+    let pSub = oSub1.unwrap();
+
+    # Restriction (25)
+    if (p.pWin != None || pSub.pWin != None) {
+        return false;
+    }
+
+    let pSubSrc = selectSrc(pSub);
+    # Restrictions (13), (14) and (15)
+    if (pSub.pLimit != None && p.pLimit != None) {
+        return false;
+    }
+    if (pSub.pLimit != None && pSub.pLimit.unwrap().pRight != None) {
+        return false;
+    }
+    if ((p.selFlags & SF_Compound) != 0 && pSub.pLimit != None) {
+        return false;
+    }
+    # Restriction (7)
+    if (pSubSrc.a.len() == 0) {
+        return false;
+    }
+    # Restriction (4)
+    if ((pSub.selFlags & SF_Distinct) != 0) {
+        return false;
+    }
+    # Restrictions (8)(9)
+    if (pSub.pLimit != None && (pSrc.a.len() > 1 || isAgg)) {
+        return false;
+    }
+    # Restriction (11)
+    if (p.pOrderBy != None && pSub.pOrderBy != None) {
+        return false;
+    }
+    # Restriction (16)
+    if (isAgg && pSub.pOrderBy != None) {
+        return false;
+    }
+    # Restriction (19)
+    if (pSub.pLimit != None && p.pWhere != None) {
+        return false;
+    }
+    # Restriction (21)
+    if (pSub.pLimit != None && (p.selFlags & SF_Distinct) != 0) {
+        return false;
+    }
+    # Restrictions (22)
+    if ((pSub.selFlags & SF_Recursive) != 0) {
+        return false;
+    }
+
+    # If the subquery is the right operand of a LEFT JOIN, then the subquery may not be a join itself (3a).
+    # Example of why this is not allowed:
+    #
+    #         t1 LEFT OUTER JOIN (t2 JOIN t3)
+    #
+    # If we flatten the above, we would get
+    #
+    #         (t1 LEFT OUTER JOIN t2) JOIN t3
+    #
+    # which is not at all the same thing.
+    var isOuterJoin = false;
+    if ((pSubitem.jointype & (JT_OUTER | JT_LTORJ)) != 0) {
+        if (pSubSrc.a.len() > 1
+            || isVirtual(pSubSrc.a[0].pTab.unwrap())
+            || (p.selFlags & SF_Distinct) != 0
+            || (pSubitem.jointype & JT_RIGHT) != 0) {
+            return false;
+        }
+        isOuterJoin = true;
+    }
+
+    # Restriction (27a)
+    if (iFrom > 0 && (pSubSrc.a[0].jointype & JT_LTORJ) != 0) {
+        return false;
+    }
+
+    # Condition (28) is blocked by the caller
+
+    # Restriction (17): If the sub-query is a compound SELECT, then it must use only the UNION ALL operator. And
+    # none of the simple select queries that make up the compound SELECT are allowed to be aggregate or distinct
+    # queries.
+    if (pSub.pPrior != None) {
+        # Restriction (20)
+        if (pSub.pOrderBy != None) {
+            return false;
+        }
+        # (17d1), (17d2), or (17f)
+        if (isAgg || (p.selFlags & SF_Distinct) != 0 || isOuterJoin) {
+            return false;
+        }
+        var oS1: Option[Select] = oSub1;
+        while (oS1 != None) {
+            let pSub1 = oS1.unwrap();
+            # (17b), (17a), (17c), (17e)
+            if ((pSub1.selFlags & (SF_Distinct | SF_Aggregate)) != 0
+                || (pSub1.pPrior != None && pSub1.op != TK_ALL)
+                || selectSrc(pSub1).a.len() < 1
+                || pSub1.pWin != None) {
+                return false;
+            }
+            # Without this restriction, the JT_LTORJ flag would end up being omitted on left-hand tables of the
+            # right join that is being flattened. Restrictions (17g), (27b)
+            if (iFrom > 0 && (selectSrc(pSub1).a[0].jointype & JT_LTORJ) != 0) {
+                return false;
+            }
+            oS1 = pSub1.pPrior;
+        }
+
+        # Restriction (18).
+        match (p.pOrderBy) {
+            Some(pOrderBy) => {
+                for (ii in 0..pOrderBy.a.len()) {
+                    if (pOrderBy.a[ii].iOrderByCol == 0) {
+                        return false;
+                    }
+                }
+            }
+            None => {}
+        }
+
+        # Restriction (23)
+        if ((p.selFlags & SF_Recursive) != 0) {
+            return false;
+        }
+
+        # Restriction (17h)
+        if (compoundHasDifferentAffinities(pSub)) {
+            return false;
+        }
+
+        if (pSrc.a.len() > 1) {
+            if (pParse.nSelect > 500) {
+                return false;
+            }
+            if ((db.dbOptFlags & SQLITE_FlttnUnionAll) != 0) {
+                return false;
+            }
+            for (k in 0..pParse.nTab + 1) {
+                csrMap.a.push(0);
+            }
+            csrMap.a[0] = pParse.nTab;
+            bCsrMap = true;
+        }
+    }
+
+    # If we reach this point, flattening is permitted.
+
+    # Authorize the subquery
+    pParse.zAuthContext = pSubitem.zName;
+    authCheck(pParse, SQLITE_SELECT, None, None, None);
+    pParse.zAuthContext = zSavedAuthContext;
+
+    # Delete the transient structures associated with the subquery
+    pSubitem.zDatabase = None;
+    pSubitem.zName = None;
+    pSubitem.zAlias = None;
+    pSubitem.pSelect = None;
+
+    # If the sub-query is a compound SELECT statement, then (by restrictions 17 and 18 above) it must be a UNION
+    # ALL and the parent query must be of the form:
+    #
+    #     SELECT <expr-list> FROM (<sub-query>) <where-clause>
+    #
+    # followed by any ORDER BY, LIMIT and/or OFFSET clauses. This block creates N-1 copies of the parent query
+    # without any ORDER BY, LIMIT or OFFSET clauses and joins them to the left-hand-side of the original using
+    # UNION ALL operators. In this case N is the number of simple select statements in the compound sub-query.
+    #
+    # We call this the "compound-subquery flattening".
+    let oP: Option[Select] = Some(p);
+    var oS: Option[Select] = pSub.pPrior;
+    while (oS != None) {
+        let pS = oS.unwrap();
+        let pOrderBy: Option[ExprList] = p.pOrderBy;
+        let pLimit: Option[Expr] = p.pLimit;
+        let pPrior: Option[Select] = p.pPrior;
+        let pItemTab: Option[Table] = pSubitem.pTab;
+        pSubitem.pTab = None;
+        p.pOrderBy = None;
+        p.pPrior = None;
+        p.pLimit = None;
+        let oNew = selectDup(oP, 0);
+        p.pLimit = pLimit;
+        p.pOrderBy = pOrderBy;
+        p.op = TK_ALL;
+        pSubitem.pTab = pItemTab;
+        match (oNew) {
+            None => {
+                p.pPrior = pPrior;
+            }
+            Some(pNew) => {
+                pParse.nSelect += 1;
+                pNew.selId = pParse.nSelect;
+                if (bCsrMap && !db.mallocFailed) {
+                    renumberCursors(pParse, pNew, iFrom, csrMap);
+                }
+                pNew.pPrior = pPrior;
+                match (pPrior) {
+                    Some(pp) => {
+                        pp.pNext = oNew;
+                    }
+                    None => {}
+                }
+                pNew.pNext = oP;
+                p.pPrior = oNew;
+            }
+        }
+        oS = pS.pPrior;
+    }
+    if (db.mallocFailed) {
+        pSubitem.pSelect = oSub1;
+        return true;
+    }
+
+    # Defer deleting the Table object associated with the subquery until code generation is complete, since there
+    # may still exist Expr.pTab entries that refer to the subquery even after flattening. Ticket #3346.
+    match (pSubitem.pTab) {
+        Some(pTabToDel) => {
+            # With a single reference C deletes it when the parse ends (sqlite3ParserAddCleanup)
+            if (pTabToDel.nTabRef != 1) {
+                pTabToDel.nTabRef -= 1;
+            }
+        }
+        None => {}
+    }
+    pSubitem.pTab = None;
+
+    # The following loop runs once for each term in a compound-subquery flattening (as described above). If we
+    # are doing a different kind of flattening - a flattening other than a compound-subquery flattening - then
+    # this loop only runs once.
+    #
+    # This loop moves all of the FROM elements of the subquery into the the FROM clause of the outer query. Before
+    # doing this, remember the cursor number for the original outer query FROM element in iParent. The iParent
+    # cursor will never be used. Subsequent code will scan expressions looking for iParent references and replace
+    # those references with expressions that resolve to the subquery FROM elements we are now copying in.
+    var iNewParent = -1;
+    var oSubL: Option[Select] = oSub1;
+    var oParent: Option[Select] = oP;
+    var bFirst = true;
+    while (oParent != None) {
+        let pParent = oParent.unwrap();
+        let pSubL = oSubL.unwrap();
+        var jointype = 0;
+        let ltorj = pSrc.a[iFrom].jointype & JT_LTORJ;
+        # FROM clause of subquery
+        let pSubSrcL = selectSrc(pSubL);
+        # Number of terms in subquery FROM clause
+        let nSubSrc = pSubSrcL.a.len();
+        # FROM clause of the outer query
+        pSrc = selectSrc(pParent);
+
+        if (bFirst) {
+            # First time through the loop
+            jointype = pSubitem.jointype;
+        }
+
+        # The subquery uses a single slot of the FROM clause of the outer query. If the subquery has more than one
+        # element in its FROM clause, then expand the outer query to make space for it to hold all elements of
+        # the subquery.
+        #
+        # Example:
+        #
+        #    SELECT * FROM tabA, (SELECT * FROM sub1, sub2), tabB;
+        #
+        # The outer query has 3 slots in its FROM clause. One slot of the outer query (the middle slot) is used by
+        # the subquery. The next block of code will expand the outer query FROM clause to 4 slots. The middle slot
+        # is expanded to two slots in order to make space for the two elements in the FROM clause of the subquery.
+        var bOk = true;
+        if (nSubSrc > 1) {
+            let oSrc = srcListEnlarge(pParse, pSrc, nSubSrc - 1, iFrom + 1);
+            match (oSrc) {
+                Some(s) => {
+                    pSrc = s;
+                    pParent.pSrc = oSrc;
+                }
+                None => {
+                    bOk = false;
+                }
+            }
+        }
+        if (!bOk) {
+            oParent = None;
+        } else {
+            # Transfer the FROM clause terms from the subquery into the outer query.
+            for (i in 0..nSubSrc) {
+                let pMoved: SrcItem = pSubSrcL.a[i];
+                pMoved.jointype = pMoved.jointype | ltorj;
+                iNewParent = pMoved.iCursor;
+                pSrc.a[i + iFrom] = pMoved;
+                pSubSrcL.a[i] = SrcItem();
+            }
+            let pFirst = pSrc.a[iFrom];
+            pFirst.jointype = pFirst.jointype & JT_LTORJ;
+            pFirst.jointype = pFirst.jointype | jointype | ltorj;
+
+            # Now begin substituting subquery result set expressions for references to the iParent in the outer
+            # query.
+            #
+            # Example:
+            #
+            #   SELECT a+5, b*10 FROM (SELECT x*3 AS a, y+10 AS b FROM t1) WHERE a>b;
+            #   \                     \_____________ subquery __________/          /
+            #    \_____________________ outer query ______________________________/
+            #
+            # We look at every expression in the outer query and every place we see "a" we substitute "x*3" and
+            # every place we see "b" we substitute "y+10".
+            if (pSubL.pOrderBy != None && (pParent.selFlags & SF_NoopOrderBy) == 0) {
+                # At this point, any non-zero iOrderByCol values indicate that the ORDER BY column expression is
+                # identical to the iOrderByCol'th expression returned by SELECT statement pSub. Since these values
+                # do not necessarily correspond to columns in SELECT statement pParent, zero them before
+                # transferring the ORDER BY clause.
+                let pOrderBy: Option[ExprList] = pSubL.pOrderBy;
+                let pList = pOrderBy.unwrap();
+                for (i in 0..pList.a.len()) {
+                    pList.a[i].iOrderByCol = 0;
+                }
+                pParent.pOrderBy = pOrderBy;
+                pSubL.pOrderBy = None;
+            }
+            let pWhere: Option[Expr] = pSubL.pWhere;
+            pSubL.pWhere = None;
+            if (isOuterJoin) {
+                setJoinExpr(pWhere, iNewParent, EP_OuterON);
+            }
+            if (pWhere != None) {
+                if (pParent.pWhere != None) {
+                    pParent.pWhere = pExpr(pParse, TK_AND, pWhere, pParent.pWhere);
+                } else {
+                    pParent.pWhere = pWhere;
+                }
+            }
+            if (!db.mallocFailed) {
+                let x = SubstContext(pParse);
+                x.iTable = iParent;
+                x.iNewTable = iNewParent;
+                x.isOuterJoin = isOuterJoin;
+                x.pEList = pSubL.pEList;
+                x.pCList = findLeftmostExprlist(pSubL);
+                substSelect(x, oParent, false);
+            }
+
+            # The flattened query is a compound if either the inner or the outer query is a compound.
+            pParent.selFlags = pParent.selFlags | (pSubL.selFlags & SF_Compound);
+
+            # SELECT ... FROM (SELECT ... LIMIT a OFFSET b) LIMIT x OFFSET y;
+            #
+            # One is tempted to try to add a and b to combine the limits. But this does not work if either limit is
+            # negative.
+            if (pSubL.pLimit != None) {
+                pParent.pLimit = pSubL.pLimit;
+                pSubL.pLimit = None;
+            }
+
+            # Recompute the SrcItem.colUsed masks for the flattened tables.
+            for (i in 0..nSubSrc) {
+                recomputeColumnsUsed(pParent, pSrc.a[i + iFrom]);
+            }
+            bFirst = false;
+            oParent = pParent.pPrior;
+            oSubL = pSubL.pPrior;
+        }
+    }
+
+    # Finally, delete what is left of the subquery and return success.
+    let w = Walker();
+    aggInfoPersistWalkerInit(w, pParse);
+    walkSelect(w, oSub1);
+    return true;
+}
+
+# The Expr of a WHERE term pushed into a subquery with a window function must be constant or an expression of
+# its PARTITION BY.
+# C: pushDownWindowCheck
+safe func pushDownWindowCheck(pParse: Parse, pSubq: Select, pExpr0: Option[Expr]): bool {
+    return exprIsConstantOrGroupBy(pParse, pExpr0, pSubq.pWin.unwrap().pPartition.unwrap());
+}
+
+# Make copies of relevant WHERE clause terms of the outer query into the WHERE clause of subquery. Example:
+#
+#    SELECT * FROM (SELECT a AS x, c-d AS y FROM t1) WHERE x=5 AND y=10;
+#
+# The transformed query might look like this:
+#
+#    SELECT * FROM (SELECT a AS x, c-d AS y FROM t1 WHERE a=5 AND c-d=10)
+#    WHERE x=5 AND y=10;
+#
+# The hope is that the terms added to the inner query will make it more efficient.
+#
+# The terms pushed down are those that constrain only the subquery's table (sqlite3ExprIsSingleTableConstraint),
+# subject to the restrictions of C's comment: the subquery is not recursive, has no LIMIT and is not on the right
+# of a RIGHT JOIN, a compound one with UNION, INTERSECT or EXCEPT has only BINARY result columns, and one with a
+# window function takes only terms on its PARTITION BY. Returns the number of terms pushed down.
+# C: pushDownWhereTerms
+safe func pushDownWhereTerms(pParse: Parse, pSubq1: Select, pWhere0: Option[Expr], pSrcList: SrcList,
+                             iSrc: int): int {
+    let pSubq0 = pSubq1;
+    let pSrc = pSrcList.a[iSrc];
+    var nChng = 0;
+    if (pWhere0 == None) {
+        return 0;
+    }
+    # restrictions (2) and (11)
+    if ((pSubq0.selFlags & (SF_Recursive | SF_MultiPart)) != 0) {
+        return 0;
+    }
+    # restrictions (10)
+    if ((pSrc.jointype & (JT_LTORJ | JT_RIGHT)) != 0) {
+        return 0;
+    }
+
+    if (pSubq0.pPrior != None) {
+        var notUnionAll = false;
+        var oSel: Option[Select] = Some(pSubq0);
+        while (oSel != None) {
+            let pSel = oSel.unwrap();
+            let op = pSel.op;
+            if (op != TK_ALL && op != TK_SELECT) {
+                notUnionAll = true;
+            }
+            # restriction (6b)
+            if (pSel.pWin != None) {
+                return 0;
+            }
+            oSel = pSel.pPrior;
+        }
+        if (notUnionAll) {
+            # If any of the compound arms are connected using UNION, INTERSECT, or EXCEPT, then we must ensure that
+            # none of the columns use a non-BINARY collating sequence.
+            oSel = Some(pSubq0);
+            while (oSel != None) {
+                let pSel = oSel.unwrap();
+                let pList = pSel.pEList.unwrap();
+                for (ii in 0..pList.a.len()) {
+                    let pColl = exprCollSeq(pParse, pList.a[ii].pExpr.unwrap());
+                    if (!isBinary(pColl)) {
+                        # Restriction (8)
+                        return 0;
+                    }
+                }
+                oSel = pSel.pPrior;
+            }
+        }
+    } else {
+        match (pSubq0.pWin) {
+            Some(pWin) => {
+                if (pWin.pPartition == None) {
+                    return 0;
+                }
+            }
+            None => {}
+        }
+    }
+
+    # restriction (3)
+    if (pSubq0.pLimit != None) {
+        return 0;
+    }
+    var pWhere = pWhere0.unwrap();
+    while (pWhere.op == TK_AND) {
+        nChng += pushDownWhereTerms(pParse, pSubq0, pWhere.pRight, pSrcList, iSrc);
+        pWhere = pWhere.pLeft.unwrap();
+    }
+
+    if (exprIsSingleTableConstraint(pWhere, pSrcList, iSrc, true)) {
+        nChng += 1;
+        pSubq0.selFlags = pSubq0.selFlags | SF_PushDown;
+        var oSubq: Option[Select] = Some(pSubq0);
+        while (oSubq != None) {
+            let pSubq = oSubq.unwrap();
+            var pNew = exprDup(pParse.db, Some(pWhere), 0);
+            unsetJoinExpr(pNew, -1, true);
+            let x = SubstContext(pParse);
+            x.iTable = pSrc.iCursor;
+            x.iNewTable = pSrc.iCursor;
+            x.isOuterJoin = false;
+            x.pEList = pSubq.pEList;
+            x.pCList = findLeftmostExprlist(pSubq);
+            pNew = substExpr(x, pNew);
+            if (pSubq.pWin != None && !pushDownWindowCheck(pParse, pSubq, pNew)) {
+                # Restriction 6c has prevented push-down in this case
+                nChng -= 1;
+                oSubq = None;
+            } else {
+                if ((pSubq.selFlags & SF_Aggregate) != 0) {
+                    pSubq.pHaving = exprAnd(pParse, pSubq.pHaving, pNew);
+                } else {
+                    pSubq.pWhere = exprAnd(pParse, pSubq.pWhere, pNew);
+                }
+                oSubq = pSubq.pPrior;
+            }
+        }
+    }
+    return nChng;
+}
+
+# Check to see if a subquery contains result-set columns that are never used. If it does, change the value of
+# those result-set columns to NULL so that they do not cause unnecessary work to compute.
+#
+# Return the number of column that were changed to NULL.
+# C: disableUnusedSubqueryResultColumns
+safe func disableUnusedSubqueryResultColumns(pItem: SrcItem): int {
+    if (pItem.isCorrelated || pItem.isCte) {
+        return 0;
+    }
+    let pTab = pItem.pTab.unwrap();
+    let pSub = pItem.pSelect.unwrap();
+    var oX: Option[Select] = pItem.pSelect;
+    while (oX != None) {
+        let pX = oX.unwrap();
+        if ((pX.selFlags & (SF_Distinct | SF_Aggregate)) != 0) {
+            return 0;
+        }
+        if (pX.pPrior != None && pX.op != TK_ALL) {
+            # This optimization does not work for compound subqueries that use UNION, INTERSECT, or EXCEPT. Only
+            # UNION ALL is allowed.
+            return 0;
+        }
+        if (pX.pWin != None) {
+            # This optimization does not work for subqueries that use window functions.
+            return 0;
+        }
+        oX = pX.pPrior;
+    }
+    # Columns that may not be NULLed out
+    var colUsed = pItem.colUsed;
+    match (pSub.pOrderBy) {
+        Some(pList) => {
+            for (j in 0..pList.a.len()) {
+                let iCol = pList.a[j].iOrderByCol;
+                if (iCol > 0) {
+                    colUsed = colUsed | maskBit(if (iCol - 1 >= BMS) { BMS - 1 } else { iCol - 1 });
+                }
+            }
+        }
+        None => {}
+    }
+    let nCol = pTab.aCol.len();
+    # Number of columns converted to NULL
+    var nChng = 0;
+    for (j in 0..nCol) {
+        let m = if (j < BMS - 1) { maskBit(j) } else { maskBit(BMS - 1) };
+        if ((m & colUsed) == 0) {
+            oX = pItem.pSelect;
+            while (oX != None) {
+                let pX = oX.unwrap();
+                let pY = pX.pEList.unwrap().a[j].pExpr.unwrap();
+                if (pY.op != TK_NULL) {
+                    pY.op = TK_NULL;
+                    pY.flags = pY.flags & bnot (EP_Skip | EP_Unlikely);
+                    pX.selFlags = pX.selFlags | SF_PushDown;
+                    nChng += 1;
+                }
+                oX = pX.pPrior;
+            }
+        }
+    }
+    return nChng;
+}
+
+# Whether pItem, a term of the FROM clause, refers to the same view or CTE as pThis, and was not changed by an
+# optimization since: then the materialization of pThis can be reused.
+# C: part of isSelfJoinView
+safe func isSelfJoinMatch(pItem: SrcItem, pThis: SrcItem): bool {
+    match (pItem.pSelect) {
+        Some(pS1) => {
+            if (pItem.viaCoroutine || pItem.zName == None || pThis.zName == None) {
+                return false;
+            }
+            let pItemTab = pItem.pTab.unwrap();
+            if (pItemTab.pSchema != pThis.pTab.unwrap().pSchema) {
+                return false;
+            }
+            if (strICmp(pItem.zName.unwrap(), pThis.zName.unwrap()) != 0) {
+                return false;
+            }
+            if (pItemTab.pSchema == None && pThis.pSelect.unwrap().selId != pS1.selId) {
+                # The query flattener left two different CTE tables with identical names in the same FROM clause.
+                return false;
+            }
+            if ((pS1.selFlags & SF_PushDown) != 0) {
+                # The view was modified by some other optimization such as pushDownWhereTerms()
+                return false;
+            }
+            return true;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+# Check to see if the pThis entry of pTabList is a self-join of another view. Search FROM-clause entries in the
+# range of iFirst..iEnd, including iFirst and excluding iEnd.
+#
+# If pThis is a self-join, then return the index of the SrcItem for the first other instance of that view found.
+# If pThis is not a self-join then return -1.
+# C: isSelfJoinView
+safe func isSelfJoinView(pTabList: SrcList, pThis: SrcItem, iFirst0: int, iEnd: int): int {
+    if ((pThis.pSelect.unwrap().selFlags & SF_PushDown) != 0) {
+        return -1;
+    }
+    var iFirst = iFirst0;
+    while (iFirst < iEnd) {
+        let k = iFirst;
+        iFirst += 1;
+        if (isSelfJoinMatch(pTabList.a[k], pThis)) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+# Return true if it is possible to implement FROM-clause subquery pTabList.a[i] as a co-routine, and false if
+# the subquery must be materialized.
+#
+# A subquery can be a co-routine if: (1) it is the left-most term of the FROM clause or of a join of terms that
+# are not subqueries, that is not the right operand of an outer or cross join (and not in the FROM clause of an
+# UPDATE); (2) it is not a CTE that is MATERIALIZED, or used twice and not NOT MATERIALIZED; (3) the FROM clause
+# has no RIGHT JOIN; (4) co-routines are not disabled; (5) the same view is not used again later in the FROM
+# clause.
+# C: fromClauseTermCanBeCoroutine
+safe func fromClauseTermCanBeCoroutine(pParse: Parse, pTabList: SrcList, i0: int, selFlags: int): bool {
+    let pItem = pTabList.a[i0];
+    if (pItem.isCte) {
+        let pCteUse = pItem.pCteUse.unwrap();
+        # (2a)
+        if (pCteUse.eM10d == M10d_Yes) {
+            return false;
+        }
+        # (2b)
+        if (pCteUse.nUse >= 2 && pCteUse.eM10d != M10d_No) {
+            return false;
+        }
+    }
+    # (3)
+    if ((pTabList.a[0].jointype & JT_LTORJ) != 0) {
+        return false;
+    }
+    # (4)
+    if ((pParse.db.dbOptFlags & SQLITE_Coroutines) != 0) {
+        return false;
+    }
+    # (5)
+    if (isSelfJoinView(pTabList, pItem, i0 + 1, pTabList.a.len()) >= 0) {
+        return false;
+    }
+    if (i0 == 0) {
+        # (1a)
+        if (pTabList.a.len() == 1) {
+            return true;
+        }
+        # (1b)
+        if ((pTabList.a[1].jointype & JT_CROSS) != 0) {
+            return true;
+        }
+        # (1c-iii)
+        if ((selFlags & SF_UpdateFrom) != 0) {
+            return false;
+        }
+        return true;
+    }
+    # (1c-iii)
+    if ((selFlags & SF_UpdateFrom) != 0) {
+        return false;
+    }
+    var i = i0;
+    while (i >= 0) {
+        # (1c-ii)
+        if ((pTabList.a[i].jointype & (JT_OUTER | JT_CROSS)) != 0) {
+            return false;
+        }
+        # (1c-i)
+        if (i > 0 && pTabList.a[i - 1].pSelect != None) {
+            return false;
+        }
+        i -= 1;
+    }
+    return true;
+}
+
+# Check to see if the SELECT can be rewritten using the count-of-view optimization:
+#
+#    SELECT count(*) FROM (SELECT ... UNION ALL SELECT ...)
+#
+# becomes
+#
+#    SELECT (SELECT count(*) FROM ...) + (SELECT count(*) FROM ...)
+#
+# The subquery is a compound of UNION ALL, not a CTE, whose terms have no WHERE, LIMIT or aggregate, and the outer
+# query is a lone count(*) with no WHERE, GROUP BY, HAVING or ORDER BY. Returns true when it was rewritten.
+# C: countOfViewOptimization
+safe func countOfViewOptimization(pParse: Parse, p0: Select): bool {
+    let p = p0;
+    # This is an aggregate
+    if ((p.selFlags & SF_Aggregate) == 0) {
+        return false;
+    }
+    let pEList = p.pEList.unwrap();
+    # Single result column
+    if (pEList.a.len() != 1) {
+        return false;
+    }
+    if (p.pWhere != None || p.pHaving != None || p.pGroupBy != None || p.pOrderBy != None) {
+        return false;
+    }
+    let pCount: Option[Expr] = pEList.a[0].pExpr;
+    let pCountExpr = pCount.unwrap();
+    # Result is an aggregate
+    if (pCountExpr.op != TK_AGG_FUNCTION) {
+        return false;
+    }
+    # Is count()
+    if (strICmp(pCountExpr.zToken.unwrap(), textBytes("count")) != 0) {
+        return false;
+    }
+    # Must be count(*)
+    if (pCountExpr.pList != None) {
+        return false;
+    }
+    let pSrc = selectSrc(p);
+    # One table in FROM
+    if (pSrc.a.len() != 1) {
+        return false;
+    }
+    # Not a window function
+    if (exprHasProperty(pCountExpr, EP_WinFunc)) {
+        return false;
+    }
+    var oSub: Option[Select] = pSrc.a[0].pSelect;
+    # The FROM is a subquery
+    if (oSub == None) {
+        return false;
+    }
+    let pSub0 = oSub.unwrap();
+    # Must be a compound
+    if (pSub0.pPrior == None) {
+        return false;
+    }
+    # Not a CTE
+    if ((pSub0.selFlags & SF_CopyCte) != 0) {
+        return false;
+    }
+    var oCheck: Option[Select] = oSub;
+    while (oCheck != None) {
+        let pSub = oCheck.unwrap();
+        # Must be UNION ALL, no WHERE clause, no LIMIT clause, not an aggregate
+        if ((pSub.op != TK_ALL && pSub.pPrior != None)
+            || pSub.pWhere != None
+            || pSub.pLimit != None
+            || (pSub.selFlags & SF_Aggregate) != 0) {
+            return false;
+        }
+        oCheck = pSub.pPrior;
+    }
+
+    # If we reach this point then it is OK to perform the transformation
+    let db = pParse.db;
+    var pSum: Option[Expr] = None;
+    pSrc.a[0].pSelect = None;
+    p.pSrc = Some(SrcList());
+    while (oSub != None) {
+        let pSub = oSub.unwrap();
+        let pPrior: Option[Select] = pSub.pPrior;
+        pSub.pPrior = None;
+        pSub.pNext = None;
+        pSub.selFlags = pSub.selFlags | SF_Aggregate;
+        pSub.selFlags = pSub.selFlags & bnot SF_Compound;
+        pSub.nSelectRow = 0;
+        let pCountTerm = if (pPrior != None) { exprDup(db, pCount, 0) } else { pCount };
+        pSub.pEList = exprListAppend(pParse, None, pCountTerm);
+        let pTerm = pExpr(pParse, TK_SELECT, None, None);
+        pExprAddSelect(pParse, pTerm, oSub);
+        if (pSum == None) {
+            pSum = pTerm;
+        } else {
+            pSum = pExpr(pParse, TK_PLUS, pTerm, pSum);
+        }
+        oSub = pPrior;
+    }
+    pEList.a[0].pExpr = pSum;
+    p.selFlags = p.selFlags & bnot SF_Aggregate;
+    return true;
+}
+
+# The part of sqlite3Select's first loop over the FROM clause for term i when it is a subquery: the check of a
+# view's column count, the ORDER BY a subquery does not need, and flattening. Returns 0 when nothing was
+# attempted, 2 when flattening was tried and did not happen, 1 when the subquery was flattened (the loop starts
+# over), and -1 on an error (C: goto select_end).
+# C: part of sqlite3Select
+safe func selectFlattenFromTerm(pParse: Parse, p: Select, i: int, isAgg: bool): int {
+    let db = pParse.db;
+    let pTabList = selectSrc(p);
+    let pItem = pTabList.a[i];
+    match (pItem.pSelect) {
+        None => {
+            # No further action if this term of the FROM clause is not a subquery
+            return 0;
+        }
+        Some(pSub) => {
+            let pTab = pItem.pTab.unwrap();
+            # Catch mismatch in the declared columns of a view and the number of columns in the SELECT on the RHS
+            let nExpr = pSub.pEList.unwrap().a.len();
+            if (pTab.aCol.len() != nExpr) {
+                errorMsg(pParse, "expected %d columns for '%s' but got %d",
+                         [PrintfArg.Int(pTab.aCol.len()), PrintfArg.Text(pTab.zName), PrintfArg.Int(nExpr)]);
+                return -1;
+            }
+
+            # Do not attempt the usual optimizations (flattening and ORDER BY elimination) on a MATERIALIZED common
+            # table expression because a MATERIALIZED common table expression is an optimization fence.
+            if (pItem.isCte && pItem.pCteUse.unwrap().eM10d == M10d_Yes) {
+                return 0;
+            }
+
+            # Do not try to flatten an aggregate subquery.
+            #
+            # Flattening an aggregate subquery is only possible if the outer query is not a join. But if the outer
+            # query is not a join, then the subquery will be implemented as a co-routine and there is no advantage
+            # to flattening in that case.
+            if ((pSub.selFlags & SF_Aggregate) != 0) {
+                return 0;
+            }
+
+            # If a FROM-clause subquery has an ORDER BY clause that is not really doing anything, then delete it
+            # now so that it does not interfere with query flattening. It is kept when (1) there is also a LIMIT
+            # clause, (2) the subquery was added to help with window-function processing, (3) the subquery is in
+            # the FROM clause of an UPDATE, (4) the outer query uses an aggregate function other than the built-in
+            # count(), min(), or max(), or (5) it may matter: the outer query has no ORDER BY of its own and the
+            # subquery is not part of a join. Also retain the ORDER BY if the OmitOrderBy optimization is disabled.
+            if (pSub.pOrderBy != None
+                && (p.pOrderBy != None || pTabList.a.len() > 1)
+                && pSub.pLimit == None
+                && (pSub.selFlags & SF_OrderByReqd) == 0
+                && (p.selFlags & SF_OrderByReqd) == 0
+                && (db.dbOptFlags & SQLITE_OmitOrderBy) == 0) {
+                pSub.pOrderBy = None;
+            }
+
+            # If the outer query contains a "complex" result set (that is, if the result set of the outer query
+            # uses functions or subqueries) and if the subquery contains an ORDER BY clause and if it will be
+            # implemented as a co-routine, then do not flatten. This restriction allows SQL constructs like this:
+            #
+            #  SELECT expensive_function(x)
+            #    FROM (SELECT x FROM tab ORDER BY y LIMIT 10);
+            #
+            # The expensive_function() is only computed on the 10 rows that are output, rather than every row of
+            # the table.
+            if (pSub.pOrderBy != None
+                && i == 0
+                && (p.selFlags & SF_ComplexResult) != 0
+                && (pTabList.a.len() == 1 || (pTabList.a[1].jointype & (JT_OUTER | JT_CROSS)) != 0)) {
+                return 0;
+            }
+
+            if (flattenSubquery(pParse, p, i, isAgg)) {
+                if (pParse.nErr != 0) {
+                    return -1;
+                }
+                # This subquery can be absorbed into its parent.
+                return 1;
+            }
+            return 2;
+        }
+    }
+}
+
+# The part of sqlite3Select's second loop over the FROM clause that codes the subquery of term i, once: the
+# WHERE terms pushed down into it and its unused columns NULLed, then a co-routine, the reuse of a CTE or view
+# materialized already, or its materialization into an ephemeral table. Returns 1 when memory ran out (C: goto
+# select_end), else 0.
+# C: part of sqlite3Select
+safe func selectCodeFromSubquery(pParse0: Parse, p: Select, pTabList: SrcList, i: int): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    let pItem = pTabList.a[i];
+    let oSub: Option[Select] = pItem.pSelect;
+    if (oSub == None || pItem.addrFillSub != 0) {
+        return 0;
+    }
+    let pSub = oSub.unwrap();
+
+    # Increment Parse.nHeight by the height of the largest expression tree referred to by this, the parent
+    # select. The child select may contain expression trees of at most (SQLITE_MAX_EXPR_DEPTH-Parse.nHeight)
+    # height. This is a bit more conservative than necessary, but much easier than enforcing an exact limit.
+    let oP: Option[Select] = Some(p);
+    pParse.nHeight += selectExprHeight(oP);
+
+    # Make copies of constant WHERE-clause terms in the outer query down inside the subquery. This can help the
+    # subquery to run more efficiently.
+    var bPushDown = (db.dbOptFlags & SQLITE_PushDown) == 0;
+    if (bPushDown && pItem.isCte) {
+        let pCteUse = pItem.pCteUse.unwrap();
+        bPushDown = pCteUse.eM10d != M10d_Yes && pCteUse.nUse < 2;
+    }
+    if (bPushDown) {
+        pushDownWhereTerms(pParse, pSub, p.pWhere, pTabList, i);
+    }
+
+    # Convert unused result columns of the subquery into simple NULL expressions, to avoid unneeded searching and
+    # computation.
+    if ((db.dbOptFlags & SQLITE_NullUnusedCols) == 0) {
+        disableUnusedSubqueryResultColumns(pItem);
+    }
+
+    let zSavedAuthContext = pParse.zAuthContext;
+    pParse.zAuthContext = pItem.zName;
+
+    # Generate code to implement the subquery
+    if (fromClauseTermCanBeCoroutine(pParse, pTabList, i, p.selFlags)) {
+        # Implement a co-routine that will return a single row of the result set on each invocation.
+        let addrTop = currentAddr(v) + 1;
+        pParse.nMem += 1;
+        pItem.regReturn = pParse.nMem;
+        addOp3(v, OP_InitCoroutine, pItem.regReturn, 0, addrTop);
+        pItem.addrFillSub = addrTop;
+        let dest = selectDestInit(SRT_Coroutine, pItem.regReturn);
+        vdbeExplain(pParse, true, "CO-ROUTINE %s", [PrintfArg.Text(srcItemName(pItem))]);
+        selectCode(pParse, pSub, dest);
+        pItem.pTab.unwrap().nRowLogEst = pSub.nSelectRow;
+        pItem.viaCoroutine = true;
+        pItem.regResult = dest.iSdst;
+        endCoroutine(pParse, v, pItem.regReturn);
+        jumpHere(v, addrTop - 1);
+        clearTempRegCache(pParse);
+    } else if (pItem.isCte && pItem.pCteUse.unwrap().addrM9e > 0) {
+        # This is a CTE for which materialization code has already been generated. Invoke the subroutine to
+        # compute the materialization, the make the pItem.iCursor be a copy of the ephemeral table that holds the
+        # result of the materialization.
+        let pCteUse = pItem.pCteUse.unwrap();
+        addOp2(v, OP_Gosub, pCteUse.regRtn, pCteUse.addrM9e);
+        if (pItem.iCursor != pCteUse.iCur) {
+            addOp2(v, OP_OpenDup, pItem.iCursor, pCteUse.iCur);
+        }
+        pSub.nSelectRow = pCteUse.nRowEst;
+    } else {
+        let iPrior = isSelfJoinView(pTabList, pItem, 0, i);
+        if (iPrior >= 0) {
+            # This view has already been materialized by a prior entry in this same FROM clause. Reuse it.
+            let pPrior = pTabList.a[iPrior];
+            if (pPrior.addrFillSub != 0) {
+                addOp2(v, OP_Gosub, pPrior.regReturn, pPrior.addrFillSub);
+            }
+            addOp2(v, OP_OpenDup, pItem.iCursor, pPrior.iCursor);
+            pSub.nSelectRow = pPrior.pSelect.unwrap().nSelectRow;
+        } else {
+            # Materialize the view. If the view is not correlated, generate a subroutine to do the materialization
+            # so that subsequent uses of the same view can reuse the materialization.
+            pParse.nMem += 1;
+            pItem.regReturn = pParse.nMem;
+            let topAddr = addOp0(v, OP_Goto);
+            pItem.addrFillSub = topAddr + 1;
+            pItem.isMaterialized = true;
+            var onceAddr = 0;
+            if (!pItem.isCorrelated) {
+                # If the subquery is not correlated and if we are not inside of a trigger, then we only need to
+                # compute the value of the subquery once.
+                onceAddr = addOp0(v, OP_Once);
+            }
+            let dest = selectDestInit(SRT_EphemTab, pItem.iCursor);
+            vdbeExplain(pParse, true, "MATERIALIZE %s", [PrintfArg.Text(srcItemName(pItem))]);
+            selectCode(pParse, pSub, dest);
+            pItem.pTab.unwrap().nRowLogEst = pSub.nSelectRow;
+            if (onceAddr != 0) {
+                jumpHere(v, onceAddr);
+            }
+            addOp2(v, OP_Return, pItem.regReturn, topAddr + 1);
+            jumpHere(v, topAddr);
+            clearTempRegCache(pParse);
+            if (pItem.isCte && !pItem.isCorrelated) {
+                let pCteUse = pItem.pCteUse.unwrap();
+                pCteUse.addrM9e = pItem.addrFillSub;
+                pCteUse.regRtn = pItem.regReturn;
+                pCteUse.iCur = pItem.iCursor;
+                pCteUse.nRowEst = pSub.nSelectRow;
+            }
+        }
+    }
+    if (db.mallocFailed) {
+        return 1;
+    }
+    pParse.nHeight -= selectExprHeight(oP);
+    pParse.zAuthContext = zSavedAuthContext;
+    return 0;
+}
+
 # ---- Compound SELECTs (E15 s2 part B) ----
 
 # A copy of the SelectDest p.
@@ -4529,9 +5942,8 @@ safe func multiSelectOrderBy(pParse0: Parse, p0: Select, pDest: SelectDest): int
 #
 # This routine does NOT free the Select structure passed in. The calling function needs to do that.
 #
-# So far (E15 s1 and s2 part B) a SELECT, compound or not, whose FROM clauses have no subqueries or views and that
-# has no recursive common table expression (E15 s2 part C), without window functions (E17), and not the SELECT of
-# an UPDATE FROM (E14).
+# So far (E15 s1 and s2 parts A to C) any SELECT but one with a recursive common table expression (E15 s2 part C),
+# with window functions (E17), or the SELECT of an UPDATE FROM (E14).
 # C: sqlite3Select
 pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     let pParse = pParse0;
@@ -4572,66 +5984,83 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     if (p.pWin != None) {
         panic("select: window functions (sqlite3WindowRewrite) come with E17");
     }
-    let pTabList = p.pSrc.unwrap();
+    var pTabList = selectSrc(p);
     var isAgg = (p.selFlags & SF_Aggregate) != 0;
     let sSort = SortCtx();
     sSort.pOrderBy = p.pOrderBy;
 
     # Try to do various optimizations (flattening subqueries, and strength reduction of join operators) in the
-    # FROM clause up into the main query
-    if (p.pPrior == None) {
-        for (i in 0..pTabList.a.len()) {
-            let pItem = pTabList.a[i];
+    # FROM clause up into the main query. Flattening starts the loop over (C: i = -1), and a compound-subquery
+    # flattening ends it, as p.pPrior is set.
+    var i = 0;
+    while (p.pPrior == None && i < pTabList.a.len()) {
+        let pItem = pTabList.a[i];
 
-            # Try to simplify joins:
-            #
-            #      LEFT JOIN  ->  JOIN
-            #     RIGHT JOIN  ->  JOIN
-            #      FULL JOIN  ->  RIGHT JOIN
-            #
-            # If terms of the i-th table are used in the WHERE clause in such a way that the i-th table cannot be
-            # the NULL row of a join, then perform the appropriate simplification. This is called "OUTER JOIN
-            # strength reduction" in the SQLite documentation.
-            if ((pItem.jointype & (JT_LEFT | JT_LTORJ)) != 0
-                && exprImpliesNonNullRow(p.pWhere, pItem.iCursor, (pItem.jointype & JT_LTORJ) != 0)
-                && (db.dbOptFlags & SQLITE_SimplifyJoin) == 0) {
-                if ((pItem.jointype & JT_LEFT) != 0) {
-                    if ((pItem.jointype & JT_RIGHT) != 0) {
-                        pItem.jointype = pItem.jointype & bnot JT_LEFT;
-                    } else {
-                        pItem.jointype = pItem.jointype & bnot (JT_LEFT | JT_OUTER);
-                        unsetJoinExpr(p.pWhere, pItem.iCursor, false);
-                    }
-                }
-                if ((pItem.jointype & JT_LTORJ) != 0) {
-                    for (j in (i + 1)..pTabList.a.len()) {
-                        let pI2 = pTabList.a[j];
-                        if ((pI2.jointype & JT_RIGHT) != 0) {
-                            if ((pI2.jointype & JT_LEFT) != 0) {
-                                pI2.jointype = pI2.jointype & bnot JT_RIGHT;
-                            } else {
-                                pI2.jointype = pI2.jointype & bnot (JT_RIGHT | JT_OUTER);
-                                unsetJoinExpr(p.pWhere, pI2.iCursor, true);
-                            }
-                        }
-                    }
-                    var j = pTabList.a.len() - 1;
-                    while (j >= 0) {
-                        let pJ = pTabList.a[j];
-                        pJ.jointype = pJ.jointype & bnot JT_LTORJ;
-                        if ((pJ.jointype & JT_RIGHT) != 0) {
-                            break;
-                        }
-                        j -= 1;
-                    }
+        # Try to simplify joins:
+        #
+        #      LEFT JOIN  ->  JOIN
+        #     RIGHT JOIN  ->  JOIN
+        #      FULL JOIN  ->  RIGHT JOIN
+        #
+        # If terms of the i-th table are used in the WHERE clause in such a way that the i-th table cannot be
+        # the NULL row of a join, then perform the appropriate simplification. This is called "OUTER JOIN
+        # strength reduction" in the SQLite documentation.
+        if ((pItem.jointype & (JT_LEFT | JT_LTORJ)) != 0
+            && exprImpliesNonNullRow(p.pWhere, pItem.iCursor, (pItem.jointype & JT_LTORJ) != 0)
+            && (db.dbOptFlags & SQLITE_SimplifyJoin) == 0) {
+            if ((pItem.jointype & JT_LEFT) != 0) {
+                if ((pItem.jointype & JT_RIGHT) != 0) {
+                    pItem.jointype = pItem.jointype & bnot JT_LEFT;
+                } else {
+                    pItem.jointype = pItem.jointype & bnot (JT_LEFT | JT_OUTER);
+                    unsetJoinExpr(p.pWhere, pItem.iCursor, false);
                 }
             }
-
-            # No further action if this term of the FROM clause is not a subquery
-            if (pItem.pSelect != None) {
-                panic("select: subqueries and views in FROM (flattening, co-routines) come with E15 s2");
+            if ((pItem.jointype & JT_LTORJ) != 0) {
+                for (j in (i + 1)..pTabList.a.len()) {
+                    let pI2 = pTabList.a[j];
+                    if ((pI2.jointype & JT_RIGHT) != 0) {
+                        if ((pI2.jointype & JT_LEFT) != 0) {
+                            pI2.jointype = pI2.jointype & bnot JT_RIGHT;
+                        } else {
+                            pI2.jointype = pI2.jointype & bnot (JT_RIGHT | JT_OUTER);
+                            unsetJoinExpr(p.pWhere, pI2.iCursor, true);
+                        }
+                    }
+                }
+                var j = pTabList.a.len() - 1;
+                while (j >= 0) {
+                    let pJ = pTabList.a[j];
+                    pJ.jointype = pJ.jointype & bnot JT_LTORJ;
+                    if ((pJ.jointype & JT_RIGHT) != 0) {
+                        break;
+                    }
+                    j -= 1;
+                }
             }
         }
+
+        # Flatten the subquery, after the checks of selectFlattenFromTerm.
+        let rc = selectFlattenFromTerm(pParse, p, i, isAgg);
+        if (rc < 0) {
+            explainPop(pParse);
+            return 1;
+        }
+        if (rc > 0) {
+            if (rc == 1) {
+                # This subquery can be absorbed into its parent: start the loop over.
+                i = -1;
+            }
+            pTabList = selectSrc(p);
+            if (db.mallocFailed) {
+                explainPop(pParse);
+                return 1;
+            }
+            if (pDest.eDest > SRT_Fifo) {
+                sSort.pOrderBy = p.pOrderBy;
+            }
+        }
+        i += 1;
     }
 
     # Handle compound SELECT statements using the separate multiSelect() procedure.
@@ -4655,13 +6084,18 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         None => {}
     }
 
-    # The count-of-view optimization (countOfViewOptimization) applies only to a FROM clause with a subquery,
-    # which E15 s2 brings.
+    if ((db.dbOptFlags & (SQLITE_QueryFlattener | SQLITE_CountOfView)) == 0 && countOfViewOptimization(pParse, p)) {
+        if (db.mallocFailed) {
+            explainPop(pParse);
+            return 1;
+        }
+        pTabList = selectSrc(p);
+    }
 
     # For each term in the FROM clause, do two things: (1) Authorized unreferenced tables (2) Generate code for all
-    # sub-queries (E15 s2).
-    for (i in 0..pTabList.a.len()) {
-        let pItem = pTabList.a[i];
+    # sub-queries.
+    for (iSrc in 0..pTabList.a.len()) {
+        let pItem = pTabList.a[iSrc];
 
         # Issue SQLITE_READ authorizations with a fake column name for any tables that are referenced but from
         # which no values are extracted. Examples of where these kinds of null SQLITE_READ authorizations would
@@ -4677,6 +6111,12 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         # segfault. The use of an empty string for the fake column name seems safer.
         if (pItem.colUsed == 0 && pItem.zName != None) {
             authCheck(pParse, SQLITE_READ, pItem.zName, Some(textBytes("")), pItem.zDatabase);
+        }
+
+        # Generate code for all sub-queries in the FROM clause
+        if (selectCodeFromSubquery(pParse, p, pTabList, iSrc) != 0) {
+            explainPop(pParse);
+            return 1;
         }
     }
 

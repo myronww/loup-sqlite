@@ -654,7 +654,7 @@ static void schemaCase(int n, const char *zSql, const char *zFile){
 typedef struct ResolveCase ResolveCase;
 struct ResolveCase {
   const char *zSchema;
-  const char *azSql[400];
+  const char *azSql[600];
 };
 /* The statements of a case end at the first NULL: with -w, GCC drops initializers past the array's end without a
 ** word, so a case whose last slot is used may have lost statements. */
@@ -1663,7 +1663,11 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE t8(h INT, i INT, j INT); "
     "CREATE INDEX t8h ON t8(h) WHERE i > 0; "
     "CREATE UNIQUE INDEX t8i ON t8(i DESC); "
-    "CREATE INDEX t8ij ON t8(i DESC, j); ",
+    "CREATE INDEX t8ij ON t8(i DESC, j); "
+    "CREATE VIEW v1 AS SELECT a, b FROM t1 WHERE c > 0; "
+    "CREATE VIEW v2(k, n) AS SELECT x, count(*) FROM t2 GROUP BY x; "
+    "CREATE VIEW vu AS SELECT a, b FROM t1 UNION ALL SELECT x, y FROM t2; "
+    "CREATE VIEW vbad(k, n) AS SELECT 1; ",
     {
       /* without FROM: these run */
       "|select 1",
@@ -2046,6 +2050,106 @@ static const ResolveCase aCodegenCase[] = {
       " by 1 limit 2) and b in (select y from t2)",
       "|explain query plan select * from t1 where a in (select x from t2 union select p from t3) and b in"
       " (select y from t2)",
+      /* subqueries and views in FROM (E15 s2 part C) */
+      "|select * from (select a, b from t1 where c > 5)",
+      "|select a + 1 from (select a, b from t1) where b = 'x'",
+      "|select * from v1",
+      "|select * from v1 where a > 10 order by b",
+      "|select * from v2",
+      "|select * from v2 where k > 3",
+      "|select * from t3, v2 where k > 3",
+      "|select * from v2 as a1, v2 as a2 where a1.k = a2.k",
+      "|explain query plan select * from v2 as a1, v2 as a2 where a1.k = a2.k",
+      "|select * from vu",
+      "|select * from vu where a > 1",
+      "|select count(*) from vu",
+      "|explain query plan select count(*) from vu",
+      "|select * from t1, vu where t1.a = vu.a",
+      "|select * from t1 left join (select x, y from t2) as s on t1.a = s.x",
+      "|select * from t1 left join (select x, 5 as five from t2) as s on t1.a = s.x",
+      "|select * from (select x from t2 order by y limit 3)",
+      "|select upper(b) from (select b from t1 order by c limit 10)",
+      "|explain query plan select upper(b) from (select b from t1 order by c limit 10)",
+      "|select * from t1 where a in (select k from v2)",
+      "|select * from (select x, y from t2 union select a, b from t1) where x > 2",
+      "|select * from (select a, c from t1 union select x, x from t2) where a > 2",
+      "|select * from t1 left join (select x, count(*) as n from t2 group by x) as s on s.x = t1.a",
+      "|explain query plan select * from t1 left join (select x, count(*) as n from t2 group by x) as s on"
+      " s.x = t1.a",
+      "|select * from t1, (select x, count(*) as n from t2 group by x) as s where s.n = t1.a",
+      "|select * from (select a, b from t1 order by b) order by a",
+      "|select distinct * from (select x from t2 limit 2)",
+      "|select * from vbad",
+      "|select b from t1 union select y from t2 order by 1 collate nocase",
+      "|select 1 union all values (2), (3)",
+      "|select * from t1 where exists (select 1 from (select x from t2) where x = t1.a)",
+      "|with c as (select x, y from t2 where x > 1) select * from c",
+      "|with c as materialized (select x, y from t2) select * from c, t1 where c.x = t1.a",
+      "|with c as (select x, count(*) as n from t2 group by x) select * from c as c1, c as c2 where c1.x = c2.n",
+      "|explain query plan with c as (select x, count(*) as n from t2 group by x) select * from c as c1, c"
+      " as c2 where c1.x = c2.n",
+      "|with c as not materialized (select x from t2) select * from c as c1, c as c2",
+      "|select * from (select * from (select a, b, c from t1 where a > 1) where b > 'm') where c < 5",
+      "|select s.p from (select p, q from t3 limit 4) as s, t1 where s.p = t1.a",
+      "|select * from (select a from t1 union all select x from t2) order by 1",
+      "|select x from (select x, y, z from t2) where y = 'q'",
+      "|select * from (select max(a) as m from t1), (select min(x) as n from t2)",
+      "|select s.m in (1, 2) from t1 left join (select m from t4) as s on t1.a = s.m",
+      "|select a from (select a, true as t from t1) where t",
+      "|select a from (select a, false as f from t1) where f",
+      "|select * from t2 left join (select a, b from t1) as s on s.a = t2.x and s.b > 'k'",
+      "|select (select count(*) from t3 where p = s.a) from (select a from t1) as s",
+      "|select a, count(*) from (select a, b from t1 where c > 1) group by a having max(b) > 'q'",
+      "|select upper(b) from (select a, b from t1)",
+      "|select * from (select a from t1) as s where exists (select 1 from (select x from t2 where x = s.a))",
+      "|select a from (select a from t1) as s where a in (select x from t2 where x > s.a union all select p"
+      " from t3 where p < s.a)",
+      "|select * from (select x from t2 limit 3) limit 2",
+      "|select * from t1, (select distinct x from t2) as s where s.x = t1.a",
+      "|select * from t1, (select x from t2 limit 3) as s where s.x = t1.a",
+      "|select count(*) from (select x from t2 limit 3)",
+      "|select * from (select x, y from t2 order by y limit 5) order by x",
+      "|select count(*) from (select x from t2 order by y)",
+      "|select * from (select x from t2 limit 3) where x > 1",
+      "|select * from t3 left join (select a, x from t1, t2 where t1.a = t2.x) as s on s.a = t3.p",
+      "|select * from (select x from t2 union all select count(*) from t3)",
+      "|select * from (select x from t2 union select e from t5 union all select a from t1)",
+      "|select * from (select x from t2 union all select e from t5 order by 1)",
+      "|select x from (select x, y from t2 union all select e, g from t5) order by y",
+      "|select x from (select x, y from t2 union all select e, g from t5) order by 1",
+      "|select * from (select x from t2 union all select q from t3)",
+      "|select * from t1 left join (select x, y from t2 where y > 'k') as s on t1.a = s.x",
+      "|select y from (select x, y from t2 order by x)",
+      "|select * from v2 where n > 1",
+      "|select * from v2 as a1, v2 as a2 where a1.k = a2.k and a2.k > 5",
+      "|select * from v2 where k > 3 and n < 9",
+      "|with c as (select x, count(*) as n from t2 group by x) select * from c where x in (select n from c)"
+      " and x > 2",
+      "|select x from (select x, y from t2 order by y limit 5)",
+      "|select x from (select x, y from t2 union select e, g from t5)",
+      "|with c as materialized (select x, y from t2) select x from c",
+      "|select * from v2 as a1, t1, v2 as a2 where a1.k = t1.a and a2.k = t1.c",
+      "|select * from t1 where a in (select x from (select x, y from t2 order by y))",
+      "|select x, count(*) from (select x, y from t2 order by y) group by x",
+      "|select * from (select x from t2 union all select cast(count(*) as int) from t3)",
+      "|select * from (select x from t2 union all select distinct e from t5)",
+      "|select x from (select x, y from t2 order by y) group by x",
+      "|select * from (select cast(count(*) as int) from t3 union all select x from t2)",
+      "|select * from (select distinct e from t5 union all select x from t2)",
+      "|select * from (select x from t2 union select e from t5) as s1, t2 where s1.x = t2.z",
+      "|select * from (select x from t2 where x = 5 intersect select e from t5) as s1, t2 where s1.x = t2.z",
+      "|select * from (select x from t2 union all select e from t5 order by 1) as s1, t2 where s1.x = t2.z",
+      "|select * from (select x from t2 union all select q from t3) as s1, t2 where s1.x = t2.z",
+      "|select * from v2 as a1, v2 as a2, t3 where a1.k = t3.p and a2.k = t3.r",
+      "|select * from t1, (select x from t2 union select e from t5) as s where s.x = t1.b",
+      "|select * from t1, (select x from t2 union all select e from t5 limit 4) as s where s.x = t1.b",
+      "|select * from t1, (select x from t2 intersect select e from t5) as s where s.x = t1.b",
+      "|select * from t1, (select x from t2 union select e from t5 order by 1) as s where s.x = t1.b",
+      "|select * from t1 left join (select x from t2 union select e from t5) as s on s.x = t1.b, t3 where"
+      " t3.p = s.x",
+      "|select * from (select * from (select x from t2 limit 3) union all select e from t5)",
+      "|select * from t1 left join t4 on t4.m = t1.a, (select x from t2 union all select e from t5) as s"
+      " where s.x = t1.a",
       0
     }
   },
