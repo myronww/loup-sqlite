@@ -11,10 +11,10 @@
 # (multiSelect): UNION ALL, UNION, EXCEPT and INTERSECT through temporary tables, the merge of co-routines for
 # a compound with an ORDER BY (multiSelectOrderBy) and the rows of a VALUES clause. s2 part C ports subqueries and
 # views in FROM: flattening (flattenSubquery), WHERE terms pushed down into a subquery, unused result columns
-# NULLed, co-routines, materializations reused by a self-join or a CTE, and the count-of-view rewrite. Recursive
-# common table expressions (s2 part C) and window functions (E17) panic until they come. The parser's entry
-# point (select) still records its call (decision 0006) unless setSelectCode turns the coder on, which the codegen
-# oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
+# NULLed, co-routines, materializations reused by a self-join or a CTE, the count-of-view rewrite, and recursive
+# common table expressions (generateWithRecursiveQuery). Window functions (E17) panic until they come. The
+# parser's entry point (select) still records its call (decision 0006) unless setSelectCode turns the coder on,
+# which the codegen oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
 #
 # resolve.c and build.c call back into this module (sqlite3SelectPrep, sqlite3ResultSetOfSelect, ...): those
 # calls go through sqlite.compile.hooks, which sqlite.compile.prepare's installCompiler() fills in.
@@ -24,7 +24,7 @@
 # Virtual tables come with E23.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_COLUMN, SQLITE_SELECT,
-                           SQLITE_READ, SQLITE_NOMEM);
+                           SQLITE_READ, SQLITE_NOMEM, SQLITE_RECURSIVE);
 from sqlite.db import (Sqlite3, schemaToIndex, SQLITE_FullColNames, SQLITE_ShortColNames, SQLITE_EnableView,
                        SQLITE_PropagateConst, SQLITE_SimplifyJoin, SQLITE_MinMaxOpt, SQLITE_GroupByOrder,
                        SQLITE_BalancedMerge, SQLITE_QueryFlattener, SQLITE_FlttnUnionAll, SQLITE_Coroutines,
@@ -98,7 +98,7 @@ from sqlite.vdbe.opcodes import (OP_AddImm, OP_Column, OP_Compare, OP_Copy, OP_D
                                  OP_SorterNext, OP_SorterOpen, OP_SorterSort, OP_Yield, OP_AggStep, OP_AggFinal,
                                  OP_Count, OP_CollSeq, OP_SetSubtype, OP_GetSubtype, OP_Rewind, OP_OpenRead,
                                  OP_Close, OP_If, OP_InitCoroutine, OP_Permutation, OP_RowData, OP_NotFound,
-                                 OP_OpenDup, OP_Goto);
+                                 OP_OpenDup, OP_Goto, OP_NullRow);
 from sqlite.compile.wherecode import (whereBegin, whereEnd, whereOrderByLimitOptLabel, whereMinMaxOptEarlyOut);
 from sqlite.compile.where import (whereBreakLabel, whereContinueLabel, whereIsDistinct, whereIsOrdered,
                                   whereOutputRowCount, whereIsSorted);
@@ -5500,6 +5500,15 @@ safe func multiSelectCompound(pParse0: Parse, p0: Select, dest0: SelectDest): in
         return rc;
     }
 
+    return multiSelectEphemeralKeyInfo(pParse, p, rc);
+}
+
+# The part of multiSelect that runs after the compound or recursive query is coded: the KeyInfo of the temporary
+# tables. Returns rc, or SQLITE_NOMEM.
+# C: part of multiSelect
+safe func multiSelectEphemeralKeyInfo(pParse: Parse, p: Select, rc: int): int {
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
     # Compute collating sequences used by temporary tables needed to implement the compound select. Attach the
     # KeyInfo structure to all temporary tables.
     #
@@ -5545,6 +5554,183 @@ safe func multiSelectCompound(pParse0: Parse, p0: Select, dest0: SelectDest): in
     return rc;
 }
 
+# This routine generates VDBE code to compute the content of a WITH RECURSIVE query of the following form:
+#
+#   <recursive-table> AS (<setup-query> UNION [ALL] <recursive-query>)
+#                          \___________/             \_______________/
+#                           p.pPrior                      p
+#
+# There is exactly one reference to the recursive-table in the FROM clause of recursive-query, marked with the
+# SrcItem.isRecursive flag.
+#
+# The setup-query runs once to generate an initial set of rows that go into a Queue table. Rows are extracted
+# from the Queue table one by one. Each row extracted from Queue is output to pDest. Then the single extracted
+# row (now in the iCurrent table) becomes the content of the recursive-table for a recursive-query run. The
+# output of the recursive-query is added back into the Queue table. Then another row is extracted from Queue and
+# the iteration continues until the Queue table is empty.
+#
+# If the compound query operator is UNION then no duplicate rows are ever inserted into the Queue table. The
+# iDistinct table keeps a copy of all rows that have ever been inserted into Queue and will not insert the same
+# row twice: the destination is SRT_DistFifo or SRT_DistQueue.
+#
+# If the query has an ORDER BY, then entries in the Queue table are kept in sorted order by the ORDER BY clause
+# and the next row taken from the Queue is the smallest (SRT_Queue or SRT_DistQueue); otherwise the Queue is a
+# FIFO (SRT_Fifo or SRT_DistFifo).
+#
+# If a LIMIT clause is provided, then the iteration stops after LIMIT rows have been output to pDest. The LIMIT
+# does not limit the recursive-query or the setup-query. An OFFSET, if present, suppresses the first rows output.
+# C: generateWithRecursiveQuery
+safe func generateWithRecursiveQuery(pParse0: Parse, p0: Select, pDest: SelectDest): void {
+    let pParse = pParse0;
+    let p = p0;
+    # The FROM clause of the recursive query
+    let pSrc = selectSrc(p);
+    # Number of columns in the recursive table
+    let nCol = p.pEList.unwrap().a.len();
+    let v = pParse.pVdbe.unwrap();
+
+    if (p.pWin != None) {
+        errorMsg(pParse, "cannot use window functions in recursive queries", []);
+        return;
+    }
+
+    # Obtain authorization to do a recursive query
+    if (authCheck(pParse, SQLITE_RECURSIVE, None, None, None) != 0) {
+        return;
+    }
+
+    # Process the LIMIT and OFFSET clauses, if they exist
+    let addrBreak = makeLabel(pParse);
+    # 4 billion rows
+    p.nSelectRow = 320;
+    computeLimitRegisters(pParse, p, addrBreak);
+    let pLimit: Option[Expr] = p.pLimit;
+    let regLimit = p.iLimit;
+    let regOffset = p.iOffset;
+    p.pLimit = None;
+    p.iLimit = 0;
+    p.iOffset = 0;
+    let pOrderBy: Option[ExprList] = p.pOrderBy;
+
+    # Locate the cursor number of the Current table
+    var iCurrent = 0;
+    for (i in 0..pSrc.a.len()) {
+        if (iCurrent == 0 && pSrc.a[i].isRecursive) {
+            iCurrent = pSrc.a[i].iCursor;
+        }
+    }
+
+    # Allocate cursors numbers for Queue and Distinct. The cursor number for the Distinct table must be exactly one
+    # greater than Queue in order for the SRT_DistFifo and SRT_DistQueue destinations to work.
+    let iQueue = pParse.nTab;
+    pParse.nTab += 1;
+    var iDistinct = 0;
+    var eDest = SRT_Fifo;
+    if (p.op == TK_UNION) {
+        eDest = if (pOrderBy != None) { SRT_DistQueue } else { SRT_DistFifo };
+        iDistinct = pParse.nTab;
+        pParse.nTab += 1;
+    } else {
+        eDest = if (pOrderBy != None) { SRT_Queue } else { SRT_Fifo };
+    }
+    let destQueue = selectDestInit(eDest, iQueue);
+
+    # Allocate cursors for Current, Queue, and Distinct.
+    pParse.nMem += 1;
+    let regCurrent = pParse.nMem;
+    addOp3(v, OP_OpenPseudo, iCurrent, regCurrent, nCol);
+    match (pOrderBy) {
+        Some(pList) => {
+            let pKeyInfo = multiSelectOrderByKeyInfo(pParse, p, 1);
+            addOp4KeyInfo(v, OP_OpenEphemeral, iQueue, pList.a.len() + 2, 0, pKeyInfo);
+            destQueue.pOrderBy = pOrderBy;
+        }
+        None => {
+            addOp2(v, OP_OpenEphemeral, iQueue, nCol);
+        }
+    }
+    if (iDistinct != 0) {
+        p.addrOpenEphm0 = addOp2(v, OP_OpenEphemeral, iDistinct, 0);
+        p.selFlags = p.selFlags | SF_UsesEphemeral;
+    }
+
+    # Detach the ORDER BY clause from the compound SELECT
+    p.pOrderBy = None;
+
+    # Figure out how many elements of the compound SELECT are part of the recursive query. Make sure no recursive
+    # elements use aggregate functions. Mark the recursive elements as UNION ALL even if they are really UNION
+    # because the distinctness will be enforced by the iDistinct table. pFirstRec is left pointing to the
+    # left-most recursive term of the CTE.
+    var pFirstRec = p;
+    var bFound = false;
+    var bError = false;
+    while (!bFound && !bError) {
+        if ((pFirstRec.selFlags & SF_Aggregate) != 0) {
+            errorMsg(pParse, "recursive aggregate queries not supported", []);
+            bError = true;
+        } else {
+            pFirstRec.op = TK_ALL;
+            let pNextRec = pFirstRec.pPrior.unwrap();
+            if ((pNextRec.selFlags & SF_Recursive) == 0) {
+                bFound = true;
+            } else {
+                pFirstRec = pNextRec;
+            }
+        }
+    }
+
+    if (!bError) {
+        # Store the results of the setup-query in Queue.
+        let oSetup: Option[Select] = pFirstRec.pPrior;
+        let pSetup = oSetup.unwrap();
+        let oP: Option[Select] = Some(p);
+        pSetup.pNext = None;
+        vdbeExplain(pParse, true, "SETUP", []);
+        let rc = selectCode(pParse, pSetup, destQueue);
+        pSetup.pNext = oP;
+        if (rc == 0) {
+            # Find the next row in the Queue and output that row
+            let addrTop = addOp2(v, OP_Rewind, iQueue, addrBreak);
+
+            # Transfer the next row in Queue over to Current. The OP_NullRow resets the column cache.
+            addOp1(v, OP_NullRow, iCurrent);
+            match (pOrderBy) {
+                Some(pList) => {
+                    addOp3(v, OP_Column, iQueue, pList.a.len() + 1, regCurrent);
+                }
+                None => {
+                    addOp2(v, OP_RowData, iQueue, regCurrent);
+                }
+            }
+            addOp1(v, OP_Delete, iQueue);
+
+            # Output the single row in Current
+            let addrCont = makeLabel(pParse);
+            codeOffset(v, regOffset, addrCont);
+            selectInnerLoop(pParse, p, iCurrent, None, None, pDest, addrCont, addrBreak);
+            if (regLimit != 0) {
+                addOp2(v, OP_DecrJumpZero, regLimit, addrBreak);
+            }
+            resolveLabel(pParse, v, addrCont);
+
+            # Execute the recursive SELECT taking the single row in Current as the value for the recursive-table.
+            # Store the results in the Queue.
+            pFirstRec.pPrior = None;
+            vdbeExplain(pParse, true, "RECURSIVE STEP", []);
+            selectCode(pParse, p, destQueue);
+            pFirstRec.pPrior = oSetup;
+
+            # Keep running the loop until the Queue is empty
+            vdbeGoto(v, addrTop);
+            resolveLabel(pParse, v, addrBreak);
+        }
+    }
+
+    # end_of_recursive_query:
+    p.pOrderBy = pOrderBy;
+    p.pLimit = pLimit;
+}
+
 # This routine is called to process a compound query form from two or more separate queries using UNION, UNION
 # ALL, EXCEPT, or INTERSECT.
 #
@@ -5579,14 +5765,17 @@ safe func multiSelect(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     }
     if (rc < 0) {
         if ((p.selFlags & SF_Recursive) != 0 && hasAnchor(p)) {
-            panic("select: recursive common table expressions (generateWithRecursiveQuery) come with E15 s2 C");
-        }
-
-        # Compound SELECTs that have an ORDER BY clause are handled separately.
-        if (p.pOrderBy != None) {
+            generateWithRecursiveQuery(pParse, p, dest);
+            rc = 0;
+            if (pParse.nErr == 0) {
+                rc = multiSelectEphemeralKeyInfo(pParse, p, rc);
+            }
+        } else if (p.pOrderBy != None) {
+            # Compound SELECTs that have an ORDER BY clause are handled separately.
             return multiSelectOrderBy(pParse, p, pDest);
+        } else {
+            rc = multiSelectCompound(pParse, p, dest);
         }
-        rc = multiSelectCompound(pParse, p, dest);
     }
 
     # multi_select_end:
@@ -5942,8 +6131,7 @@ safe func multiSelectOrderBy(pParse0: Parse, p0: Select, pDest: SelectDest): int
 #
 # This routine does NOT free the Select structure passed in. The calling function needs to do that.
 #
-# So far (E15 s1 and s2 parts A to C) any SELECT but one with a recursive common table expression (E15 s2 part C),
-# with window functions (E17), or the SELECT of an UPDATE FROM (E14).
+# So far (E15 s1 and s2) any SELECT but one with window functions (E17) or the SELECT of an UPDATE FROM (E14).
 # C: sqlite3Select
 pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     let pParse = pParse0;

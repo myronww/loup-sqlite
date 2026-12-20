@@ -2141,6 +2141,36 @@ static const ResolveCase aCodegenCase[] = {
       "|select * from (select x from t2 union all select e from t5 order by 1) as s1, t2 where s1.x = t2.z",
       "|select * from (select x from t2 union all select q from t3) as s1, t2 where s1.x = t2.z",
       "|select * from v2 as a1, v2 as a2, t3 where a1.k = t3.p and a2.k = t3.r",
+      /* recursive common table expressions (E15 s2 part C2) */
+      "|with recursive c(n) as (select 1 union all select n + 1 from c where n < 10) select n from c",
+      "|with recursive c(n) as (select 1 union select n + 1 from c where n < 10) select n from c",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c order by 1 limit 20) select n from c",
+      "|with recursive c(n) as (select 1 union select n + 1 from c order by 1 desc) select n from c limit 5",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c limit 10 offset 2) select * from c",
+      "|with recursive c(n) as (select 1 union all select count(*) from c) select * from c",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c where n < 5 union all select n * 2"
+      " from c where n < 3) select * from c",
+      "|with recursive c(n) as (select 1 union all select 2 union all select n + 1 from c where n < 5)"
+      " select * from c",
+      "|with recursive c(n, s) as (select 1, 'a' union all select n + 1, s || y from c, t2 where c.n ="
+      " t2.x) select * from c",
+      "|explain query plan with recursive c(n) as (select 1 union all select n + 1 from c where n < 10)"
+      " select n from c",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c where n < 10) select * from t1 where"
+      " a in (select n from c)",
+      "|with recursive c(n) as (select x from t2 union all select n + 1 from c where n < 100) select"
+      " count(*) from c",
+      "|with recursive c(n, d) as (select 1, 0 union all select n * 2, d + 1 from c where d < 3 union all"
+      " select n * 2 + 1, d + 1 from c where d < 3 order by 2 desc) select * from c",
+      "|with recursive c(n, s) as (select 1, 'x' union select n + 1, s collate nocase from c where n < 4"
+      " order by s collate nocase) select * from c",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c where n < 3), d(m) as (select n from"
+      " c union all select m * 10 from d where m < 100) select * from d",
+      "|with recursive c(n) as (select 1 union all select n + 1 from c where n < 3) select * from c as c1, c as c2",
+      "|explain query plan with recursive c(n) as (select 1 union all select 2 union all select n + 1 from"
+      " c where n < 5) select * from c",
+      "|with recursive c(n) as (select 1 union select n + 1 from c where n < 5 union select n * 2 from c"
+      " where n < 3) select * from c",
       "|select * from t1, (select x from t2 union select e from t5) as s where s.x = t1.b",
       "|select * from t1, (select x from t2 union all select e from t5 limit 4) as s where s.x = t1.b",
       "|select * from t1, (select x from t2 intersect select e from t5) as s where s.x = t1.b",
