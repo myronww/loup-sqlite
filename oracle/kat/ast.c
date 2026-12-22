@@ -272,6 +272,36 @@ static void hexBytes(const char *z, size_t n){
 
 /* The codegen oracle's dump of a statement's program (see codegenCase), then, for a program that is ready and
 ** neither opens a table nor calls a function (their implementations come with E19 in the port), its rows. */
+/* The lines of the instructions aOp[0..nOp) of a program of v: "o" each, and after an OP_Program "g" with the index
+** of its sub-program in the list v->pProgram. Returns 0 if one of them keeps the program from being run. */
+static int katDumpOps(sqlite3 *db, Vdbe *v, Op *aOp, int nOp){
+  int i, canRun = 1;
+  for(i=0; i<nOp; i++){
+    Op *pOp = &aOp[i];
+    char *z = sqlite3VdbeDisplayP4(db, pOp);
+    printf("o %s %d %d %d %d ", sqlite3OpcodeName(pOp->opcode), pOp->p1, pOp->p2, pOp->p3, (int)pOp->p5);
+    if( z ){
+      hexBytes(z, strlen(z));
+    }else{
+      printf("!");
+    }
+    printf("\n");
+    sqlite3DbFree(db, z);
+    if( pOp->opcode==OP_Program ){
+      SubProgram *p;
+      int n = 0;
+      for(p=v->pProgram; p && p!=pOp->p4.pProgram; p=p->pNext) n++;
+      printf("g %d\n", p ? n : -1);
+    }
+    if( pOp->opcode==OP_OpenRead || pOp->opcode==OP_Transaction || pOp->opcode==OP_Function
+     || pOp->opcode==OP_PureFunc || pOp->opcode==OP_AggStep || pOp->opcode==OP_AggFinal
+     || pOp->opcode==OP_Program ){
+      canRun = 0;
+    }
+  }
+  return canRun;
+}
+
 static void katDumpProgram(sqlite3 *db, Parse *pParse){
   Vdbe *v = pParse->pVdbe;
   int i, canRun;
@@ -286,20 +316,16 @@ static void katDumpProgram(sqlite3 *db, Parse *pParse){
   }else{
     printf("p %d %d\n", v->nOp, (int)v->eVdbeState);
   }
-  for(i=0; i<v->nOp; i++){
-    Op *pOp = &v->aOp[i];
-    char *z = sqlite3VdbeDisplayP4(db, pOp);
-    printf("o %s %d %d %d %d ", sqlite3OpcodeName(pOp->opcode), pOp->p1, pOp->p2, pOp->p3, (int)pOp->p5);
-    if( z ){
-      hexBytes(z, strlen(z));
-    }else{
-      printf("!");
-    }
-    printf("\n");
-    sqlite3DbFree(db, z);
-    if( pOp->opcode==OP_OpenRead || pOp->opcode==OP_Transaction || pOp->opcode==OP_Function
-     || pOp->opcode==OP_PureFunc || pOp->opcode==OP_AggStep || pOp->opcode==OP_AggFinal ){
-      canRun = 0;
+  if( !katDumpOps(db, v, v->aOp, v->nOp) ) canRun = 0;
+  {
+    /* The programs of the triggers, each with its size, its memory cells and cursors, and the index of the first
+    ** with its token (that of the same trigger) */
+    SubProgram *p, *q;
+    for(p=v->pProgram; p; p=p->pNext){
+      int n = 0;
+      for(q=v->pProgram; q->token!=p->token; q=q->pNext) n++;
+      printf("s %d %d %d %d\n", p->nOp, p->nMem, p->nCsr, n);
+      katDumpOps(db, v, p->aOp, p->nOp);
     }
   }
   if( katCodegenMode & 4096 ){
@@ -473,6 +499,38 @@ static const char *azSchemaCase[] = {
   "'CREATE TABLE cf(a UNIQUE ON CONFLICT FAIL, UNIQUE(a) ON CONFLICT IGNORE)'); PRAGMA writable_schema=OFF",
   "CREATE TABLE du(a UNIQUE, b UNIQUE); PRAGMA writable_schema=ON; UPDATE sqlite_schema SET rootpage=3"
   " WHERE name='sqlite_autoindex_du_2'; PRAGMA writable_schema=OFF",
+  /* Triggers (E18 s1): in the hash table and on their tables, and the errors of CREATE TRIGGER while reading */
+  "CREATE TABLE t1(a, b, c); CREATE TABLE t2(x INTEGER PRIMARY KEY, y); CREATE VIEW v1 AS SELECT a, x FROM t1, t2; CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN INSERT INTO t2 VALUES(new.a, new.b); END; CREATE TRIGGER r2 BEFORE UPDATE OF b, C ON t1 WHEN new.b>old.b AND new.c IN (SELECT y FROM t2) BEGIN UPDATE OR IGNORE t2 SET y=new.b, x=x+1 WHERE x=old.a; DELETE FROM t2 WHERE y IS NULL; SELECT 1, 'a  b'; END; CREATE TRIGGER r3 DELETE ON t1 BEGIN INSERT OR REPLACE INTO t2(y) SELECT old.c FROM t1 ORDER BY 1 LIMIT 3; END; CREATE TRIGGER \"r 4\" INSTEAD OF DELETE ON v1 FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'x'); END; CREATE TRIGGER r5 AFTER UPDATE ON t2 BEGIN INSERT INTO t2 VALUES(1, 2) ON CONFLICT(x) DO UPDATE SET y=3 WHERE y>1; UPDATE t2 SET y=a FROM t1 WHERE a=x; END; CREATE TRIGGER r6 BEFORE INSERT ON t1 WHEN new.a BEGIN SELECT 1; END;",
+  "CREATE TABLE T1(A); CREATE TRIGGER main.r1 AFTER INSERT ON t1 BEGIN DELETE FROM T1; END; CREATE TRIGGER R0 AFTER DELETE ON 't1' BEGIN SELECT * FROM t1; END",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t AFTER INSERT ON aux.ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t AFTER INSERT ON nosuch BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','vw',0,'CREATE TRIGGER t BEFORE INSERT ON vw BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','vw',0,'CREATE TRIGGER t AFTER INSERT ON vw BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSTEAD OF INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','sqlite_master',0,'CREATE TRIGGER t INSERT ON sqlite_schema BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN SELECT 1; END'); INSERT INTO sqlite_schema VALUES('trigger','t','ok2',0,'CREATE TRIGGER t INSERT ON ok2 BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN SELECT * FROM temp.x; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN DELETE FROM ok WHERE a IN (SELECT 1 FROM temp.x); END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN UPDATE ok SET a=(SELECT 1 FROM temp.x); END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN UPDATE ok SET a=1 FROM temp.x; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok VALUES(1, 2) ON CONFLICT(a) WHERE (SELECT 1 FROM temp.x) DO NOTHING; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok VALUES(1, 2) ON CONFLICT((SELECT 1 FROM temp.x)) DO NOTHING; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok VALUES(1, 2) ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO UPDATE SET a=(SELECT 1 FROM temp.x); END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok VALUES(1, 2) ON CONFLICT(a) DO UPDATE SET a=1 WHERE (SELECT 1 FROM temp.x); END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok WHEN (SELECT 1 FROM temp.x) BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok VALUES(1, 2) RETURNING a; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO main.ok VALUES(1, 2); END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN INSERT INTO ok DEFAULT VALUES; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN SELECT 1 END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t INSERT ON ok WHEN ?1 BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','u','ok',0,'CREATE TRIGGER t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok2',0,'CREATE TRIGGER t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','sqlite_t','ok',0,'CREATE TRIGGER sqlite_t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER nodb.t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER temp.t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TEMP TRIGGER t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TEMP TRIGGER main.t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
+  "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t UPDATE OF nosuch ON ok BEGIN SELECT nosuch; UPDATE nosuch SET a=1; END'); PRAGMA writable_schema=OFF",
 };
 
 static void schemaStr(const char *z){
@@ -512,6 +570,12 @@ static void schemaDump(sqlite3 *db, int iDb){
       schemaTree("defaults");
       sqlite3TreeViewExprList(0, pTab->u.tab.pDfltList, 0, 0);
       schemaTree(".");
+    }
+    if( pTab->pTrigger ){
+      Trigger *pTrig;
+      printf("triggers");
+      for(pTrig=pTab->pTrigger; pTrig; pTrig=pTrig->pNext) printf(" %s", pTrig->zName);
+      printf("\n");
     }
     if( pTab->pCheck ){
       schemaTree("check");
@@ -563,6 +627,44 @@ static void schemaDump(sqlite3 *db, int iDb){
   for(k=sqliteHashFirst(&pSchema->idxHash); k; k=sqliteHashNext(k)){
     Index *pIdx = sqliteHashData(k);
     printf("idxhash %s %s\n", k->pKey, pIdx->pTable->zName);
+  }
+  for(k=sqliteHashFirst(&pSchema->trigHash); k; k=sqliteHashNext(k)){
+    Trigger *pTrig = sqliteHashData(k);
+    TriggerStep *pStep;
+    int j;
+    nKatPtrs = 0;
+    printf("trighash %s %s table=%s op=%d tr_tm=%d bReturning=%d schema=%d,%d columns", k->pKey, pTrig->zName,
+           pTrig->table, pTrig->op, pTrig->tr_tm, pTrig->bReturning, sqlite3SchemaToIndex(db, pTrig->pSchema),
+           sqlite3SchemaToIndex(db, pTrig->pTabSchema));
+    for(j=0; pTrig->pColumns && j<pTrig->pColumns->nId; j++) printf(" %s", pTrig->pColumns->a[j].zName);
+    printf("\n");
+    if( pTrig->pWhen ){
+      schemaTree("when");
+      sqlite3TreeViewExpr(0, pTrig->pWhen, 0);
+      schemaTree(".");
+    }
+    for(pStep=pTrig->step_list; pStep; pStep=pStep->pNext){
+      printf("step op=%d orconf=%d own=%d", pStep->op, pStep->orconf, pStep->pTrig==pTrig);
+      schemaStr(pStep->zTarget);
+      printf(" ");
+      if( pStep->zSpan ) hexBytes(pStep->zSpan, strlen(pStep->zSpan)); else printf("!");
+      printf("\n");
+      if( pStep->pSelect ){
+        schemaTree("select");
+        sqlite3TreeViewSelect(0, pStep->pSelect, 0);
+        schemaTree(".");
+      }
+      if( pStep->pExprList ){
+        schemaTree("exprlist");
+        sqlite3TreeViewExprList(0, pStep->pExprList, 0, 0);
+        schemaTree(".");
+      }
+      if( pStep->pWhere ){
+        schemaTree("where");
+        sqlite3TreeViewExpr(0, pStep->pWhere, 0);
+        schemaTree(".");
+      }
+    }
   }
   for(k=sqliteHashFirst(&pSchema->fkeyHash); k; k=sqliteHashNext(k)){
     FKey *pFKey = sqliteHashData(k);
@@ -656,6 +758,7 @@ typedef struct ResolveCase ResolveCase;
 struct ResolveCase {
   const char *zSchema;
   const char *azSql[600];
+  const char *zTemp;       /* The codegen oracle's: SQL that fills the temp schema of the new connection */
 };
 /* The statements of a case end at the first NULL: with -w, GCC drops initializers past the array's end without a
 ** word, so a case whose last slot is used may have lost statements. */
@@ -974,6 +1077,9 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 **     program that is ready] ("p none": no program)
 **   o <opcode> <p1> <p2> <p3> <p5> <hex P4|!>         (one per instruction, P4 as sqlite3VdbeDisplayP4 has it)
 **   x <type> <hex value> ...                          (one per row: each column's type, and its text or bytes)
+**   g <n>                                             (after an OP_Program: its sub-program, the n-th below)
+**   s <nOp> <nMem> <nCsr> <n>                         (one per trigger program, then its instructions; n is the
+**                                                      first program of the same trigger)
 **   x end <rc> <hex message|!>
 ** The characters that start a statement are its mode: '>' codes the WHERE clause with sqlite3ExprIfTrue, '+'
 ** codes the result columns with SQLITE_ECEL_FACTOR, '-' turns off the SQLITE_FactorOutConst optimization, '?'
@@ -982,6 +1088,8 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** (SQLITE_TESTCTRL_INTERNAL_FUNCTIONS), and '~' records the analysis of the WHERE clause in place of coding the
 ** SELECT (katWhereAnalysis), and '*' its plan (katWherePlan), with the WHERE_* flags and the outer loops' LogEst
 ** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode.
+** ':' codes INSERT, DELETE, UPDATE and RETURNING too, '<' turns PRAGMA count_changes on, '@' the triggers of the
+** main schema off, '/' PRAGMA recursive_triggers on, and ',' records the authorizer's calls (katAuth).
 ** A case whose schema has sqlite_stat1 or sqlite_stat4 gives, after its rows of sqlite_schema, the rows of the
 ** SELECTs sqlite3AnalysisLoad runs on them (t1, t4c and t4 lines: see statRows), and after its statements the
 ** statistics C loaded (st, si and ss lines: see statDump). */
@@ -2786,6 +2894,407 @@ static const ResolveCase aCodegenCase[] = {
       0
     }
   },
+  /* Triggers (E18 s1): of tables and views, each time and event, with every kind of step; TEMP triggers */
+  { "CREATE TABLE log(id INTEGER PRIMARY KEY, op TEXT, a, b); "
+    "CREATE TABLE cnt(n INT); "
+    "CREATE TABLE a1(a, b, c); "
+    "CREATE TABLE a2(id INTEGER PRIMARY KEY, x TEXT UNIQUE, y INT, z REAL); "
+    "CREATE INDEX a2y ON a2(y); "
+    "CREATE TABLE a3(p TEXT, q INT, r, s, PRIMARY KEY(p, q)) WITHOUT ROWID; "
+    "CREATE INDEX a3r ON a3(r); "
+    "CREATE TABLE a4(a INT, v AS (a+1), b INT, w AS (a*b) STORED, c TEXT); "
+    "CREATE TABLE a5(a, b, c); "
+    "CREATE TABLE a6(a INT, b INT); "
+    "CREATE TABLE a7(a INT, b INT); "
+    "CREATE TABLE a8(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33, c34, c35, c36, c37, c38, c39); "
+    "CREATE TABLE a9(a INTEGER PRIMARY KEY AUTOINCREMENT, b); "
+    "CREATE TABLE b1(a UNIQUE, b UNIQUE ON CONFLICT REPLACE, c); "
+    "CREATE TABLE b2(a, b); "
+    "CREATE TABLE b3(a, b); "
+    "CREATE TABLE b4(a, b); "
+    "CREATE TABLE b5(k INTEGER PRIMARY KEY, n INT, UNIQUE(n)); "
+    "CREATE TABLE b6(a, b); "
+    "CREATE TABLE b7(a INTEGER PRIMARY KEY, b, c AS (a||b)); "
+    "CREATE TABLE b8(a, b); "
+    "CREATE TABLE b9(a, b); "
+    "CREATE TABLE bad(a, b); "
+    "CREATE TABLE bad2(a, b); "
+    "CREATE TABLE bad3(a, b); "
+    "CREATE TABLE bad4(a, b); "
+    "CREATE TABLE bad5(a, b); "
+    "CREATE TABLE plain(a, b); "
+    "CREATE TABLE dup(a, b); "
+    "CREATE TABLE bad6(a, b); "
+    "CREATE VIEW dupv AS SELECT a, b FROM dup; "
+    "CREATE VIEW v1 AS SELECT a, b FROM b2; "
+    "CREATE VIEW v2(k, l, m) AS SELECT a2.id, a2.x, b2.b FROM a2, b2 WHERE a2.y=b2.a; "
+    "CREATE VIEW v3 AS SELECT a, count(*) AS n FROM b3 GROUP BY a; "
+    "CREATE VIEW v4 AS SELECT a, b FROM b4; "
+    "CREATE VIEW v5 AS SELECT a, b FROM v1 WHERE a>1; "
+    "CREATE TRIGGER a1i AFTER INSERT ON a1 BEGIN INSERT INTO log(op, a, b) VALUES('ins', new.a, new.b); END; "
+    "CREATE TRIGGER a1d AFTER DELETE ON a1 BEGIN INSERT INTO log(op, a, b) VALUES('del', old.a, old.b); UPDATE cnt SET n=n-1; END; "
+    "CREATE TRIGGER a1u AFTER UPDATE ON a1 BEGIN INSERT INTO log(op, a, b) SELECT 'upd', old.a, new.a WHERE old.a<>new.a; END; "
+    "CREATE TRIGGER a2bi BEFORE INSERT ON a2 WHEN new.y>10 BEGIN SELECT RAISE(ABORT, 'too big'); END; "
+    "CREATE TRIGGER a2bu BEFORE UPDATE ON a2 WHEN new.y<>old.y BEGIN DELETE FROM log WHERE a=old.id AND b=new.y; SELECT RAISE(IGNORE) WHERE new.z IS NULL; END; "
+    "CREATE TRIGGER a2bd BEFORE DELETE ON a2 BEGIN SELECT CASE WHEN old.y=1 THEN RAISE(ROLLBACK, 'no') WHEN old.y=2 THEN RAISE(FAIL, 'nope') END; UPDATE cnt SET n=old.id WHERE n IN (SELECT y FROM a2 WHERE id=old.id); END; "
+    "CREATE TRIGGER a2ai AFTER INSERT ON a2 BEGIN UPDATE cnt SET n=n+1; INSERT INTO a1 VALUES(new.id, new.x, new.rowid); END; "
+    "CREATE TRIGGER a3bi BEFORE INSERT ON a3 BEGIN DELETE FROM a3 WHERE p=new.p AND q=new.q-1; END; "
+    "CREATE TRIGGER a3bu BEFORE UPDATE OF r ON a3 BEGIN UPDATE a3 SET s=old.s WHERE p=old.p; END; "
+    "CREATE TRIGGER a3ad AFTER DELETE ON a3 BEGIN INSERT OR IGNORE INTO a3(p, q) VALUES(old.p, old.q+1); END; "
+    "CREATE TRIGGER a4bi BEFORE INSERT ON a4 BEGIN INSERT INTO log(a, b) VALUES(new.v, new.w); END; "
+    "CREATE TRIGGER a4ai AFTER INSERT ON a4 WHEN new.w>new.v BEGIN INSERT INTO log(a, b) VALUES(new.v, new.c); END; "
+    "CREATE TRIGGER a4bu BEFORE UPDATE ON a4 BEGIN INSERT INTO log(a, b) VALUES(old.w, new.w); END; "
+    "CREATE TRIGGER a4ad AFTER DELETE ON a4 BEGIN INSERT INTO log(a, b) VALUES(old.w, old.v); END; "
+    "CREATE TRIGGER a5u1 AFTER UPDATE OF a ON a5 BEGIN UPDATE cnt SET n=1; END; "
+    "CREATE TRIGGER a5u2 AFTER UPDATE OF b, c ON a5 BEGIN UPDATE cnt SET n=2 WHERE n=old.c; END; "
+    "CREATE TRIGGER a5u3 BEFORE UPDATE OF c ON a5 BEGIN UPDATE cnt SET n=3 WHERE n=new.b; END; "
+    "CREATE TRIGGER a6i AFTER INSERT ON a6 WHEN new.a>0 BEGIN INSERT INTO a6 VALUES(new.a-1, new.b); END; "
+    "CREATE TRIGGER a7i AFTER INSERT ON a7 BEGIN INSERT INTO a6 VALUES(new.a, 1); UPDATE a7 SET b=b+1 WHERE a=new.a; END; "
+    "CREATE TRIGGER a7u AFTER UPDATE ON a7 BEGIN INSERT INTO a7 SELECT old.a, new.b LIMIT 1; DELETE FROM a6 WHERE a=old.a; END; "
+    "CREATE TRIGGER a8u AFTER UPDATE ON a8 BEGIN INSERT INTO log(a, b) VALUES(old.c3, new.c5); END; "
+    "CREATE TRIGGER a8u2 BEFORE UPDATE OF c1 ON a8 BEGIN INSERT INTO log(a, b) VALUES(old.c35, new.c36); END; "
+    "CREATE TRIGGER a8d BEFORE DELETE ON a8 BEGIN INSERT INTO log(a, b) VALUES(old.c31, old.c0); END; "
+    "CREATE TRIGGER a9i AFTER INSERT ON a9 BEGIN INSERT INTO a9(b) SELECT new.a WHERE new.a<3; END; "
+    "CREATE TRIGGER b1d AFTER DELETE ON b1 BEGIN INSERT INTO log(a) VALUES(old.c); END; "
+    "CREATE TRIGGER b1u AFTER UPDATE ON b1 BEGIN INSERT INTO log(b) VALUES(new.c); END; "
+    "CREATE TRIGGER b2i AFTER INSERT ON b2 BEGIN INSERT INTO b5(k, n) VALUES(new.a, new.b) ON CONFLICT(k) DO UPDATE SET n=excluded.n+n WHERE n<100 ON CONFLICT(n) DO NOTHING; END; "
+    "CREATE TRIGGER b2u AFTER UPDATE ON b2 BEGIN UPDATE b5 SET n=new.b FROM b6 WHERE b6.a=b5.k AND b6.b=old.b; END; "
+    "CREATE TRIGGER b2d AFTER DELETE ON b2 BEGIN UPDATE b5 SET n=x.b FROM b6 AS x, b3 AS y WHERE x.a=b5.k AND y.b=x.b AND y.a=old.a; END; "
+    "CREATE TRIGGER b3i AFTER INSERT ON b3 BEGIN INSERT OR REPLACE INTO b1 VALUES(new.a, new.b, 1); UPDATE OR FAIL b1 SET a=new.b WHERE b=new.a; END; "
+    "CREATE TRIGGER b3d BEFORE DELETE ON b3 WHEN (SELECT count(*) FROM b1 WHERE a=old.a)>0 BEGIN SELECT a FROM (SELECT a FROM b1 WHERE b=old.b); END; "
+    "CREATE TRIGGER b4i AFTER INSERT ON b4 BEGIN DELETE FROM b4 WHERE a IN (SELECT a FROM b4 WHERE b=new.b ORDER BY a LIMIT 2) AND rowid<>new.rowid; END; "
+    "CREATE TRIGGER b6i AFTER INSERT ON b6 BEGIN INSERT INTO v1 VALUES(new.a, new.b); DELETE FROM v1 WHERE a=new.b; UPDATE v1 SET b=1 WHERE a=new.a; END; "
+    "CREATE TRIGGER b7bi BEFORE INSERT ON b7 BEGIN SELECT new.a, new.c, new.rowid; END; "
+    "CREATE TRIGGER b7bu BEFORE UPDATE ON b7 BEGIN SELECT new.a, old.c, new.rowid, old._rowid_; END; "
+    "CREATE TRIGGER b8i INSERT ON b8 BEGIN INSERT INTO plain SELECT * FROM b8; INSERT INTO plain VALUES(1, 2), (3, new.a); END; "
+    "CREATE TRIGGER b8d AFTER DELETE ON b8 WHEN old.a IS NOT NULL AND EXISTS(SELECT 1 FROM plain WHERE a=old.b) BEGIN DELETE FROM plain; SELECT sum(a)  FROM plain; END; "
+    "CREATE TRIGGER b9i AFTER INSERT ON b9 BEGIN SELECT a, b FROM plain UNION SELECT new.a, new.b ORDER BY 1; SELECT DISTINCT a FROM plain GROUP BY a HAVING count(*)>new.a; END; "
+    "CREATE TRIGGER bad1 AFTER INSERT ON bad BEGIN INSERT INTO nosuch VALUES(1); END; "
+    "CREATE TRIGGER bad2 AFTER DELETE ON bad BEGIN UPDATE plain SET zz=1; INSERT INTO nosuch VALUES(2); END; "
+    "CREATE TRIGGER bad3 AFTER UPDATE ON bad BEGIN SELECT new.nosuch; END; "
+    "CREATE TRIGGER bad2i AFTER INSERT ON bad2 WHEN new.q=1 BEGIN SELECT 1; END; "
+    "CREATE TRIGGER bad2d AFTER DELETE ON bad2 BEGIN SELECT new.a; END; "
+    "CREATE TRIGGER bad3i AFTER INSERT ON bad3 BEGIN INSERT INTO plain(a) VALUES(1, 2); SELECT 1; END; "
+    "CREATE TRIGGER bad3u BEFORE UPDATE ON bad3 BEGIN INSERT INTO v3 VALUES(1); END; "
+    "CREATE TRIGGER bad3d BEFORE DELETE ON bad3 BEGIN DELETE FROM bad2; END; "
+    "CREATE TRIGGER bad4i BEFORE INSERT ON bad4 BEGIN INSERT INTO v4 VALUES(1, 2); END; "
+    "CREATE TRIGGER bad5i BEFORE INSERT ON bad5 WHEN old.a BEGIN SELECT 1; END; "
+    "CREATE TRIGGER bad6i AFTER INSERT ON bad6 BEGIN SELECT 1; END; "
+    "CREATE TRIGGER bad6j AFTER INSERT ON bad6 BEGIN SELECT nosuch1; END; "
+    "CREATE TRIGGER bad6k AFTER INSERT ON bad6 BEGIN SELECT nosuch2; END; "
+    "CREATE TRIGGER dvd INSTEAD OF DELETE ON dupv BEGIN DELETE FROM dup WHERE a=old.a; END; "
+    "CREATE TRIGGER v1i INSTEAD OF INSERT ON v1 BEGIN INSERT INTO b2 VALUES(new.a, new.b); END; "
+    "CREATE TRIGGER v1u INSTEAD OF UPDATE ON v1 BEGIN UPDATE b2 SET a=new.a, b=new.b WHERE a=old.a AND b=old.b; END; "
+    "CREATE TRIGGER v1d INSTEAD OF DELETE ON v1 BEGIN DELETE FROM b2 WHERE a=old.a; END; "
+    "CREATE TRIGGER v2i INSTEAD OF INSERT ON v2 WHEN new.k IS NOT NULL BEGIN INSERT INTO a2(id, x) VALUES(new.k, new.l); INSERT INTO b2 VALUES(new.m, 1); END; "
+    "CREATE TRIGGER v2u INSTEAD OF UPDATE OF l ON v2 BEGIN UPDATE a2 SET x=new.l WHERE id=old.k; END; "
+    "CREATE TRIGGER v3d INSTEAD OF DELETE ON v3 WHEN old.n>1 BEGIN DELETE FROM b3 WHERE a=old.a; END; "
+    "CREATE TRIGGER v3u INSTEAD OF UPDATE ON v3 BEGIN SELECT old.n, new.n, new.rowid; END; "
+    "CREATE TRIGGER v5i INSTEAD OF INSERT ON v5 BEGIN INSERT INTO v1 SELECT new.a, new.b; END; "
+    "CREATE TRIGGER v5d INSTEAD OF DELETE ON v5 BEGIN DELETE FROM v1 WHERE a=old.a AND b=old.b; END; "
+    "CREATE TRIGGER \"odd \"\"name\" AFTER INSERT ON b5 BEGIN SELECT 'x "
+    "y'; END; ",
+    {
+      ":|insert into a1 values (1, 2, 3)",
+      ":|insert into a1(a) values (1)",
+      ":|insert into a1 select * from a5",
+      ":|insert into a1 select a, b, 1 from plain where a > 1",
+      ":|insert into a1 values (1, 2, 3), (4, 5, 6)",
+      ":|insert into a1 default values",
+      ":|insert or replace into a1 values (1, 2, 3)",
+      ":|insert or ignore into a1 values (1, 2, 3)",
+      ":|insert or fail into a1 values (1, 2, 3)",
+      ":|insert or abort into a1 values (1, 2, 3)",
+      ":|insert or rollback into a1 values (1, 2, 3)",
+      ":|delete from a1",
+      ":|delete from a1 where a = 1",
+      ":|delete from a1 where rowid = 1",
+      ":|update a1 set a = 1",
+      ":|update a1 set b = 2 where a = 3",
+      ":|update a1 set a = b, c = a where rowid = 5",
+      ":|update or replace a1 set a = 1",
+      ":|update or ignore a1 set a = 1",
+      ":|insert into a2 values (1, 'x', 3, 1.5)",
+      ":|insert into a2 values (null, 'x', 3, 1.5)",
+      ":|insert into a2(x, y) values ('x', 3)",
+      ":|insert into a2(x, id) values ('x', 3)",
+      ":|insert into a2 select * from a2",
+      ":|insert into a2(y, id) select a, b from plain",
+      ":|insert into a2 values ('abc', 'x', 3, 1.5)",
+      ":|insert or replace into a2 values (1, 'x', 3, 1.5)",
+      ":|insert or ignore into a2(x) values (1)",
+      ":|insert into a2 values (1, 'x', 3, 1.5) on conflict(x) do update set y = excluded.y + 1",
+      ":|insert into a2 values (1, 'x', 3, 1.5) on conflict do nothing",
+      ":|insert into a2(id, y) values (1, 3) on conflict(id) do update set x = 'q' where y > 2",
+      ":|update a2 set y = y + 1",
+      ":|update a2 set y = 4 where id = 2",
+      ":|update a2 set x = 'k' where y = 2",
+      ":|update a2 set id = id + 1 where y = 2",
+      ":|update a2 set id = 7, y = 1, z = 2, x = 'a' where id = 7",
+      ":|update or replace a2 set x = 'k'",
+      ":|update a2 set z = 5 from plain where plain.a = a2.id",
+      ":|update a2 set y = plain.b from plain, cnt where plain.a = a2.id and cnt.n = 1",
+      ":|delete from a2",
+      ":|delete from a2 where id = 1",
+      ":|delete from a2 where y > 1",
+      ":|delete from a2 where x = 'a' and exists (select 1 from a1 where a1.a = a2.y)",
+      ":|insert into a3 values ('a', 1, 2, 3)",
+      ":|insert into a3 select * from a3",
+      ":|insert or replace into a3 values ('a', 1, 2, 3)",
+      ":|insert into a3(q, p) values (1, 'x')",
+      ":|update a3 set r = 1",
+      ":|update a3 set r = 1 where p = 'a' and q = 2",
+      ":|update a3 set s = 1",
+      ":|update a3 set q = q + 1, r = 2 where p = 'a'",
+      ":|update a3 set r = plain.a from plain where plain.b = a3.p",
+      ":|delete from a3",
+      ":|delete from a3 where p = 'a' and q = 1",
+      ":|delete from a3 where r = 1",
+      ":|insert into a4(a, b, c) values (1, 2, 'x')",
+      ":|insert into a4 values (1, 2, 'x')",
+      ":|insert into a4(a, b) select a, b from plain",
+      ":|update a4 set a = 1",
+      ":|update a4 set c = 'x' where b = 1",
+      ":|update a4 set b = a + v where w > 1",
+      ":|delete from a4",
+      ":|delete from a4 where v = 1",
+      ":|update a5 set a = 1",
+      ":|update a5 set b = 1",
+      ":|update a5 set c = 1",
+      ":|update a5 set a = 1, b = 2",
+      ":|update a5 set A = 1, C = 2 where b = 3",
+      ":|update a5 set c = c + 1 where rowid = 1",
+      ":|update a5 set rowid = 7",
+      ":|delete from a5",
+      ":|insert into a5 values (1, 2, 3)",
+      ":|insert into a6 values (3, 1)",
+      ":|insert or ignore into a6 values (3, 1)",
+      ":|insert into a7 values (3, 1)",
+      ":|update a7 set a = 2",
+      ":|delete from a7",
+      ":|update a8 set c0 = 1",
+      ":|update a8 set c1 = 1",
+      ":|update a8 set c1 = 2, c37 = 4 where c36 = 1",
+      ":|update a8 set c39 = c38",
+      ":|delete from a8",
+      ":|delete from a8 where c39 = 2",
+      ":|insert into a9(b) values (1)",
+      ":|insert into a9 values (1, 2)",
+      ":|insert into a9 select a, b from plain",
+      ":|insert into b1 values (1, 2, 3)",
+      ":|insert or replace into b1 values (1, 2, 3)",
+      ":|insert or ignore into b1 values (1, 2, 3)",
+      ":|insert into b1 values (1, 2, 3) on conflict(a) do update set c = 4",
+      ":|insert into b1 values (1, 2, 3) on conflict(a) do nothing",
+      ":|update b1 set a = 1",
+      ":|update b1 set b = 1",
+      ":|update or replace b1 set a = 1 where c = 2",
+      ":|delete from b1 where a = 1",
+      ":|insert into b2 values (1, 2)",
+      ":|insert or replace into b2 values (1, 2)",
+      ":|insert or ignore into b2 values (1, 2)",
+      ":|update b2 set b = 1",
+      ":|update or fail b2 set b = 1 where a = 2",
+      ":|delete from b2",
+      ":|delete from b2 where a = 1",
+      ":|insert into b3 values (1, 2)",
+      ":|insert or rollback into b3 values (1, 2)",
+      ":|insert or ignore into b3 select a, b from plain",
+      ":|delete from b3",
+      ":|delete from b3 where b = 1",
+      ":|insert into b4 values (1, 2)",
+      ":|insert into b6 values (1, 2)",
+      ":|insert into b7 values (1, 2)",
+      ":|insert into b7(b) values (2)",
+      ":|insert into b7(b) select a from plain",
+      ":|update b7 set b = 3",
+      ":|update b7 set a = 3",
+      ":|update b7 set a = a + 1, b = c",
+      ":|insert into b8 values (1, 2)",
+      ":|delete from b8",
+      ":|delete from b8 where a = 1 or b = 2",
+      ":|insert into b9 values (1, 2)",
+      ":|insert into b5 values (1, 2)",
+      ":|insert into b5 values (1, 2) on conflict(n) do update set k = k + 1",
+      ":|insert into v1 values (1, 2)",
+      ":|insert into v1(b) values (2)",
+      ":|insert into v1(b, a) values (2, 1)",
+      ":|insert into v1 select a, b from plain",
+      ":|insert into v1 select * from v1",
+      ":|insert into v1 default values",
+      ":|insert into v1 values (1, 2), (3, 4)",
+      ":|insert or replace into v1 values (1, 2)",
+      ":|insert into v1 values (1, 2) on conflict do nothing",
+      ":|insert into v1 values (1)",
+      ":|insert into v1(q) values (1)",
+      ":|insert into v1(rowid) values (1)",
+      ":|update v1 set a = 1",
+      ":|update v1 set b = b + 1 where a = 2",
+      ":|update v1 set a = b, b = a where a in (select a from plain)",
+      ":|update or ignore v1 set a = 1",
+      ":|update v1 set a = plain.b from plain where plain.a = v1.a",
+      ":|update v1 set b = plain.b, a = 1 from plain, cnt where plain.a = v1.a and cnt.n = v1.b",
+      ":|update v1 set q = 1",
+      ":|update v1 set rowid = 1",
+      ":|delete from v1",
+      ":|delete from v1 where a = 1",
+      ":|delete from v1 where a in (select a from plain) or b > 3",
+      ":|delete from v1 where q = 1",
+      ":|insert into v2 values (1, 'a', 3)",
+      ":|insert into v2(m, k) values (1, 2)",
+      ":|update v2 set l = 'x' where k = 1",
+      ":|update v2 set m = 'x' where k = 1",
+      ":|update v2 set l = plain.a from plain where plain.b = k",
+      ":|delete from v2",
+      ":|delete from v3",
+      ":|delete from v3 where a = 1",
+      ":|update v3 set n = 2",
+      ":|update v3 set n = n + 1, a = a where n > 1",
+      ":|insert into v3 values (1, 2)",
+      ":|insert into v4 values (1, 2)",
+      ":|delete from v4",
+      ":|update v4 set a = 1",
+      ":|insert into v5 values (1, 2)",
+      ":|delete from v5 where b = 2",
+      ":|update v5 set b = 1",
+      ":|insert into bad values (1, 2)",
+      ":|delete from bad",
+      ":|update bad set a = 1",
+      ":|insert into bad2 values (1, 2)",
+      ":|delete from bad2",
+      ":|insert into bad3 values (1, 2)",
+      ":|update bad3 set a = 1",
+      ":|delete from bad3",
+      ":|insert into bad4 values (1, 2)",
+      ":|insert into bad5 values (1, 2)",
+      ":|insert into a1 values (1, 2)",
+      ":|insert into a1(a, zz) values (1, 2)",
+      ":|delete from a1 where zz = 1",
+      ":|insert into a1 values (1, 2, 3) returning *",
+      ":|insert into a2 values (1, 'x', 3, 1.5) returning id, x",
+      ":|insert into a2 values (1, 'x', 3, 1.5) on conflict(x) do update set y = 1 returning *",
+      ":|insert or replace into b1 values (1, 2, 3) returning a",
+      ":|update a2 set y = 1 returning y, z",
+      ":|update a5 set b = 1 where a = 2 returning *",
+      ":|update a3 set r = 1 returning p",
+      ":|delete from a2 where id = 1 returning *",
+      ":|delete from a1 returning a",
+      ":|insert into a7 values (1, 2) returning b",
+      ":|insert into v1 values (1, 2) returning *",
+      ":|insert into v1 values (1, 2) returning a, rowid",
+      ":|update v1 set a = 1 returning a, b",
+      ":|update v1 set a = 1 from plain where plain.a = v1.b returning v1.a",
+      ":|delete from v1 returning b",
+      ":|insert into v4 values (1, 2) returning *",
+      ":|insert into plain values (1, 2) returning *",
+      ":|insert into bad values (1, 2) returning *",
+      "@:|insert into a1 values (1, 2, 3)",
+      "@:|insert into a2 values (1, 'x', 3, 1.5)",
+      "@:|insert into a2 values (1, 'x', 3, 1.5) returning *",
+      "@:|insert or replace into b1 values (1, 2, 3)",
+      "@:|update a2 set y = 1",
+      "@:|delete from a2 where id = 1",
+      "@:|delete from a1",
+      "@:|insert into v1 values (1, 2)",
+      "@:|delete from v1",
+      "@:|insert into bad values (1, 2)",
+      "@:|insert into plain values (1, 2)",
+      "@:|insert into b5 values (1, 2)",
+      "@:|delete from b5 where k = 1",
+      "/:|insert into a6 values (3, 1)",
+      "/:|insert into a7 values (3, 1)",
+      "/:|insert into a9(b) values (1)",
+      "/:|insert or replace into b1 values (1, 2, 3)",
+      "/:|insert into b1 values (1, 2, 3)",
+      "/:|update or replace b1 set a = 1",
+      "/:|update b1 set b = 1 where a = 2",
+      "/:|insert or replace into a2 values (1, 'x', 3, 1.5)",
+      "/:|insert or replace into a3 values ('a', 1, 2, 3)",
+      "/:|update or replace a3 set q = 1",
+      "/:|insert or replace into b5 values (1, 2)",
+      "/:|insert into b3 values (1, 2)",
+      "<:|insert into a1 values (1, 2, 3)",
+      "<:|insert into a1 select * from a5",
+      "<:|update a2 set y = 1",
+      "<:|delete from a2",
+      "<:|delete from v1",
+      "<:|insert into v1 values (1, 2)",
+      "<:|update v1 set a = 1",
+      "<:|insert into b5 values (1, 2)",
+      "<:|insert into a1 values (1, 2, 3) returning a",
+      ":|insert into plain values (1, 2)",
+      ":|insert into plain values (1, 2) returning a",
+      ":|update plain set a = 1",
+      ":|update plain set b = 1",
+      ":|delete from plain",
+      ":|delete from plain where a = 1",
+      ":|insert into b5 values (1, 2)",
+      ":|insert into b5 select a, b from plain",
+      ":|delete from b5",
+      ":|update b5 set n = 2",
+      ":|insert into tt values (1, 2)",
+      ":|insert into tt select a, b from plain",
+      ":|update tt set y = 1 where x = 2",
+      ":|update tt set y = plain.b from plain where plain.a = tt.x",
+      ":|delete from tt",
+      ":|delete from tt where x = 1",
+      ":|insert into plain select * from tt",
+      ":|insert into tv values (1, 2)",
+      ":|delete from tv",
+      ":|insert into cnt values (1)",
+      ":|delete from dup where a = 1",
+      ":|delete from main.dup where a = 1",
+      ":|delete from main.dup",
+      ":|delete from main.dupv",
+      ":|delete from dupv",
+      ":|insert into bad6 values (1, 2)",
+      ":|insert into v4 values (1, 2)",
+      ":|update v4 set b = 1",
+      ":|delete from v4",
+      ":|insert into v1 values (1, 2)",
+      "@:|insert into plain values (1, 2)",
+      "@:|insert into b5 values (1, 2)",
+      "@:|insert into v4 values (1, 2)",
+      "@:|insert into v1 values (1, 2)",
+      "@:|insert into tt values (1, 2)",
+      "@:|delete from tt",
+      "@:|insert into plain values (1, 2) returning b",
+      "/:|insert into plain values (1, 2)",
+      "/:|delete from tt",
+      ",:|insert into a1 values (1, 2, 3)",
+      ",:|update a1 set a = 1 where b = 2",
+      ",:|delete from a1 where a = 1",
+      ",:|insert into a2 values (1, 'x', 3, 1.5)",
+      ",:|insert into b2 values (1, 2)",
+      ",:|update b2 set b = 1",
+      ",:|insert into b6 values (1, 2)",
+      ",:|insert into v1 values (1, 2)",
+      ",:|insert into v1 select a, b from plain",
+      ",:|update v1 set a = 1 where b = 2",
+      ",:|update v1 set a = plain.b from plain where plain.a = v1.a",
+      ",:|delete from v1 where a = 1",
+      ",:|delete from v5 where b = 2",
+      ",:|insert into v5 values (1, 2)",
+      ",:|delete from v3",
+      ",:|delete from v1 where q = 1",
+      ",:|insert into plain values (1, 2)",
+      ",:|insert into a1 values (1, 2, 3) returning a, b",
+      ",:|delete from v1 returning b",
+      0
+    },
+    "CREATE TEMP TABLE tt(x INTEGER PRIMARY KEY, y UNIQUE); "
+    "CREATE TEMP VIEW tv AS SELECT a, b FROM main.plain; "
+    "CREATE TEMP TRIGGER pi AFTER INSERT ON plain BEGIN INSERT INTO tt VALUES(new.a, new.b); INSERT INTO log(a) VALUES(new.b); END; "
+    "CREATE TEMP TRIGGER pu BEFORE UPDATE OF a ON main.plain BEGIN UPDATE tt SET y=new.a WHERE x=old.a; END; "
+    "CREATE TEMP TABLE dup(a, b); "
+    "CREATE TEMP VIEW dupv AS SELECT 1 AS a, 2 AS b; "
+    "CREATE TEMP TRIGGER pd AFTER DELETE ON main.dup BEGIN DELETE FROM cnt WHERE n=old.a; END; "
+    "CREATE TEMP TRIGGER t5i BEFORE INSERT ON b5 BEGIN INSERT INTO tt SELECT a, b FROM plain WHERE a=new.k; UPDATE tt SET y=c.n FROM main.cnt AS c, plain WHERE tt.x=c.n; END; "
+    "CREATE TRIGGER tti AFTER INSERT ON tt BEGIN INSERT INTO log(a, b) VALUES(new.x, new.y); END; "
+    "CREATE TRIGGER temp.ttd BEFORE DELETE ON tt WHEN old.x IS NOT NULL BEGIN DELETE FROM tt WHERE y=old.x; END; "
+    "CREATE TEMP TRIGGER tvi INSTEAD OF INSERT ON tv BEGIN INSERT INTO plain VALUES(new.a, new.b); END; "
+    "CREATE TEMP TRIGGER v4i INSTEAD OF INSERT ON v4 BEGIN INSERT INTO b4 VALUES(new.a, new.b); END; "
+  },
 };
 
 /* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
@@ -2890,6 +3399,18 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
   sqlite3_close(db);
   /* A new connection, which has not read the schema */
   if( sqlite3_open(zFile, &db)!=SQLITE_OK ) exit(1);
+  if( pCase->zTemp ){
+    /* What the temp schema holds, whose rows follow those of main's */
+    katPass = 1;
+    iDb = 1;
+    if( sqlite3_exec(db, pCase->zTemp, 0, 0, &zErr)!=SQLITE_OK
+     || sqlite3_exec(db, "SELECT*FROM temp.sqlite_master ORDER BY rowid", schemaRow, &iDb, &zErr)!=SQLITE_OK
+    ){
+      fprintf(stderr, "ast codegen: case %d: %s\n", n, zErr);
+      exit(1);
+    }
+    katPass = 0;
+  }
   sqlite3_mutex_enter(db->mutex);
   for(iDb=0; iDb<2; iDb++){
     Btree *pBt = db->aDb[iDb].pBt;
@@ -2931,6 +3452,9 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='_' ){ mode |= 16384; zSql++; continue; }
       if( zSql[0]==':' ){ mode |= 32768; zSql++; continue; }
       if( zSql[0]=='<' ){ mode |= 65536; zSql++; continue; }
+      if( zSql[0]=='@' ){ mode |= 131072; zSql++; continue; }
+      if( zSql[0]=='/' ){ mode |= 262144; zSql++; continue; }
+      if( zSql[0]==',' ){ mode |= 524288; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -2952,6 +3476,12 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     if( mode & 8192 ) db->flags |= SQLITE_FullColNames;
     if( mode & 16384 ) db->flags &= ~(u64)SQLITE_ShortColNames;
     if( mode & 65536 ) db->flags |= SQLITE_CountRows;
+    if( mode & 131072 ) db->flags &= ~(u64)SQLITE_EnableTrigger;
+    if( mode & 262144 ) db->flags |= SQLITE_RecTriggers;
+    if( mode & 524288 ){
+      katAuthMode = 1;
+      sqlite3_set_authorizer(db, katAuth, 0);
+    }
     if( mode & (128|256) ){
       printf("stmt %d %x %d\n", mode, katWherePlanFlags, katWherePlanNQ);
     }else{
@@ -2965,7 +3495,12 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     db->nAnalysisLimit = 0;
     db->flags &= ~(u64)SQLITE_FullColNames;
     db->flags |= SQLITE_ShortColNames;
-    db->flags &= ~(u64)SQLITE_CountRows;
+    db->flags &= ~(u64)(SQLITE_CountRows|SQLITE_RecTriggers);
+    db->flags |= SQLITE_EnableTrigger;
+    if( mode & 524288 ){
+      katAuthMode = 0;
+      sqlite3_set_authorizer(db, 0, 0);
+    }
   }
   katCodegen = 0;
   katCodegenMode = 0;

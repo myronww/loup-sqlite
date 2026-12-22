@@ -4,8 +4,8 @@
 # deletion of one row and of its index entries (sqlite3GenerateRowDelete, sqlite3GenerateRowIndexDelete) is in
 # sqlite.compile.dml, which INSERT's REPLACE and UPDATE share. DELETE is coded while setDeleteCode is on (the
 # codegen oracle's mode 32768); otherwise the parser's call is recorded (decision 0006). SQLite is built without
-# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT. Triggers and the views they make
-# writable (sqlite3MaterializeView) wait for E18, virtual tables for E23.
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT. Virtual tables
+# wait for E23.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_DENY, SQLITE_DELETE);
 from sqlite.parse.tokens import (TK_DELETE);
@@ -15,7 +15,8 @@ from sqlite.compile.objects import (Expr, ExprList, SrcList, Table, Index, hasRo
                                     Trigger);
 from sqlite.compile.walker import (NameContext);
 from sqlite.compile.resolve import (resolveExprNames);
-from sqlite.compile.auth import (authCheck);
+from sqlite.compile.auth import (authCheck, AuthContext, authContextPush, authContextPop);
+from sqlite.compile.select import (srcListLookup);
 from sqlite.compile.expr import (getVdbe, exprCodeGetColumnOfTable);
 from sqlite.compile.cursor import (tableLock, setP4KeyInfo);
 from sqlite.compile.indexkey import (indexAffinityStr);
@@ -26,8 +27,8 @@ from sqlite.compile.where import (whereOkOnePass, whereUsesDeferredSeek);
 from sqlite.compile.wherecode import (whereBegin, whereEnd);
 from sqlite.compile.trigger import (triggersExist);
 from sqlite.compile.fkey import (fkRequired);
-from sqlite.compile.dml import (srcListLookup, isReadOnly, generateRowDelete, openTableAndIndices,
-                                codeChangeCount);
+from sqlite.compile.dml import (isReadOnly, generateRowDelete, openTableAndIndices, codeChangeCount,
+                                materializeView);
 from sqlite.compile.insert import (autoincrementEnd);
 from sqlite.db import (SQLITE_CountRows, schemaToIndex);
 from sqlite.vdbe.opcodes import (OP_Integer, OP_Clear, OP_Null, OP_OpenEphemeral, OP_FinishSeek, OP_AddImm,
@@ -70,14 +71,16 @@ pub safe func deleteFrom(pParse: Parse, pTabList: Option[SrcList], pWhere: Optio
 
 # Codes DELETE FROM pTabList (one table) WHERE pWhere.
 # C: sqlite3DeleteFrom
-safe func deleteCode(pParse: Parse, pTabList: SrcList, pWhere: Option[Expr]): void {
+pub safe func deleteCode(pParse: Parse, pTabList: SrcList, pWhere: Option[Expr]): void {
     if (pParse.nErr != 0) {
         return;
     }
     # Locate the table which we want to delete
     match (srcListLookup(pParse, pTabList)) {
         Some(pTab) => {
-            deleteRows(pParse, pTabList, pTab, pWhere);
+            let sContext = AuthContext();
+            deleteRows(pParse, pTabList, pTab, pWhere, sContext);
+            authContextPop(sContext);
         }
         None => {}
     }
@@ -85,9 +88,11 @@ safe func deleteCode(pParse: Parse, pTabList: SrcList, pWhere: Option[Expr]): vo
 
 # Codes deleting the rows of pTab (the table of pTabList) for which pWhere is true: all of them at once (the
 # truncate optimization), or each in turn, found in one pass of the WHERE loop or collected first (a RowSet of
-# rowids, or an ephemeral table of the PRIMARY KEYs of a WITHOUT ROWID table) and then deleted.
+# rowids, or an ephemeral table of the PRIMARY KEYs of a WITHOUT ROWID table) and then deleted. sContext is the view
+# context, which the caller ends.
 # C: sqlite3DeleteFrom
-safe func deleteRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pWhere: Option[Expr]): void {
+safe func deleteRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pWhere: Option[Expr],
+                     sContext: AuthContext): void {
     let pParse = pParse0;
     let db = pParse.db;
 
@@ -122,10 +127,9 @@ safe func deleteRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pWhere: Opt
         pIdxOpt = pIdx.pNext;
     }
 
-    # A view is writable only through its INSTEAD OF triggers (isReadOnly refuses it without them), which come
-    # with E18, with the view's authorization context and sqlite3MaterializeView
+    # Start the view context
     if (bView) {
-        panic("delete: deleting from a view through its INSTEAD OF triggers comes with E18");
+        authContextPush(pParse, sContext, Some(pTab.zName));
     }
 
     # Begin generating code
@@ -137,6 +141,11 @@ safe func deleteRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pWhere: Opt
         countChanges(v);
     }
     beginWriteOperation(pParse, if (bComplex) { 1 } else { 0 }, iDb);
+
+    # If we are trying to delete from a view, realize that view into an ephemeral table.
+    if (bView) {
+        materializeView(pParse, pTab, pWhere, iTabCur);
+    }
 
     # Resolve the column names in the WHERE clause
     let sNC = NameContext(pParse);
@@ -316,18 +325,22 @@ safe func deleteLoop(pParse0: Parse, pTab: Table, pTrigger: Option[Trigger], pWI
         whereEnd(pWInfo);
     }
 
-    # Open cursors for the table we are deleting from and all its indices (a view, whose INSTEAD OF triggers
-    # are the statement's only effect, comes with E18)
-    var iAddrOnce = 0;
-    if (eOnePass == ONEPASS_MULTI) {
-        iAddrOnce = addOp0(v, OP_Once);
-    }
-    let oToOpen: Option[list[bool]] = if (eOnePass != ONEPASS_OFF) { Some(aToOpen) } else { None };
-    let ro = openTableAndIndices(pParse, pTab, OP_OpenWrite, OPFLAG_FORDELETE, iTabCur, oToOpen);
-    let iDataCur = ro.1;
-    let iIdxCur = ro.2;
-    if (eOnePass == ONEPASS_MULTI) {
-        jumpHereOrPopInst(v, iAddrOnce);
+    # Unless this is a view, open cursors for the table we are deleting from and all its indices. If this is a view,
+    # then the only effect this statement has is to fire the INSTEAD OF triggers.
+    var iDataCur = iTabCur;
+    var iIdxCur = iTabCur;
+    if (!isView(pTab)) {
+        var iAddrOnce = 0;
+        if (eOnePass == ONEPASS_MULTI) {
+            iAddrOnce = addOp0(v, OP_Once);
+        }
+        let oToOpen: Option[list[bool]] = if (eOnePass != ONEPASS_OFF) { Some(aToOpen) } else { None };
+        let ro = openTableAndIndices(pParse, pTab, OP_OpenWrite, OPFLAG_FORDELETE, iTabCur, oToOpen);
+        iDataCur = ro.1;
+        iIdxCur = ro.2;
+        if (eOnePass == ONEPASS_MULTI) {
+            jumpHereOrPopInst(v, iAddrOnce);
+        }
     }
 
     # Set up a loop over the rowids/primary-keys that were found in the where-clause loop above

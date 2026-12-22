@@ -4,7 +4,7 @@
 # the INSERT's code generator, with its AUTOINCREMENT counters and the transfer optimization (E14 s1). The
 # constraint checks and the coding of the row that INSERT and UPDATE share are in sqlite.compile.dml. INSERT is
 # coded while setInsertCode is on (the codegen oracle's mode 32768); otherwise the parser's call is recorded
-# (decision 0006). Triggers (E18) and virtual tables (E23) are not ported yet: a statement that needs them panics.
+# (decision 0006). Virtual tables (E23) are not ported yet: a statement that needs them panics.
 #
 # sqlite3MultiValues codes the rows of a VALUES clause in a co-routine when it can, and sqlite3MultiValuesEnd
 # ends it. The co-routine is coded only while the coder of a SELECT is on (setSelectCode, the codegen oracle's
@@ -22,9 +22,9 @@ from sqlite.compile.objects import (Select, ExprList, SrcList, IdList, Upsert, S
                                     SQLITE_IDXTYPE_PRIMARYKEY, isPrimaryKeyIndex, TF_OOOHidden, TF_HasStored,
                                     EU4_IDX, COLFLAG_STORED, COLFLAG_VIRTUAL, TF_HasGenerated, TF_HasHidden,
                                     COLFLAG_NOINSERT, TRIGGER_BEFORE, TRIGGER_AFTER, exprHasProperty, EP_Subquery);
-from sqlite.compile.select import (selectNew, selectCode, selectCodeOn, selectWrongNumTermsError, strICmpOpt);
-from sqlite.util.treeview import (recCall, recInt, recSrcList, recSelect, recIdList, recUpsert, recWith,
-                                  srcItemName);
+from sqlite.compile.select import (srcListLookup, selectNew, selectCode, selectCodeOn, selectWrongNumTermsError,
+                                   strICmpOpt);
+from sqlite.util.treeview import (recCall, recInt, recSrcList, recSelect, recIdList, recUpsert, recWith);
 from sqlite.db import (DBFLAG_SchemaKnownOk, DBFLAG_Vacuum, DBFLAG_VacuumInto, SQLITE_ForeignKeys, SQLITE_CountRows,
                        schemaToIndex);
 from sqlite.vdbe.opcodes import (OP_InitCoroutine, OP_Yield, OP_MemMax, OP_Le, OP_OpenWrite, OP_NotNull,
@@ -36,7 +36,8 @@ from sqlite.vdbe.vdbeaux import (currentAddr, addOp1, addOp3, jumpHere, endCorou
                                  addOp2, changeP4Table, changeP5, countChanges, vdbeExplain, makeLabel,
                                  hasSubProgram, resolveLabel, vdbeGoto);
 from sqlite.compile.expr import (exprAffinity, exprIsConstant, exprCodeExprList, getVdbe, parseToplevel, getTempReg,
-                                 releaseTempReg, exprCompare, exprListCompare, codeVerifySchema, isRowid,
+                                 releaseTempReg, getTempRange, releaseTempRange, exprCompare,
+                                 exprListCompare, codeVerifySchema, isRowid,
                                  exprCodeFactorable, exprCodeTarget, exprCode);
 from sqlite.compile.build import (readSchema, locateTableItem, rowidConstraint, viewGetColumnNames,
                                   beginWriteOperation, hasExplicitNulls);
@@ -46,7 +47,8 @@ from sqlite.util.util import (strICmp);
 from sqlite.vdbe.vdbeint import (P4_TABLE);
 from sqlite.util.bytes import (textBytes);
 from sqlite.compile.dml import (codeWithoutRowidPreupdate, isReadOnly, openTableAndIndices, computeGeneratedColumns,
-                                generateConstraintChecks, completeInsertion, codeChangeCount, srcListLookup);
+                                generateConstraintChecks, completeInsertion, codeChangeCount, tableAffinity);
+from sqlite.compile.wherecode import (srcItemLabel);
 from sqlite.compile.auth import (authCheck);
 from sqlite.compile.trigger import (triggersExist, codeRowTrigger);
 from sqlite.compile.walker import (NameContext);
@@ -756,18 +758,6 @@ safe func xferTables(pParse0: Parse, pDest: Table, pSrc: Table, onError: int, iD
     return true;
 }
 
-# The name of the first term of a FROM clause in a message: its alias, else its name.
-# C: %S of printf.c (etSRCITEM without the "!" flag)
-safe func srcItemLabel(pItem: SrcItem): list[uint8] {
-    match (pItem.zAlias) {
-        Some(a) => {
-            return a;
-        }
-        None => {}
-    }
-    return srcItemName(pItem);
-}
-
 # Whether the parser's call of sqlite3Insert codes the statement (setInsertCode): the codegen oracle's mode 32768
 # does. Otherwise the call is recorded (decision 0006).
 var gInsertCode: bool = false;
@@ -803,8 +793,8 @@ pub safe func insert(pParse: Parse, pTabList: Option[SrcList], pSelect: Option[S
 
 # Codes an INSERT. A single row of VALUES becomes the list of its values; then the table is looked up.
 # C: sqlite3Insert
-safe func insertCode(pParse: Parse, pTabList: SrcList, pSelect0: Option[Select], pColumn: Option[IdList],
-                     onError: int, pUpsert: Option[Upsert]): void {
+pub safe func insertCode(pParse: Parse, pTabList: SrcList, pSelect0: Option[Select], pColumn: Option[IdList],
+                         onError: int, pUpsert: Option[Upsert]): void {
     if (pParse.nErr != 0) {
         return;
     }
@@ -871,7 +861,7 @@ safe func insertCode(pParse: Parse, pTabList: SrcList, pSelect0: Option[Select],
 #         end loop
 #      D: cleanup
 #
-# The schema's triggers (E18 s1) and virtual tables (E23) are not here yet.
+# Virtual tables (E23) are not here yet.
 # C: sqlite3Insert
 safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Option[Select],
                      pList: Option[ExprList], pColumn: Option[IdList], onError: int, pUpsert: Option[Upsert]): void {
@@ -1299,7 +1289,46 @@ safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Op
     # Run the BEFORE and INSTEAD OF triggers, if there are any
     let endOfLoop = makeLabel(pParse);
     if ((tmask & TRIGGER_BEFORE) != 0) {
-        panic("insert: BEFORE and INSTEAD OF triggers come with E18 s1");
+        let regCols = getTempRange(pParse, pTab.nCol() + 1);
+
+        # build the NEW.* reference row. Note that if there is an INTEGER PRIMARY KEY into which a NULL is being
+        # inserted, that NULL will be translated into a unique ID for the row. But on a BEFORE trigger, we do not
+        # know what the unique ID will be (because the insert has not happened yet) so we substitute a rowid of -1
+        if (ipkColumn < 0) {
+            addOp2(v, OP_Integer, -1, regCols);
+        } else {
+            if (useTempTable) {
+                addOp3(v, OP_Column, srcTab, ipkColumn, regCols);
+            } else {
+                exprCode(pParse, pList.unwrap().a[ipkColumn].pExpr, regCols);
+            }
+            let addr1 = addOp1(v, OP_NotNull, regCols);
+            addOp2(v, OP_Integer, -1, regCols);
+            jumpHere(v, addr1);
+            addOp1(v, OP_MustBeInt, regCols);
+        }
+
+        # Copy the new data already generated.
+        addOp3(v, OP_Copy, regRowid + 1, regCols + 1, pTab.nNVCol - 1);
+
+        # Compute the new value for generated columns after all other columns have already been computed. This must
+        # be done after computing the ROWID in case one of the generated columns refers to the ROWID.
+        if ((pTab.tabFlags & TF_HasGenerated) != 0) {
+            computeGeneratedColumns(pParse, regCols + 1, pTab);
+        }
+
+        # If this is an INSERT on a view with an INSTEAD OF INSERT trigger, do not attempt any conversions before
+        # assembling the record. If this is a real table, attempt conversions as required by the table column
+        # affinities.
+        if (!bView) {
+            tableAffinity(v, pTab, regCols + 1);
+        }
+
+        # Fire BEFORE or INSTEAD OF triggers
+        codeRowTrigger(pParse, pTrigger, TK_INSERT, None, TRIGGER_BEFORE, pTab, regCols - pTab.nCol() - 1, onError,
+                       endOfLoop);
+
+        releaseTempRange(pParse, regCols, pTab.nCol() + 1);
     }
 
     var appendFlag = false;
@@ -1375,7 +1404,8 @@ safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Op
     }
 
     # Code AFTER triggers
-    codeRowTrigger(pParse, pTrigger, TK_INSERT, TRIGGER_AFTER, pTab, regData - 2 - pTab.nCol());
+    codeRowTrigger(pParse, pTrigger, TK_INSERT, None, TRIGGER_AFTER, pTab, regData - 2 - pTab.nCol(), onError,
+                   endOfLoop);
 
     # The bottom of the main insertion loop, if the data source is a SELECT statement.
     resolveLabel(pParse, v, endOfLoop);

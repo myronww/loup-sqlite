@@ -1,8 +1,8 @@
 @mode(host.native)
 
 # sqlite.compile.dml: the code generation that INSERT, UPDATE and DELETE share (E14), from delete.c and insert.c
-# (SQLite 3.46.0). From delete.c: finding the table a statement writes (sqlite3SrcListLookup), refusing a
-# read-only table or a view (sqlite3IsReadOnly), the row count of PRAGMA count_changes (sqlite3CodeChangeCount),
+# (SQLite 3.46.0). From delete.c: refusing a read-only table or a view (sqlite3IsReadOnly), evaluating a view for its
+# INSTEAD OF triggers (sqlite3MaterializeView), the row count of PRAGMA count_changes (sqlite3CodeChangeCount),
 # and deleting a row with its index entries (sqlite3GenerateRowDelete, sqlite3GenerateRowIndexDelete). From
 # insert.c: opening a table with its indexes (sqlite3OpenTableAndIndices), a table's affinities
 # (sqlite3TableAffinity), computing generated columns (sqlite3ComputeGeneratedColumns), the checks of the NOT NULL,
@@ -16,10 +16,8 @@
 # OP_Insert that does the same. It does not have SQLITE_ENABLE_NULL_TRIM or SQLITE_DEBUG, so sqlite3SetMakeRecordP5,
 # sqlite3VdbeReleaseRegisters and sqlite3VdbeVerifyAbortable do nothing.
 #
-# The schema's triggers (E18 s1) and foreign keys (E18 s2) are not here yet: the schema keeps no triggers until
-# then (triggersExist finds only a RETURNING clause) and foreign keys are off (sqlite.compile.fkey). upsert.c's
-# sqlite3UpsertDoUpdate is here too, beside the constraint checks that call it: it codes its UPDATE through
-# sqlite.compile.hooks.
+# Foreign keys (E18 s2) are not here yet: they are off (sqlite.compile.fkey). upsert.c's sqlite3UpsertDoUpdate is here
+# too, beside the constraint checks that call it: it codes its UPDATE through sqlite.compile.hooks.
 
 from sqlite.consts import (SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK, SQLITE_LIMIT_LENGTH, SQLITE_CORRUPT);
 from sqlite.db import (Sqlite3, SQLITE_IgnoreChecks, SQLITE_RecTriggers, SQLITE_ForeignKeys, schemaToIndex,
@@ -34,7 +32,8 @@ from sqlite.compile.objects import (Table, Column, Index, SrcList, Upsert, isVir
                                     OE_Rollback, OE_Abort, OE_Fail, OE_Ignore, OE_Replace, OE_Update, OE_Default,
                                     XN_ROWID, XN_EXPR, SQLITE_JUMPIFNULL, SQLITE_NOTNULL, OPFLAG_NCHANGE,
                                     OPFLAG_LASTROWID, OPFLAG_APPEND, OPFLAG_USESEEKRESULT, OPFLAG_ISNOOP,
-                                    OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE, Trigger, TRIGGER_BEFORE, TRIGGER_AFTER);
+                                    OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE, Trigger, TRIGGER_BEFORE, TRIGGER_AFTER, Expr,
+                                    SRT_EphemTab, SF_IncludeHidden, selectDestInit);
 from sqlite.compile.whereint import (ONEPASS_OFF, ONEPASS_SINGLE, ONEPASS_MULTI);
 from sqlite.compile.walker import (Walker, walkExpr, WRC_Continue);
 from sqlite.compile.expr import (exprCodeCopy, exprCodeGeneratedColumn, exprDup, exprListDup, srcListDup,
@@ -45,9 +44,8 @@ from sqlite.compile.hooks import (hookUpdate);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.cursor import (openTable, tableLock, setP4KeyInfo);
 from sqlite.compile.indexkey import (generateIndexKey, resolvePartIdxLabel);
-from sqlite.compile.build import (locateTableItem, deleteTable, readOnlyShadowTables, multiWrite, uniqueConstraint,
-                                  rowidConstraint);
-from sqlite.compile.select import (indexedByLookup);
+from sqlite.compile.build import (readOnlyShadowTables, multiWrite, uniqueConstraint, rowidConstraint, srcListAppend);
+from sqlite.compile.select import (selectNew, selectCode);
 from sqlite.compile.trigger import (triggersExist, triggerColmask, codeRowTrigger);
 from sqlite.compile.upsert import (upsertOfIndex, upsertNextIsIPK);
 from sqlite.compile.fkey import (fkRequired, fkOldmask, fkCheck, fkActions);
@@ -69,29 +67,6 @@ from sqlite.vdbe.vdbemem import (xdelStatic);
 from sqlite.vdbe.vdbeint import (COLNAME_NAME);
 
 # ---- delete.c
-
-# The table that the first term of pSrc names, which INSERT, UPDATE and DELETE write, kept as the term's pTab. None
-# after an error, as when the term's INDEXED BY names no index of it.
-# C: sqlite3SrcListLookup
-pub safe func srcListLookup(pParse: Parse, pSrc: SrcList): Option[Table] {
-    let pItem = pSrc.a[0];
-    var pTab = locateTableItem(pParse, 0, pItem);
-    if (pItem.pTab != None) {
-        deleteTable(pItem.pTab);
-    }
-    pItem.pTab = pTab;
-    pItem.notCte = true;
-    match (pTab) {
-        Some(t) => {
-            t.nTabRef += 1;
-            if (pItem.isIndexedBy && indexedByLookup(pParse, pItem) != 0) {
-                pTab = None;
-            }
-        }
-        None => {}
-    }
-    return pTab;
-}
 
 # Whether pTab may not be written: a table of the schema itself (TF_Readonly) unless the schema is writable or the
 # statement is nested, or a shadow table of a virtual table while they are read-only.
@@ -123,6 +98,32 @@ pub safe func isReadOnly(pParse: Parse, pTab: Table, pTrigger: Option[Trigger]):
         return true;
     }
     return false;
+}
+
+# Evaluate a view and store its result in an ephemeral table. The pWhere argument is an optional WHERE clause that
+# restricts the set of rows in the view that are to be added to the ephemeral table, whose cursor is iCur. (C also takes
+# an ORDER BY and a LIMIT, which the build's grammar never gives.)
+# C: sqlite3MaterializeView
+pub safe func materializeView(pParse: Parse, pView: Table, pWhere: Option[Expr], iCur: int): void {
+    let db = pParse.db;
+    let iDb = schemaToIndex(db, pView.pSchema);
+    let pWhere2 = exprDup(db, pWhere, 0);
+    let pFrom = srcListAppend(pParse, None, None, None);
+    match (pFrom) {
+        Some(f) => {
+            let pItem = f.a[0];
+            pItem.zName = Some(pView.zName);
+            pItem.zDatabase = Some(db.aDb[iDb].zDbSName);
+        }
+        None => {}
+    }
+    match (selectNew(pParse, None, pFrom, pWhere2, None, None, None, SF_IncludeHidden, None)) {
+        Some(pSel) => {
+            let dest = selectDestInit(SRT_EphemTab, iCur);
+            selectCode(pParse, pSel, dest);
+        }
+        None => {}
+    }
 }
 
 # Codes the result row of PRAGMA count_changes: the count of register regCounter, in a column named zColName.
@@ -221,7 +222,7 @@ pub safe func generateRowDelete(pParse0: Parse, pTab: Table, pTrigger: Option[Tr
 
         # Invoke BEFORE DELETE trigger programs.
         let addrStart = currentAddr(v);
-        codeRowTrigger(pParse, pTrigger, TK_DELETE, TRIGGER_BEFORE, pTab, iOld);
+        codeRowTrigger(pParse, pTrigger, TK_DELETE, None, TRIGGER_BEFORE, pTab, iOld, onconf, iLabel);
 
         # If any BEFORE triggers were coded, then seek the cursor to the row to be deleted again. It may be that the
         # BEFORE triggers moved the cursor or already deleted the row that the cursor was pointing to.
@@ -263,7 +264,7 @@ pub safe func generateRowDelete(pParse0: Parse, pTab: Table, pTrigger: Option[Tr
     fkActions(pParse, pTab, None, iOld, None, false);
 
     # Invoke AFTER DELETE trigger programs.
-    codeRowTrigger(pParse, pTrigger, TK_DELETE, TRIGGER_AFTER, pTab, iOld);
+    codeRowTrigger(pParse, pTrigger, TK_DELETE, None, TRIGGER_AFTER, pTab, iOld, onconf, iLabel);
 
     # Jump here if the row had already been deleted before any BEFORE trigger programs were invoked. Or if a trigger
     # program throws a RAISE(IGNORE) exception.

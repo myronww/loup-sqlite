@@ -1,34 +1,328 @@
 @mode(host.native)
 
-# sqlite.compile.trigger: trigger.c (SQLite 3.46.0), the parts the parser needs (E11): the steps of a
-# trigger's program; and the RETURNING clause (E14 s2), which C codes as a trigger of its own. CREATE TRIGGER and
-# DROP TRIGGER themselves, and the programs of the schema's triggers, come with E18: until then
-# sqlite3BeginTrigger, sqlite3FinishTrigger and sqlite3DropTrigger are stubs that record their calls (decision
-# 0006), and there is no trigger but a RETURNING clause's.
+# sqlite.compile.trigger: trigger.c (SQLite 3.46.0): the triggers of the schema, built from their CREATE TRIGGER
+# statements while the schema is read (E18 s1); the steps of a trigger's program, which the parser makes (E11); the
+# programs of the triggers that a statement fires, each a sub-program that an OP_Program of the statement runs
+# (E18 s1); and the RETURNING clause (E14 s2), which C codes as a trigger of its own.
+#
+# CREATE TRIGGER and DROP TRIGGER as statements change the schema table, which the DDL of E13 codes
+# (sqlite3NestedParse): until then sqlite3BeginTrigger, sqlite3FinishTrigger and sqlite3DropTrigger record their calls
+# (decision 0006) unless the schema is being read, and sqlite3DropTriggerPtr and sqlite3UnlinkAndDeleteTrigger, which
+# only DROP uses, wait too.
 #
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C keeps a step's clauses rather than copies of them and maps
 # tokens to the objects made from them; that mode comes with alter.c and is never set until then.
 
-from sqlite.parse.tokens import (TK_SELECT, TK_INSERT, TK_UPDATE, TK_DELETE, TK_RETURNING, TK_ASTERISK, TK_DOT, TK_ID);
-from sqlite.parse.token import (Token, tokenText);
-from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.consts import (SQLITE_CREATE_TRIGGER, SQLITE_CREATE_TEMP_TRIGGER, SQLITE_INSERT, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (SQLITE_EnableTrigger, SQLITE_RecTriggers, schemaToIndex, schemaTableName);
+from sqlite.parse.tokens import (TK_SELECT, TK_INSERT, TK_UPDATE, TK_DELETE, TK_RETURNING, TK_ASTERISK, TK_DOT, TK_ID,
+                                 TK_BEFORE, TK_INSTEAD);
+from sqlite.parse.token import (Token, noToken, tokenText);
+from sqlite.parse.context import (Parse, TriggerPrg, errorMsg, errorMsgT, releaseTabRefs);
 from sqlite.compile.objects import (Expr, ExprList, IdList, SrcList, Select, Upsert, TriggerStep, Table, OE_Default,
                                     EXPRDUP_REDUCE, isView, isVirtual, isHiddenColumn, SrcItem, Trigger, TRIGGER_BEFORE,
                                     TRIGGER_AFTER, ENAME_NAME, EP_xIsSelect, EP_VarSelect, SF_Correlated,
-                                    SQLITE_AFF_REAL, NC_UBaseReg);
+                                    SQLITE_AFF_REAL, NC_UBaseReg, TF_Shadow, SRT_Discard, SQLITE_JUMPIFNULL,
+                                    SF_NestedFrom, idListIndex, selectDestInit);
 from sqlite.compile.expr import (dbSpanDup, selectDup, exprListDup, exprDup, srcListDup, exprListAppend, exprStr,
-                                 exprCodeFactorable, exprAffinity);
+                                 exprCodeFactorable, exprAffinity, exprIfFalse, nameFromToken, idListDup,
+                                 parseToplevel, getVdbe, codeVerifySchema);
 from sqlite.compile.walker import (NameContext, Walker, walkExprList, exprWalkNoop, selectWalkNoop, WRC_Continue);
-from sqlite.compile.resolve import (resolveExprListNames);
-from sqlite.compile.select import (selectPrep, generateColumnNames);
-from sqlite.compile.build import (hasExplicitNulls);
+from sqlite.compile.resolve import (resolveExprListNames, resolveExprNames);
+from sqlite.compile.select import (selectPrep, generateColumnNames, srcListLookup, selectNew, selectCode);
+from sqlite.compile.build import (hasExplicitNulls, twoPartName, checkObjectName, readOnlyShadowTables, srcListAppend,
+                                  srcListAppendList, srcListAppendFromTerm, deleteTrigger);
+from sqlite.compile.attach import (fixInit, fixSrcList, fixTriggerStep, fixExpr);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.wherecode import (srcItemLabel);
+from sqlite.compile.upsert import (upsertDup);
+from sqlite.compile.hooks import (hookUpdate, hookInsert, hookDeleteFrom);
 from sqlite.util.ctype import (isSpace);
-from sqlite.util.util import (dequote, strICmp);
-from sqlite.util.bytes import (textBytes);
-from sqlite.util.printf import (PrintfArg);
-from sqlite.vdbe.opcodes import (OP_RealAffinity, OP_MakeRecord, OP_NewRowid, OP_Insert);
-from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3);
+from sqlite.util.util import (dequote, strICmp, strNICmp);
+from sqlite.util.bytes import (textBytes, fromList);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.vdbe.opcodes import (OP_RealAffinity, OP_MakeRecord, OP_NewRowid, OP_Insert, OP_Trace, OP_ResetCount,
+                                 OP_Halt, OP_Program);
+from sqlite.vdbe.vdbeint import (SubProgram, P4_DYNAMIC);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Program, changeP4, changeP5, makeLabel,
+                                 resolveLabel, takeOpArray, linkSubProgram, vdbeDelete);
 from sqlite.util.treeview import (recCall, recInt, recTok, recSrcList, recIdList, recExpr, recTriggerSteps);
+
+# Given table pTab, return a list of all the triggers attached to the table. The list is connected by Trigger.pNext.
+#
+# All of the triggers on pTab that are in the same database as pTab are already attached to pTab.pTrigger. But there
+# might be additional triggers on pTab in the TEMP schema. This routine prepends all TEMP triggers on pTab to the
+# beginning of the pTab.pTrigger list and returns the combined list.
+#
+# To state it another way: This routine returns a list of all triggers that fire off of pTab. The list will include any
+# TEMP triggers on pTab as well as the triggers lised in pTab.pTrigger.
+#
+# The trigger of the statement's RETURNING clause, which C has put in the temp schema's trigHash last, comes first out
+# of it (of a table of ten triggers or more, C's hash of its address says where it comes). It gets its table here the
+# first time, the table that the statement writes, and the statements of its triggers on that table find it too; it is
+# not in the list of another table, whose rows the statement also deletes or updates.
+# C: sqlite3TriggerList
+safe func triggerList(pParse: Parse, pTab: Table): Option[Trigger] {
+    let pTmpSchema = pParse.db.aDb[1].pSchema;
+    var pList = pTab.pTrigger;
+    match (parseToplevel(pParse).pReturning) {
+        Some(pRet) => {
+            let pTrig = pRet.retTrig;
+            if (pTrig.op == TK_RETURNING) {
+                pTrig.table = Some(pTab.zName);
+                pTrig.pTabSchema = pTab.pSchema;
+                pTrig.pNext = pList;
+                pList = Some(pTrig);
+            } else if (pTrig.pTabSchema == pTab.pSchema && strICmp(pTrig.table.unwrap(), pTab.zName) == 0) {
+                pTrig.pNext = pList;
+                pList = Some(pTrig);
+            }
+        }
+        None => {}
+    }
+    var e = pTmpSchema.trigHash.firstElem();
+    while (e >= 0) {
+        let pTrig = pTmpSchema.trigHash.elemData(e);
+        if (pTrig.pTabSchema == pTab.pSchema && pTrig.table != None
+            && strICmp(pTrig.table.unwrap(), pTab.zName) == 0 && pTrig.pTabSchema != Some(pTmpSchema)) {
+            pTrig.pNext = pList;
+            pList = Some(pTrig);
+        }
+        e = pTmpSchema.trigHash.nextElem(e);
+    }
+    return pList;
+}
+
+# This is called by the parser when it sees a CREATE TRIGGER statement up to the point of the BEGIN before the trigger
+# actions. A Trigger structure is generated based on the information available and stored in pParse.pNewTrigger. After
+# the trigger actions have been parsed, the finishTrigger() function is called to complete the trigger construction
+# process.
+#
+# pName1 and pName2 are the name of the trigger, trTm one of TK_BEFORE, TK_AFTER, TK_INSTEAD, op one of TK_INSERT,
+# TK_UPDATE, TK_DELETE, pColumns the column list if this is an UPDATE OF trigger, pTableName the name of the table/view
+# the trigger applies to, pWhen the WHEN clause; isTemp is set if the TEMPORARY keyword is present, and noErr suppresses
+# errors if the trigger already exists.
+# C: sqlite3BeginTrigger
+pub safe func beginTrigger(pParse0: Parse, pName1: Token, pName2: Token, trTm: int, op: int,
+                           pColumns: Option[IdList], pTableName: Option[SrcList], pWhen: Option[Expr], isTemp: int,
+                           noErr: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        # The statement itself comes with E13
+        recCall("sqlite3BeginTrigger");
+        recTok("pName1", Some(pName1));
+        recTok("pName2", Some(pName2));
+        recInt("tr_tm", trTm);
+        recInt("op", op);
+        recIdList("pColumns", pColumns);
+        recSrcList("pTableName", pTableName);
+        recExpr("pWhen", pWhen);
+        recInt("isTemp", isTemp);
+        recInt("noErr", noErr);
+        return;
+    }
+    var iDb = 1;            # The database to store the trigger in
+    var pName = pName1;     # The unqualified db name
+    if (isTemp != 0) {
+        # If TEMP was specified, then the trigger name may not be qualified.
+        if (pName2.n > 0) {
+            errorMsg(pParse, "temporary trigger may not have qualified name", []);
+            return;
+        }
+    } else {
+        # Figure out the db that the trigger will be created in
+        let r = twoPartName(pParse, pName1, pName2);
+        iDb = r.0;
+        pName = r.1;
+        if (iDb < 0) {
+            return;
+        }
+    }
+    if (pTableName == None || db.mallocFailed) {
+        return;
+    }
+    let pSrc = pTableName.unwrap();
+    let pItem = pSrc.a[0];
+
+    # A long-standing parser bug is that this syntax was allowed:
+    #
+    #    CREATE TRIGGER attached.demo AFTER INSERT ON attached.tab ....
+    #                                                 ^^^^^^^^
+    #
+    # To maintain backwards compatibility, ignore the database name on pTableName if we are reparsing out of the
+    # schema table
+    if (db.initBusy != 0 && iDb != 1) {
+        pItem.zDatabase = None;
+    }
+
+    # If the trigger name was unqualified, and the table is a temp table, then set iDb to 1 to create the trigger in the
+    # temporary database. If srcListLookup() returns None, indicating the table does not exist, the error is caught by
+    # the block below.
+    let pTab1 = srcListLookup(pParse, pSrc);
+    if (db.initBusy == 0 && pName2.n == 0 && pTab1 != None
+        && pTab1.unwrap().pSchema == Some(db.aDb[1].pSchema)) {
+        iDb = 1;
+    }
+
+    # Ensure the table name matches database name and that the table exists
+    if (db.mallocFailed) {
+        return;
+    }
+    let sFix = fixInit(pParse, iDb, "trigger", Some(pName));
+    if (fixSrcList(sFix, pTableName) != 0) {
+        return;
+    }
+    let pTabOpt = srcListLookup(pParse, pSrc);
+    if (pTabOpt == None) {
+        # The table does not exist.
+        orphanTrigger(pParse);
+        return;
+    }
+    let pTab = pTabOpt.unwrap();
+    if (isVirtual(pTab)) {
+        errorMsg(pParse, "cannot create triggers on virtual tables", []);
+        orphanTrigger(pParse);
+        return;
+    }
+    if ((pTab.tabFlags & TF_Shadow) != 0 && readOnlyShadowTables(db)) {
+        errorMsg(pParse, "cannot create triggers on shadow tables", []);
+        orphanTrigger(pParse);
+        return;
+    }
+
+    # Check that the trigger name is not reserved and that no trigger of the specified name exists
+    let zNameOpt = nameFromToken(pName);
+    if (zNameOpt == None) {
+        return;
+    }
+    let zName = zNameOpt.unwrap();
+    if (checkObjectName(pParse, zName, "trigger", pTab.zName) != 0) {
+        return;
+    }
+    if (db.aDb[iDb].pSchema.trigHash.find(zName) != None) {
+        if (noErr == 0) {
+            errorMsgT(pParse, "trigger %T already exists", pName);
+        } else {
+            codeVerifySchema(pParse, iDb);
+        }
+        return;
+    }
+
+    # Do not create a trigger on a system table
+    if (strNICmp(pTab.zName, textBytes("sqlite_"), 7) == 0) {
+        errorMsg(pParse, "cannot create trigger on system table", []);
+        return;
+    }
+
+    # INSTEAD of triggers are only for views and views only support INSTEAD of triggers.
+    if (isView(pTab) && trTm != TK_INSTEAD) {
+        errorMsg(pParse, "cannot create %s trigger on view: %s",
+                 [PrintfArg.Text(textBytes(if (trTm == TK_BEFORE) { "BEFORE" } else { "AFTER" })),
+                  PrintfArg.Text(srcItemLabel(pItem))]);
+        orphanTrigger(pParse);
+        return;
+    }
+    if (!isView(pTab) && trTm == TK_INSTEAD) {
+        errorMsg(pParse, "cannot create INSTEAD OF trigger on table: %s", [PrintfArg.Text(srcItemLabel(pItem))]);
+        orphanTrigger(pParse);
+        return;
+    }
+
+    let iTabDb = schemaToIndex(db, pTab.pSchema);
+    var code = SQLITE_CREATE_TRIGGER;
+    let zDb = db.aDb[iTabDb].zDbSName;
+    let zDbTrig = if (isTemp != 0) { db.aDb[1].zDbSName } else { zDb };
+    if (iTabDb == 1 || isTemp != 0) {
+        code = SQLITE_CREATE_TEMP_TRIGGER;
+    }
+    if (authCheck(pParse, code, Some(zName), Some(pTab.zName), Some(zDbTrig)) != 0) {
+        return;
+    }
+    if (authCheck(pParse, SQLITE_INSERT, Some(schemaTableName(iTabDb)), None, Some(zDb)) != 0) {
+        return;
+    }
+
+    # INSTEAD OF triggers can only appear on views and BEFORE triggers cannot appear on views. So we might as well
+    # translate every INSTEAD OF trigger into a BEFORE trigger. It simplifies code elsewhere.
+    let bBefore = trTm == TK_BEFORE || trTm == TK_INSTEAD;
+
+    # Build the Trigger object
+    let pTrigger = Trigger();
+    pTrigger.zName = zNameOpt;
+    pTrigger.table = pItem.zName;
+    pTrigger.pSchema = Some(db.aDb[iDb].pSchema);
+    pTrigger.pTabSchema = pTab.pSchema;
+    pTrigger.op = op;
+    pTrigger.trTm = if (bBefore) { TRIGGER_BEFORE } else { TRIGGER_AFTER };
+    pTrigger.pWhen = exprDup(db, pWhen, EXPRDUP_REDUCE);
+    pTrigger.pColumns = pColumns;
+    pParse.pNewTrigger = Some(pTrigger);
+}
+
+# Notes that a trigger of the temp schema has no table to be on.
+# C: sqlite3BeginTrigger (trigger_orphan_error)
+safe func orphanTrigger(pParse: Parse): void {
+    let db = pParse.db;
+    if (db.initIDb == 1) {
+        # Ticket #3810.
+        # Normally, whenever a table is dropped, all associated triggers are dropped too. But if a TEMP trigger is
+        # created on a non-TEMP table and the table is dropped by a different database connection, the trigger is not
+        # visible to the database connection that does the drop so the trigger cannot be dropped. This results in an
+        # "orphaned trigger" - a trigger whose associated table is missing.
+        #
+        # 2020-11-05 see also https://sqlite.org/forum/forumpost/157dc791df
+        db.initOrphanTrigger = 1;
+    }
+}
+
+# This routine is called after all of the trigger actions have been parsed in order to complete the process of building
+# the trigger, whose program is pStepList0. pAll describes the complete CREATE TRIGGER.
+# C: sqlite3FinishTrigger
+pub safe func finishTrigger(pParse0: Parse, pStepList0: Option[TriggerStep], pAll: Token): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (db.initBusy == 0) {
+        # The statement itself, which makes an entry in the sqlite_schema table, comes with E13
+        recCall("sqlite3FinishTrigger");
+        recTriggerSteps("pStepList", pStepList0);
+        recTok("pAll", Some(pAll));
+        return;
+    }
+    let pTrigOpt = pParse.pNewTrigger;
+    pParse.pNewTrigger = None;
+    if (pParse.nErr != 0 || pTrigOpt == None) {
+        return;
+    }
+    let pTrig = pTrigOpt.unwrap();
+    let zName = pTrig.zName.unwrap();
+    let iDb = schemaToIndex(db, pTrig.pSchema);
+    var pStepList = pStepList0;
+    pTrig.stepList = pStepList0;
+    while (pStepList != None) {
+        let pStep = pStepList.unwrap();
+        pStep.pTrig = pTrigOpt;
+        pStepList = pStep.pNext;
+    }
+    let nameToken = Token(fromList(zName), 0, zName.len());
+    let sFix = fixInit(pParse, iDb, "trigger", Some(nameToken));
+    if (fixTriggerStep(sFix, pTrig.stepList) != 0 || fixExpr(sFix, pTrig.pWhen) != 0) {
+        deleteTrigger(pTrig);
+        return;
+    }
+
+    let pSchema = db.aDb[iDb].pSchema;
+    pSchema.trigHash.insert(zName, pTrigOpt);
+    if (pTrig.pSchema == pTrig.pTabSchema) {
+        match (tableOfTrigger(pTrig)) {
+            Some(pTab) => {
+                pTrig.pNext = pTab.pTrigger;
+                pTab.pTrigger = pTrigOpt;
+            }
+            None => {}
+        }
+    }
+}
 
 # The text of a step, with each space character made a plain space.
 # C: triggerSpanDup
@@ -121,72 +415,69 @@ pub safe func triggerDeleteStep(pParse: Parse, pTableName: Token, pWhere: Option
     return pTriggerStep;
 }
 
-# C: sqlite3BeginTrigger (E18)
-pub safe func beginTrigger(pParse: Parse, pName1: Token, pName2: Token, trTm: int, op: int,
-                           pColumns: Option[IdList], pTableName: Option[SrcList], pWhen: Option[Expr], isTemp: int,
-                           noErr: int): void {
-    if (pParse.db.initBusy != 0) {
-        panic("a trigger in the schema (sqlite3BeginTrigger while it is read) comes with E18");
-    }
-    recCall("sqlite3BeginTrigger");
-    recTok("pName1", Some(pName1));
-    recTok("pName2", Some(pName2));
-    recInt("tr_tm", trTm);
-    recInt("op", op);
-    recIdList("pColumns", pColumns);
-    recSrcList("pTableName", pTableName);
-    recExpr("pWhen", pWhen);
-    recInt("isTemp", isTemp);
-    recInt("noErr", noErr);
-}
-
-# C: sqlite3FinishTrigger (E18)
-pub safe func finishTrigger(pParse: Parse, pStepList: Option[TriggerStep], pAll: Token): void {
-    recCall("sqlite3FinishTrigger");
-    recTriggerSteps("pStepList", pStepList);
-    recTok("pAll", Some(pAll));
-}
-
-# C: sqlite3DropTrigger (E18)
+# This function is called to drop a trigger from the database schema. The statement comes with E13, as do
+# sqlite3DropTriggerPtr, which codes it, and sqlite3UnlinkAndDeleteTrigger, which OP_DropTrigger calls.
+# C: sqlite3DropTrigger
 pub safe func dropTrigger(pParse: Parse, pName: Option[SrcList], noErr: int): void {
     recCall("sqlite3DropTrigger");
     recSrcList("pName", pName);
     recInt("noErr", noErr);
 }
 
-# The triggers of table pTab: none of the schema's until E18 s1, so at most the one of the statement's RETURNING
-# clause. That one gets its table here the first time, the table that the statement writes; it is not in the list of
-# another table, whose rows the statement also deletes or updates.
-# C: sqlite3TriggerList
-safe func triggerList(pParse: Parse, pTab: Table): Option[Trigger] {
-    match (pParse.pReturning) {
-        Some(pRet) => {
-            let pTrig = pRet.retTrig;
-            if (pTrig.op == TK_RETURNING) {
-                pTrig.table = Some(pTab.zName);
-                pTrig.pTabSchema = pTab.pSchema;
-                return Some(pTrig);
-            }
-            if (pTrig.pTabSchema == pTab.pSchema && strICmp(pTrig.table.unwrap(), pTab.zName) == 0) {
-                return Some(pTrig);
-            }
-        }
-        None => {}
+# Return the Table structure for the table that a trigger is set on.
+# C: tableOfTrigger
+func tableOfTrigger(pTrigger: Trigger): Option[Table] {
+    return pTrigger.pTabSchema.unwrap().tblHash.find(pTrigger.table.unwrap());
+}
+
+# pEList is the SET clause of an UPDATE statement. Each entry in pEList is of the format <id>=<expr>. If any of the
+# entries in pEList have an <id> which matches an identifier in pIdList, then return true. If pIdList is None, then it
+# is considered a wildcard that matches anything. Likewise if pEList is None then it matches anything so always return
+# true. Return false only if there is no match.
+# C: checkColumnOverlap
+func checkColumnOverlap(pIdList: Option[IdList], pEList: Option[ExprList]): bool {
+    if (pIdList == None || pEList == None) {
+        return true;
     }
-    return None;
+    let l = pEList.unwrap();
+    for (e in 0..l.a.len()) {
+        if (idListIndex(pIdList.unwrap(), l.a[e].zEName.unwrap()) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+# Return true if any TEMP triggers exist: a RETURNING clause's counts, which C keeps among them.
+# C: tempTriggersExist
+func tempTriggersExist(pParse: Parse): bool {
+    return parseToplevel(pParse).pReturning != None || pParse.db.aDb[1].pSchema.trigHash.firstElem() >= 0;
 }
 
 # The triggers of pTab, if any fires for op (TK_DELETE, TK_INSERT or TK_UPDATE), and the times (TRIGGER_BEFORE,
-# TRIGGER_AFTER) at which they do; (None, 0) if none does. pChanges is the SET list of an UPDATE (for UPDATE OF
-# triggers, which come with E18 s1), else None.
-# C: sqlite3TriggersExist and triggersReallyExist
-pub safe func triggersExist(pParse: Parse, pTab: Table, op: int, pChanges: Option[ExprList]): (Option[Trigger], int) {
+# TRIGGER_AFTER) at which they do; (None, 0) if none does. pChanges is the SET list of an UPDATE, whose columns the
+# triggers of UPDATE OF are asked about, else None.
+# C: triggersReallyExist
+safe func triggersReallyExist(pParse: Parse, pTab: Table, op: int,
+                              pChanges: Option[ExprList]): (Option[Trigger], int) {
     var mask = 0;
     let pList = triggerList(pParse, pTab);
+    if (pList != None && (pParse.db.flags & SQLITE_EnableTrigger) == 0 && pTab.pTrigger != None) {
+        # The SQLITE_DBCONFIG_ENABLE_TRIGGER setting is off. That means that only TEMP triggers are allowed. Truncate
+        # the pList so that it includes only TEMP triggers
+        if (pList == pTab.pTrigger) {
+            return (None, 0);
+        }
+        var p = pList.unwrap();
+        while (p.pNext != None && p.pNext != pTab.pTrigger) {
+            p = p.pNext.unwrap();
+        }
+        p.pNext = None;
+    }
     var pOpt = pList;
     while (pOpt != None) {
         let p = pOpt.unwrap();
-        if (p.op == op) {
+        if (p.op == op && checkColumnOverlap(p.pColumns, pChanges)) {
             mask = mask | p.trTm;
         } else if (p.op == TK_RETURNING) {
             # The first time a RETURNING trigger is seen, the "op" value tells us what time of trigger it should be.
@@ -208,6 +499,45 @@ pub safe func triggersExist(pParse: Parse, pTab: Table, op: int, pChanges: Optio
         pOpt = p.pNext;
     }
     return (if (mask != 0) { pList } else { None }, mask);
+}
+
+# As triggersReallyExist, for a table that may well have no triggers.
+# C: sqlite3TriggersExist
+pub safe func triggersExist(pParse: Parse, pTab: Table, op: int, pChanges: Option[ExprList]): (Option[Trigger], int) {
+    if ((pTab.pTrigger == None && !tempTriggersExist(pParse)) || pParse.disableTriggers != 0) {
+        return (None, 0);
+    }
+    return triggersReallyExist(pParse, pTab, op, pChanges);
+}
+
+# Convert the pStep.zTarget string into a SrcList and return that SrcList.
+#
+# This routine adds a specific database name, if needed, to the target when forming the SrcList. This prevents a trigger
+# in one database from referring to a target in another database. An exception is when the trigger is in TEMP in which
+# case it can refer to any other database it wants.
+# C: sqlite3TriggerStepSrc
+safe func triggerStepSrc(pParse: Parse, pStep: TriggerStep): Option[SrcList] {
+    let db = pParse.db;
+    let pSrcOpt = srcListAppend(pParse, None, None, None);
+    if (pSrcOpt == None) {
+        return None;
+    }
+    let pSrc = pSrcOpt.unwrap();
+    let pSchema = pStep.pTrig.unwrap().pSchema;
+    let pItem = pSrc.a[0];
+    pItem.zName = pStep.zTarget;
+    if (pSchema != Some(db.aDb[1].pSchema)) {
+        pItem.pSchema = pSchema;
+    }
+    if (pStep.pFrom == None) {
+        return pSrcOpt;
+    }
+    var pDup = srcListDup(pStep.pFrom, 0);
+    if (pDup != None && pDup.unwrap().a.len() > 1) {
+        let pSubquery = selectNew(pParse, None, pDup, None, None, None, None, SF_NestedFrom, None);
+        pDup = srcListAppendFromTerm(pParse, None, None, None, noToken(), pSubquery, None);
+    }
+    return srcListAppendList(pParse, pSrc, pDup);
 }
 
 # Return true if the pExpr term from the RETURNING clause argument list is of the form "*". Raise an error if the
@@ -365,22 +695,254 @@ safe func codeReturningTrigger(pParse0: Parse, pTrigger: Trigger, pTab: Table, r
     pParse.pTriggerTab = None;
 }
 
-# Codes the triggers of pTrigger, the list of pTab's, that fire for op (TK_UPDATE, TK_INSERT or TK_DELETE) at trTm
-# (TRIGGER_BEFORE or TRIGGER_AFTER). The registers from reg hold the OLD row (its rowid, then its columns; unused for
-# an INSERT) and then the NEW row (unused for a DELETE). C also takes the SET list of an UPDATE, the conflict
-# resolution of the triggers' statements and where RAISE(IGNORE) goes, which only the schema's triggers need (E18 s1).
+# Generate VDBE code for the statements inside the body of a single trigger, pStepList, with the conflict algorithm
+# orconf.
+# C: codeTriggerProgram
+safe func codeTriggerProgram(pParse0: Parse, pStepList: Option[TriggerStep], orconf: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    var pStepOpt = pStepList;
+    while (pStepOpt != None) {
+        let pStep = pStepOpt.unwrap();
+        # Figure out the ON CONFLICT policy that will be used for this step of the trigger program. If the statement
+        # that caused this trigger to fire had an explicit ON CONFLICT, then use it. Otherwise, use the ON CONFLICT
+        # policy that was specified as part of the trigger step statement. Example:
+        #
+        #   CREATE TRIGGER AFTER INSERT ON t1 BEGIN;
+        #     INSERT OR REPLACE INTO t2 VALUES(new.a, new.b);
+        #   END;
+        #
+        #   INSERT INTO t1 ... ;            -- insert into t2 uses REPLACE policy
+        #   INSERT OR IGNORE INTO t1 ... ;  -- insert into t2 uses IGNORE policy
+        pParse.eOrconf = if (orconf == OE_Default) { pStep.orconf } else { orconf };
+
+        match (pStep.zSpan) {
+            Some(zSpan) => {
+                addOp4(v, OP_Trace, 0x7fffffff, 1, 0,
+                       mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "-- %s", [PrintfArg.Text(zSpan)]), P4_DYNAMIC);
+            }
+            None => {}
+        }
+
+        if (pStep.op == TK_SELECT) {
+            match (selectDup(pStep.pSelect, 0)) {
+                Some(pSelect) => {
+                    let sDest = selectDestInit(SRT_Discard, 0);
+                    selectCode(pParse, pSelect, sDest);
+                }
+                None => {}
+            }
+        } else {
+            match (triggerStepSrc(pParse, pStep)) {
+                Some(pSrc) => {
+                    if (pStep.op == TK_UPDATE) {
+                        hookUpdate(pParse, pSrc, exprListDup(pStep.pExprList, 0), exprDup(db, pStep.pWhere, 0),
+                                   pParse.eOrconf, None);
+                    } else if (pStep.op == TK_INSERT) {
+                        hookInsert(pParse, pSrc, selectDup(pStep.pSelect, 0), idListDup(pStep.pIdList), pParse.eOrconf,
+                                   upsertDup(db, pStep.pUpsert));
+                    } else {
+                        hookDeleteFrom(pParse, pSrc, exprDup(db, pStep.pWhere, 0));
+                    }
+                }
+                None => {}
+            }
+            addOp0(v, OP_ResetCount);
+        }
+        pStepOpt = pStep.pNext;
+    }
+}
+
+# Parse context structure pFrom has just been used to create a sub-vdbe (trigger program). If an error has occurred,
+# transfer error information from pFrom to pTo.
+# C: transferParseError
+safe func transferParseError(pTo0: Parse, pFrom: Parse): void {
+    let pTo = pTo0;
+    if (pTo.nErr == 0) {
+        pTo.zErrMsg = pFrom.zErrMsg;
+        pTo.nErr = pFrom.nErr;
+        pTo.rc = pFrom.rc;
+    }
+}
+
+# The last number given to a trigger as the token of its programs (Trigger.token).
+var gToken: int = 0;
+
+# Create and populate a new TriggerPrg object with a sub-program implementing trigger pTrigger, attached to pTab, with
+# ON CONFLICT policy orconf. None only once memory has run out.
+# C: codeRowTrigger
+safe func codeTriggerPrg(pParse: Parse, pTrigger0: Trigger, pTab: Table, orconf: int): Option[TriggerPrg] {
+    let pTrigger = pTrigger0;
+    let pTop = parseToplevel(pParse);
+    let db = pParse.db;
+
+    # Allocate the TriggerPrg and SubProgram objects. To ensure that they are freed if an error occurs, link them into
+    # the Parse.pTriggerPrg list of the top-level Parse object sooner rather than later.
+    let pProgram = SubProgram();
+    let pPrg = TriggerPrg(pTrigger, pProgram);
+    pPrg.pNext = pTop.pTriggerPrg;
+    pTop.pTriggerPrg = Some(pPrg);
+    linkSubProgram(pTop.pVdbe.unwrap(), pProgram);
+    pPrg.orconf = orconf;
+
+    # Allocate and populate a new Parse context to use for coding the trigger sub-program.
+    let sSubParse = Parse(db);
+    let sNC = NameContext(sSubParse);
+    sSubParse.pTriggerTab = Some(pTab);
+    sSubParse.pToplevel = Some(pTop);
+    sSubParse.zAuthContext = pTrigger.zName;
+    sSubParse.eTriggerOp = pTrigger.op;
+    sSubParse.nQueryLoop = pParse.nQueryLoop;
+    sSubParse.prepFlags = pParse.prepFlags;
+
+    match (getVdbe(sSubParse)) {
+        Some(v) => {
+            match (pTrigger.zName) {
+                Some(zName) => {
+                    changeP4(v, -1, mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "-- TRIGGER %s",
+                                                    [PrintfArg.Text(zName)]), P4_DYNAMIC);
+                }
+                None => {}
+            }
+
+            # If one was specified, code the WHEN clause. If it evaluates to false (or NULL) the sub-vdbe is immediately
+            # halted by jumping to the OP_Halt inserted at the end of the program.
+            var iEndTrigger = 0;
+            if (pTrigger.pWhen != None) {
+                let pWhen = exprDup(db, pTrigger.pWhen, 0);
+                if (!db.mallocFailed && resolveExprNames(sNC, pWhen) == 0) {
+                    iEndTrigger = makeLabel(sSubParse);
+                    exprIfFalse(sSubParse, pWhen, iEndTrigger, SQLITE_JUMPIFNULL);
+                }
+            }
+
+            # Code the trigger program into the sub-vdbe.
+            codeTriggerProgram(sSubParse, pTrigger.stepList, orconf);
+
+            # Insert an OP_Halt at the end of the sub-program.
+            if (iEndTrigger != 0) {
+                resolveLabel(sSubParse, v, iEndTrigger);
+            }
+            addOp0(v, OP_Halt);
+            transferParseError(pParse, sSubParse);
+
+            if (pParse.nErr == 0) {
+                pTop.nMaxArg = takeOpArray(v, pProgram, pTop.nMaxArg);
+            }
+            pProgram.nMem = sSubParse.nMem;
+            pProgram.nCsr = sSubParse.nTab;
+            if (pTrigger.token == 0) {
+                gToken += 1;
+                pTrigger.token = gToken;
+            }
+            pProgram.token = pTrigger.token;
+            pPrg.oldmask = sSubParse.oldmask;
+            pPrg.newmask = sSubParse.newmask;
+            vdbeDelete(v);
+        }
+        None => {
+            transferParseError(pParse, sSubParse);
+        }
+    }
+    # C: sqlite3ParseObjectReset, after the statements' trees are freed
+    releaseTabRefs(sSubParse, 0);
+    return Some(pPrg);
+}
+
+# Return the TriggerPrg object containing the sub-program for trigger pTrigger, attached to pTab, with default ON
+# CONFLICT algorithm orconf. If no such TriggerPrg object exists, a new object is allocated and populated before being
+# returned.
+# C: getRowTrigger
+safe func getRowTrigger(pParse: Parse, pTrigger: Trigger, pTab: Table, orconf: int): Option[TriggerPrg] {
+    let pRoot = parseToplevel(pParse);
+
+    # It may be that this trigger has already been coded (or is in the process of being coded). If this is the case,
+    # then an entry with a matching TriggerPrg.pTrigger field will be present somewhere in the Parse.pTriggerPrg list.
+    # Search for such an entry.
+    var pPrg = pRoot.pTriggerPrg;
+    while (pPrg != None && (pPrg.unwrap().pTrigger != pTrigger || pPrg.unwrap().orconf != orconf)) {
+        pPrg = pPrg.unwrap().pNext;
+    }
+
+    # If an existing TriggerPrg could not be located, create a new one.
+    if (pPrg == None) {
+        pPrg = codeTriggerPrg(pParse, pTrigger, pTab, orconf);
+        let db = pParse.db;
+        db.errByteOffset = -1;
+    }
+    return pPrg;
+}
+
+# Generate code for the trigger program associated with trigger p on table pTab. The reg, orconf and ignoreJump
+# parameters passed to this function are the same as those described in the header function for codeRowTrigger().
+# C: sqlite3CodeRowTriggerDirect
+pub safe func codeRowTriggerDirect(pParse0: Parse, p: Trigger, pTab: Table, reg: int, orconf: int,
+                                   ignoreJump: int): void {
+    let pParse = pParse0;
+    let v = getVdbe(pParse).unwrap();
+
+    # Code the OP_Program opcode in the parent VDBE. P4 of the OP_Program is the sub-vdbe containing the trigger
+    # program.
+    match (getRowTrigger(pParse, p, pTab, orconf)) {
+        Some(pPrg) => {
+            let bRecursive = p.zName != None && (pParse.db.flags & SQLITE_RecTriggers) == 0;
+            pParse.nMem += 1;
+            addOp4Program(v, OP_Program, reg, ignoreJump, pParse.nMem, Some(pPrg.pProgram));
+
+            # Set the P5 operand of the OP_Program instruction to non-zero if recursive invocation of this trigger
+            # program is disallowed. Recursive invocation is disallowed if (a) the sub-program is really a trigger,
+            # not a foreign key action, and (b) the flag to enable recursive triggers is clear.
+            changeP5(v, if (bRecursive) { 1 } else { 0 });
+        }
+        None => {}
+    }
+}
+
+# This is called to code the required FOR EACH ROW triggers for an operation on table pTab. The operation to code
+# triggers for (INSERT, UPDATE or DELETE) is given by the op parameter. The trTm parameter determines whether the
+# BEFORE or AFTER triggers are coded. If the operation is an UPDATE, then parameter pChanges is passed the list of
+# columns being modified.
+#
+# If there are no triggers that fire at the specified time for the specified operation on pTab, this function is a
+# no-op.
+#
+# The reg argument is the address of the first in an array of registers that contain the values substituted for the
+# new.* and old.* references in the trigger program. If N is the number of columns in table pTab, then registers are
+# populated as follows:
+#
+#   Register       Contains
+#   ------------------------------------------------------
+#   reg+0          OLD.rowid
+#   reg+1          OLD.* value of left-most column of pTab
+#   ...            ...
+#   reg+N          OLD.* value of right-most column of pTab
+#   reg+N+1        NEW.rowid
+#   reg+N+2        NEW.* value of left-most column of pTab
+#   ...            ...
+#   reg+N+N+1      NEW.* value of right-most column of pTab
+#
+# For ON DELETE triggers, the registers containing the NEW.* values will never be accessed by the trigger program, so
+# they are not allocated or populated by the caller (there is no data to populate them with anyway). Similarly, for ON
+# INSERT triggers the values stored in the OLD.* registers are never accessed, and so are not allocated by the caller.
+# So, for an ON INSERT trigger, the value passed to this function as parameter reg is not a readable register,
+# although registers (reg+N) through (reg+N+N+1) are.
+#
+# Parameter orconf is the default conflict resolution algorithm for the trigger program to use (REPLACE, IGNORE etc.).
+# Parameter ignoreJump is the instruction that control should jump to if a trigger program raises an IGNORE exception.
 # C: sqlite3CodeRowTrigger
-pub safe func codeRowTrigger(pParse: Parse, pTrigger: Option[Trigger], op: int, trTm: int, pTab: Table,
-                             reg: int): void {
+pub safe func codeRowTrigger(pParse: Parse, pTrigger: Option[Trigger], op: int, pChanges: Option[ExprList], trTm: int,
+                             pTab: Table, reg: int, orconf: int, ignoreJump: int): void {
     var pOpt = pTrigger;
     while (pOpt != None) {
         let p = pOpt.unwrap();
         # Determine whether we should code this trigger. One of two choices:
         #   1. The trigger is an exact match to the current DML statement
         #   2. This is a RETURNING trigger for INSERT but we are currently doing the UPDATE part of an UPSERT.
-        if ((p.op == op || (p.bReturning && p.op == TK_INSERT && op == TK_UPDATE)) && p.trTm == trTm) {
+        if ((p.op == op || (p.bReturning && p.op == TK_INSERT && op == TK_UPDATE)) && p.trTm == trTm
+            && checkColumnOverlap(p.pColumns, pChanges)) {
             if (!p.bReturning) {
-                panic("trigger: the schema's triggers come with E18 s1");
+                codeRowTriggerDirect(pParse, p, pTab, reg, orconf, ignoreJump);
             } else if (pParse.pToplevel == None) {
                 codeReturningTrigger(pParse, p, pTab, reg);
             }
@@ -389,10 +951,26 @@ pub safe func codeRowTrigger(pParse: Parse, pTrigger: Option[Trigger], op: int, 
     }
 }
 
-# The columns of the OLD row (isNew 0) or the NEW row (isNew 1) that the triggers of pTab at the times trTm read, as
-# a mask (every bit when one is past the 31st, and for a view or a RETURNING clause). pTrigger is triggersExist's
-# list; pChanges, the SET list, says whether the statement is an UPDATE or a DELETE. Those of the schema's triggers
-# come with E18 s1.
+# Triggers may access values stored in the old.* or new.* pseudo-table. This function returns a 32-bit bitmask
+# indicating which columns of the old.* or new.* tables actually are used by triggers. This information may be used by
+# the caller, for example, to avoid having to load the entire old.* record into memory when executing an UPDATE or
+# DELETE command.
+#
+# Bit 0 of the returned mask is set if the left-most column of the table may be accessed using an [old|new].<col>
+# reference. Bit 1 is set if the second leftmost column value is required, and so on. If there are more than 32
+# columns in the table, and at least one of the columns with an index greater than 32 may be accessed, 0xffffffff is
+# returned.
+#
+# It is not possible to determine if the old.rowid or new.rowid column is accessed by triggers. The caller must always
+# assume that it is.
+#
+# Parameter isNew must be either 1 or 0. If it is 0, then the mask returned applies to the old.* table. If 1, the new.*
+# table. pChanges, the SET list, says whether the statement is an UPDATE or a DELETE.
+#
+# Parameter trTm must be a mask with one or both of the TRIGGER_BEFORE and TRIGGER_AFTER bits set. Values accessed by
+# BEFORE triggers are only included in the returned mask if the TRIGGER_BEFORE bit is set in the trTm parameter.
+# Similarly, values accessed by AFTER triggers are only included in the returned mask if the TRIGGER_AFTER bit is set
+# in trTm.
 # C: sqlite3TriggerColmask
 pub safe func triggerColmask(pParse: Parse, pTrigger: Option[Trigger], pChanges: Option[ExprList], isNew: int,
                              trTm: int, pTab: Table, orconf: int): int {
@@ -404,11 +982,16 @@ pub safe func triggerColmask(pParse: Parse, pTrigger: Option[Trigger], pChanges:
     var pOpt = pTrigger;
     while (pOpt != None) {
         let p = pOpt.unwrap();
-        if (p.op == op && (trTm & p.trTm) != 0) {
+        if (p.op == op && (trTm & p.trTm) != 0 && checkColumnOverlap(p.pColumns, pChanges)) {
             if (p.bReturning) {
                 mask = 0xffffffff;
             } else {
-                panic("trigger: the columns that the schema's triggers read come with E18 s1");
+                match (getRowTrigger(pParse, p, pTab, orconf)) {
+                    Some(pPrg) => {
+                        mask = mask | (if (isNew != 0) { pPrg.newmask } else { pPrg.oldmask });
+                    }
+                    None => {}
+                }
             }
         }
         pOpt = p.pNext;
