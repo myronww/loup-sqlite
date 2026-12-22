@@ -1,21 +1,33 @@
 @mode(host.native)
 
 # sqlite.compile.trigger: trigger.c (SQLite 3.46.0), the parts the parser needs (E11): the steps of a
-# trigger's program. CREATE TRIGGER and DROP TRIGGER themselves come with E18: until then sqlite3BeginTrigger,
-# sqlite3FinishTrigger and sqlite3DropTrigger are stubs that record their calls (decision 0006).
+# trigger's program; and the RETURNING clause (E14 s2), which C codes as a trigger of its own. CREATE TRIGGER and
+# DROP TRIGGER themselves, and the programs of the schema's triggers, come with E18: until then
+# sqlite3BeginTrigger, sqlite3FinishTrigger and sqlite3DropTrigger are stubs that record their calls (decision
+# 0006), and there is no trigger but a RETURNING clause's.
 #
 # Under ALTER TABLE ... RENAME (IN_RENAME_OBJECT), C keeps a step's clauses rather than copies of them and maps
 # tokens to the objects made from them; that mode comes with alter.c and is never set until then.
 
-from sqlite.parse.tokens import (TK_SELECT, TK_INSERT, TK_UPDATE, TK_DELETE);
+from sqlite.parse.tokens import (TK_SELECT, TK_INSERT, TK_UPDATE, TK_DELETE, TK_RETURNING, TK_ASTERISK, TK_DOT, TK_ID);
 from sqlite.parse.token import (Token, tokenText);
-from sqlite.parse.context import (Parse);
+from sqlite.parse.context import (Parse, errorMsg);
 from sqlite.compile.objects import (Expr, ExprList, IdList, SrcList, Select, Upsert, TriggerStep, Table, OE_Default,
-                                    EXPRDUP_REDUCE, isView);
-from sqlite.compile.expr import (dbSpanDup, selectDup, exprListDup, exprDup, srcListDup);
+                                    EXPRDUP_REDUCE, isView, isVirtual, isHiddenColumn, SrcItem, Trigger, TRIGGER_BEFORE,
+                                    TRIGGER_AFTER, ENAME_NAME, EP_xIsSelect, EP_VarSelect, SF_Correlated,
+                                    SQLITE_AFF_REAL, NC_UBaseReg);
+from sqlite.compile.expr import (dbSpanDup, selectDup, exprListDup, exprDup, srcListDup, exprListAppend, exprStr,
+                                 exprCodeFactorable, exprAffinity);
+from sqlite.compile.walker import (NameContext, Walker, walkExprList, exprWalkNoop, selectWalkNoop, WRC_Continue);
+from sqlite.compile.resolve import (resolveExprListNames);
+from sqlite.compile.select import (selectPrep, generateColumnNames);
 from sqlite.compile.build import (hasExplicitNulls);
 from sqlite.util.ctype import (isSpace);
-from sqlite.util.util import (dequote);
+from sqlite.util.util import (dequote, strICmp);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.opcodes import (OP_RealAffinity, OP_MakeRecord, OP_NewRowid, OP_Insert);
+from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3);
 from sqlite.util.treeview import (recCall, recInt, recTok, recSrcList, recIdList, recExpr, recTriggerSteps);
 
 # The text of a step, with each space character made a plain space.
@@ -142,25 +154,264 @@ pub safe func dropTrigger(pParse: Parse, pName: Option[SrcList], noErr: int): vo
     recInt("noErr", noErr);
 }
 
-# The times (TRIGGER_BEFORE, TRIGGER_AFTER) at which pTab has triggers for op (TK_DELETE, TK_INSERT or TK_UPDATE)
-# to fire, 0 for none: C's list of those triggers is not NULL exactly when its mask is not 0. pChanges is the SET
-# list of an UPDATE (for UPDATE OF triggers), else None. The schema keeps no triggers before E18 s1 (CREATE
-# TRIGGER), nor the trigger of a RETURNING clause before the rest of E14 s2, so a table has none yet.
-# C: sqlite3TriggersExist
-pub safe func triggersExist(pParse: Parse, pTab: Table, op: int, pChanges: Option[ExprList]): int {
-    return 0;
+# The triggers of table pTab: none of the schema's until E18 s1, so at most the one of the statement's RETURNING
+# clause. That one gets its table here the first time, the table that the statement writes; it is not in the list of
+# another table, whose rows the statement also deletes or updates.
+# C: sqlite3TriggerList
+safe func triggerList(pParse: Parse, pTab: Table): Option[Trigger] {
+    match (pParse.pReturning) {
+        Some(pRet) => {
+            let pTrig = pRet.retTrig;
+            if (pTrig.op == TK_RETURNING) {
+                pTrig.table = Some(pTab.zName);
+                pTrig.pTabSchema = pTab.pSchema;
+                return Some(pTrig);
+            }
+            if (pTrig.pTabSchema == pTab.pSchema && strICmp(pTrig.table.unwrap(), pTab.zName) == 0) {
+                return Some(pTrig);
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+# The triggers of pTab, if any fires for op (TK_DELETE, TK_INSERT or TK_UPDATE), and the times (TRIGGER_BEFORE,
+# TRIGGER_AFTER) at which they do; (None, 0) if none does. pChanges is the SET list of an UPDATE (for UPDATE OF
+# triggers, which come with E18 s1), else None.
+# C: sqlite3TriggersExist and triggersReallyExist
+pub safe func triggersExist(pParse: Parse, pTab: Table, op: int, pChanges: Option[ExprList]): (Option[Trigger], int) {
+    var mask = 0;
+    let pList = triggerList(pParse, pTab);
+    var pOpt = pList;
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        if (p.op == op) {
+            mask = mask | p.trTm;
+        } else if (p.op == TK_RETURNING) {
+            # The first time a RETURNING trigger is seen, the "op" value tells us what time of trigger it should be.
+            p.op = op;
+            if (isVirtual(pTab)) {
+                if (op != TK_INSERT) {
+                    errorMsg(pParse, "%s RETURNING is not available on virtual tables",
+                             [PrintfArg.Text(textBytes(if (op == TK_DELETE) { "DELETE" } else { "UPDATE" }))]);
+                }
+                p.trTm = TRIGGER_BEFORE;
+            } else {
+                p.trTm = TRIGGER_AFTER;
+            }
+            mask = mask | p.trTm;
+        } else if (p.bReturning && p.op == TK_INSERT && op == TK_UPDATE && pParse.pToplevel == None) {
+            # Also fire a RETURNING trigger for an UPSERT
+            mask = mask | p.trTm;
+        }
+        pOpt = p.pNext;
+    }
+    return (if (mask != 0) { pList } else { None }, mask);
+}
+
+# Return true if the pExpr term from the RETURNING clause argument list is of the form "*". Raise an error if the
+# terms if of the form "table.*".
+# C: isAsteriskTerm
+safe func isAsteriskTerm(pParse: Parse, pTerm: Expr): bool {
+    if (pTerm.op == TK_ASTERISK) { return true; }
+    if (pTerm.op != TK_DOT) { return false; }
+    if (pTerm.pRight.unwrap().op != TK_ASTERISK) { return false; }
+    errorMsg(pParse, "RETURNING may not use \"TABLE.*\" wildcards", []);
+    return true;
+}
+
+# The input list pList is the list of result set terms from a RETURNING clause. The table that we are returning from
+# is pTab.
+#
+# This routine makes a copy of the pList, and at the same time expands any "*" wildcards to be the complete set of
+# columns from pTab.
+# C: sqlite3ExpandReturning
+safe func expandReturning(pParse: Parse, pList: ExprList, pTab: Table): Option[ExprList] {
+    var pNew: Option[ExprList] = None;
+    let db = pParse.db;
+    for (i in 0..pList.a.len()) {
+        let pOldExpr = pList.a[i].pExpr;
+        if (isAsteriskTerm(pParse, pOldExpr.unwrap())) {
+            for (jj in 0..pTab.nCol()) {
+                if (isHiddenColumn(pTab.aCol[jj])) { continue; }
+                let zCol = pTab.aCol[jj].zCnName;
+                pNew = exprListAppend(pParse, pNew, Some(exprStr(db, TK_ID, Some(zCol))));
+                let l = pNew.unwrap();
+                let pItem = l.a[l.a.len() - 1];
+                pItem.zEName = Some(zCol);
+                pItem.eEName = ENAME_NAME;
+            }
+        } else {
+            pNew = exprListAppend(pParse, pNew, exprDup(db, pOldExpr, 0));
+            if (pList.a[i].zEName != None) {
+                let l = pNew.unwrap();
+                let pItem = l.a[l.a.len() - 1];
+                pItem.zEName = pList.a[i].zEName;
+                pItem.eEName = pList.a[i].eEName;
+            }
+        }
+    }
+    return pNew;
+}
+
+# If the Expr node is a subquery or an EXISTS operator or an IN operator that uses a subquery, and if the subquery is
+# SF_Correlated, then mark the expression as EP_VarSelect.
+# C: sqlite3ReturningSubqueryVarSelect
+safe func returningSubqueryVarSelect(notUsed: Walker, pExpr0: Expr): int {
+    let pExpr = pExpr0;
+    if ((pExpr.flags & EP_xIsSelect) != 0 && (pExpr.pSelect.unwrap().selFlags & SF_Correlated) != 0) {
+        pExpr.flags = pExpr.flags | EP_VarSelect;
+    }
+    return WRC_Continue;
+}
+
+# If the SELECT references the table pWalker.pTab, then do two things:
+#
+#    (1) Mark the SELECT as as SF_Correlated.
+#    (2) Set pWalker.eCode to non-zero so that the caller will know that (1) has happened.
+# C: sqlite3ReturningSubqueryCorrelated
+safe func returningSubqueryCorrelated(pWalker0: Walker, pSelect0: Select): int {
+    let pWalker = pWalker0;
+    let pSelect = pSelect0;
+    let pSrc = pSelect.pSrc.unwrap();
+    for (i in 0..pSrc.a.len()) {
+        if (pSrc.a[i].pTab == pWalker.pTab) {
+            pSelect.selFlags = pSelect.selFlags | SF_Correlated;
+            pWalker.eCode = 1;
+            break;
+        }
+    }
+    return WRC_Continue;
+}
+
+# Scan the expression list that is the argument to RETURNING looking for subqueries that depend on the table which is
+# being modified in the statement that is hosting the RETURNING clause (pTab). Mark all such subqueries as
+# SF_Correlated. If the subqueries are part of an expression, mark the expression as EP_VarSelect.
+#
+# https://sqlite.org/forum/forumpost/2c83569ce8945d39
+# C: sqlite3ProcessReturningSubqueries
+safe func processReturningSubqueries(pEList: Option[ExprList], pTab: Table): void {
+    let w = Walker();
+    w.xExprCallback = exprWalkNoop;
+    w.xSelectCallback = returningSubqueryCorrelated;
+    w.hasSelectCallback = true;
+    w.pTab = Some(pTab);
+    walkExprList(w, pEList);
+    if (w.eCode != 0) {
+        w.xExprCallback = returningSubqueryVarSelect;
+        w.xSelectCallback = selectWalkNoop;
+        walkExprList(w, pEList);
+    }
+}
+
+# Generate code for the RETURNING trigger. Unlike other triggers that invoke a subprogram in the bytecode, the code
+# for RETURNING is generated in-line: it makes the row of the clause's expressions from the row in the registers from
+# regIn (the OLD row, then the NEW row), and stores it in the ephemeral table that finishCoding reads.
+# C: codeReturningTrigger
+safe func codeReturningTrigger(pParse0: Parse, pTrigger: Trigger, pTab: Table, regIn: int): void {
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let db = pParse.db;
+    if (!pParse.bReturning) {
+        # This RETURNING trigger must be for a different statement as this statement lacks a RETURNING clause.
+        return;
+    }
+    let pReturning = pParse.pReturning.unwrap();
+    let sSelect = Select();
+    let sFrom = SrcList();
+    let pItem = SrcItem();
+    pItem.pTab = Some(pTab);
+    pItem.zName = Some(pTab.zName);
+    pItem.iCursor = -1;
+    sFrom.a.push(pItem);
+    sSelect.pEList = exprListDup(pReturning.pReturnEL, 0);
+    sSelect.pSrc = Some(sFrom);
+    selectPrep(pParse, sSelect, None);
+    if (pParse.nErr == 0) {
+        generateColumnNames(pParse, sSelect);
+    }
+    let pNew = expandReturning(pParse, pReturning.pReturnEL.unwrap(), pTab);
+    if (pParse.nErr == 0) {
+        let nCol = pNew.unwrap().a.len();
+        if (pReturning.nRetCol == 0) {
+            pReturning.nRetCol = nCol;
+            pReturning.iRetCur = pParse.nTab;
+            pParse.nTab += 1;
+        }
+        let sNC = NameContext(pParse);
+        sNC.iBaseReg = regIn;
+        sNC.ncFlags = NC_UBaseReg;
+        pParse.eTriggerOp = pTrigger.op;
+        pParse.pTriggerTab = Some(pTab);
+        if (resolveExprListNames(sNC, pNew) == 0) {
+            let reg = pParse.nMem + 1;
+            processReturningSubqueries(pNew, pTab);
+            pParse.nMem += nCol + 2;
+            pReturning.iRetReg = reg;
+            for (i in 0..nCol) {
+                let pCol = pNew.unwrap().a[i].pExpr;
+                exprCodeFactorable(pParse, pCol, reg + i);
+                if (exprAffinity(pCol.unwrap()) == SQLITE_AFF_REAL) {
+                    addOp1(v, OP_RealAffinity, reg + i);
+                }
+            }
+            addOp3(v, OP_MakeRecord, reg, nCol, reg + nCol);
+            addOp2(v, OP_NewRowid, pReturning.iRetCur, reg + nCol + 1);
+            addOp3(v, OP_Insert, pReturning.iRetCur, reg + nCol, reg + nCol + 1);
+        }
+    }
+    pParse.eTriggerOp = 0;
+    pParse.pTriggerTab = None;
+}
+
+# Codes the triggers of pTrigger, the list of pTab's, that fire for op (TK_UPDATE, TK_INSERT or TK_DELETE) at trTm
+# (TRIGGER_BEFORE or TRIGGER_AFTER). The registers from reg hold the OLD row (its rowid, then its columns; unused for
+# an INSERT) and then the NEW row (unused for a DELETE). C also takes the SET list of an UPDATE, the conflict
+# resolution of the triggers' statements and where RAISE(IGNORE) goes, which only the schema's triggers need (E18 s1).
+# C: sqlite3CodeRowTrigger
+pub safe func codeRowTrigger(pParse: Parse, pTrigger: Option[Trigger], op: int, trTm: int, pTab: Table,
+                             reg: int): void {
+    var pOpt = pTrigger;
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        # Determine whether we should code this trigger. One of two choices:
+        #   1. The trigger is an exact match to the current DML statement
+        #   2. This is a RETURNING trigger for INSERT but we are currently doing the UPDATE part of an UPSERT.
+        if ((p.op == op || (p.bReturning && p.op == TK_INSERT && op == TK_UPDATE)) && p.trTm == trTm) {
+            if (!p.bReturning) {
+                panic("trigger: the schema's triggers come with E18 s1");
+            } else if (pParse.pToplevel == None) {
+                codeReturningTrigger(pParse, p, pTab, reg);
+            }
+        }
+        pOpt = p.pNext;
+    }
 }
 
 # The columns of the OLD row (isNew 0) or the NEW row (isNew 1) that the triggers of pTab at the times trTm read, as
-# a mask (every bit when one is past the 31st, and for a view). tmask is triggersExist's answer: none until E18 s1.
+# a mask (every bit when one is past the 31st, and for a view or a RETURNING clause). pTrigger is triggersExist's
+# list; pChanges, the SET list, says whether the statement is an UPDATE or a DELETE. Those of the schema's triggers
+# come with E18 s1.
 # C: sqlite3TriggerColmask
-pub safe func triggerColmask(pParse: Parse, tmask: int, pChanges: Option[ExprList], isNew: int, trTm: int,
-                             pTab: Table, orconf: int): int {
+pub safe func triggerColmask(pParse: Parse, pTrigger: Option[Trigger], pChanges: Option[ExprList], isNew: int,
+                             trTm: int, pTab: Table, orconf: int): int {
+    let op = if (pChanges != None) { TK_UPDATE } else { TK_DELETE };
+    var mask = 0;
     if (isView(pTab)) {
         return 0xffffffff;
     }
-    if (tmask != 0) {
-        panic("trigger: the columns that triggers read come with E18 s1");
+    var pOpt = pTrigger;
+    while (pOpt != None) {
+        let p = pOpt.unwrap();
+        if (p.op == op && (trTm & p.trTm) != 0) {
+            if (p.bReturning) {
+                mask = 0xffffffff;
+            } else {
+                panic("trigger: the columns that the schema's triggers read come with E18 s1");
+            }
+        }
+        pOpt = p.pNext;
     }
-    return 0;
+    return mask;
 }

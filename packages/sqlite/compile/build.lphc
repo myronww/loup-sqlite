@@ -20,7 +20,8 @@ from sqlite.db import (Sqlite3, EXTRA_SCHEMA_CHECKS, SQLITE_WriteSchema, SQLITE_
                        DBFLAG_SchemaKnownOk, schemaToIndex, schemaTableName, dbHasProperty, dbSetProperty, dbIsNamed, findDbName, writableSchema);
 from sqlite.mem.malloc import (oomFault);
 from sqlite.parse.token import (Token, tokenText, tokenInit, tokenWithN);
-from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN);
+from sqlite.parse.tokens import (TK_ID, TK_STRING, TK_COLLATE, TK_SPAN, TK_UPLUS, TK_RAISE, TK_NULL, TK_COLUMN,
+                                  TK_RETURNING);
 from sqlite.parse.context import (Parse, errorMsg, errorMsgT, errorMsgTok, inRenameObject, inSpecialParse,
                                   PARSE_MODE_DECLARE_VTAB, PARSE_MODE_NORMAL, releaseTabRefs);
 from sqlite.compile.objects import (setIdxColl, idxCollNamed, isPrimaryKeyIndex, SQLITE_JUMPIFNULL, Index, Table);
@@ -38,15 +39,16 @@ from sqlite.compile.objects import (Expr, ExprList, IdList, IdListItem, SrcItem,
                                     isView, isVirtual, isOrdinaryTable, hasRowid, isPrimaryKeyIndex, isUniqueIndex,
                                     primaryKeyIndex, tableColumnToIndex, columnExpr, columnColl, columnType,
                                     stdType, stdTypeAffinity, NC_IsCheck, NC_GenCol, NC_PartIdx, NC_IdxExpr,
-                                    SQLITE_AFF_NONE, DB_UnresetViews, COLFLAG_NOINSERT);
+                                    SQLITE_AFF_NONE, DB_UnresetViews, COLFLAG_NOINSERT, Returning, TRIGGER_AFTER);
 from sqlite.compile.expr import (nameFromToken, dbSpanDup, exprAlloc, exprDup, exprListAppend, exprListSetName,
                                  exprListSetSortOrder, exprListCheckLength, exprListDup, selectDup, exprSkipCollate,
                                  exprIsConstantOrFunction, pExpr, getVdbe, exprCode, parseToplevel,
                                  codeVerifySchema, haltConstraint);
 from sqlite.vdbe.opcodes import (OP_Halt, OP_Transaction, OP_OpenRead, OP_Null, OP_Rewind, OP_Column, OP_Ne,
-                                 OP_Rowid, OP_AddImm, OP_Copy, OP_Goto, OP_Next, OP_Integer, OP_Close);
-from sqlite.vdbe.vdbeaux import (addOp0, addOp4Int, jumpHere, usesBtree, changeP5, vdbeGoto, makeReady, loadString,
-                                 addOpList, getOp);
+                                 OP_Rowid, OP_AddImm, OP_Copy, OP_Goto, OP_Next, OP_Integer, OP_Close, OP_FkCheck,
+                                 OP_ResultRow, OP_OpenEphemeral);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4Int, jumpHere, usesBtree, changeP5,
+                                 vdbeGoto, makeReady, loadString, addOpList, getOp);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.attach import (fixInit, fixSrcList, fixSelect);
 from sqlite.compile.resolve import (resolveSelfReference);
@@ -396,7 +398,7 @@ pub safe func setCodegenMode(bOn: bool): void {
 # OP_Init jumps to), the constants factored out of its loops, and a jump back to its start; then makes it ready
 # to run. A statement with errors gets no program: SQLITE_ERROR.
 #
-# Not here yet: RETURNING (E14 s2) and the virtual tables' OP_VBegin (E23); nor the table locks of shared-cache
+# Not here yet: the virtual tables' OP_VBegin (E23); nor the table locks of shared-cache
 # mode, which a connection that is not shared never takes.
 # C: sqlite3FinishCoding
 safe func codeFinish(pParse0: Parse): void {
@@ -420,8 +422,21 @@ safe func codeFinish(pParse0: Parse): void {
     }
     match (vOpt) {
         Some(v) => {
-            if (pParse.bReturning) {
-                panic("build: sqlite3FinishCoding of a RETURNING clause comes with E17");
+            match (pParse.pReturning) {
+                Some(pReturning) => {
+                    if (pReturning.nRetCol != 0) {
+                        addOp0(v, OP_FkCheck);
+                        let addrRewind = addOp1(v, OP_Rewind, pReturning.iRetCur);
+                        let reg = pReturning.iRetReg;
+                        for (i in 0..pReturning.nRetCol) {
+                            addOp3(v, OP_Column, pReturning.iRetCur, i, reg + i);
+                        }
+                        addOp2(v, OP_ResultRow, reg, pReturning.nRetCol);
+                        addOp2(v, OP_Next, pReturning.iRetCur, addrRewind + 1);
+                        jumpHere(v, addrRewind);
+                    }
+                }
+                None => {}
             }
             addOp0(v, OP_Halt);
 
@@ -452,6 +467,15 @@ safe func codeFinish(pParse0: Parse): void {
                     pParse.okConstFactor = 0;
                     for (i in 0..pEL.a.len()) {
                         exprCode(pParse, pEL.a[i].pExpr, pEL.a[i].iConstExprReg);
+                    }
+                }
+                None => {}
+            }
+
+            match (pParse.pReturning) {
+                Some(pRet) => {
+                    if (pRet.nRetCol != 0) {
+                        addOp2(v, OP_OpenEphemeral, pRet.iRetCur, pRet.nRetCol);
                     }
                 }
                 None => {}
@@ -652,8 +676,41 @@ pub safe func reindex(pParse: Parse, pName1: Option[Token], pName2: Option[Token
     recTok("pName2", pName2);
 }
 
-# C: sqlite3AddReturning (E18)
-pub safe func addReturning(pParse: Parse, pList: Option[ExprList]): void {
+# Whether a RETURNING clause is kept for the statement's coder (the codegen oracle's mode 32768): otherwise the
+# parser's call is recorded.
+var gReturningCode: bool = false;
+
+pub safe func setReturningCode(bOn: bool): void {
+    gReturningCode = bOn;
+}
+
+# Add the RETURNING clause to the parse currently underway.
+#
+# This routine creates a special TEMP trigger that will fire for each row of the DML statement. That TEMP trigger
+# contains a single SELECT statement with a result set that is the argument of the RETURNING clause. The trigger has
+# the Trigger.bReturning flag and an opcode of TK_RETURNING instead of TK_SELECT, so that the trigger code generator
+# knows to handle it specially. The TEMP trigger is automatically removed at the end of the parse.
+#
+# When this routine is called, we do not yet know if the RETURNING clause is attached to a DELETE, INSERT, or
+# UPDATE, so construct it as a RETURNING trigger instead. It will then be converted into the appropriate type on the
+# first call to triggersExist().
+#
+# The error of a RETURNING in a trigger's own statement comes with CREATE TRIGGER (E18 s1).
+# C: sqlite3AddReturning
+pub safe func addReturning(pParse0: Parse, pList: Option[ExprList]): void {
+    let pParse = pParse0;
+    if (gReturningCode) {
+        pParse.bReturning = true;
+        let pRet = Returning();
+        pParse.pReturning = Some(pRet);
+        pRet.pReturnEL = pList;
+        let pTrig = pRet.retTrig;
+        pTrig.op = TK_RETURNING;
+        pTrig.trTm = TRIGGER_AFTER;
+        pTrig.bReturning = true;
+        pTrig.pTabSchema = Some(pParse.db.aDb[1].pSchema);
+        return;
+    }
     recCall("sqlite3AddReturning");
     recExprList("pList", pList);
 }

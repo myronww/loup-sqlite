@@ -820,7 +820,7 @@ static void katInsert(Parse *pParse, SrcList *pTabList, Select *pSelect, IdList 
   if( pUpsert ) sqlite3UpsertDelete(pParse->db, pUpsert);
 }
 static void katAddReturning(Parse *pParse, ExprList *pList){
-  if( KAT_PASS(pParse) ){ sqlite3AddReturning(pParse, pList); return; }
+  if( KAT_PASS(pParse) || (katCodegenMode & 32768) ){ sqlite3AddReturning(pParse, pList); return; }
   recCall("sqlite3AddReturning");
   recExprList("pList", pList);
   sqlite3ExprListDelete(pParse->db, pList);

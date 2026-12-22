@@ -16,9 +16,10 @@
 # OP_Insert that does the same. It does not have SQLITE_ENABLE_NULL_TRIM or SQLITE_DEBUG, so sqlite3SetMakeRecordP5,
 # sqlite3VdbeReleaseRegisters and sqlite3VdbeVerifyAbortable do nothing.
 #
-# Triggers (E18 s1) and foreign keys (E18 s2) are not here yet: the schema keeps no triggers until then
-# (triggersExist answers none) and foreign keys are off (sqlite.compile.fkey). upsert.c's sqlite3UpsertDoUpdate is
-# here too, beside the constraint checks that call it: it codes its UPDATE through sqlite.compile.hooks.
+# The schema's triggers (E18 s1) and foreign keys (E18 s2) are not here yet: the schema keeps no triggers until
+# then (triggersExist finds only a RETURNING clause) and foreign keys are off (sqlite.compile.fkey). upsert.c's
+# sqlite3UpsertDoUpdate is here too, beside the constraint checks that call it: it codes its UPDATE through
+# sqlite.compile.hooks.
 
 from sqlite.consts import (SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK, SQLITE_LIMIT_LENGTH, SQLITE_CORRUPT);
 from sqlite.db import (Sqlite3, SQLITE_IgnoreChecks, SQLITE_RecTriggers, SQLITE_ForeignKeys, schemaToIndex,
@@ -33,12 +34,13 @@ from sqlite.compile.objects import (Table, Column, Index, SrcList, Upsert, isVir
                                     OE_Rollback, OE_Abort, OE_Fail, OE_Ignore, OE_Replace, OE_Update, OE_Default,
                                     XN_ROWID, XN_EXPR, SQLITE_JUMPIFNULL, SQLITE_NOTNULL, OPFLAG_NCHANGE,
                                     OPFLAG_LASTROWID, OPFLAG_APPEND, OPFLAG_USESEEKRESULT, OPFLAG_ISNOOP,
-                                    OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE);
+                                    OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE, Trigger, TRIGGER_BEFORE, TRIGGER_AFTER);
 from sqlite.compile.whereint import (ONEPASS_OFF, ONEPASS_SINGLE, ONEPASS_MULTI);
 from sqlite.compile.walker import (Walker, walkExpr, WRC_Continue);
 from sqlite.compile.expr import (exprCodeCopy, exprCodeGeneratedColumn, exprDup, exprListDup, srcListDup,
                                  exprIfTrue, exprIfFalseDup,
-                                 getTempReg, releaseTempReg, getTempRange, releaseTempRange, haltConstraint);
+                                 exprCodeGetColumnOfTable, getTempReg, releaseTempReg, getTempRange, releaseTempRange,
+                                 haltConstraint);
 from sqlite.compile.hooks import (hookUpdate);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.cursor import (openTable, tableLock, setP4KeyInfo);
@@ -46,16 +48,16 @@ from sqlite.compile.indexkey import (generateIndexKey, resolvePartIdxLabel);
 from sqlite.compile.build import (locateTableItem, deleteTable, readOnlyShadowTables, multiWrite, uniqueConstraint,
                                   rowidConstraint);
 from sqlite.compile.select import (indexedByLookup);
-from sqlite.compile.trigger import (triggersExist);
+from sqlite.compile.trigger import (triggersExist, triggerColmask, codeRowTrigger);
 from sqlite.compile.upsert import (upsertOfIndex, upsertNextIsIPK);
-from sqlite.compile.fkey import (fkRequired, fkActions);
+from sqlite.compile.fkey import (fkRequired, fkOldmask, fkCheck, fkActions);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.util import (strICmp);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
 from sqlite.vdbe.vdbeint import (Vdbe, P4_STATIC, P4_TABLE, P4_DYNAMIC, P4_TRANSIENT, P4_INT32, P4_COLLSEQ,
                                  P5_ConstraintNotNull, P5_ConstraintCheck);
 from sqlite.vdbe.opcodes import (OP_OpenWrite, OP_FkCheck, OP_ResultRow, OP_Affinity, OP_TypeCheck, OP_MakeRecord,
-                                 OP_NotExists, OP_NotFound, OP_IdxDelete, OP_Delete, OP_NotNull, OP_HaltIfNull,
+                                 OP_NotExists, OP_NotFound, OP_Copy, OP_IdxDelete, OP_Delete, OP_NotNull, OP_HaltIfNull,
                                  OP_IsNull, OP_Integer, OP_Eq, OP_Ne, OP_Goto, OP_AddImm, OP_Null, OP_IntCopy,
                                  OP_SCopy, OP_NoConflict, OP_IdxRowid, OP_Column, OP_CursorLock, OP_CursorUnlock,
                                  OP_IfNot, OP_IdxInsert, OP_Insert, OP_SeekRowid, OP_Found, OP_Halt, OP_RealAffinity,
@@ -109,14 +111,14 @@ safe func tabIsReadOnly(pParse: Parse, pTab: Table): bool {
 }
 
 # Whether pTab may not be written, with the error that says why: a read-only table, or a view without triggers
-# to write it (bTrigger: whether it has some, other than a RETURNING clause's alone).
+# to write it (pTrigger, its list of triggers, is empty or holds a RETURNING clause's alone).
 # C: sqlite3IsReadOnly
-pub safe func isReadOnly(pParse: Parse, pTab: Table, bTrigger: bool): bool {
+pub safe func isReadOnly(pParse: Parse, pTab: Table, pTrigger: Option[Trigger]): bool {
     if (tabIsReadOnly(pParse, pTab)) {
         errorMsg(pParse, "table %s may not be modified", [PrintfArg.Text(pTab.zName)]);
         return true;
     }
-    if (isView(pTab) && !bTrigger) {
+    if (isView(pTab) && (pTrigger == None || (pTrigger.unwrap().bReturning && pTrigger.unwrap().pNext == None))) {
         errorMsg(pParse, "cannot modify %s because it is a view", [PrintfArg.Text(pTab.zName)]);
         return true;
     }
@@ -181,10 +183,13 @@ pub safe func generateRowIndexDelete(pParse: Parse, pTab: Table, iDataCur: int, 
 # Codes deleting the row of pTab whose key is in registers iPk..iPk+nPk-1 (its rowid, or the PRIMARY KEY of a
 # WITHOUT ROWID table), with its index entries. With eMode ONEPASS_OFF, cursor iDataCur is first moved to the row,
 # which may be gone already; otherwise it is there. count makes the change count; onconf is the conflict
-# resolution of the triggers' statements. The index on cursor iIdxNoSeek is at the row's entry already.
-# C: sqlite3GenerateRowDelete (pTrigger comes with E18 s1)
-pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxCur: int, iPk: int, nPk: int,
-                                count: bool, onconf: int, eMode: int, iIdxNoSeek: int): void {
+# resolution of the statements of the triggers pTrigger. The index on cursor iIdxNoSeek is at the row's entry already.
+# C: sqlite3GenerateRowDelete
+pub safe func generateRowDelete(pParse0: Parse, pTab: Table, pTrigger: Option[Trigger], iDataCur: int, iIdxCur: int,
+                                iPk: int, nPk: int, count: bool, onconf: int, eMode: int, iIdxNoSeek0: int): void {
+    let pParse = pParse0;
+    var iIdxNoSeek = iIdxNoSeek0;
+    var iOld = 0;
     let v = pParse.pVdbe.unwrap();
     # Seek cursor iCur to the row to delete. If this row no longer exists (this can happen if a trigger program has
     # already deleted it), do not attempt to delete it or fire any DELETE triggers.
@@ -194,10 +199,42 @@ pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxC
         addOp4Int(v, opSeek, iDataCur, iLabel, iPk, nPk);
     }
 
-    # The OLD row of the triggers and foreign keys, and the BEFORE triggers, come with E18: fkRequired panics
-    # when foreign keys are on.
-    if (fkRequired(pParse, pTab, None, false) != 0) {
-        panic("dml: the OLD row of a deleted row's triggers and foreign keys comes with E18");
+    # If there are any triggers to fire, allocate a range of registers to use for the old.* references in the
+    # triggers.
+    if (fkRequired(pParse, pTab, None, false) != 0 || pTrigger != None) {
+        # TODO: Could use temporary registers here. Also could attempt to avoid copying the contents of the rowid
+        # register.
+        var mask = triggerColmask(pParse, pTrigger, None, 0, TRIGGER_BEFORE | TRIGGER_AFTER, pTab, onconf);
+        mask = mask | fkOldmask(pParse, pTab);
+        iOld = pParse.nMem + 1;
+        pParse.nMem += 1 + pTab.nCol();
+
+        # Populate the OLD.* pseudo-table register array. These values will be used by any BEFORE and AFTER triggers
+        # that exist.
+        addOp2(v, OP_Copy, iPk, iOld);
+        for (iCol in 0..pTab.nCol()) {
+            if (mask == 0xffffffff || (iCol <= 31 && (mask & (1 << iCol)) != 0)) {
+                let kk = tableColumnToStorage(pTab, iCol);
+                exprCodeGetColumnOfTable(pParse, pTab, iDataCur, iCol, iOld + kk + 1);
+            }
+        }
+
+        # Invoke BEFORE DELETE trigger programs.
+        let addrStart = currentAddr(v);
+        codeRowTrigger(pParse, pTrigger, TK_DELETE, TRIGGER_BEFORE, pTab, iOld);
+
+        # If any BEFORE triggers were coded, then seek the cursor to the row to be deleted again. It may be that the
+        # BEFORE triggers moved the cursor or already deleted the row that the cursor was pointing to.
+        #
+        # Also disable the iIdxNoSeek optimization since the BEFORE trigger may have moved that cursor.
+        if (addrStart < currentAddr(v)) {
+            addOp4Int(v, opSeek, iDataCur, iLabel, iPk, nPk);
+            iIdxNoSeek = -1;
+        }
+
+        # Do FK processing. This call checks that any FK constraints that refer to this table (i.e. constraints
+        # attached to other tables) are not violated by deleting this row.
+        fkCheck(pParse, pTab, iOld, 0, None, false);
     }
 
     # Delete the index and table entries. Skip this step if pTab is really a view (in which case the only effect
@@ -222,10 +259,14 @@ pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxC
     }
 
     # Do any ON CASCADE, SET NULL or SET DEFAULT operations required to handle rows (possibly in other tables)
-    # that refer via a foreign key to the row just deleted. The AFTER triggers come with E18 s1.
-    fkActions(pParse, pTab, None, 0, None, false);
+    # that refer via a foreign key to the row just deleted.
+    fkActions(pParse, pTab, None, iOld, None, false);
 
-    # Jump here if the row had already been deleted before any BEFORE trigger programs were invoked.
+    # Invoke AFTER DELETE trigger programs.
+    codeRowTrigger(pParse, pTrigger, TK_DELETE, TRIGGER_AFTER, pTab, iOld);
+
+    # Jump here if the row had already been deleted before any BEFORE trigger programs were invoked. Or if a trigger
+    # program throws a RAISE(IGNORE) exception.
     resolveLabel(pParse, v, iLabel);
 }
 
@@ -603,7 +644,7 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
     var regTrigCnt = 0;
     var addrRecheck = 0;
     var lblRecheckOk = 0;
-    var bTrigger = false;
+    var pTrigger: Option[Trigger] = None;    # List of DELETE triggers on the table pTab
     var nReplaceTrig = 0;
 
     # pPk is the PRIMARY KEY index for WITHOUT ROWID tables and None for normal rowid tables. nPkField is the
@@ -845,8 +886,8 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
     if ((db.flags & (SQLITE_RecTriggers | SQLITE_ForeignKeys)) != 0) {
         var bReplaceTrig = false;
         if ((db.flags & SQLITE_RecTriggers) != 0) {
-            bTrigger = triggersExist(pParse, pTab, TK_DELETE, None) != 0;
-            bReplaceTrig = bTrigger || fkRequired(pParse, pTab, None, false) != 0;
+            pTrigger = triggersExist(pParse, pTab, TK_DELETE, None).0;
+            bReplaceTrig = pTrigger != None || fkRequired(pParse, pTab, None, false) != 0;
         } else {
             bReplaceTrig = fkRequired(pParse, pTab, None, false) != 0;
         }
@@ -921,7 +962,7 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
             # delete takes place).
             if (regTrigCnt != 0) {
                 multiWrite(pParse);
-                generateRowDelete(pParse, pTab, iDataCur, iIdxCur, regNewData, 1, false, OE_Replace,
+                generateRowDelete(pParse, pTab, pTrigger, iDataCur, iIdxCur, regNewData, 1, false, OE_Replace,
                                   ONEPASS_SINGLE, -1);
                 # incr trigger cnt
                 addOp2(v, OP_AddImm, regTrigCnt, 1);
@@ -1103,12 +1144,12 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
                 multiWrite(pParse);
                 nReplaceTrig += 1;
             }
-            if (bTrigger && isUpdate) {
+            if (pTrigger != None && isUpdate) {
                 addOp1(v, OP_CursorLock, iDataCur);
             }
-            generateRowDelete(pParse, pTab, iDataCur, iIdxCur, regR, nPkField, false, OE_Replace,
+            generateRowDelete(pParse, pTab, pTrigger, iDataCur, iIdxCur, regR, nPkField, false, OE_Replace,
                               if (pPk == pIdxOpt) { ONEPASS_SINGLE } else { ONEPASS_OFF }, iThisCur);
-            if (bTrigger && isUpdate) {
+            if (pTrigger != None && isUpdate) {
                 addOp1(v, OP_CursorUnlock, iDataCur);
             }
             if (regTrigCnt != 0) {
