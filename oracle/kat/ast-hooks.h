@@ -4,7 +4,7 @@
 ** port's stubs do (packages/sqlite/util/treeview.lphc), and generates no code. sqlite3MultiValues takes its
 ** UNION ALL way, and sqlite3MultiValuesEnd then has nothing to do, except in the codegen oracle's mode 4096,
 ** where both are C's own and a VALUES clause may become a co-routine, as the port's do while its coder is on.
-** In the codegen oracle's mode 32768, sqlite3Insert and sqlite3DeleteFrom are C's own too (E14).
+** In the codegen oracle's mode 32768, sqlite3Insert, sqlite3DeleteFrom and sqlite3Update are C's own too (E14).
 **
 ** The hooks own nothing: the actions free what they pass, as they do after the real calls, except where a real
 ** code generator takes ownership. Those hooks free what they were given.
@@ -782,7 +782,7 @@ static void katDeleteFrom(Parse *pParse, SrcList *pTabList, Expr *pWhere, ExprLi
 }
 static void katUpdate(Parse *pParse, SrcList *pTabList, ExprList *pChanges, Expr *pWhere, int onError,
                       ExprList *pOrderBy, Expr *pLimit, Upsert *pUpsert){
-  if( KAT_PASS(pParse) ){
+  if( KAT_PASS(pParse) || (katCodegenMode & 32768) ){
     sqlite3Update(pParse, pTabList, pChanges, pWhere, onError, pOrderBy, pLimit, pUpsert);
     return;
   }

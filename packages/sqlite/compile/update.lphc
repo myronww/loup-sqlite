@@ -1,15 +1,82 @@
 @mode(host.native)
 
-# sqlite.compile.update: update.c (SQLite 3.46.0). sqlite3Update, the UPDATE's code generator, comes with
-# E18: until then it is a stub that records its call (decision 0006).
+# sqlite.compile.update: update.c (SQLite 3.46.0): sqlite3Update, the UPDATE's code generator (E14 s2), which also
+# codes the UPDATE of an ON CONFLICT DO UPDATE (sqlite3UpsertDoUpdate, in sqlite.compile.dml, calls it through
+# sqlite.compile.hooks). UPDATE is coded while setUpdateCode is on (the codegen oracle's mode 32768); otherwise the
+# parser's call is recorded (decision 0006). sqlite3ColumnDefault is in sqlite.compile.expr. SQLite is built without
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT. Triggers and the views they make
+# writable (sqlite3MaterializeView) wait for E18, virtual tables (updateVirtualTable) for E23, RETURNING for the
+# rest of E14 s2.
+#
+# The build has SQLITE_ENABLE_PREUPDATE_HOOK, so every updated row goes through an OP_Delete, which only calls the
+# hook unless the row's key changes.
 
-from sqlite.parse.context import (Parse);
-from sqlite.compile.objects import (Expr, ExprList, SrcList, Upsert);
+from sqlite.consts import (SQLITE_DENY, SQLITE_IGNORE, SQLITE_UPDATE);
+from sqlite.parse.tokens import (TK_UPDATE, TK_ROW);
+from sqlite.parse.context import (Parse, errorMsg);
+from sqlite.compile.objects import (Expr, ExprList, SrcList, Table, Index, Upsert, hasRowid, isView,
+                                    primaryKeyIndex, tableColumnToStorage, columnExpr, exprHasProperty, selectDestInit,
+                                    EP_Subquery, NC_UUpsert, OE_Default, OE_Replace, XN_EXPR, SF_UFSrcCheck,
+                                    SF_IncludeHidden, SF_UpdateFrom, SF_OrderByReqd, SRT_Upfrom, TF_HasGenerated,
+                                    COLFLAG_PRIMKEY, COLFLAG_GENERATED, COLFLAG_VIRTUAL, SQLITE_JUMPIFNULL,
+                                    TRIGGER_BEFORE, TRIGGER_AFTER, OPFLAG_ISUPDATE, OPFLAG_ISNOOP,
+                                    OPFLAG_SAVEPOSITION);
+from sqlite.compile.walker import (NameContext);
+from sqlite.compile.resolve import (resolveExprNames);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.expr import (getVdbe, pExpr, exprDup, exprListAppend, srcListDup, exprCode, exprIfFalse,
+                                 exprCodeGetColumnOfTable, isRowid);
+from sqlite.compile.cursor import (keyInfoOfIndex);
+from sqlite.compile.indexkey import (indexAffinityStr);
+from sqlite.compile.build import (beginWriteOperation, viewGetColumnNames, multiWrite);
+from sqlite.compile.select import (selectNew, selectCode);
+from sqlite.compile.whereint import (WhereInfo, WHERE_ONEPASS_DESIRED, WHERE_ONEPASS_MULTIROW, ONEPASS_OFF,
+                                     ONEPASS_SINGLE, ONEPASS_MULTI);
+from sqlite.compile.where import (whereOkOnePass, whereUsesDeferredSeek);
+from sqlite.compile.wherecode import (whereBegin, whereEnd);
+from sqlite.compile.trigger import (triggersExist, triggerColmask);
+from sqlite.compile.fkey import (fkRequired, fkCheck, fkActions, fkOldmask);
+from sqlite.compile.dml import (srcListLookup, isReadOnly, openTableAndIndices, codeChangeCount,
+                                exprReferencesUpdatedColumn, computeGeneratedColumns, generateConstraintChecks,
+                                generateRowIndexDelete, completeInsertion);
+from sqlite.compile.insert import (autoincrementEnd);
+from sqlite.db import (SQLITE_CountRows, schemaToIndex);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.util import (strICmp, strIHash);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbeint import (P4_TABLE);
+from sqlite.vdbe.opcodes import (OP_Integer, OP_Null, OP_OpenEphemeral, OP_FinishSeek, OP_AddImm, OP_MakeRecord,
+                                 OP_IdxInsert, OP_Insert, OP_Once, OP_NotFound, OP_NotExists, OP_Rewind, OP_RowData,
+                                 OP_Rowid, OP_Next, OP_OpenWrite, OP_IsNull, OP_Column, OP_MustBeInt, OP_Copy,
+                                 OP_Delete);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, countChanges, changeToNoop,
+                                 changeP5, appendP4KeyInfo, appendP4Table, currentAddr, jumpHereOrPopInst,
+                                 makeLabel, resolveLabel);
 from sqlite.util.treeview import (recCall, recInt, recSrcList, recExpr, recExprList, recUpsert, recWith);
 
-# C: sqlite3Update (E18)
+# Whether the parser's call of sqlite3Update codes the statement (setUpdateCode): the codegen oracle's mode 32768
+# does. Otherwise the call is recorded (decision 0006).
+var gUpdateCode: bool = false;
+
+pub safe func setUpdateCode(bOn: bool): void {
+    gUpdateCode = bOn;
+}
+
+# The parser's call of sqlite3Update: UPDATE OR onError pTabList SET pChanges WHERE pWhere, where the terms of
+# pTabList after the first are the FROM clause. With setUpdateCode on, the statement is coded (updateCode);
+# otherwise the call is recorded.
+# C: sqlite3Update
 pub safe func update(pParse: Parse, pTabList: Option[SrcList], pChanges: Option[ExprList], pWhere: Option[Expr],
                      onError: int, pOrderBy: Option[ExprList], pLimit: Option[Expr], pUpsert: Option[Upsert]): void {
+    if (gUpdateCode) {
+        match (pTabList) {
+            Some(pSrc) => {
+                updateCode(pParse, pSrc, pChanges, pWhere, onError, pUpsert);
+            }
+            None => {}
+        }
+        return;
+    }
     recCall("sqlite3Update");
     recSrcList("pTabList", pTabList);
     recExprList("pChanges", pChanges);
@@ -19,4 +86,784 @@ pub safe func update(pParse: Parse, pTabList: Option[SrcList], pChanges: Option[
     recExpr("pLimit", pLimit);
     recUpsert("pUpsert", pUpsert);
     recWith("pParse->pWith", pParse.pWith);
+}
+
+# Check to see if column iCol of index pIdx references any of the columns defined by aXRef and chngRowid. Return
+# true if it does and false if not. This is an optimization. False-positives are a performance degradation, but
+# false-negatives can result in a corrupt index and incorrect answers.
+#
+# aXRef[j] will be non-negative if column j of the original table is being updated. chngRowid will be true if the
+# rowid of the table is being updated.
+# C: indexColumnIsBeingUpdated
+safe func indexColumnIsBeingUpdated(pIdx: Index, iCol: int, aXRef: list[int], chngRowid: bool): bool {
+    let iIdxCol = pIdx.aiColumn[iCol];
+    if (iIdxCol >= 0) {
+        return aXRef[iIdxCol] >= 0;
+    }
+    if (iIdxCol != XN_EXPR) {
+        panic("update: an index of the rowid");
+    }
+    return exprReferencesUpdatedColumn(pIdx.aColExpr.unwrap().a[iCol].pExpr, aXRef, chngRowid);
+}
+
+# Check to see if index pIdx is a partial index whose conditional expression might change values due to an UPDATE.
+# Return true if the index is subject to change and false if the index is guaranteed to be unchanged. This is an
+# optimization, as indexColumnIsBeingUpdated is, whose aXRef and chngRowid it takes.
+# C: indexWhereClauseMightChange
+safe func indexWhereClauseMightChange(pIdx: Index, aXRef: list[int], chngRowid: bool): bool {
+    if (pIdx.pPartIdxWhere == None) {
+        return false;
+    }
+    return exprReferencesUpdatedColumn(pIdx.pPartIdxWhere, aXRef, chngRowid);
+}
+
+# An expression of type TK_ROW with iColumn set to iCol+1. The resolver will modify the expression to be a
+# TK_COLUMN reading column iCol of the first table in the source-list (pSrc.a[0]).
+# C: exprRowColumn
+safe func exprRowColumn(pParse: Parse, iCol: int): Option[Expr] {
+    let pRet = pExpr(pParse, TK_ROW, None, None);
+    match (pRet) {
+        Some(e0) => {
+            let e = e0;
+            e.iColumn = iCol + 1;
+        }
+        None => {}
+    }
+    return pRet;
+}
+
+# Codes the query of an UPDATE ... FROM:
+#
+#   SELECT <other-columns>, pChanges FROM pTabList WHERE pWhere
+#
+# and writes the results to the ephemeral table already opened as cursor iEph. None of pChanges, pTabList or pWhere
+# are modified by this function.
+#
+# If the table is a WITHOUT ROWID table, then argument pPk must be its PRIMARY KEY. In this case <other-columns> are
+# the primary key columns of the table, in order. The results of the query are written to ephemeral table iEph as
+# index keys, using OP_IdxInsert.
+#
+# Otherwise <other-columns> is the table's rowid, which is used as the integer key in iEph, and the remaining fields
+# make up the table record. (For a view, C selects all its columns: E18. For a virtual table, its rowid: E23.)
+# C: updateFromSelect
+safe func updateFromSelect(pParse: Parse, iEph: int, pPk: Option[Index], pChanges: ExprList, pTabList: SrcList,
+                           pWhere: Option[Expr]): void {
+    let db = pParse.db;
+    let pSrcOpt = srcListDup(Some(pTabList), 0);
+    let pWhere2 = exprDup(db, pWhere, 0);
+
+    # C gives back the copy's reference to the table here, which the port's srcListDup does not take
+    let pItem0 = pSrcOpt.unwrap().a[0];
+    pItem0.iCursor = -1;
+    pItem0.pTab = None;
+
+    var pList: Option[ExprList] = None;
+    var nPk = -1;
+    match (pPk) {
+        Some(pk) => {
+            nPk = pk.nKeyCol;
+            for (i in 0..nPk) {
+                pList = exprListAppend(pParse, pList, exprRowColumn(pParse, pk.aiColumn[i]));
+            }
+        }
+        None => {
+            pList = exprListAppend(pParse, None, pExpr(pParse, TK_ROW, None, None));
+        }
+    }
+    for (i in 0..pChanges.a.len()) {
+        pList = exprListAppend(pParse, pList, exprDup(db, pChanges.a[i].pExpr, 0));
+    }
+    let pSelectOpt = selectNew(pParse, pList, pSrcOpt, pWhere2, None, None, None,
+                               SF_UFSrcCheck | SF_IncludeHidden | SF_UpdateFrom, None);
+    match (pSelectOpt) {
+        Some(s0) => {
+            let pSelect = s0;
+            pSelect.selFlags = pSelect.selFlags | SF_OrderByReqd;
+            let dest = selectDestInit(SRT_Upfrom, iEph);
+            dest.iSDParm2 = nPk;
+            selectCode(pParse, pSelect, dest);
+        }
+        None => {}
+    }
+}
+
+# Codes UPDATE OR onError pTabList SET pChanges WHERE pWhere, or with pUpsert, the UPDATE of an ON CONFLICT DO
+# UPDATE: of the one row at which the INSERT's cursors are.
+#
+#   UPDATE OR IGNORE tbl SET a=b, c=d FROM tbl2... WHERE e<5 AND f NOT NULL;
+#          \_______/ \_/     \______/      \_____/       \________________/
+#           onError   |      pChanges         |                pWhere
+#                     \_______________________/
+#                               pTabList
+# C: sqlite3Update
+pub safe func updateCode(pParse: Parse, pTabList: SrcList, pChanges: Option[ExprList], pWhere: Option[Expr],
+                         onError: int, pUpsert: Option[Upsert]): void {
+    if (pParse.nErr != 0) {
+        return;
+    }
+    # Locate the table which we want to update.
+    match (srcListLookup(pParse, pTabList)) {
+        Some(pTab) => {
+            match (pChanges) {
+                Some(l) => {
+                    updateRows(pParse, pTabList, pTab, l, pWhere, onError, pUpsert);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# Finds the column of pTab that each term of the SET list pChanges changes, resolving the term's expression with sNC
+# unless there is a FROM clause (nChangeFrom), and asks the authorizer. aXRef[i] is set to the index in pChanges of
+# the term for column i. Returns whether all is well, whether the PRIMARY KEY of a WITHOUT ROWID table changes,
+# whether the rowid does, and the index of the term that changes the rowid (-1 for none).
+# C: sqlite3Update
+safe func updateColumns(pParse0: Parse, sNC: NameContext, pTab: Table, pPk: Option[Index], pChanges: ExprList,
+                        nChangeFrom: int, iDb: int, edits aXRef: list[int]): (bool, bool, bool, int) {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let nCol = pTab.nCol();
+    var chngPk = false;
+    var chngRowid = false;
+    var iRowidExpr = -1;
+    for (i in 0..pChanges.a.len()) {
+        let zEName = pChanges.a[i].zEName.unwrap();
+        let hCol = strIHash(zEName);
+        # If this is an UPDATE with a FROM clause, do not resolve expressions here. The call to sqlite3Select()
+        # below will do that.
+        if (nChangeFrom == 0 && resolveExprNames(sNC, pChanges.a[i].pExpr) != 0) {
+            return (false, chngPk, chngRowid, iRowidExpr);
+        }
+        var j = 0;
+        while (j < nCol) {
+            let pCol = pTab.aCol[j];
+            if (pCol.hName == hCol && strICmp(pCol.zCnName, zEName) == 0) {
+                if (j == pTab.iPKey) {
+                    chngRowid = true;
+                    iRowidExpr = i;
+                } else if (pPk != None && (pCol.colFlags & COLFLAG_PRIMKEY) != 0) {
+                    chngPk = true;
+                } else if ((pCol.colFlags & COLFLAG_GENERATED) != 0) {
+                    errorMsg(pParse, "cannot UPDATE generated column \"%s\"", [PrintfArg.Text(pCol.zCnName)]);
+                    return (false, chngPk, chngRowid, iRowidExpr);
+                }
+                aXRef[j] = i;
+                break;
+            }
+            j += 1;
+        }
+        if (j >= nCol) {
+            if (pPk == None && isRowid(zEName)) {
+                j = -1;
+                chngRowid = true;
+                iRowidExpr = i;
+            } else {
+                errorMsg(pParse, "no such column: %s", [PrintfArg.Text(zEName)]);
+                pParse.checkSchema = 1;
+                return (false, chngPk, chngRowid, iRowidExpr);
+            }
+        }
+        let zCol = if (j < 0) { textBytes("ROWID") } else { pTab.aCol[j].zCnName };
+        let rc = authCheck(pParse, SQLITE_UPDATE, Some(pTab.zName), Some(zCol), Some(db.aDb[iDb].zDbSName));
+        if (rc == SQLITE_DENY) {
+            return (false, chngPk, chngRowid, iRowidExpr);
+        } else if (rc == SQLITE_IGNORE && j >= 0) {
+            # (C writes aXRef[-1] for the name ROWID, outside the array)
+            aXRef[j] = -1;
+        }
+    }
+    return (true, chngPk, chngRowid, iRowidExpr);
+}
+
+# Codes the UPDATE of pTab, the first table of pTabList (updateCode has the other parameters).
+# C: sqlite3Update
+safe func updateRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pChanges: ExprList, pWhere: Option[Expr],
+                     onError: int, pUpsert: Option[Upsert]): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let nCol = pTab.nCol();
+    let iDb = schemaToIndex(db, pTab.pSchema);
+
+    # Figure out if we have any triggers and if the table being updated is a view.
+    let tmask = triggersExist(pParse, pTab, TK_UPDATE, Some(pChanges));
+    let bTrigger = tmask != 0;
+
+    # If there was a FROM clause, set nChangeFrom to the number of expressions in the change-list. Otherwise, set it
+    # to 0. There cannot be a FROM clause if this function is being called to generate code for part of an UPSERT
+    # statement.
+    let nChangeFrom = if (pTabList.a.len() > 1) { pChanges.a.len() } else { 0 };
+
+    if (viewGetColumnNames(pParse, pTab) != 0) {
+        return;
+    }
+    if (isReadOnly(pParse, pTab, bTrigger)) {
+        return;
+    }
+    # A view is writable only through its INSTEAD OF triggers (isReadOnly refuses it without them), which come with
+    # E18, with the view's authorization context and sqlite3MaterializeView. So pTab is a table from here on.
+    if (isView(pTab)) {
+        panic("update: updating a view through its INSTEAD OF triggers comes with E18");
+    }
+
+    # Allocate a cursors for the main database table and for all indices. The index cursors might not be used, but
+    # if they are used they need to occur right after the database cursor. So go ahead and allocate enough space,
+    # just in case.
+    let iBaseCur = pParse.nTab;
+    pParse.nTab += 1;
+    var iDataCur = iBaseCur;
+    var iIdxCur = iDataCur + 1;
+    let pPk = if (hasRowid(pTab)) { None } else { primaryKeyIndex(pTab) };
+    var nIdx = 0;
+    var pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        if (pPk == pIdxOpt) {
+            iDataCur = pParse.nTab;
+        }
+        pParse.nTab += 1;
+        nIdx += 1;
+        pIdxOpt = pIdxOpt.unwrap().pNext;
+    }
+    match (pUpsert) {
+        Some(u) => {
+            # On an UPSERT, reuse the same cursors already opened by INSERT
+            iDataCur = u.iDataCur;
+            iIdxCur = u.iIdxCur;
+            pParse.nTab = iBaseCur;
+        }
+        None => {}
+    }
+    pTabList.a[0].iCursor = iDataCur;
+
+    # aXRef[i] is the index in pChanges.a of an expression for the i-th column of the table, -1 if the i-th column is
+    # not changed. aRegIdx[i] is the register of the record of the i-th index (0 if it is not needed), and after them
+    # that of the table's record. aToOpen says which of the table (first) and its indexes to open.
+    var aXRef: list[int] = [];
+    for (i in 0..nCol) {
+        aXRef.push(-1);
+    }
+    var aRegIdx: list[int] = [];
+    var aToOpen: list[bool] = [];
+    for (i in 0..nIdx + 1) {
+        aToOpen.push(true);
+    }
+    aToOpen.push(false);
+
+    # Initialize the name-context
+    let sNC = NameContext(pParse);
+    sNC.pSrcList = Some(pTabList);
+    sNC.pUpsert = pUpsert;
+    sNC.ncFlags = NC_UUpsert;
+
+    # Begin generating code.
+    if (getVdbe(pParse) == None) {
+        return;
+    }
+    let v = pParse.pVdbe.unwrap();
+
+    # Resolve the column names in all the expressions of the of the UPDATE statement. Also find the column index for
+    # each column to be updated in the pChanges array. For each column to be updated, make sure we have
+    # authorization to change that column.
+    let rCols = updateColumns(pParse, sNC, pTab, pPk, pChanges, nChangeFrom, iDb, edits: aXRef);
+    if (!rCols.0) {
+        return;
+    }
+    let chngPk = rCols.1;
+    let chngRowid = rCols.2;
+    let iRowidExpr = rCols.3;
+    let chngKey = chngRowid || chngPk;
+
+    # Mark generated columns as changing if their generator expressions reference any changing column. The actual
+    # aXRef[] value for generated expressions is not used, other than to check to see that it is non-negative, so
+    # the value of aXRef[] for generated columns can be set to any non-negative number. We use 99999 so that the
+    # value is obvious when looking at aXRef[] in a symbolic debugger.
+    if ((pTab.tabFlags & TF_HasGenerated) != 0) {
+        var bProgress = true;
+        while (bProgress) {
+            bProgress = false;
+            for (i in 0..nCol) {
+                if (aXRef[i] >= 0) {
+                    continue;
+                }
+                if ((pTab.aCol[i].colFlags & COLFLAG_GENERATED) == 0) {
+                    continue;
+                }
+                if (exprReferencesUpdatedColumn(columnExpr(pTab, pTab.aCol[i]), aXRef, chngRowid)) {
+                    aXRef[i] = 99999;
+                    bProgress = true;
+                }
+            }
+        }
+    }
+
+    # The SET expressions are not actually used inside the WHERE loop. So reset the colUsed mask. (C sets it to all
+    # columns for a virtual table: E23.)
+    pTabList.a[0].colUsed = 0;
+
+    let hasFK = fkRequired(pParse, pTab, Some(aXRef), chngKey);
+
+    # There is one entry in the aRegIdx[] array for each index on the table being updated. Fill in aRegIdx[] with a
+    # register number that will hold the key for accessing each index.
+    var bReplace = onError == OE_Replace;
+    pIdxOpt = pTab.pIndex;
+    while (pIdxOpt != None) {
+        let pIdx = pIdxOpt.unwrap();
+        var reg = 0;
+        if (chngKey || hasFK > 1 || pIdxOpt == pPk || indexWhereClauseMightChange(pIdx, aXRef, chngRowid)) {
+            pParse.nMem += 1;
+            reg = pParse.nMem;
+            pParse.nMem += pIdx.nColumn;
+        } else {
+            for (i in 0..pIdx.nKeyCol) {
+                if (indexColumnIsBeingUpdated(pIdx, i, aXRef, chngRowid)) {
+                    pParse.nMem += 1;
+                    reg = pParse.nMem;
+                    pParse.nMem += pIdx.nColumn;
+                    if (onError == OE_Default && pIdx.onError == OE_Replace) {
+                        bReplace = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if (reg == 0) {
+            aToOpen[aRegIdx.len() + 1] = false;
+        }
+        aRegIdx.push(reg);
+        pIdxOpt = pIdx.pNext;
+    }
+    let nAllIdx = aRegIdx.len();
+    # Register storing the table record
+    pParse.nMem += 1;
+    aRegIdx.push(pParse.nMem);
+    if (bReplace) {
+        # If REPLACE conflict resolution might be invoked, open cursors on all indexes in case they are needed to
+        # delete records.
+        for (i in 0..nIdx + 1) {
+            aToOpen[i] = true;
+        }
+    }
+
+    if (pParse.nested == 0) {
+        countChanges(v);
+    }
+    beginWriteOperation(pParse, if (bTrigger || hasFK != 0) { 1 } else { 0 }, iDb);
+
+    # Allocate required registers. For now, regRowSet and aRegIdx[nAllIdx] share the same register. If regRowSet
+    # turns out to be needed, then aRegIdx[nAllIdx] will be reallocated. aRegIdx[nAllIdx] is the register in which
+    # the main table record is written. regRowSet holds the RowSet for the two-pass update algorithm.
+    let regRowSet = aRegIdx[nAllIdx];
+    pParse.nMem += 1;
+    let regOldRowid = pParse.nMem;
+    var regNewRowid = regOldRowid;
+    var regOld = 0;
+    if (chngPk || bTrigger || hasFK != 0) {
+        regOld = pParse.nMem + 1;
+        pParse.nMem += nCol;
+    }
+    if (chngKey || bTrigger || hasFK != 0) {
+        pParse.nMem += 1;
+        regNewRowid = pParse.nMem;
+    }
+    let regNew = pParse.nMem + 1;
+    pParse.nMem += nCol;
+
+    # Resolve the column names in all the expressions in the WHERE clause. (A virtual table is updated separately,
+    # by updateVirtualTable: E23. isReadOnly refuses it until then.)
+    if (nChangeFrom == 0 && resolveExprNames(sNC, pWhere) != 0) {
+        return;
+    }
+
+    # Jump to labelBreak to abandon further processing of this UPDATE
+    let labelBreak = makeLabel(pParse);
+    var labelContinue = labelBreak;
+
+    # Not an UPSERT. Normal processing. Begin by initialize the count of updated rows
+    var regRowCount = 0;
+    if ((db.flags & SQLITE_CountRows) != 0 && pParse.pTriggerTab == None && pParse.nested == 0
+        && !pParse.bReturning && pUpsert == None) {
+        pParse.nMem += 1;
+        regRowCount = pParse.nMem;
+        addOp2(v, OP_Integer, 0, regRowCount);
+    }
+
+    var iEph = 0;       # Ephemeral table holding all primary key values
+    var addrOpen = 0;   # Address of OP_OpenEphemeral
+    var nPk = 0;        # Number of components of the PRIMARY KEY
+    var iPk = 0;        # First of nPk cells holding PRIMARY KEY value
+    var regKey = 0;     # composite PRIMARY KEY value
+    var nKey = 0;       # Number of elements in regKey for WITHOUT ROWID
+    if (nChangeFrom == 0 && hasRowid(pTab)) {
+        addOp3(v, OP_Null, 0, regRowSet, regOldRowid);
+        iEph = pParse.nTab;
+        pParse.nTab += 1;
+        addrOpen = addOp3(v, OP_OpenEphemeral, iEph, 0, regRowSet);
+    } else {
+        match (pPk) {
+            Some(pk) => {
+                nPk = pk.nKeyCol;
+            }
+            None => {}
+        }
+        iPk = pParse.nMem + 1;
+        pParse.nMem += nPk;
+        pParse.nMem += nChangeFrom;
+        pParse.nMem += 1;
+        regKey = pParse.nMem;
+        if (pUpsert == None) {
+            let nEphCol = nPk + nChangeFrom;
+            iEph = pParse.nTab;
+            pParse.nTab += 1;
+            if (pPk != None) {
+                addOp3(v, OP_Null, 0, iPk, iPk + nPk - 1);
+            }
+            addrOpen = addOp2(v, OP_OpenEphemeral, iEph, nEphCol);
+            match (pPk) {
+                Some(pk) => {
+                    match (keyInfoOfIndex(pParse, pk)) {
+                        Some(k0) => {
+                            let pKeyInfo = k0;
+                            pKeyInfo.nAllField = nEphCol;
+                            appendP4KeyInfo(v, pKeyInfo);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+            if (nChangeFrom != 0) {
+                updateFromSelect(pParse, iEph, pPk, pChanges, pTabList, pWhere);
+            }
+        }
+    }
+
+    var eOnePass = ONEPASS_OFF;
+    var bFinishSeek = true;     # The OP_FinishSeek opcode is needed
+    var aiCurOnePass0 = -1;     # The write cursors opened by WHERE_ONEPASS
+    var aiCurOnePass1 = -1;
+    var pWInfo: Option[WhereInfo] = None;
+    if (nChangeFrom != 0) {
+        multiWrite(pParse);
+        nKey = nPk;
+        regKey = iPk;
+    } else {
+        if (pUpsert != None) {
+            # If this is an UPSERT, then all cursors have already been opened by the outer INSERT and the data cursor
+            # should be pointing at the row that is to be updated. So bypass the code that searches for the row(s)
+            # to be updated.
+            eOnePass = ONEPASS_SINGLE;
+            exprIfFalse(pParse, pWhere, labelBreak, SQLITE_JUMPIFNULL);
+            bFinishSeek = false;
+        } else {
+            # Begin the database scan.
+            #
+            # Do not consider a single-pass strategy for a multi-row update if there is anything that might disrupt
+            # the cursor being used to do the UPDATE:
+            #   (1) This is a nested UPDATE
+            #   (2) There are triggers
+            #   (3) There are FOREIGN KEY constraints
+            #   (4) There are REPLACE conflict handlers
+            #   (5) There are subqueries in the WHERE clause
+            var flags = WHERE_ONEPASS_DESIRED;
+            var bSubquery = false;
+            match (pWhere) {
+                Some(w) => {
+                    bSubquery = exprHasProperty(w, EP_Subquery);
+                }
+                None => {}
+            }
+            if (pParse.nested == 0 && !bTrigger && hasFK == 0 && !chngKey && !bReplace && !bSubquery) {
+                flags = flags | WHERE_ONEPASS_MULTIROW;
+            }
+            pWInfo = whereBegin(pParse, pTabList, pWhere, None, None, None, flags, iIdxCur);
+            if (pWInfo == None) {
+                return;
+            }
+
+            # A one-pass strategy that might update more than one row may not be used if any column of the index used
+            # for the scan is being updated. Otherwise, if there is an index on "b", statements like the following
+            # could create an infinite loop:
+            #
+            #   UPDATE t1 SET b=b+1 WHERE b>?
+            #
+            # Fall back to ONEPASS_OFF if where.c has selected a ONEPASS_MULTI strategy that uses an index for which
+            # one or more columns are being updated.
+            let r = whereOkOnePass(pWInfo.unwrap());
+            eOnePass = r.0;
+            aiCurOnePass0 = r.1;
+            aiCurOnePass1 = r.2;
+            bFinishSeek = whereUsesDeferredSeek(pWInfo.unwrap()) != 0;
+            if (eOnePass != ONEPASS_SINGLE) {
+                multiWrite(pParse);
+                if (eOnePass == ONEPASS_MULTI) {
+                    let iCur = aiCurOnePass1;
+                    if (iCur >= 0 && iCur != iDataCur && aToOpen[iCur - iBaseCur]) {
+                        eOnePass = ONEPASS_OFF;
+                    }
+                }
+            }
+        }
+
+        match (pPk) {
+            Some(pk) => {
+                # Read the PK of the current row into an array of registers. In ONEPASS_OFF mode, serialize the array
+                # into a record and store it in the ephemeral table. Or, in ONEPASS_SINGLE or MULTI mode, change the
+                # OP_OpenEphemeral instruction to a Noop (the ephemeral table is not required) and leave the PK
+                # fields in the array of registers.
+                for (i in 0..nPk) {
+                    exprCodeGetColumnOfTable(pParse, pTab, iDataCur, pk.aiColumn[i], iPk + i);
+                }
+                if (eOnePass != ONEPASS_OFF) {
+                    if (addrOpen != 0) {
+                        changeToNoop(v, addrOpen);
+                    }
+                    nKey = nPk;
+                    regKey = iPk;
+                } else {
+                    addOp4(v, OP_MakeRecord, iPk, nPk, regKey, Some(indexAffinityStr(pk)), nPk);
+                    addOp4Int(v, OP_IdxInsert, iEph, regKey, iPk, nPk);
+                }
+            }
+            None => {
+                # Read the rowid of the current row of the WHERE scan. In ONEPASS_OFF mode, write the rowid into the
+                # FIFO. In either of the one-pass modes, leave it in register regOldRowid.
+                addOp2(v, OP_Rowid, iDataCur, regOldRowid);
+                if (eOnePass == ONEPASS_OFF) {
+                    pParse.nMem += 1;
+                    aRegIdx[nAllIdx] = pParse.nMem;
+                    addOp3(v, OP_Insert, iEph, regRowSet, regOldRowid);
+                } else if (addrOpen != 0) {
+                    changeToNoop(v, addrOpen);
+                }
+            }
+        }
+    }
+
+    var addrTop = 0;    # VDBE instruction address of the start of the loop
+    if (pUpsert == None) {
+        if (nChangeFrom == 0 && eOnePass != ONEPASS_MULTI) {
+            whereEnd(pWInfo.unwrap());
+        }
+
+        # Open every index that needs updating.
+        if (eOnePass != ONEPASS_OFF) {
+            if (aiCurOnePass0 >= 0) {
+                aToOpen[aiCurOnePass0 - iBaseCur] = false;
+            }
+            if (aiCurOnePass1 >= 0) {
+                aToOpen[aiCurOnePass1 - iBaseCur] = false;
+            }
+        }
+        var addrOnce = 0;
+        if (eOnePass == ONEPASS_MULTI && nIdx - (if (aiCurOnePass1 >= 0) { 1 } else { 0 }) > 0) {
+            addrOnce = addOp0(v, OP_Once);
+        }
+        openTableAndIndices(pParse, pTab, OP_OpenWrite, 0, iBaseCur, Some(aToOpen));
+        if (addrOnce != 0) {
+            jumpHereOrPopInst(v, addrOnce);
+        }
+
+        # Top of the update loop
+        if (eOnePass != ONEPASS_OFF) {
+            if (aiCurOnePass0 != iDataCur && aiCurOnePass1 != iDataCur) {
+                addOp4Int(v, OP_NotFound, iDataCur, labelBreak, regKey, nKey);
+            }
+            if (eOnePass != ONEPASS_SINGLE) {
+                labelContinue = makeLabel(pParse);
+            }
+            addOp2(v, OP_IsNull, if (pPk != None) { regKey } else { regOldRowid }, labelBreak);
+        } else if (pPk != None || nChangeFrom != 0) {
+            labelContinue = makeLabel(pParse);
+            addOp2(v, OP_Rewind, iEph, labelBreak);
+            addrTop = currentAddr(v);
+            if (nChangeFrom != 0) {
+                if (pPk != None) {
+                    for (i in 0..nPk) {
+                        addOp3(v, OP_Column, iEph, i, iPk + i);
+                    }
+                    addOp4Int(v, OP_NotFound, iDataCur, labelContinue, iPk, nPk);
+                } else {
+                    addOp2(v, OP_Rowid, iEph, regOldRowid);
+                    addOp3(v, OP_NotExists, iDataCur, labelContinue, regOldRowid);
+                }
+            } else {
+                addOp2(v, OP_RowData, iEph, regKey);
+                addOp4Int(v, OP_NotFound, iDataCur, labelContinue, regKey, 0);
+            }
+        } else {
+            addOp2(v, OP_Rewind, iEph, labelBreak);
+            labelContinue = makeLabel(pParse);
+            addrTop = addOp2(v, OP_Rowid, iEph, regOldRowid);
+            addOp3(v, OP_NotExists, iDataCur, labelContinue, regOldRowid);
+        }
+    }
+
+    # If the rowid value will change, set register regNewRowid to contain the new value. If the rowid is not being
+    # modified, then regNewRowid is the same register as regOldRowid, which is already populated.
+    if (chngRowid) {
+        if (nChangeFrom == 0) {
+            exprCode(pParse, pChanges.a[iRowidExpr].pExpr, regNewRowid);
+        } else {
+            addOp3(v, OP_Column, iEph, iRowidExpr, regNewRowid);
+        }
+        addOp1(v, OP_MustBeInt, regNewRowid);
+    }
+
+    # Compute the old pre-UPDATE content of the row being changed, if that information is needed
+    if (chngPk || hasFK != 0 || bTrigger) {
+        var oldmask = if (hasFK != 0) { fkOldmask(pParse, pTab) } else { 0 };
+        oldmask = oldmask | triggerColmask(pParse, tmask, Some(pChanges), 0, TRIGGER_BEFORE | TRIGGER_AFTER, pTab,
+                                           onError);
+        for (i in 0..nCol) {
+            let k = tableColumnToStorage(pTab, i) + regOld;
+            if (oldmask == 0xffffffff || (i < 32 && (oldmask & (1 << i)) != 0)
+                || (pTab.aCol[i].colFlags & COLFLAG_PRIMKEY) != 0) {
+                exprCodeGetColumnOfTable(pParse, pTab, iDataCur, i, k);
+            } else {
+                addOp2(v, OP_Null, 0, k);
+            }
+        }
+        if (!chngRowid && pPk == None) {
+            addOp2(v, OP_Copy, regOldRowid, regNewRowid);
+        }
+    }
+
+    # Populate the array of registers beginning at regNew with the new row data. This array is used to check
+    # constants, create the new table and index records, and as the values for any new.* references made by triggers.
+    #
+    # If there are one or more BEFORE triggers, then do not populate the registers associated with columns that are
+    # (a) not modified by this UPDATE statement and (b) not accessed by new.* references. The values for registers
+    # not modified by the UPDATE must be reloaded from the database after the BEFORE triggers are fired anyway (as
+    # the trigger may have modified them). So not loading those that are not going to be used eliminates some
+    # redundant opcodes.
+    let newmask = triggerColmask(pParse, tmask, Some(pChanges), 1, TRIGGER_BEFORE, pTab, onError);
+    var k = regNew;
+    for (i in 0..nCol) {
+        let colFlags = pTab.aCol[i].colFlags;
+        if (i == pTab.iPKey) {
+            addOp2(v, OP_Null, 0, k);
+        } else if ((colFlags & COLFLAG_GENERATED) != 0) {
+            if ((colFlags & COLFLAG_VIRTUAL) != 0) {
+                k -= 1;
+            }
+        } else {
+            let j = aXRef[i];
+            if (j >= 0) {
+                if (nChangeFrom != 0) {
+                    addOp3(v, OP_Column, iEph, nPk + j, k);
+                } else {
+                    exprCode(pParse, pChanges.a[j].pExpr, k);
+                }
+            } else if ((tmask & TRIGGER_BEFORE) == 0 || i > 31 || (newmask & (1 << i)) != 0) {
+                # This branch loads the value of a column that will not be changed into a register. This is done if
+                # there are no BEFORE triggers, or if there are one or more BEFORE triggers that use this value via a
+                # new.* reference in a trigger program.
+                exprCodeGetColumnOfTable(pParse, pTab, iDataCur, i, k);
+                bFinishSeek = false;
+            } else {
+                addOp2(v, OP_Null, 0, k);
+            }
+        }
+        k += 1;
+    }
+    if ((pTab.tabFlags & TF_HasGenerated) != 0) {
+        computeGeneratedColumns(pParse, regNew, pTab);
+    }
+
+    # Fire any BEFORE UPDATE triggers. This happens before constraints are verified. One could argue that this is
+    # wrong.
+    if ((tmask & TRIGGER_BEFORE) != 0) {
+        panic("update: BEFORE triggers come with E18 s1");
+    }
+
+    # Do constraint checks.
+    bReplace = generateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur, regNewRowid, regOldRowid, chngKey,
+                                        onError, labelContinue, Some(aXRef), None);
+
+    # If REPLACE conflict handling may have been used, or if the PK of the row is changing, then the
+    # generateConstraintChecks() above may have moved cursor iDataCur. Reseek it.
+    if (bReplace || chngKey) {
+        if (pPk != None) {
+            addOp4Int(v, OP_NotFound, iDataCur, labelContinue, regKey, nKey);
+        } else {
+            addOp3(v, OP_NotExists, iDataCur, labelContinue, regOldRowid);
+        }
+    }
+
+    # Do FK constraint checks.
+    if (hasFK != 0) {
+        fkCheck(pParse, pTab, regOldRowid, 0, Some(aXRef), chngKey);
+    }
+
+    # Delete the index entries associated with the current record.
+    generateRowIndexDelete(pParse, pTab, iDataCur, iIdxCur, Some(aRegIdx), -1);
+
+    # We must run the OP_FinishSeek opcode to resolve a prior OP_DeferredSeek if there is any possibility that there
+    # have been no OP_Column opcodes since the OP_DeferredSeek was issued. But we want to avoid the OP_FinishSeek if
+    # possible, as running it costs CPU cycles.
+    if (bFinishSeek) {
+        addOp1(v, OP_FinishSeek, iDataCur);
+    }
+
+    # If changing the rowid value, or if there are foreign key constraints to process, delete the old record.
+    # Otherwise, add a noop OP_Delete to invoke the pre-update hook.
+    #
+    # That (regNew==regnewRowid+1) is true is also important for the pre-update hook. If the caller invokes
+    # preupdate_new(), the returned value is copied from memory cell (regNewRowid+1+iCol), where iCol is the column
+    # index supplied by the user.
+    addOp3(v, OP_Delete, iDataCur,
+           OPFLAG_ISUPDATE | (if (hasFK > 1 || chngKey) { 0 } else { OPFLAG_ISNOOP }), regNewRowid);
+    if (eOnePass == ONEPASS_MULTI) {
+        changeP5(v, OPFLAG_SAVEPOSITION);
+    }
+    if (pParse.nested == 0) {
+        appendP4Table(v, pTab, P4_TABLE);
+    }
+
+    if (hasFK != 0) {
+        fkCheck(pParse, pTab, 0, regNewRowid, Some(aXRef), chngKey);
+    }
+
+    # Insert the new index entries and the new record.
+    completeInsertion(pParse, pTab, iDataCur, iIdxCur, regNewRowid, aRegIdx,
+                      OPFLAG_ISUPDATE | (if (eOnePass == ONEPASS_MULTI) { OPFLAG_SAVEPOSITION } else { 0 }), false,
+                      false);
+
+    # Do any ON CASCADE, SET NULL or SET DEFAULT operations required to handle rows (possibly in other tables) that
+    # refer via a foreign key to the row just updated.
+    if (hasFK != 0) {
+        fkActions(pParse, pTab, Some(pChanges), regOldRowid, Some(aXRef), chngKey);
+    }
+
+    # Increment the row counter
+    if (regRowCount != 0) {
+        addOp2(v, OP_AddImm, regRowCount, 1);
+    }
+
+    # The AFTER triggers come with E18 s1
+
+    # Repeat the above with the next record to be updated, until all record selected by the WHERE clause have been
+    # updated.
+    if (eOnePass == ONEPASS_SINGLE) {
+        # Nothing to do at end-of-loop for a single-pass
+    } else if (eOnePass == ONEPASS_MULTI) {
+        resolveLabel(pParse, v, labelContinue);
+        whereEnd(pWInfo.unwrap());
+    } else {
+        resolveLabel(pParse, v, labelContinue);
+        addOp2(v, OP_Next, iEph, addrTop);
+    }
+    resolveLabel(pParse, v, labelBreak);
+
+    # Update the sqlite_sequence table by storing the content of the maximum rowid counter values recorded while
+    # inserting into autoincrement tables.
+    if (pParse.nested == 0 && pParse.pTriggerTab == None && pUpsert == None) {
+        autoincrementEnd(pParse);
+    }
+
+    # Return the number of rows that were changed, if we are tracking that information.
+    if (regRowCount != 0) {
+        codeChangeCount(v, regRowCount, "rows updated");
+    }
 }

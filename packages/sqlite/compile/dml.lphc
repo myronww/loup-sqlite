@@ -17,10 +17,10 @@
 # sqlite3VdbeReleaseRegisters and sqlite3VdbeVerifyAbortable do nothing.
 #
 # Triggers (E18 s1) and foreign keys (E18 s2) are not here yet: the schema keeps no triggers until then
-# (triggersExist answers none) and foreign keys are off (sqlite.compile.fkey). ON CONFLICT DO UPDATE codes an
-# UPDATE, which comes with E14 s2, and so do UPDATE's arguments here (aiChng, regOldData).
+# (triggersExist answers none) and foreign keys are off (sqlite.compile.fkey). upsert.c's sqlite3UpsertDoUpdate is
+# here too, beside the constraint checks that call it: it codes its UPDATE through sqlite.compile.hooks.
 
-from sqlite.consts import (SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK, SQLITE_LIMIT_LENGTH);
+from sqlite.consts import (SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK, SQLITE_LIMIT_LENGTH, SQLITE_CORRUPT);
 from sqlite.db import (Sqlite3, SQLITE_IgnoreChecks, SQLITE_RecTriggers, SQLITE_ForeignKeys, schemaToIndex,
                        writableSchema);
 from sqlite.parse.tokens import (TK_COLUMN, TK_DELETE);
@@ -29,15 +29,17 @@ from sqlite.compile.objects import (Table, Column, Index, SrcList, Upsert, isVir
                                     isPrimaryKeyIndex, primaryKeyIndex, tableColumnToStorage, tableColumnToIndex,
                                     columnExpr, TF_Readonly, TF_Shadow, TF_Strict, TF_HasStored, TF_HasGenerated,
                                     TF_HasNotNull, COLFLAG_VIRTUAL, COLFLAG_STORED, COLFLAG_GENERATED,
-                                    COLFLAG_NOTAVAIL, COLFLAG_BUSY, SQLITE_AFF_NONE, SQLITE_AFF_BLOB, OE_None,
+                                    COLFLAG_NOTAVAIL, COLFLAG_BUSY, SQLITE_AFF_NONE, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, OE_None,
                                     OE_Rollback, OE_Abort, OE_Fail, OE_Ignore, OE_Replace, OE_Update, OE_Default,
                                     XN_ROWID, XN_EXPR, SQLITE_JUMPIFNULL, SQLITE_NOTNULL, OPFLAG_NCHANGE,
                                     OPFLAG_LASTROWID, OPFLAG_APPEND, OPFLAG_USESEEKRESULT, OPFLAG_ISNOOP,
                                     OPFLAG_SAVEPOSITION, OPFLAG_AUXDELETE);
 from sqlite.compile.whereint import (ONEPASS_OFF, ONEPASS_SINGLE, ONEPASS_MULTI);
 from sqlite.compile.walker import (Walker, walkExpr, WRC_Continue);
-from sqlite.compile.expr import (exprCodeCopy, exprCodeGeneratedColumn, exprDup, exprIfTrue, exprIfFalseDup,
+from sqlite.compile.expr import (exprCodeCopy, exprCodeGeneratedColumn, exprDup, exprListDup, srcListDup,
+                                 exprIfTrue, exprIfFalseDup,
                                  getTempReg, releaseTempReg, getTempRange, releaseTempRange, haltConstraint);
+from sqlite.compile.hooks import (hookUpdate);
 from sqlite.compile.callback import (locateCollSeq);
 from sqlite.compile.cursor import (openTable, tableLock, setP4KeyInfo);
 from sqlite.compile.indexkey import (generateIndexKey, resolvePartIdxLabel);
@@ -50,13 +52,14 @@ from sqlite.compile.fkey import (fkRequired, fkActions);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.util import (strICmp);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
-from sqlite.vdbe.vdbeint import (Vdbe, P4_TABLE, P4_DYNAMIC, P4_TRANSIENT, P4_INT32, P4_COLLSEQ,
+from sqlite.vdbe.vdbeint import (Vdbe, P4_STATIC, P4_TABLE, P4_DYNAMIC, P4_TRANSIENT, P4_INT32, P4_COLLSEQ,
                                  P5_ConstraintNotNull, P5_ConstraintCheck);
 from sqlite.vdbe.opcodes import (OP_OpenWrite, OP_FkCheck, OP_ResultRow, OP_Affinity, OP_TypeCheck, OP_MakeRecord,
                                  OP_NotExists, OP_NotFound, OP_IdxDelete, OP_Delete, OP_NotNull, OP_HaltIfNull,
                                  OP_IsNull, OP_Integer, OP_Eq, OP_Ne, OP_Goto, OP_AddImm, OP_Null, OP_IntCopy,
                                  OP_SCopy, OP_NoConflict, OP_IdxRowid, OP_Column, OP_CursorLock, OP_CursorUnlock,
-                                 OP_IfNot, OP_IdxInsert, OP_Insert, OPFLG_JUMP, opcodeProperty);
+                                 OP_IfNot, OP_IdxInsert, OP_Insert, OP_SeekRowid, OP_Found, OP_Halt, OP_RealAffinity,
+                                 OPFLG_JUMP, opcodeProperty);
 from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4Coll, addOp4Table,
                                  changeP4, changeP5, appendP4, appendP4Table, getOp, getLastOp, currentAddr,
                                  jumpHere, makeLabel, resolveLabel, vdbeGoto, setNumCols, setColName, mayAbort);
@@ -193,7 +196,7 @@ pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxC
 
     # The OLD row of the triggers and foreign keys, and the BEFORE triggers, come with E18: fkRequired panics
     # when foreign keys are on.
-    if (fkRequired(pParse, pTab)) {
+    if (fkRequired(pParse, pTab, None, false) != 0) {
         panic("dml: the OLD row of a deleted row's triggers and foreign keys comes with E18");
     }
 
@@ -220,7 +223,7 @@ pub safe func generateRowDelete(pParse: Parse, pTab: Table, iDataCur: int, iIdxC
 
     # Do any ON CASCADE, SET NULL or SET DEFAULT operations required to handle rows (possibly in other tables)
     # that refer via a foreign key to the row just deleted. The AFTER triggers come with E18 s1.
-    fkActions(pParse, pTab, 0);
+    fkActions(pParse, pTab, None, 0, None, false);
 
     # Jump here if the row had already been deleted before any BEFORE trigger programs were invoked.
     resolveLabel(pParse, v, iLabel);
@@ -477,11 +480,91 @@ pub safe func codeWithoutRowidPreupdate(pParse: Parse, pTab: Table, iCur: int, r
     releaseTempReg(pParse, r);
 }
 
-# ON CONFLICT DO UPDATE codes an UPDATE (update.c), which comes with E14 s2.
-# C: sqlite3UpsertDoUpdate
-safe func upsertDoUpdate(pParse: Parse, pUpsert: Option[Upsert], pTab: Table, pIdx: Option[Index],
+# Codes the UPDATE of an ON CONFLICT DO UPDATE: that of the clause of pUpsert0 that applies to the constraint that
+# failed, index pIdx (None: the INTEGER PRIMARY KEY), whose cursor iCur is at the conflicting row. The table's cursor
+# is first moved to that row.
+# C: sqlite3UpsertDoUpdate (upsert.c)
+safe func upsertDoUpdate(pParse0: Parse, pUpsert0: Option[Upsert], pTab: Table, pIdx: Option[Index],
                          iCur: int): void {
-    panic("dml: ON CONFLICT DO UPDATE comes with E14 s2");
+    let pParse = pParse0;
+    let v = pParse.pVdbe.unwrap();
+    let pTop = pUpsert0.unwrap();
+    let iDataCur = pTop.iDataCur;
+    let pUpsertOpt = upsertOfIndex(pUpsert0, pIdx);
+    let pUpsert = pUpsertOpt.unwrap();
+    if (pIdx != None && iCur != iDataCur) {
+        if (hasRowid(pTab)) {
+            let regRowid = getTempReg(pParse);
+            addOp2(v, OP_IdxRowid, iCur, regRowid);
+            addOp3(v, OP_SeekRowid, iDataCur, 0, regRowid);
+            releaseTempReg(pParse, regRowid);
+        } else {
+            let pPk = primaryKeyIndex(pTab).unwrap();
+            let nPk = pPk.nKeyCol;
+            let iPk = pParse.nMem + 1;
+            pParse.nMem += nPk;
+            for (i in 0..nPk) {
+                let k = tableColumnToIndex(pIdx.unwrap(), pPk.aiColumn[i]);
+                addOp3(v, OP_Column, iCur, k, iPk + i);
+            }
+            let addr = addOp4Int(v, OP_Found, iDataCur, 0, iPk, nPk);
+            addOp4(v, OP_Halt, SQLITE_CORRUPT, OE_Abort, 0, Some(textBytes("corrupt database")), P4_STATIC);
+            mayAbort(pParse);
+            jumpHere(v, addr);
+        }
+    }
+    # pUpsert does not own pTop.pUpsertSrc - the outer INSERT statement does. So we have to make a copy before
+    # passing it down into sqlite3Update()
+    let pSrc = srcListDup(pTop.pUpsertSrc, 0).unwrap();
+    # excluded.* columns of type REAL need to be converted to a hard real
+    for (i in 0..pTab.nCol()) {
+        if (pTab.aCol[i].affinity == SQLITE_AFF_REAL) {
+            addOp1(v, OP_RealAffinity, pTop.regData + i);
+        }
+    }
+    hookUpdate(pParse, pSrc, exprListDup(pUpsert.pUpsertSet, 0), exprDup(pParse.db, pUpsert.pUpsertWhere, 0),
+               OE_Abort, pUpsertOpt);
+}
+
+# A CHECK constraint uses a changing column, or references the ROWID
+# C: CKCNSTRNT_COLUMN, CKCNSTRNT_ROWID
+const CKCNSTRNT_COLUMN: int = 0x01;
+const CKCNSTRNT_ROWID: int = 0x02;
+
+# The walker's expression callback of exprReferencesUpdatedColumn: notes in eCode whether the expression reads a
+# column that changes, or the rowid.
+# C: checkConstraintExprNode
+safe func checkConstraintExprNode(pWalker0: Walker, pExpr: Expr): int {
+    let pWalker = pWalker0;
+    if (pExpr.op == TK_COLUMN) {
+        if (pExpr.iColumn >= 0) {
+            if (pWalker.aiCol[pExpr.iColumn] >= 0) {
+                pWalker.eCode = pWalker.eCode | CKCNSTRNT_COLUMN;
+            }
+        } else {
+            pWalker.eCode = pWalker.eCode | CKCNSTRNT_ROWID;
+        }
+    }
+    return WRC_Continue;
+}
+
+# Whether pExpr, a CHECK constraint, an index's expression or WHERE clause, or a generated column, reads what an
+# UPDATE changes: a column i with aiChng[i] >= 0, or the rowid when chngRowid is set.
+# C: sqlite3ExprReferencesUpdatedColumn
+pub safe func exprReferencesUpdatedColumn(pExpr: Option[Expr], aiChng: list[int], chngRowid: bool): bool {
+    let w = Walker();
+    w.xExprCallback = checkConstraintExprNode;
+    # A list parameter must not be stored in a field as given (ask B13)
+    var aiCol: list[int] = [];
+    for (i in 0..aiChng.len()) {
+        aiCol.push(aiChng[i]);
+    }
+    w.aiCol = aiCol;
+    walkExpr(w, pExpr);
+    if (!chngRowid) {
+        w.eCode = w.eCode & bnot CKCNSTRNT_ROWID;
+    }
+    return w.eCode != 0;
 }
 
 # Codes the checks of the constraints of pTab for the new row in registers regNewData (its rowid; for an UPDATE
@@ -490,7 +573,7 @@ safe func upsertDoUpdate(pParse: Parse, pUpsert: Option[Upsert], pTab: Table, pI
 # clause says (overrideError, when not OE_Default, overrides them; the ON CONFLICT clauses of an upsert pUpsert
 # apply to the constraints they name). OE_Ignore jumps to ignoreDest; OE_Replace deletes the rows in the way. The
 # record of each index whose register in aRegIdx is not 0 is made into that register, and the table's record
-# into the register after them, for completeInsertion. aiChng (UPDATE: E14 s2) says which columns change. Returns
+# into the register after them, for completeInsertion. aiChng, for an UPDATE, says which columns change. Returns
 # whether a REPLACE may delete rows.
 #
 # UNIQUE and PRIMARY KEY constraints are checked in this order: those of ON CONFLICT DO UPDATE first, then
@@ -624,8 +707,15 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
                 onError = if (overrideError != OE_Default) { overrideError } else { OE_Abort };
                 for (i in 0..pCheck.a.len()) {
                     let pExpr = pCheck.a[i].pExpr;
-                    if (aiChng != None) {
-                        panic("dml: the CHECK constraints of an UPDATE come with E14 s2");
+                    match (aiChng) {
+                        Some(a) => {
+                            if (!exprReferencesUpdatedColumn(pExpr, a, pkChng)) {
+                                # The check constraints do not reference any of the columns being updated so there
+                                # is no point it verifying the check constraint
+                                continue;
+                            }
+                        }
+                        None => {}
                     }
                     if (!bAffinityDone) {
                         tableAffinity(v, pTab, regNewData + 1);
@@ -755,10 +845,10 @@ pub safe func generateConstraintChecks(pParse0: Parse, pTab: Table, aRegIdx: lis
     if ((db.flags & (SQLITE_RecTriggers | SQLITE_ForeignKeys)) != 0) {
         var bReplaceTrig = false;
         if ((db.flags & SQLITE_RecTriggers) != 0) {
-            bTrigger = triggersExist(pParse, pTab, TK_DELETE) != 0;
-            bReplaceTrig = bTrigger || fkRequired(pParse, pTab);
+            bTrigger = triggersExist(pParse, pTab, TK_DELETE, None) != 0;
+            bReplaceTrig = bTrigger || fkRequired(pParse, pTab, None, false) != 0;
         } else {
-            bReplaceTrig = fkRequired(pParse, pTab);
+            bReplaceTrig = fkRequired(pParse, pTab, None, false) != 0;
         }
         if (bReplaceTrig) {
             # Replace triggers might exist. Allocate the counter and initialize it to zero.
