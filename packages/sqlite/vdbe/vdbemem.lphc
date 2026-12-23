@@ -24,8 +24,8 @@
 # is above this module, in sqlite.vdbe.vdbeapi, which installs the call here (decision 0007).
 #
 # Not here yet, each with its first user:
-# - pointer values (sqlite3VdbeMemSetPointer) and sqlite3ValueIsOfClass: the API and JSON (E24, E20);
-#   sqlite3_free and sqlite3RCStrUnref destructors, which sqlite3VdbeMemZeroTerminateIfAble recognises;
+# - pointer values (sqlite3VdbeMemSetPointer): the API (E24); the sqlite3_free destructor, which
+#   sqlite3VdbeMemZeroTerminateIfAble recognises;
 # - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset: the b-tree (E08);
 # - the STAT4 functions (valueFromFunction, sqlite3Stat4*) are in sqlite.compile.stat4: they need the index's
 #   KeyInfo and the definitions of functions, which are above this module, and they hand valueFromExpr the
@@ -40,7 +40,8 @@ from sqlite.mem.malloc import (dbMallocRaw, dbReallocOrFree, dbFree, tooBigToPar
 from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, move, fill, compare, resize, putList);
 from sqlite.util.util import (atoF, atoi64, int64ToText, realToI64, decOrHexToI64, hexToBlob);
 from sqlite.util.utf import (readUtf8, writeUtf8, writeUtf16le, writeUtf16be);
-from sqlite.util.printf import (snprintf, PrintfArg, StrAccum);
+from sqlite.util.printf import (snprintf, PrintfArg, StrAccum, RCStr, rcStrUnref);
+from sqlite.funcs.jsonobj import (JsonString);
 from sqlite.util.rowset import (RowSet);
 from sqlite.compile.objects import (FuncDef, Expr, EP_IntValue, affinityOfType);
 from sqlite.parse.tokens import (TK_UPLUS, TK_SPAN, TK_REGISTER, TK_CAST, TK_UMINUS, TK_INTEGER, TK_FLOAT, TK_STRING,
@@ -111,6 +112,8 @@ pub class Xdel {
     # XDEL_FUNC: the destructor. A plain field, not an Option: Some(f) of a closure parameter takes no reference
     # natively (B8).
     pub var f: fn(ByteBuf): void = noDestructor;
+    # The RCStr that the bytes are, if the destructor is sqlite3RCStrUnref.
+    pub var pRCStr: Option[RCStr] = None;
 }
 
 # The destructor of an Xdel or Mem that has none (C: xDel unused unless MEM_Dyn).
@@ -142,6 +145,17 @@ pub safe func xdelFunc(f: fn(ByteBuf): void): Xdel {
     let x = Xdel();
     x.kind = XDEL_FUNC;
     x.f = f;
+    return x;
+}
+
+# C: sqlite3RCStrUnref, as the destructor of the bytes of p
+pub safe func xdelRCStr(p: RCStr): Xdel {
+    let x = Xdel();
+    x.kind = XDEL_FUNC;
+    x.f = func(b: ByteBuf): void {
+        rcStrUnref(p);
+    };
+    x.pRCStr = Some(p);
     return x;
 }
 
@@ -215,6 +229,8 @@ pub enum AggCtx {
     Nth(p: NthValueCtx),
     Ntile(p: NtileCtx),
     Last(p: LastValueCtx),
+    # json_group_array() and json_group_object()
+    Json(p: JsonString),
 }
 
 # C: struct sqlite3_value (Mem)
@@ -235,6 +251,8 @@ pub class Mem {
     pub var uTemp: int = 0;               # Transient storage for serial_type in OP_MakeRecord
     pub var zMalloc: ByteBuf = gNoBuf;    # Space to hold MEM_Str or MEM_Blob if szMalloc>0
     pub var xDel: fn(ByteBuf): void = noDestructor;   # Destructor for Mem.z - only valid if MEM_Dyn
+    # The RCStr that Mem.z is, if xDel is sqlite3RCStrUnref - only valid if MEM_Dyn
+    pub var pRCStr: Option[RCStr] = None;
     # The charge of a Mem made by valueNew (C allocates the Mem itself), released by valueFree.
     pub var selfCharge: int = 0;
     # The aggregate context, of an aggregate that has one of these (MEM_Agg).
@@ -365,7 +383,11 @@ pub safe func memZeroTerminateIfAble(edits pMem: Mem): void {
     if (pMem.enc != SQLITE_UTF8) { return; }
     if (isNoBuf(pMem.z)) { return; }
     if ((pMem.flags & MEM_Dyn) != 0) {
-        # C: for the sqlite3_free and sqlite3RCStrUnref destructors only, which a custom destructor never is.
+        # C: also for the sqlite3_free destructor, if its allocation has the room.
+        if (pMem.pRCStr != None) {
+            # Blindly assume that all RCStr objects are zero-terminated
+            pMem.flags = pMem.flags | MEM_Term;
+        }
         return;
     } else if (pMem.szMalloc >= pMem.n + 1) {
         putByte(edits: pMem.z, pMem.zOff + pMem.n, 0);
@@ -819,9 +841,20 @@ pub safe func memMove(edits pTo: Mem, edits pFrom: Mem): void {
     pTo.uTemp = pFrom.uTemp;
     pTo.zMalloc = pFrom.zMalloc;
     pTo.xDel = pFrom.xDel;
+    pTo.pRCStr = pFrom.pRCStr;
     pFrom.flags = MEM_Null;
     pFrom.szMalloc = 0;
     pFrom.zMalloc = gNoBuf;
+}
+
+# The RCStr that pVal's string or blob is, None if it is none.
+# C: sqlite3ValueIsOfClass(pVal, sqlite3RCStrUnref)
+pub func valueRCStr(pVal: Mem): Option[RCStr] {
+    if ((pVal.flags & (MEM_Str | MEM_Blob)) == 0 || (pVal.flags & MEM_Dyn) == 0) { return None; }
+    match (pVal.pRCStr) {
+        Some(p) => { return Some(p); }
+        None => { return None; }
+    }
 }
 
 # The length of the string at z[off]: to its zero terminator (one zero byte in UTF-8, two on an even boundary
@@ -911,6 +944,7 @@ pub safe func memSetStr(edits pMem: Mem, z0: Option[ByteBuf], off: int, n: int, 
             pMem.szMalloc = xDel.charge;
         } else {
             pMem.xDel = xDel.f;
+            pMem.pRCStr = xDel.pRCStr;
             flags = flags | (if (xDel.kind == XDEL_STATIC) { MEM_Static } else { MEM_Dyn });
         }
     }

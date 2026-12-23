@@ -1,17 +1,3479 @@
 @mode(host.native)
 
-# Port of json.c (SQLite 3.46.0 amalgamation). So far the table of its functions, which the compiler needs to
-# resolve their names; the functions themselves come with E20.
+# Port of json.c (SQLite 3.46.0 amalgamation): the JSON functions and their aggregates, on JSON text and on JSONB.
+#
+# This file began as an extension in ext/misc/json1.c in 2015. That extension proved so useful that it has now been
+# moved into the core.
+#
+# The original design stored all JSON as pure text, canonical RFC-8259. Support for JSON-5 extensions was added with
+# version 3.42.0 (2023-05-16). All generated JSON text still conforms strictly to RFC-8259, but text with JSON-5
+# extensions is accepted as input.
+#
+# Beginning with version 3.45.0 (circa 2024-01-01), these routines also accept BLOB values that have JSON encoded using
+# a binary representation called "JSONB". The name JSONB comes from PostgreSQL, however the on-disk format SQLite JSONB
+# is completely different and incompatible with PostgreSQL JSONB.
+#
+# Decoding and interpreting JSONB is still O(N) where N is the size of the input, the same as text JSON. However, the
+# constant of proportionality for JSONB is much smaller due to faster parsing. The size of each element in JSONB is
+# encoded in its header, so there is no need to search for delimiters using persnickety syntax rules. JSONB seems to be
+# about 3x faster than text JSON as a result. JSONB is also tends to be slightly smaller than text JSON, by 5% or 10%,
+# but there are corner cases where JSONB can be slightly larger. So you are not far mistaken to say that a JSONB blob
+# is the same size as the equivalent RFC-8259 text.
+#
+#
+# THE JSONB ENCODING:
+#
+# Every JSON element is encoded in JSONB as a header and a payload. The header is between 1 and 9 bytes in size. The
+# payload is zero or more bytes.
+#
+# The lower 4 bits of the first byte of the header determines the element type:
+#
+#    0:   NULL
+#    1:   TRUE
+#    2:   FALSE
+#    3:   INT        -- RFC-8259 integer literal
+#    4:   INT5       -- JSON5 integer literal
+#    5:   FLOAT      -- RFC-8259 floating point literal
+#    6:   FLOAT5     -- JSON5 floating point literal
+#    7:   TEXT       -- Text literal acceptable to both SQL and JSON
+#    8:   TEXTJ      -- Text containing RFC-8259 escapes
+#    9:   TEXT5      -- Text containing JSON5 and/or RFC-8259 escapes
+#   10:   TEXTRAW    -- Text containing unescaped syntax characters
+#   11:   ARRAY
+#   12:   OBJECT
+#
+# The other three possible values (13-15) are reserved for future enhancements.
+#
+# The upper 4 bits of the first byte determine the size of the header and sometimes also the size of the payload. If X
+# is the first byte of the element and if X>>4 is between 0 and 11, then the payload will be that many bytes in size and
+# the header is exactly one byte in size. Other four values for X>>4 (12-15) indicate that the header is more than one
+# byte in size and that the payload size is determined by the remainder of the header, interpreted as a unsigned
+# big-endian integer.
+#
+#   Value of X>>4         Size integer        Total header size
+#   -------------     --------------------    -----------------
+#        12           1 byte (0-255)                2
+#        13           2 byte (0-65535)              3
+#        14           4 byte (0-4294967295)         5
+#        15           8 byte (0-1.8e19)             9
+#
+# The payload size need not be expressed in its minimal form. For example, if the payload size is 10, the size can be
+# expressed in any of 5 different ways: (1) (X>>4)==10, (2) (X>>4)==12 following by on 0x0a byte, (3) (X>>4)==13
+# followed by 0x00 and 0x0a, (4) (X>>4)==14 followed by 0x00 0x00 0x00 0x0a, or (5) (X>>4)==15 followed by 7 bytes of
+# 0x00 and a single byte of 0x0a. The shorter forms are preferred, of course, but sometimes when generating JSONB, the
+# payload size is not known in advance and it is convenient to reserve sufficient header space to cover the largest
+# possible payload size and then come back later and patch up the size when it becomes known, resulting in a non-minimal
+# encoding.
+#
+# The value (X>>4)==15 is not actually used in the current implementation (as SQLite is currently unable handle BLOBs
+# larger than about 2GB) but is included in the design to allow for future enhancements.
+#
+# The payload follows the header. NULL, TRUE, and FALSE have no payload and their payload size must always be zero. The
+# payload for INT, INT5, FLOAT, FLOAT5, TEXT, TEXTJ, TEXT5, and TEXTROW is text. Note that the "..." or '...' delimiters
+# are omitted from the various text encodings. The payload for ARRAY and OBJECT is a list of additional elements that
+# are the content for the array or object. The payload for an OBJECT must be an even number of elements. The first
+# element of each pair is the label and must be of type TEXT, TEXTJ, TEXT5, or TEXTRAW.
+#
+# A valid JSONB blob consists of a single element, as described above. Usually this will be an ARRAY or OBJECT element
+# which has many more elements as its content. But the overall blob is just a single element.
+#
+# Input validation for JSONB blobs simply checks that the element type code is between 0 and 12 and that the total size
+# of the element (header plus payload) is the same as the size of the BLOB. If those checks are true, the BLOB is
+# assumed to be JSONB and processing continues. Errors are only raised if some other miscoding is discovered during
+# processing.
+#
+# Additional information can be found in the doc/jsonb.md file of the canonical SQLite source tree.
+#
+#
+# In the port:
+# - A C pointer into a text or blob is a (ByteBuf, offset) pair. Past the end of its buffer a byte reads as 0, where C
+#   reads a terminator, or in a malformed blob whatever follows it: blobAt, jsonAt and textAt.
+# - A JsonString has no function context: an allocation that fails notes it in the connection at once, and
+#   jsonReturnString or the function itself reports it to the context.
+# - A JsonParse that C has on the stack is an object that is charged nothing (its charge is 0).
+#
+# Left out: the table-valued functions json_each and json_tree, which are virtual tables (E23), and what only a debug
+# build has (json_parse() and jsonDebugPrintBlob).
 
-from sqlite.consts import (SQLITE_SUBTYPE, SQLITE_RESULT_SUBTYPE, SQLITE_UTF8, SQLITE_DETERMINISTIC);
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_UTF8, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB,
+                           SQLITE_NULL, SQLITE_SUBTYPE, SQLITE_RESULT_SUBTYPE, SQLITE_DETERMINISTIC);
+from sqlite.db import (Sqlite3);
 from sqlite.compile.objects import (FuncDef, JFUNCTION, WAGGREGATE);
 from sqlite.compile.callback import (insertBuiltinFuncs);
+from sqlite.funcs.args import (bytesOf, textAt, resultErrorS, resultTextS);
+from sqlite.funcs.jsonobj import (JsonString, JsonParse, JsonCache, JSON_ZSPACE, JSTRING_OOM, JSTRING_MALFORMED,
+                                  JSTRING_ERR);
+from sqlite.mem.malloc import (dbMallocRaw, dbRealloc, dbFree, oomFault);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, move, compare, resize, textBytes);
+from sqlite.util.ctype import (isAlnum, isDigit, isXdigit, isJsonId1, isJsonId2, hexToInt);
+from sqlite.util.printf import (PrintfArg, RCStr, mprintf, snprintf, rcStrRef, rcStrUnref, rcStrCharge, rcStrRecharge);
+from sqlite.util.utf import (utf8ReadLimited, writeUtf8);
+from sqlite.util.util import (atoF, decOrHexToI64);
+from sqlite.vdbe.vdbemem import (Mem, AggCtx, valueType, valueRCStr, xdelStatic, xdelTransient, xdelDynamic, xdelRCStr);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, AuxPtr);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueBlob, valueBytes, valueDouble, valueInt64,
+                                 valueSubtype, valueTextUtf8, resultBlob, resultDouble, resultError, resultErrorNomem,
+                                 resultInt, resultInt64, resultNull, resultSubtype, resultText, resultText64, userData,
+                                 contextDbHandle, aggregateContext, getAuxdata, setAuxdata);
 
-# C: JSON_JSON, JSON_SQL, JSON_ISSET, JSON_BLOB (the flags of a JSON function's user data)
-pub const JSON_JSON: int = 0x01;
-pub const JSON_SQL: int = 0x02;
-pub const JSON_ISSET: int = 0x04;
-pub const JSON_BLOB: int = 0x08;
+# JSONB element types
+const JSONB_NULL: int = 0;      # "null"
+const JSONB_TRUE: int = 1;      # "true"
+const JSONB_FALSE: int = 2;     # "false"
+const JSONB_INT: int = 3;       # integer acceptable to JSON and SQL
+const JSONB_INT5: int = 4;      # integer in 0x000 notation
+const JSONB_FLOAT: int = 5;     # float acceptable to JSON and SQL
+const JSONB_FLOAT5: int = 6;    # float with JSON5 extensions
+const JSONB_TEXT: int = 7;      # Text compatible with both JSON and SQL
+const JSONB_TEXTJ: int = 8;     # Text with JSON escapes
+const JSONB_TEXT5: int = 9;     # Text with JSON-5 escape
+const JSONB_TEXTRAW: int = 10;  # SQL text that needs escaping for JSON
+const JSONB_ARRAY: int = 11;    # An array
+const JSONB_OBJECT: int = 12;   # An object
+
+# Human-readable names for the JSONB values. The index for each string must correspond to the JSONB_* integer above.
+let jsonbType: list[string] = ["null", "true", "false", "integer", "integer", "real", "real", "text", "text", "text",
+                               "text", "array", "object", "", "", "", ""];
+
+# C: jsonIsspace
+func jsonIsspace(x: int): bool {
+    return x == 0x20 || x == 0x0a || x == 0x0d || x == 0x09;
+}
+
+# False for the characters that are special to JSON: control characters, '"' and '\\' and '\''. Actually, '\'' is not
+# special to canonical JSON, but it is special in JSON-5, so we include it in the set of special characters.
+# C: jsonIsOk
+func jsonIsOk(c: int): bool {
+    return c >= 0x20 && c != 0x22 && c != 0x27 && c != 0x5c;
+}
+
+# Magic number used for the JSON parse cache in sqlite3_get_auxdata()
+const JSON_CACHE_ID: int = -429938;    # Cache entry
+const JSON_CACHE_SIZE: int = 4;        # Max number of cache entries
+
+# jsonUnescapeOneChar() returns this invalid code point if it encounters a syntax error.
+const JSON_INVALID_CHAR: int = 0x99999;
+
+# The "subtype" set for text JSON values passed through using sqlite3_result_subtype() and sqlite3_value_subtype().
+const JSON_SUBTYPE: int = 74;    # Ascii for "J"
+
+# Bit values for the flags passed into various SQL function implementations via the sqlite3_user_data() value.
+const JSON_JSON: int = 0x01;      # Result is always JSON
+const JSON_SQL: int = 0x02;       # Result is always SQL
+const JSON_ABPATH: int = 0x03;    # Allow abbreviated JSON path specs
+const JSON_ISSET: int = 0x04;     # json_set(), not json_insert()
+const JSON_BLOB: int = 0x08;      # Use the BLOB output format
+
+# Allowed values for JsonParse.eEdit
+const JEDIT_DEL: int = 1;     # Delete if exists
+const JEDIT_REPL: int = 2;    # Overwrite if exists
+const JEDIT_INS: int = 3;     # Insert if not exists
+const JEDIT_SET: int = 4;     # Insert or overwrite
+
+# Maximum nesting depth of JSON for this implementation.
+#
+# This limit is needed to avoid a stack overflow in the recursive descent parser. A depth of 1000 is far deeper than any
+# sane JSON should go. Historical note: This limit was 2000 prior to version 3.42.0
+const JSON_MAX_DEPTH: int = 1000;
+
+# Allowed values for the flgs argument to jsonParseFuncArg();
+const JSON_EDITABLE: int = 0x01;     # Generate a writable JsonParse object
+const JSON_KEEPERROR: int = 0x02;    # Return non-NULL even if there is an error
+
+# C: sizeof(JsonString), sizeof(JsonParse) and sizeof(JsonCache) on the oracle build
+const SIZEOF_JSONSTRING: int = 136;
+const SIZEOF_JSONPARSE: int = 72;
+const SIZEOF_JSONCACHE: int = 48;
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+
+# Texts that C has as literals
+let zNull: ByteBuf = fromList(textBytes("null"));
+let zTrue: ByteBuf = fromList(textBytes("true"));
+let zFalse: ByteBuf = fromList(textBytes("false"));
+let zInf: ByteBuf = fromList(textBytes("9e999"));
+let zMinusInf: ByteBuf = fromList(textBytes("-9e999"));
+let zAt: ByteBuf = fromList(textBytes("@"));
+
+# Byte i of the JSONB of pParse, 0 past the end of its buffer.
+# C: pParse->aBlob[i]
+func blobAt(pParse: JsonParse, i: int): int {
+    let k = pParse.iBlob + i;
+    if (k >= pParse.aBlob.len()) { return 0; }
+    return getByte(pParse.aBlob, k);
+}
+
+# Byte i of the JSON text of pParse, 0 from its end on.
+# C: pParse->zJson[i]
+func jsonAt(pParse: JsonParse, i: int): int {
+    if (i >= pParse.nJson) { return 0; }
+    return getByte(pParse.zJson, pParse.iJson + i);
+}
+
+# True if the JSON text of pParse has z at i.
+# C: strncmp(&pParse->zJson[i], z, n)==0
+func jsonMatch(pParse: JsonParse, i: int, z: ByteBuf): bool {
+    let n = z.len();
+    return i + n <= pParse.nJson && compare(pParse.zJson, pParse.iJson + i, z, 0, n) == 0;
+}
+
+# True if the JSON text of pParse has the letters z, given in lower case, at i, in any case.
+# C: sqlite3StrNICmp(&pParse->zJson[i], z, n)==0
+func jsonMatchNoCase(pParse: JsonParse, i: int, z: string): bool {
+    let b = textBytes(z);
+    for (var k = 0; k < b.len(); k = k + 1) {
+        let c = jsonAt(pParse, i + k);
+        if (c != (b[k] as int) && c != (b[k] as int) - 0x20) { return false; }
+    }
+    return true;
+}
+
+# A JsonParse on the stack for the blob or text of a value.
+# C: memset(&px, 0, sizeof(px)); px.aBlob = (u8*)sqlite3_value_blob(pArg); px.nBlob = sqlite3_value_bytes(pArg);
+safe func parseOfBlob(pArg0: Mem): JsonParse {
+    let pArg = pArg0;
+    let px = JsonParse();
+    if (valueBlob(edits: pArg)) {
+        px.aBlob = pArg.z;
+        px.iBlob = pArg.zOff;
+        px.nBlob = valueBytes(edits: pArg);
+    }
+    return px;
+}
+
+# The value of pArg as text, without its terminator; None for NULL.
+# C: sqlite3_value_text(pArg)
+safe func textOf(pArg0: Mem): Option[ByteBuf] {
+    let pArg = pArg0;
+    if (!valueTextUtf8(edits: pArg)) { return None; }
+    return Some(bytesOf(pArg));
+}
+
+# C: sqlite3_result_error(ctx, "malformed JSON", -1)
+safe func resultMalformed(ctx: Sqlite3Context): void {
+    resultErrorS(ctx, "malformed JSON");
+}
+
+# ---- Utility routines for dealing with JsonCache objects
+
+# Free a JsonCache object.
+# C: jsonCacheDelete
+safe func jsonCacheDelete(p0: JsonCache): void {
+    let p = p0;
+    for (var i = 0; i < p.a.len(); i = i + 1) {
+        jsonParseFree(p.a[i]);
+    }
+    p.a = [];
+    dbFree(p.db, p.charge);
+    p.charge = 0;
+}
+
+# C: jsonCacheDeleteGeneric
+safe func jsonCacheDeleteGeneric(p: JsonCache): fn(): void {
+    return func(): void {
+        jsonCacheDelete(p);
+    };
+}
+
+# The cache of the statement, if it has one.
+# C: sqlite3_get_auxdata(ctx, JSON_CACHE_ID)
+safe func jsonCacheOf(ctx: Sqlite3Context): Option[JsonCache] {
+    match (getAuxdata(ctx, JSON_CACHE_ID)) {
+        Some(AuxPtr.Json(p)) => { return Some(p); }
+        _ => { return None; }
+    }
+}
+
+# Insert a new entry into the cache. If the cache is full, expel the least recently used entry. Return SQLITE_OK on
+# success or a result code otherwise.
+#
+# Cache entries are stored in age order, oldest first.
+# C: jsonCacheInsert
+safe func jsonCacheInsert(ctx: Sqlite3Context, pParse0: JsonParse): int {
+    let pParse = pParse0;
+    if (jsonCacheOf(ctx) == None) {
+        let db = contextDbHandle(ctx);
+        let charge = dbMallocRaw(Some(db), SIZEOF_JSONCACHE);
+        if (charge == 0) { return SQLITE_NOMEM; }
+        let pNew = JsonCache();
+        pNew.db = Some(db);
+        pNew.charge = charge;
+        setAuxdata(ctx, JSON_CACHE_ID, AuxPtr.Json(pNew), jsonCacheDeleteGeneric(pNew), true);
+    }
+    match (jsonCacheOf(ctx)) {
+        Some(p0) => {
+            let p = p0;
+            if (p.a.len() >= JSON_CACHE_SIZE) {
+                jsonParseFree(p.a[0]);
+                p.a = p.a[1 : p.a.len()];
+            }
+            pParse.eEdit = 0;
+            pParse.nJPRef += 1;
+            pParse.bReadOnly = true;
+            p.a.push(pParse);
+            return SQLITE_OK;
+        }
+        None => { return SQLITE_NOMEM; }
+    }
+}
+
+# Search for a cached translation the json text supplied by pArg. Return the JsonParse object if found. Return NULL if
+# not found.
+#
+# When a match if found, the matching entry is moved to become the most-recently used entry if it isn't so already.
+#
+# The JsonParse object returned still belongs to the Cache and might be deleted at any moment. If the caller whants the
+# JsonParse to linger, it needs to increment the nPJRef reference counter.
+# C: jsonCacheSearch
+safe func jsonCacheSearch(ctx: Sqlite3Context, pArg0: Mem): Option[JsonParse] {
+    let pArg = pArg0;
+    if (valueType(pArg) != SQLITE_TEXT) { return None; }
+    if (!valueTextUtf8(edits: pArg)) { return None; }
+    let nJson = valueBytes(edits: pArg);
+    match (jsonCacheOf(ctx)) {
+        Some(p0) => {
+            let p = p0;
+            let nUsed = p.a.len();
+            var i = 0;
+            while (i < nUsed) {
+                if (p.a[i].zJson == pArg.z && p.a[i].iJson == pArg.zOff) { break; }
+                i += 1;
+            }
+            if (i >= nUsed) {
+                i = 0;
+                while (i < nUsed) {
+                    if (p.a[i].nJson == nJson
+                        && compare(p.a[i].zJson, p.a[i].iJson, pArg.z, pArg.zOff, nJson) == 0) { break; }
+                    i += 1;
+                }
+            }
+            if (i >= nUsed) { return None; }
+            let pFound = p.a[i];
+            if (i < nUsed - 1) {
+                # Make the matching entry the most recently used entry
+                while (i < nUsed - 1) {
+                    p.a[i] = p.a[i + 1];
+                    i += 1;
+                }
+                p.a[nUsed - 1] = pFound;
+            }
+            return Some(pFound);
+        }
+        None => { return None; }
+    }
+}
+
+# ---- Utility routines for dealing with JsonString objects
+
+# Turn uninitialized bulk memory into a valid JsonString object holding a zero-length string.
+# C: jsonStringZero
+func jsonStringZero(edits p: JsonString): void {
+    p.text = [];
+    p.nAlloc = JSON_ZSPACE;
+    p.bStatic = true;
+    p.charge = 0;
+}
+
+# Initialize the JsonString object
+# C: jsonStringInit
+safe func jsonStringInit(edits p: JsonString, pCtx: Sqlite3Context): void {
+    p.db = Some(contextDbHandle(pCtx));
+    p.eErr = 0;
+    jsonStringZero(edits: p);
+}
+
+# Free all allocated memory and reset the JsonString object back to its initial state.
+# C: jsonStringReset
+safe func jsonStringReset(edits p: JsonString): void {
+    if (!p.bStatic) { dbFree(p.db, p.charge); }
+    jsonStringZero(edits: p);
+}
+
+# Report an out-of-memory (OOM) condition
+# C: jsonStringOom
+safe func jsonStringOom(edits p: JsonString): void {
+    p.eErr = p.eErr | JSTRING_OOM;
+    match (p.db) {
+        Some(db) => { oomFault(db); }
+        None => {}
+    }
+    jsonStringReset(edits: p);
+}
+
+# Enlarge pJson->zBuf so that it can hold at least N more bytes. Return true on success, false on an OOM error (C:
+# zero on success).
+# C: jsonStringGrow
+safe func jsonStringGrow(edits p: JsonString, N: int): bool {
+    let nTotal = if (N < p.nAlloc) { p.nAlloc * 2 } else { p.nAlloc + N + 10 };
+    if (p.bStatic) {
+        if (p.eErr != 0) { return false; }
+        let charge = rcStrCharge(nTotal);
+        if (charge == 0) {
+            jsonStringOom(edits: p);
+            return false;
+        }
+        p.charge = charge;
+        p.bStatic = false;
+    } else {
+        p.charge = rcStrRecharge(p.charge, nTotal);
+        if (p.charge == 0) {
+            p.eErr = p.eErr | JSTRING_OOM;
+            jsonStringZero(edits: p);
+            return false;
+        }
+    }
+    p.nAlloc = nTotal;
+    return true;
+}
+
+# Append N bytes from zIn onto the end of the JsonString string.
+# C: jsonAppendRaw, jsonAppendRawNZ, jsonStringExpandAndAppend
+safe func jsonAppendRaw(edits p: JsonString, zIn: ByteBuf, iIn: int, N: int): void {
+    if (N == 0) { return; }
+    if (N + p.text.len() >= p.nAlloc && !jsonStringGrow(edits: p, N)) { return; }
+    for (var i = 0; i < N; i = i + 1) { p.text.push(getByte(zIn, iIn + i) as uint8); }
+}
+
+# Append formatted text (not to exceed N bytes) to the JsonString.
+# C: jsonPrintf
+safe func jsonPrintf(N: int, edits p: JsonString, zFormat: string, args: list[PrintfArg]): void {
+    if (p.text.len() + N >= p.nAlloc && !jsonStringGrow(edits: p, N)) { return; }
+    let z = snprintf(N, zFormat, args);
+    for (var i = 0; i < z.len(); i = i + 1) { p.text.push(z[i]); }
+}
+
+# Append a single character
+# C: jsonAppendChar, jsonAppendCharExpand
+safe func jsonAppendChar(edits p: JsonString, c: int): void {
+    if (p.text.len() >= p.nAlloc && !jsonStringGrow(edits: p, 1)) { return; }
+    p.text.push(c as uint8);
+}
+
+# Remove a single character from the end of the string
+# C: jsonStringTrimOneChar
+func jsonStringTrimOneChar(edits p: JsonString): void {
+    if (p.eErr == 0) { p.text.pop(); }
+}
+
+# Make sure there is a zero terminator on p->zBuf[]
+#
+# Return true on success. Return false if an OOM prevents this from happening.
+# C: jsonStringTerminate
+safe func jsonStringTerminate(edits p: JsonString): bool {
+    jsonAppendChar(edits: p, 0);
+    jsonStringTrimOneChar(edits: p);
+    return p.eErr == 0;
+}
+
+# Append a comma separator to the output buffer, if the previous character is not '[' or '{'.
+# C: jsonAppendSeparator
+safe func jsonAppendSeparator(edits p: JsonString): void {
+    if (p.text.len() == 0) { return; }
+    let c = p.text[p.text.len() - 1] as int;
+    if (c == 0x5b || c == 0x7b) { return; }
+    jsonAppendChar(edits: p, 0x2c);
+}
+
+# The hexadecimal digit of h, in lower case.
+func hexDigit(h: int): int {
+    return if (h < 10) { 0x30 + h } else { 0x61 + h - 10 };
+}
+
+# c is a control character. Append the canonical JSON representation of that control character to p.
+#
+# This routine assumes that the output buffer has already been enlarged sufficiently to hold the worst-case encoding
+# plus a nul terminator.
+# C: jsonAppendControlChar
+func jsonAppendControlChar(edits p: JsonString, c: int): void {
+    # C: aSpecial
+    var s = 0;
+    if (c == 8) { s = 0x62; }          # b
+    else if (c == 9) { s = 0x74; }     # t
+    else if (c == 10) { s = 0x6e; }    # n
+    else if (c == 12) { s = 0x66; }    # f
+    else if (c == 13) { s = 0x72; }    # r
+    p.text.push(0x5c as uint8);
+    if (s != 0) {
+        p.text.push(s as uint8);
+    } else {
+        p.text.push(0x75 as uint8);
+        p.text.push(0x30 as uint8);
+        p.text.push(0x30 as uint8);
+        p.text.push(hexDigit(c >> 4) as uint8);
+        p.text.push(hexDigit(c & 0xf) as uint8);
+    }
+}
+
+# Append the N-byte string in zIn to the end of the JsonString string under construction. Enclose the string in
+# double-quotes ("...") and escape any double-quotes or backslash characters contained within the string.
+# C: jsonAppendString (a NULL zIn is the caller's)
+safe func jsonAppendString(edits p: JsonString, zIn: ByteBuf, iIn: int, N: int): void {
+    if (N + p.text.len() + 2 >= p.nAlloc && !jsonStringGrow(edits: p, N + 2)) { return; }
+    p.text.push(0x22 as uint8);
+    var i = 0;
+    while (i < N) {
+        let c = getByte(zIn, iIn + i);
+        if (jsonIsOk(c) || c == 0x27) {
+            p.text.push(c as uint8);
+        } else if (c == 0x22 || c == 0x5c) {
+            if (p.text.len() + (N - i) + 3 > p.nAlloc && !jsonStringGrow(edits: p, N - i + 3)) { return; }
+            p.text.push(0x5c as uint8);
+            p.text.push(c as uint8);
+        } else {
+            if (p.text.len() + (N - i) + 7 > p.nAlloc && !jsonStringGrow(edits: p, N - i + 7)) { return; }
+            jsonAppendControlChar(edits: p, c);
+        }
+        i += 1;
+    }
+    p.text.push(0x22 as uint8);
+}
+
+# Append an sqlite3_value (such as a function parameter) to the JSON string under construction in p.
+# C: jsonAppendSqlValue
+safe func jsonAppendSqlValue(pCtx: Sqlite3Context, edits p: JsonString, pValue0: Mem): void {
+    let pValue = pValue0;
+    let eType = valueType(pValue);
+    if (eType == SQLITE_NULL) {
+        jsonAppendRaw(edits: p, zNull, 0, 4);
+    } else if (eType == SQLITE_FLOAT) {
+        jsonPrintf(100, edits: p, "%!0.15g", [PrintfArg.Float(valueDouble(pValue))]);
+    } else if (eType == SQLITE_INTEGER) {
+        if (!valueTextUtf8(edits: pValue)) { return; }
+        jsonAppendRaw(edits: p, pValue.z, pValue.zOff, valueBytes(edits: pValue));
+    } else if (eType == SQLITE_TEXT) {
+        if (!valueTextUtf8(edits: pValue)) { return; }
+        let n = valueBytes(edits: pValue);
+        if (valueSubtype(pValue) == JSON_SUBTYPE) {
+            jsonAppendRaw(edits: p, pValue.z, pValue.zOff, n);
+        } else {
+            jsonAppendString(edits: p, pValue.z, pValue.zOff, n);
+        }
+    } else if (jsonFuncArgMightBeBinary(pValue)) {
+        jsonTranslateBlobToText(parseOfBlob(pValue), 0, edits: p);
+    } else if (p.eErr == 0) {
+        resultErrorS(pCtx, "JSON cannot hold BLOB values");
+        p.eErr = JSTRING_ERR;
+        jsonStringReset(edits: p);
+    }
+}
+
+# Makes the text of p, which is not static, an RCStr of its own: p is then empty.
+safe func jsonStringTake(edits p: JsonString): RCStr {
+    var z = p.text;
+    z.push(0 as uint8);
+    let pStr = RCStr(fromList(z), p.charge);
+    jsonStringZero(edits: p);
+    return pStr;
+}
+
+# Make the text in p (which is probably a generated JSON text string) the result of the SQL function.
+#
+# The JsonString is reset.
+#
+# If pParse is non-NULL, then the SQL string in p is loaded into the zJson field of the pParse object as a RCStr and the
+# pParse is added to the cache.
+# C: jsonReturnString
+safe func jsonReturnString(pCtx: Sqlite3Context, edits p: JsonString, pParse0: Option[JsonParse]): void {
+    if (p.eErr == 0) {
+        let nUsed = p.text.len();
+        if ((userData(pCtx) & JSON_BLOB) != 0) {
+            jsonReturnStringAsBlob(pCtx, edits: p);
+        } else if (p.bStatic) {
+            resultText64(pCtx, Some(fromList(p.text)), 0, nUsed, xdelTransient(), SQLITE_UTF8);
+        } else if (jsonStringTerminate(edits: p)) {
+            let pStr = jsonStringTake(edits: p);
+            match (pParse0) {
+                Some(q) => {
+                    let pParse = q;
+                    if (pParse.pRCJson == None && pParse.nBlobAlloc > 0) {
+                        rcStrRef(pStr);
+                        jsonSetRCJson(edits: pParse, pStr, nUsed);
+                        if (jsonCacheInsert(pCtx, pParse) == SQLITE_NOMEM) {
+                            resultErrorNomem(pCtx);
+                            rcStrUnref(pStr);
+                            return;
+                        }
+                    }
+                }
+                None => {}
+            }
+            rcStrRef(pStr);
+            resultText64(pCtx, Some(pStr.z), 0, nUsed, xdelRCStr(pStr), SQLITE_UTF8);
+            rcStrUnref(pStr);
+        } else {
+            resultErrorNomem(pCtx);
+        }
+    } else if ((p.eErr & JSTRING_OOM) != 0) {
+        resultErrorNomem(pCtx);
+    } else if ((p.eErr & JSTRING_MALFORMED) != 0) {
+        resultMalformed(pCtx);
+    }
+    jsonStringReset(edits: p);
+}
+
+# ---- Utility routines for dealing with JsonParse objects
+
+# The JSON text of pParse is the nJson bytes of pStr.
+func jsonSetRCJson(edits pParse: JsonParse, pStr: RCStr, nJson: int): void {
+    pParse.zJson = pStr.z;
+    pParse.iJson = 0;
+    pParse.nJson = nJson;
+    pParse.pRCJson = Some(pStr);
+}
+
+# Reclaim all memory allocated by a JsonParse object. But do not delete the JsonParse object itself.
+# C: jsonParseReset
+safe func jsonParseReset(edits pParse: JsonParse): void {
+    match (pParse.pRCJson) {
+        Some(p) => {
+            rcStrUnref(p);
+            pParse.nJson = 0;
+        }
+        None => {}
+    }
+    pParse.pRCJson = None;
+    if (pParse.nBlobAlloc != 0) {
+        dbFree(pParse.db, pParse.blobCharge);
+        pParse.blobCharge = 0;
+        pParse.nBlob = 0;
+        pParse.nBlobAlloc = 0;
+    }
+}
+
+# Decrement the reference count on the JsonParse object. When the count reaches zero, free the object.
+# C: jsonParseFree
+safe func jsonParseFree(pParse0: JsonParse): void {
+    let pParse = pParse0;
+    if (pParse.nJPRef > 1) {
+        pParse.nJPRef -= 1;
+    } else {
+        jsonParseReset(edits: pParse);
+        dbFree(pParse.db, pParse.charge);
+        pParse.charge = 0;
+    }
+}
+
+# ---- Utility routines for the JSON text parser
+
+# Translate a single byte of Hex into an integer. This routine only gives a correct answer if h really is a valid
+# hexadecimal character: 0..9a..fA..F. But unlike sqlite3HexToInt(), it does not assert() if the digit is not hex.
+# C: jsonHexToInt
+func jsonHexToInt(h: int): int {
+    return (h + 9 * (1 & (h >> 6))) & 0xf;
+}
+
+# Convert a 4-byte hex string into an integer
+# C: jsonHexToInt4
+func jsonHexToInt4(z: ByteBuf, i: int): int {
+    return (jsonHexToInt(getByte(z, i)) << 12) + (jsonHexToInt(getByte(z, i + 1)) << 8)
+           + (jsonHexToInt(getByte(z, i + 2)) << 4) + jsonHexToInt(getByte(z, i + 3));
+}
+
+# Return true if the text at i begins with 2 (or more) hexadecimal digits
+# C: jsonIs2Hex
+func jsonIs2Hex(pParse: JsonParse, i: int): bool {
+    return isXdigit(jsonAt(pParse, i)) && isXdigit(jsonAt(pParse, i + 1));
+}
+
+# Return true if the text at i begins with 4 (or more) hexadecimal digits
+# C: jsonIs4Hex
+func jsonIs4Hex(pParse: JsonParse, i: int): bool {
+    return jsonIs2Hex(pParse, i) && jsonIs2Hex(pParse, i + 2);
+}
+
+# Return the number of bytes of JSON5 whitespace at i in the input string.
+#
+# JSON5 whitespace consists of any of the following characters:
+#
+#    Unicode  UTF-8         Name
+#    U+0009   09            horizontal tab
+#    U+000a   0a            line feed
+#    U+000b   0b            vertical tab
+#    U+000c   0c            form feed
+#    U+000d   0d            carriage return
+#    U+0020   20            space
+#    U+00a0   c2 a0         non-breaking space
+#    U+1680   e1 9a 80      ogham space mark
+#    U+2000   e2 80 80      en quad
+#    U+2001   e2 80 81      em quad
+#    U+2002   e2 80 82      en space
+#    U+2003   e2 80 83      em space
+#    U+2004   e2 80 84      three-per-em space
+#    U+2005   e2 80 85      four-per-em space
+#    U+2006   e2 80 86      six-per-em space
+#    U+2007   e2 80 87      figure space
+#    U+2008   e2 80 88      punctuation space
+#    U+2009   e2 80 89      thin space
+#    U+200a   e2 80 8a      hair space
+#    U+2028   e2 80 a8      line separator
+#    U+2029   e2 80 a9      paragraph separator
+#    U+202f   e2 80 af      narrow no-break space (NNBSP)
+#    U+205f   e2 81 9f      medium mathematical space (MMSP)
+#    U+3000   e3 80 80      ideographical space
+#    U+FEFF   ef bb bf      byte order mark
+#
+# In addition, comments between '/', '*' and '*', '/' and from '/', '/' to end-of-line are also considered to be
+# whitespace.
+# C: json5Whitespace
+func json5Whitespace(p: JsonParse, i: int): int {
+    var n = i;
+    while (true) {
+        let c = jsonAt(p, n);
+        if ((c >= 0x09 && c <= 0x0d) || c == 0x20) {
+            n += 1;
+        } else if (c == 0x2f) {
+            if (jsonAt(p, n + 1) == 0x2a && jsonAt(p, n + 2) != 0) {
+                var j = n + 3;
+                while (jsonAt(p, j) != 0x2f || jsonAt(p, j - 1) != 0x2a) {
+                    if (jsonAt(p, j) == 0) { return n - i; }
+                    j += 1;
+                }
+                n = j + 1;
+            } else if (jsonAt(p, n + 1) == 0x2f) {
+                var j = n + 2;
+                while (true) {
+                    let d = jsonAt(p, j);
+                    if (d == 0 || d == 0x0a || d == 0x0d) { break; }
+                    if (d == 0xe2 && jsonAt(p, j + 1) == 0x80
+                        && (jsonAt(p, j + 2) == 0xa8 || jsonAt(p, j + 2) == 0xa9)) {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                n = j;
+                if (jsonAt(p, n) != 0) { n += 1; }
+            } else {
+                break;
+            }
+        } else if (c == 0xc2) {
+            if (jsonAt(p, n + 1) != 0xa0) { break; }
+            n += 2;
+        } else if (c == 0xe1) {
+            if (jsonAt(p, n + 1) != 0x9a || jsonAt(p, n + 2) != 0x80) { break; }
+            n += 3;
+        } else if (c == 0xe2) {
+            let d = jsonAt(p, n + 2);
+            if (jsonAt(p, n + 1) == 0x80) {
+                if (d < 0x80) { break; }
+                if (d > 0x8a && d != 0xa8 && d != 0xa9 && d != 0xaf) { break; }
+            } else if (jsonAt(p, n + 1) != 0x81 || d != 0x9f) {
+                break;
+            }
+            n += 3;
+        } else if (c == 0xe3) {
+            if (jsonAt(p, n + 1) != 0x80 || jsonAt(p, n + 2) != 0x80) { break; }
+            n += 3;
+        } else if (c == 0xef) {
+            if (jsonAt(p, n + 1) != 0xbb || jsonAt(p, n + 2) != 0xbf) { break; }
+            n += 3;
+        } else {
+            break;
+        }
+    }
+    return n - i;
+}
+
+# Extra floating-point literals to allow in JSON. The first two are infinity ("9e999"), the others null.
+# C: aNanInfName
+let aNanInfName: list[string] = ["inf", "infinity", "nan", "qnan", "snan"];
+
+# Report the wrong number of arguments for json_insert(), json_replace() or json_set().
+# C: jsonWrongNumArgs
+safe func jsonWrongNumArgs(pCtx: Sqlite3Context, zFuncName: string): void {
+    resultErrorS(pCtx, "json_" + zFuncName + "() needs an odd number of arguments");
+}
+
+# ---- Utility routines for dealing with the binary BLOB representation of JSON
+
+# Expand pParse->aBlob so that it holds at least N bytes.
+#
+# Return true on success (C: the number of errors).
+# C: jsonBlobExpand
+safe func jsonBlobExpand(edits pParse: JsonParse, N: int): bool {
+    var t = if (pParse.nBlobAlloc == 0) { 100 } else { pParse.nBlobAlloc * 2 };
+    if (t < N) { t = N + 100; }
+    let charge = dbRealloc(pParse.db, pParse.blobCharge, t);
+    if (charge == 0) {
+        pParse.oom = true;
+        return false;
+    }
+    if (pParse.nBlobAlloc == 0) {
+        pParse.aBlob = ByteBuf(t);
+        pParse.iBlob = 0;
+    } else {
+        let a = pParse.aBlob;
+        resize(edits: a, t);
+    }
+    pParse.blobCharge = charge;
+    pParse.nBlobAlloc = t;
+    return true;
+}
+
+# If pParse->aBlob is not previously editable (because it is taken from sqlite3_value_blob(), as indicated by the fact
+# that pParse->nBlobAlloc==0 and pParse->nBlob>0) then make it editable by making a copy into space obtained from
+# malloc.
+#
+# Return true on success. Return false on OOM.
+# C: jsonBlobMakeEditable
+safe func jsonBlobMakeEditable(edits pParse: JsonParse, nExtra: int): bool {
+    if (pParse.oom) { return false; }
+    if (pParse.nBlobAlloc > 0) { return true; }
+    let aOld = pParse.aBlob;
+    let iOld = pParse.iBlob;
+    if (!jsonBlobExpand(edits: pParse, pParse.nBlob + nExtra)) { return false; }
+    let a = pParse.aBlob;
+    copy(edits: a, 0, aOld, iOld, pParse.nBlob);
+    return true;
+}
+
+# Append a single character.
+# C: jsonBlobAppendOneByte, jsonBlobExpandAndAppendOneByte
+safe func jsonBlobAppendOneByte(edits pParse: JsonParse, c: int): void {
+    if (pParse.nBlob >= pParse.nBlobAlloc) {
+        jsonBlobExpand(edits: pParse, pParse.nBlob + 1);
+        if (pParse.oom) { return; }
+    }
+    putByte(edits: pParse.aBlob, pParse.nBlob, c);
+    pParse.nBlob += 1;
+}
+
+# Append an node type byte together with the payload size and possibly also the payload.
+#
+# If aPayload is not NULL, then it is a pointer to the payload which is also appended. If aPayload is NULL, the
+# pParse->aBlob[] array is resized (if necessary) so that it is big enough to hold the payload, but the payload is not
+# appended and pParse->nBlob is left pointing to where the first byte of payload will eventually be.
+# C: jsonBlobAppendNode, jsonBlobExpandAndAppendNode
+safe func jsonBlobAppendNode(edits pParse: JsonParse, eType: int, szPayload: int, aPayload: Option[ByteBuf],
+                             iPayload: int): void {
+    if (pParse.nBlob + szPayload + 9 > pParse.nBlobAlloc
+        && !jsonBlobExpand(edits: pParse, pParse.nBlob + szPayload + 9)) { return; }
+    let a = pParse.aBlob;
+    pParse.nBlob += putNodeHeader(edits: a, pParse.nBlob, eType, szPayload);
+    match (aPayload) {
+        Some(z) => {
+            copy(edits: a, pParse.nBlob, z, iPayload, szPayload);
+            pParse.nBlob += szPayload;
+        }
+        None => {}
+    }
+}
+
+# Writes the header of a node, of type eType and with a payload of sz bytes, at i of a: its size.
+func putNodeHeader(edits a: ByteBuf, i: int, eType: int, sz: int): int {
+    if (sz <= 11) {
+        putByte(edits: a, i, eType | (sz << 4));
+        return 1;
+    } else if (sz <= 0xff) {
+        putByte(edits: a, i, eType | 0xc0);
+        putByte(edits: a, i + 1, sz);
+        return 2;
+    } else if (sz <= 0xffff) {
+        putByte(edits: a, i, eType | 0xd0);
+        putByte(edits: a, i + 1, sz >> 8);
+        putByte(edits: a, i + 2, sz);
+        return 3;
+    }
+    putByte(edits: a, i, eType | 0xe0);
+    putByte(edits: a, i + 1, sz >> 24);
+    putByte(edits: a, i + 2, sz >> 16);
+    putByte(edits: a, i + 3, sz >> 8);
+    putByte(edits: a, i + 4, sz);
+    return 5;
+}
+
+# Change the payload size for the node at index i to be szPayload.
+# C: jsonBlobChangePayloadSize
+safe func jsonBlobChangePayloadSize(edits pParse: JsonParse, i: int, szPayload: int): int {
+    if (pParse.oom) { return 0; }
+    let b0 = blobAt(pParse, i);
+    let szType = b0 >> 4;
+    let nExtra = if (szType <= 11) { 0 } else if (szType == 12) { 1 } else if (szType == 13) { 2 } else { 4 };
+    let nNeeded = if (szPayload <= 11) { 0 } else if (szPayload <= 0xff) { 1 } else if (szPayload <= 0xffff) { 2 }
+                  else { 4 };
+    let delta = nNeeded - nExtra;
+    if (delta != 0) {
+        let newSize = pParse.nBlob + delta;
+        if (delta > 0) {
+            if (newSize > pParse.nBlobAlloc && !jsonBlobExpand(edits: pParse, newSize)) {
+                return 0;    # OOM error. Error state recorded in pParse->oom.
+            }
+            move(edits: pParse.aBlob, i + 1 + delta, i + 1, pParse.nBlob - (i + 1));
+        } else {
+            move(edits: pParse.aBlob, i + 1, i + 1 - delta, pParse.nBlob - (i + 1 - delta));
+        }
+        pParse.nBlob = newSize;
+    }
+    putNodeHeader(edits: pParse.aBlob, i, b0 & 0x0f, szPayload);
+    return delta;
+}
+
+# If the text at i is 'u' and is followed by exactly 4 hexadecimal character, then return true (C: and set *pOp to
+# JSONB_TEXTJ, as the callers do). If not, return false.
+# C: jsonIs4HexB
+func jsonIs4HexB(pParse: JsonParse, i: int): bool {
+    return jsonAt(pParse, i) == 0x75 && jsonIs4Hex(pParse, i + 1);
+}
+
+# Check a single element of the JSONB in pParse for validity.
+#
+# The element to be checked starts at offset i and must end at on the last byte before iEnd.
+#
+# Return 0 if everything is correct. Return the 1-based byte offset of the error if a problem is detected. (In other
+# words, if the error is at offset 0, return 1).
+# C: jsonbValidityCheck
+func jsonbValidityCheck(pParse: JsonParse, i: int, iEnd: int, iDepth: int): int {
+    if (iDepth > JSON_MAX_DEPTH) { return i + 1; }
+    let r = jsonbPayloadSize(pParse, i);
+    let n = r.0;
+    let sz = r.1;
+    let x = blobAt(pParse, i) & 0x0f;
+    var j = i + n;
+    let k = j + sz;
+    if (x <= JSONB_FALSE) {
+        return if (n + sz == 1) { 0 } else { i + 1 };
+    } else if (x == JSONB_INT) {
+        if (sz < 1) { return i + 1; }
+        if (blobAt(pParse, j) == 0x2d) {
+            j += 1;
+            if (sz < 2) { return i + 1; }
+        }
+        while (j < k) {
+            if (!isDigit(blobAt(pParse, j))) { return j + 1; }
+            j += 1;
+        }
+        return 0;
+    } else if (x == JSONB_INT5) {
+        if (sz < 3) { return i + 1; }
+        if (blobAt(pParse, j) == 0x2d) {
+            if (sz < 4) { return i + 1; }
+            j += 1;
+        }
+        if (blobAt(pParse, j) != 0x30) { return i + 1; }
+        if (blobAt(pParse, j + 1) != 0x78 && blobAt(pParse, j + 1) != 0x58) { return j + 2; }
+        j += 2;
+        while (j < k) {
+            if (!isXdigit(blobAt(pParse, j))) { return j + 1; }
+            j += 1;
+        }
+        return 0;
+    } else if (x == JSONB_FLOAT || x == JSONB_FLOAT5) {
+        return jsonbFloatCheck(pParse, i, j, sz, x);
+    } else if (x == JSONB_TEXT) {
+        while (j < k) {
+            let c = blobAt(pParse, j);
+            if (!jsonIsOk(c) && c != 0x27) { return j + 1; }
+            j += 1;
+        }
+        return 0;
+    } else if (x == JSONB_TEXTJ || x == JSONB_TEXT5) {
+        while (j < k) {
+            let c = blobAt(pParse, j);
+            if (!jsonIsOk(c) && c != 0x27) {
+                let d = blobAt(pParse, j + 1);
+                if (c == 0x22) {
+                    if (x == JSONB_TEXTJ) { return j + 1; }
+                } else if (c <= 0x1f) {
+                    # Control characters in JSON5 string literals are ok
+                    if (x == JSONB_TEXTJ) { return j + 1; }
+                } else if (j + 1 >= k) {
+                    return j + 1;
+                } else if (isEscaped(d) || d == 0) {
+                    # C: strchr("\"\\/bfnrt",z[j+1])!=0, which finds the terminator too
+                    j += 1;
+                } else if (d == 0x75) {
+                    if (j + 5 >= k) { return j + 1; }
+                    var m = 2;
+                    while (m < 6) {
+                        if (!isXdigit(blobAt(pParse, j + m))) { return j + 1; }
+                        m += 1;
+                    }
+                    j += 1;
+                } else if (x != JSONB_TEXT5) {
+                    return j + 1;
+                } else {
+                    let u = jsonUnescapeOneChar(pParse.aBlob, pParse.iBlob + j, k - j);
+                    if (u.1 == JSON_INVALID_CHAR) { return j + 1; }
+                    j += u.0 - 1;
+                }
+            }
+            j += 1;
+        }
+        return 0;
+    } else if (x == JSONB_TEXTRAW) {
+        return 0;
+    } else if (x == JSONB_ARRAY || x == JSONB_OBJECT) {
+        var cnt = 0;
+        while (j < k) {
+            let r2 = jsonbPayloadSize(pParse, j);
+            if (r2.0 == 0) { return j + 1; }
+            let iNext = j + r2.0 + r2.1;
+            if (iNext > k) { return j + 1; }
+            if (x == JSONB_OBJECT && (cnt & 1) == 0) {
+                let t = blobAt(pParse, j) & 0x0f;
+                if (t < JSONB_TEXT || t > JSONB_TEXTRAW) { return j + 1; }
+            }
+            let sub = jsonbValidityCheck(pParse, j, iNext, iDepth + 1);
+            if (sub != 0) { return sub; }
+            cnt += 1;
+            j = iNext;
+        }
+        if (x == JSONB_OBJECT && (cnt & 1) != 0) { return j + 1; }
+        return 0;
+    }
+    return i + 1;
+}
+
+# True if c is one of the characters that may follow a backslash in RFC-8259 JSON, 'u' excepted: "\/bfnrt
+func isEscaped(c: int): bool {
+    return c == 0x22 || c == 0x5c || c == 0x2f || c == 0x62 || c == 0x66 || c == 0x6e || c == 0x72 || c == 0x74;
+}
+
+# The part of jsonbValidityCheck for the JSONB_FLOAT and JSONB_FLOAT5 cases: the payload is the sz bytes at j0.
+func jsonbFloatCheck(pParse: JsonParse, i: int, j0: int, sz: int, x: int): int {
+    var j = j0;
+    let k = j + sz;
+    var seen = 0;    # 0: initial. 1: '.' seen 2: 'e' seen
+    if (sz < 2) { return i + 1; }
+    if (blobAt(pParse, j) == 0x2d) {
+        j += 1;
+        if (sz < 3) { return i + 1; }
+    }
+    if (blobAt(pParse, j) == 0x2e) {
+        if (x == JSONB_FLOAT) { return j + 1; }
+        if (!isDigit(blobAt(pParse, j + 1))) { return j + 1; }
+        j += 2;
+        seen = 1;
+    } else if (blobAt(pParse, j) == 0x30 && x == JSONB_FLOAT) {
+        if (j + 3 > k) { return j + 1; }
+        let d = blobAt(pParse, j + 1);
+        if (d != 0x2e && d != 0x65 && d != 0x45) { return j + 1; }
+        j += 1;
+    }
+    while (j < k) {
+        let c = blobAt(pParse, j);
+        if (isDigit(c)) {
+            j += 1;
+        } else if (c == 0x2e) {
+            if (seen > 0) { return j + 1; }
+            if (x == JSONB_FLOAT && (j == k - 1 || !isDigit(blobAt(pParse, j + 1)))) { return j + 1; }
+            seen = 1;
+            j += 1;
+        } else if (c == 0x65 || c == 0x45) {
+            if (seen == 2) { return j + 1; }
+            if (j == k - 1) { return j + 1; }
+            if (blobAt(pParse, j + 1) == 0x2b || blobAt(pParse, j + 1) == 0x2d) {
+                j += 1;
+                if (j == k - 1) { return j + 1; }
+            }
+            seen = 2;
+            j += 1;
+        } else {
+            return j + 1;
+        }
+    }
+    if (seen == 0) { return i + 1; }
+    return 0;
+}
+
+# Notes a syntax error at i of the text.
+# C: pParse->iErr = i; return -1;
+func jsonSyntaxError(edits pParse: JsonParse, i: int): int {
+    pParse.iErr = i;
+    return -1;
+}
+
+# Skips canonical white space from i on.
+# C: i + strspn(&z[i], jsonSpaces)
+func jsonSkipSpace(pParse: JsonParse, i: int): int {
+    var j = i;
+    while (jsonIsspace(jsonAt(pParse, j))) { j += 1; }
+    return j;
+}
+
+# Translate a single element of JSON text at pParse->zJson[i] into its equivalent binary JSONB representation. Append
+# the translation into pParse->aBlob[] beginning at pParse->nBlob. The size of pParse->aBlob[] is increased as
+# necessary.
+#
+# Return the index of the first character past the end of the element parsed, or one of the following special result
+# codes:
+#
+#      0    End of input
+#     -1    Syntax error or OOM
+#     -2    '}' seen   \
+#     -3    ']' seen    \___  For these returns, pParse->iErr is set to
+#     -4    ',' seen    /     the index in zJson[] of the seen character
+#     -5    ':' seen   /
+# C: jsonTranslateTextToBlob
+safe func jsonTranslateTextToBlob(edits pParse: JsonParse, i0: int): int {
+    var i = i0;
+    # C: json_parse_restart
+    while (true) {
+        let c = jsonAt(pParse, i);
+        if (c == 0x7b) {
+            return jsonTranslateObject(edits: pParse, i);
+        } else if (c == 0x5b) {
+            return jsonTranslateArray(edits: pParse, i);
+        } else if (c == 0x22 || c == 0x27) {
+            return jsonTranslateString(edits: pParse, i, c);
+        } else if (c == 0x74) {
+            if (jsonMatch(pParse, i, zTrue) && !isAlnum(jsonAt(pParse, i + 4))) {
+                jsonBlobAppendOneByte(edits: pParse, JSONB_TRUE);
+                return i + 4;
+            }
+            return jsonSyntaxError(edits: pParse, i);
+        } else if (c == 0x66) {
+            if (jsonMatch(pParse, i, zFalse) && !isAlnum(jsonAt(pParse, i + 5))) {
+                jsonBlobAppendOneByte(edits: pParse, JSONB_FALSE);
+                return i + 5;
+            }
+            return jsonSyntaxError(edits: pParse, i);
+        } else if (c == 0x2b || c == 0x2d || c == 0x2e || isDigit(c)) {
+            return jsonTranslateNumber(edits: pParse, i, c);
+        } else if (c == 0x7d) {
+            pParse.iErr = i;
+            return -2;    # End of {...}
+        } else if (c == 0x5d) {
+            pParse.iErr = i;
+            return -3;    # End of [...]
+        } else if (c == 0x2c) {
+            pParse.iErr = i;
+            return -4;    # List separator
+        } else if (c == 0x3a) {
+            pParse.iErr = i;
+            return -5;    # Object label/value separator
+        } else if (c == 0) {
+            return 0;     # End of file
+        } else if (jsonIsspace(c)) {
+            i = jsonSkipSpace(pParse, i + 1);
+        } else if (c == 0x0b || c == 0x0c || c == 0x2f || c == 0xc2 || c == 0xe1 || c == 0xe2 || c == 0xe3
+                   || c == 0xef) {
+            let j = json5Whitespace(pParse, i);
+            if (j == 0) { return jsonSyntaxError(edits: pParse, i); }
+            i += j;
+            pParse.hasNonstd = true;
+        } else {
+            if (c == 0x6e && jsonMatch(pParse, i, zNull) && !isAlnum(jsonAt(pParse, i + 4))) {
+                jsonBlobAppendOneByte(edits: pParse, JSONB_NULL);
+                return i + 4;
+            }
+            for (var k = 0; k < aNanInfName.len(); k = k + 1) {
+                let nn = aNanInfName[k].len();
+                if (!jsonMatchNoCase(pParse, i, aNanInfName[k])) { continue; }
+                if (isAlnum(jsonAt(pParse, i + nn))) { continue; }
+                if (k < 2) {
+                    jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, 5, Some(zInf), 0);
+                } else {
+                    jsonBlobAppendOneByte(edits: pParse, JSONB_NULL);
+                }
+                pParse.hasNonstd = true;
+                return i + nn;
+            }
+            return jsonSyntaxError(edits: pParse, i);
+        }
+    }
+}
+
+# The part of jsonTranslateTextToBlob for the case '{': parse object
+safe func jsonTranslateObject(edits pParse: JsonParse, i: int): int {
+    let iThis = pParse.nBlob;
+    jsonBlobAppendNode(edits: pParse, JSONB_OBJECT, pParse.nJson - i, None, 0);
+    pParse.iDepth += 1;
+    if (pParse.iDepth > JSON_MAX_DEPTH) { return jsonSyntaxError(edits: pParse, i); }
+    let iStart = pParse.nBlob;
+    var j = i + 1;
+    while (true) {
+        let iBlob = pParse.nBlob;
+        var x = jsonTranslateTextToBlob(edits: pParse, j);
+        if (x <= 0) {
+            if (x == -2) {
+                j = pParse.iErr;
+                if (pParse.nBlob != iStart) { pParse.hasNonstd = true; }
+                break;
+            }
+            j += json5Whitespace(pParse, j);
+            var op = JSONB_TEXT;
+            let bEsc = jsonAt(pParse, j) == 0x5c && jsonIs4HexB(pParse, j + 1);
+            if (isJsonId1(jsonAt(pParse, j)) || bEsc) {
+                if (bEsc) { op = JSONB_TEXTJ; }
+                var k = j + 1;
+                while (true) {
+                    let c = jsonAt(pParse, k);
+                    if (c == 0x5c && jsonIs4HexB(pParse, k + 1)) {
+                        op = JSONB_TEXTJ;
+                    } else if (!isJsonId2(c) || json5Whitespace(pParse, k) != 0) {
+                        break;
+                    }
+                    k += 1;
+                }
+                jsonBlobAppendNode(edits: pParse, op, k - j, Some(pParse.zJson), pParse.iJson + j);
+                pParse.hasNonstd = true;
+                x = k;
+            } else {
+                if (x != -1) { pParse.iErr = j; }
+                return -1;
+            }
+        }
+        if (pParse.oom) { return -1; }
+        let t = blobAt(pParse, iBlob) & 0x0f;
+        if (t < JSONB_TEXT || t > JSONB_TEXTRAW) { return jsonSyntaxError(edits: pParse, j); }
+        # strspn() is not helpful here
+        j = jsonSkipSpace(pParse, x);
+        if (jsonAt(pParse, j) == 0x3a) {
+            j += 1;
+        } else {
+            x = jsonTranslateTextToBlob(edits: pParse, j);
+            if (x != -5) {
+                if (x != -1) { pParse.iErr = j; }
+                return -1;
+            }
+            j = pParse.iErr + 1;
+        }
+        # C: parse_object_value
+        x = jsonTranslateTextToBlob(edits: pParse, j);
+        if (x <= 0) {
+            if (x != -1) { pParse.iErr = j; }
+            return -1;
+        }
+        j = jsonSkipSpace(pParse, x);
+        let c = jsonAt(pParse, j);
+        if (c == 0x7d) { break; }
+        if (c != 0x2c) {
+            x = jsonTranslateTextToBlob(edits: pParse, j);
+            if (x == -2) {
+                j = pParse.iErr;
+                break;
+            }
+            if (x != -4) { return jsonSyntaxError(edits: pParse, j); }
+            j = pParse.iErr;
+        }
+        j += 1;
+    }
+    jsonBlobChangePayloadSize(edits: pParse, iThis, pParse.nBlob - iStart);
+    pParse.iDepth -= 1;
+    return j + 1;
+}
+
+# The part of jsonTranslateTextToBlob for the case '[': parse array
+safe func jsonTranslateArray(edits pParse: JsonParse, i: int): int {
+    let iThis = pParse.nBlob;
+    jsonBlobAppendNode(edits: pParse, JSONB_ARRAY, pParse.nJson - i, None, 0);
+    let iStart = pParse.nBlob;
+    if (pParse.oom) { return -1; }
+    pParse.iDepth += 1;
+    if (pParse.iDepth > JSON_MAX_DEPTH) { return jsonSyntaxError(edits: pParse, i); }
+    var j = i + 1;
+    while (true) {
+        var x = jsonTranslateTextToBlob(edits: pParse, j);
+        if (x <= 0) {
+            if (x == -3) {
+                j = pParse.iErr;
+                if (pParse.nBlob != iStart) { pParse.hasNonstd = true; }
+                break;
+            }
+            if (x != -1) { pParse.iErr = j; }
+            return -1;
+        }
+        j = jsonSkipSpace(pParse, x);
+        let c = jsonAt(pParse, j);
+        if (c == 0x5d) { break; }
+        if (c != 0x2c) {
+            x = jsonTranslateTextToBlob(edits: pParse, j);
+            if (x == -3) {
+                j = pParse.iErr;
+                break;
+            }
+            if (x != -4) { return jsonSyntaxError(edits: pParse, j); }
+            j = pParse.iErr;
+        }
+        j += 1;
+    }
+    jsonBlobChangePayloadSize(edits: pParse, iThis, pParse.nBlob - iStart);
+    pParse.iDepth -= 1;
+    return j + 1;
+}
+
+# The part of jsonTranslateTextToBlob for the cases '"' and '\'': parse string
+safe func jsonTranslateString(edits pParse: JsonParse, i: int, cDelim: int): int {
+    var opcode = JSONB_TEXT;
+    if (cDelim == 0x27) { pParse.hasNonstd = true; }
+    var j = i + 1;
+    while (true) {
+        var c = jsonAt(pParse, j);
+        while (jsonIsOk(c)) {
+            j += 1;
+            c = jsonAt(pParse, j);
+        }
+        if (c == cDelim) {
+            break;
+        } else if (c == 0x5c) {
+            j += 1;
+            c = jsonAt(pParse, j);
+            if (isEscaped(c) || (c == 0x75 && jsonIs4Hex(pParse, j + 1))) {
+                if (opcode == JSONB_TEXT) { opcode = JSONB_TEXTJ; }
+            } else if (c == 0x27 || c == 0x30 || c == 0x76 || c == 0x0a
+                       || (c == 0xe2 && jsonAt(pParse, j + 1) == 0x80
+                           && (jsonAt(pParse, j + 2) == 0xa8 || jsonAt(pParse, j + 2) == 0xa9))
+                       || (c == 0x78 && jsonIs2Hex(pParse, j + 1))) {
+                opcode = JSONB_TEXT5;
+                pParse.hasNonstd = true;
+            } else if (c == 0x0d) {
+                if (jsonAt(pParse, j + 1) == 0x0a) { j += 1; }
+                opcode = JSONB_TEXT5;
+                pParse.hasNonstd = true;
+            } else {
+                return jsonSyntaxError(edits: pParse, j);
+            }
+        } else if (c <= 0x1f) {
+            if (c == 0) { return jsonSyntaxError(edits: pParse, j); }
+            # Control characters are not allowed in canonical JSON string literals, but are allowed in JSON5 string
+            # literals.
+            opcode = JSONB_TEXT5;
+            pParse.hasNonstd = true;
+        } else if (c == 0x22) {
+            opcode = JSONB_TEXT5;
+        }
+        j += 1;
+    }
+    jsonBlobAppendNode(edits: pParse, opcode, j - 1 - i, Some(pParse.zJson), pParse.iJson + i + 1);
+    return j + 1;
+}
+
+# The part of jsonTranslateTextToBlob for the cases '+', '-', '.' and the digits: parse number
+safe func jsonTranslateNumber(edits pParse: JsonParse, i: int, c0: int): int {
+    var t = 0x00;    # Bit 0x01: JSON5. Bit 0x02: FLOAT
+    let c1 = jsonAt(pParse, i + 1);
+    let c2 = jsonAt(pParse, i + 2);
+    if (c0 == 0x2e) {
+        if (!isDigit(c1)) { return jsonSyntaxError(edits: pParse, i); }
+        pParse.hasNonstd = true;
+        t = 0x03;
+        return jsonTranslateNumber2(edits: pParse, i, t);
+    }
+    if (c0 == 0x2b) { pParse.hasNonstd = true; }
+    if (c0 == 0x30) {
+        if ((c1 == 0x78 || c1 == 0x58) && isXdigit(c2)) {
+            pParse.hasNonstd = true;
+            var j = i + 3;
+            while (isXdigit(jsonAt(pParse, j))) { j += 1; }
+            return jsonNumberFinish(edits: pParse, i, j, 0x01);
+        } else if (isDigit(c1)) {
+            return jsonSyntaxError(edits: pParse, i + 1);
+        }
+    } else if (c0 < 0x30) {
+        if (!isDigit(c1)) {
+            # JSON5 allows for "+Infinity" and "-Infinity" using exactly that case. SQLite also allows these in any case
+            # and it allows "+inf" and "-inf".
+            if (jsonMatchNoCase(pParse, i + 1, "inf")) {
+                pParse.hasNonstd = true;
+                if (c0 == 0x2d) {
+                    jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, 6, Some(zMinusInf), 0);
+                } else {
+                    jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, 5, Some(zInf), 0);
+                }
+                return i + (if (jsonMatchNoCase(pParse, i + 4, "inity")) { 9 } else { 4 });
+            }
+            if (c1 == 0x2e) {
+                pParse.hasNonstd = true;
+                return jsonTranslateNumber2(edits: pParse, i, t | 0x01);
+            }
+            return jsonSyntaxError(edits: pParse, i);
+        }
+        if (c1 == 0x30) {
+            if (isDigit(c2)) {
+                return jsonSyntaxError(edits: pParse, i + 1);
+            } else if ((c2 == 0x78 || c2 == 0x58) && isXdigit(jsonAt(pParse, i + 3))) {
+                pParse.hasNonstd = true;
+                var j = i + 4;
+                while (isXdigit(jsonAt(pParse, j))) { j += 1; }
+                return jsonNumberFinish(edits: pParse, i, j, 0x01);
+            }
+        }
+    }
+    return jsonTranslateNumber2(edits: pParse, i, t);
+}
+
+# C: parse_number_2, in jsonTranslateTextToBlob
+safe func jsonTranslateNumber2(edits pParse: JsonParse, i: int, t0: int): int {
+    var t = t0;
+    var seenE = false;
+    var j = i + 1;
+    while (true) {
+        var c = jsonAt(pParse, j);
+        if (isDigit(c)) {
+            j += 1;
+            continue;
+        }
+        if (c == 0x2e) {
+            if ((t & 0x02) != 0) { return jsonSyntaxError(edits: pParse, j); }
+            t = t | 0x02;
+            j += 1;
+            continue;
+        }
+        if (c == 0x65 || c == 0x45) {
+            if (jsonAt(pParse, j - 1) < 0x30) {
+                if (jsonAt(pParse, j - 1) == 0x2e && j - 2 >= i && isDigit(jsonAt(pParse, j - 2))) {
+                    pParse.hasNonstd = true;
+                    t = t | 0x01;
+                } else {
+                    return jsonSyntaxError(edits: pParse, j);
+                }
+            }
+            if (seenE) { return jsonSyntaxError(edits: pParse, j); }
+            t = t | 0x02;
+            seenE = true;
+            c = jsonAt(pParse, j + 1);
+            if (c == 0x2b || c == 0x2d) {
+                j += 1;
+                c = jsonAt(pParse, j + 1);
+            }
+            if (!isDigit(c)) { return jsonSyntaxError(edits: pParse, j); }
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    if (jsonAt(pParse, j - 1) < 0x30) {
+        if (jsonAt(pParse, j - 1) == 0x2e && j - 2 >= i && isDigit(jsonAt(pParse, j - 2))) {
+            pParse.hasNonstd = true;
+            t = t | 0x01;
+        } else {
+            return jsonSyntaxError(edits: pParse, j);
+        }
+    }
+    return jsonNumberFinish(edits: pParse, i, j, t);
+}
+
+# C: parse_number_finish, in jsonTranslateTextToBlob
+safe func jsonNumberFinish(edits pParse: JsonParse, i0: int, j: int, t: int): int {
+    let i = if (jsonAt(pParse, i0) == 0x2b) { i0 + 1 } else { i0 };
+    jsonBlobAppendNode(edits: pParse, JSONB_INT + t, j - i, Some(pParse.zJson), pParse.iJson + i);
+    return j;
+}
+
+# Parse a complete JSON string. Return true on success or false if there are any errors (C: 0 on success). If an error
+# occurs, free all memory held by pParse, but not pParse itself.
+#
+# pParse must be initialized to an empty parse object prior to calling this routine.
+# C: jsonConvertTextToBlob
+safe func jsonConvertTextToBlob(edits pParse: JsonParse, pCtx: Option[Sqlite3Context]): bool {
+    var i = jsonTranslateTextToBlob(edits: pParse, 0);
+    if (pParse.oom) { i = -1; }
+    if (i > 0) {
+        i = jsonSkipSpace(pParse, i);
+        if (jsonAt(pParse, i) == 0) { return true; }
+        i += json5Whitespace(pParse, i);
+        if (jsonAt(pParse, i) == 0) {
+            pParse.hasNonstd = true;
+            return true;
+        }
+    }
+    match (pCtx) {
+        Some(ctx) => {
+            if (pParse.oom) { resultErrorNomem(ctx); } else { resultMalformed(ctx); }
+        }
+        None => {}
+    }
+    jsonParseReset(edits: pParse);
+    return false;
+}
+
+# The JSONB of pParse, which owns it, is the result, which takes it over.
+# C: sqlite3_result_blob(ctx, pParse->aBlob, pParse->nBlob, SQLITE_DYNAMIC)
+safe func jsonGiveBlob(ctx: Sqlite3Context, edits pParse: JsonParse): void {
+    if (pParse.nBlobAlloc == 0) {
+        resultBlob(ctx, None, 0, 0, xdelStatic());
+        return;
+    }
+    let a = pParse.aBlob;
+    resize(edits: a, pParse.blobCharge);
+    resultBlob(ctx, Some(a), 0, pParse.nBlob, xdelDynamic(pParse.blobCharge));
+    pParse.nBlobAlloc = 0;
+    pParse.blobCharge = 0;
+}
+
+# The input string pStr is a well-formed JSON text string. Convert this into the JSONB format and make it the return
+# value of the SQL function.
+# C: jsonReturnStringAsBlob
+safe func jsonReturnStringAsBlob(pCtx: Sqlite3Context, edits pStr: JsonString): void {
+    let px = JsonParse();
+    jsonStringTerminate(edits: pStr);
+    if (pStr.eErr != 0) {
+        resultErrorNomem(pCtx);
+        return;
+    }
+    px.zJson = fromList(pStr.text);
+    px.nJson = pStr.text.len();
+    px.db = Some(contextDbHandle(pCtx));
+    jsonTranslateTextToBlob(edits: px, 0);
+    if (px.oom) {
+        dbFree(px.db, px.blobCharge);
+        resultErrorNomem(pCtx);
+    } else {
+        jsonGiveBlob(pCtx, edits: px);
+    }
+}
+
+# The byte at index i is a node type-code. This routine determines the payload size for that node. It returns the offset
+# from i to the beginning of the payload, 0 on error, and the payload size (C: *pSz).
+# C: jsonbPayloadSize
+func jsonbPayloadSize(pParse: JsonParse, i: int): (int, int) {
+    var sz = 0;
+    var n = 1;
+    let nBlob = pParse.nBlob;
+    if (i > nBlob) { return (0, 0); }
+    let x = blobAt(pParse, i) >> 4;
+    if (x <= 11) {
+        sz = x;
+    } else if (x == 12) {
+        if (i + 1 >= nBlob) { return (0, 0); }
+        sz = blobAt(pParse, i + 1);
+        n = 2;
+    } else if (x == 13) {
+        if (i + 2 >= nBlob) { return (0, 0); }
+        sz = (blobAt(pParse, i + 1) << 8) + blobAt(pParse, i + 2);
+        n = 3;
+    } else {
+        var k = i + 1;
+        n = 5;
+        if (x == 14) {
+            if (i + 4 >= nBlob) { return (0, 0); }
+        } else {
+            if (i + 8 >= nBlob || blobAt(pParse, i + 1) != 0 || blobAt(pParse, i + 2) != 0
+                || blobAt(pParse, i + 3) != 0 || blobAt(pParse, i + 4) != 0) { return (0, 0); }
+            k = i + 5;
+            n = 9;
+        }
+        sz = (blobAt(pParse, k) << 24) + (blobAt(pParse, k + 1) << 16) + (blobAt(pParse, k + 2) << 8)
+             + blobAt(pParse, k + 3);
+    }
+    if (i + sz + n > nBlob && i + sz + n > ((nBlob - pParse.delta) & 0xffffffff)) { return (0, 0); }
+    return (n, sz);
+}
+
+# Translate the binary JSONB representation of JSON beginning at pParse->aBlob[i] into a JSON text string. Append the
+# JSON text onto the end of pOut. Return the index in pParse->aBlob[] of the first byte past the end of the element that
+# is translated.
+#
+# If an error is detected in the BLOB input, the pOut->eErr flag might get set to JSTRING_MALFORMED. But not all BLOB
+# input errors are detected. So a malformed JSONB input might either result in an error, or in incorrect JSON.
+#
+# The pOut->eErr JSTRING_OOM flag is set on a OOM.
+# C: jsonTranslateBlobToText
+safe func jsonTranslateBlobToText(pParse: JsonParse, i: int, edits pOut: JsonString): int {
+    let r = jsonbPayloadSize(pParse, i);
+    let n = r.0;
+    let sz = r.1;
+    if (n == 0) {
+        pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+        return pParse.nBlob + 1;
+    }
+    let iIn = i + n;    # The payload
+    let t = blobAt(pParse, i) & 0x0f;
+    if (t == JSONB_NULL) {
+        jsonAppendRaw(edits: pOut, zNull, 0, 4);
+        return i + 1;
+    } else if (t == JSONB_TRUE) {
+        jsonAppendRaw(edits: pOut, zTrue, 0, 4);
+        return i + 1;
+    } else if (t == JSONB_FALSE) {
+        jsonAppendRaw(edits: pOut, zFalse, 0, 5);
+        return i + 1;
+    } else if (t > JSONB_OBJECT || (t < JSONB_TEXT && sz == 0)) {
+        # C: malformed_jsonb
+        pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+    } else if (t == JSONB_INT || t == JSONB_FLOAT) {
+        jsonAppendRaw(edits: pOut, pParse.aBlob, pParse.iBlob + iIn, sz);
+    } else if (t == JSONB_INT5) {
+        # Integer literal in hexadecimal notation
+        var k = 2;
+        var u: wrapping uint64 = 0;
+        var bOverflow = false;
+        if (blobAt(pParse, iIn) == 0x2d) {
+            jsonAppendChar(edits: pOut, 0x2d);
+            k += 1;
+        } else if (blobAt(pParse, iIn) == 0x2b) {
+            k += 1;
+        }
+        while (k < sz) {
+            let c = blobAt(pParse, iIn + k);
+            if (!isXdigit(c)) {
+                pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+                break;
+            } else if ((u >> 60) != 0) {
+                bOverflow = true;
+            } else {
+                u = u * 16 + (hexToInt(c) as wrapping uint64);
+            }
+            k += 1;
+        }
+        if (bOverflow) {
+            jsonPrintf(100, edits: pOut, "9.0e999", []);
+        } else {
+            jsonPrintf(100, edits: pOut, "%llu", [PrintfArg.Int((u as wrapping int64) as int)]);
+        }
+    } else if (t == JSONB_FLOAT5) {
+        # Float literal missing digits beside "."
+        var k = 0;
+        if (blobAt(pParse, iIn) == 0x2d) {
+            jsonAppendChar(edits: pOut, 0x2d);
+            k += 1;
+        }
+        if (blobAt(pParse, iIn + k) == 0x2e) { jsonAppendChar(edits: pOut, 0x30); }
+        while (k < sz) {
+            let c = blobAt(pParse, iIn + k);
+            jsonAppendChar(edits: pOut, c);
+            if (c == 0x2e && (k + 1 == sz || !isDigit(blobAt(pParse, iIn + k + 1)))) {
+                jsonAppendChar(edits: pOut, 0x30);
+            }
+            k += 1;
+        }
+    } else if (t == JSONB_TEXT || t == JSONB_TEXTJ) {
+        jsonAppendChar(edits: pOut, 0x22);
+        jsonAppendRaw(edits: pOut, pParse.aBlob, pParse.iBlob + iIn, sz);
+        jsonAppendChar(edits: pOut, 0x22);
+    } else if (t == JSONB_TEXT5) {
+        jsonTranslateText5(pParse, iIn, sz, edits: pOut);
+    } else if (t == JSONB_TEXTRAW) {
+        jsonAppendString(edits: pOut, pParse.aBlob, pParse.iBlob + iIn, sz);
+    } else if (t == JSONB_ARRAY) {
+        jsonAppendChar(edits: pOut, 0x5b);
+        var j = iIn;
+        let iEnd = j + sz;
+        while (j < iEnd && pOut.eErr == 0) {
+            j = jsonTranslateBlobToText(pParse, j, edits: pOut);
+            jsonAppendChar(edits: pOut, 0x2c);
+        }
+        if (j > iEnd) { pOut.eErr = pOut.eErr | JSTRING_MALFORMED; }
+        if (sz > 0) { jsonStringTrimOneChar(edits: pOut); }
+        jsonAppendChar(edits: pOut, 0x5d);
+    } else {
+        # JSONB_OBJECT
+        var x = 0;
+        jsonAppendChar(edits: pOut, 0x7b);
+        var j = iIn;
+        let iEnd = j + sz;
+        while (j < iEnd && pOut.eErr == 0) {
+            j = jsonTranslateBlobToText(pParse, j, edits: pOut);
+            jsonAppendChar(edits: pOut, if ((x & 1) != 0) { 0x2c } else { 0x3a });
+            x += 1;
+        }
+        if ((x & 1) != 0 || j > iEnd) { pOut.eErr = pOut.eErr | JSTRING_MALFORMED; }
+        if (sz > 0) { jsonStringTrimOneChar(edits: pOut); }
+        jsonAppendChar(edits: pOut, 0x7d);
+    }
+    return i + n + sz;
+}
+
+# Appends the text of a string constant to pOut.
+safe func jsonAppendS(edits p: JsonString, z: string): void {
+    let b = fromList(textBytes(z));
+    jsonAppendRaw(edits: p, b, 0, b.len());
+}
+
+# The part of jsonTranslateBlobToText for the case JSONB_TEXT5: the payload is the sz bytes at iIn0.
+safe func jsonTranslateText5(pParse: JsonParse, iIn0: int, sz: int, edits pOut: JsonString): void {
+    var iIn = iIn0;
+    var sz2 = sz;
+    jsonAppendChar(edits: pOut, 0x22);
+    while (sz2 > 0) {
+        var k = 0;
+        while (k < sz2 && (jsonIsOk(blobAt(pParse, iIn + k)) || blobAt(pParse, iIn + k) == 0x27)) { k += 1; }
+        if (k > 0) {
+            jsonAppendRaw(edits: pOut, pParse.aBlob, pParse.iBlob + iIn, k);
+            if (k >= sz2) { break; }
+            iIn += k;
+            sz2 -= k;
+        }
+        let c0 = blobAt(pParse, iIn);
+        if (c0 == 0x22) {
+            jsonAppendS(edits: pOut, "\\\"");
+            iIn += 1;
+            sz2 -= 1;
+            continue;
+        }
+        if (c0 <= 0x1f) {
+            if (pOut.text.len() + 7 > pOut.nAlloc && !jsonStringGrow(edits: pOut, 7)) { break; }
+            jsonAppendControlChar(edits: pOut, c0);
+            iIn += 1;
+            sz2 -= 1;
+            continue;
+        }
+        if (sz2 < 2) {
+            pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+            break;
+        }
+        let c = blobAt(pParse, iIn + 1);
+        if (c == 0x27) {
+            jsonAppendChar(edits: pOut, 0x27);
+        } else if (c == 0x76) {
+            jsonAppendS(edits: pOut, "\\u0009");
+        } else if (c == 0x78) {
+            if (sz2 < 4) {
+                pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+                sz2 = 2;
+            } else {
+                jsonAppendS(edits: pOut, "\\u00");
+                jsonAppendRaw(edits: pOut, pParse.aBlob, pParse.iBlob + iIn + 2, 2);
+                iIn += 2;
+                sz2 -= 2;
+            }
+        } else if (c == 0x30) {
+            jsonAppendS(edits: pOut, "\\u0000");
+        } else if (c == 0x0d) {
+            if (sz2 > 2 && blobAt(pParse, iIn + 2) == 0x0a) {
+                iIn += 1;
+                sz2 -= 1;
+            }
+        } else if (c == 0x0a) {
+        } else if (c == 0xe2) {
+            # '\' followed by either U+2028 or U+2029 is ignored as whitespace. Not that in UTF8, U+2028 is 0xe2 0x80
+            # 0x29. U+2029 is the same except for the last byte
+            if (sz2 < 4 || blobAt(pParse, iIn + 2) != 0x80
+                || (blobAt(pParse, iIn + 3) != 0xa8 && blobAt(pParse, iIn + 3) != 0xa9)) {
+                pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+                sz2 = 2;
+            } else {
+                iIn += 2;
+                sz2 -= 2;
+            }
+        } else {
+            jsonAppendRaw(edits: pOut, pParse.aBlob, pParse.iBlob + iIn, 2);
+        }
+        iIn += 2;
+        sz2 -= 2;
+    }
+    jsonAppendChar(edits: pOut, 0x22);
+}
+
+# Context for recursion of json_pretty()
+# C: struct JsonPretty
+class JsonPretty {
+    pub var pParse: JsonParse;                 # The BLOB being rendered
+    pub var pOut: JsonString = JsonString();   # Generate pretty output into this string
+    pub var zIndent: ByteBuf = ByteBuf(0);     # Use this text for indentation
+    pub var szIndent: int = 0;                 # Bytes in zIndent[]
+    pub var nIndent: int = 0;                  # Current level of indentation
+
+    pub new(pParse: JsonParse) {
+        this.pParse = pParse;
+    }
+}
+
+# Append indentation to the pretty JSON under construction
+# C: jsonPrettyIndent
+safe func jsonPrettyIndent(pPretty: JsonPretty): void {
+    let pOut = pPretty.pOut;
+    for (var jj = 0; jj < pPretty.nIndent; jj = jj + 1) {
+        jsonAppendRaw(edits: pOut, pPretty.zIndent, 0, pPretty.szIndent);
+    }
+}
+
+# Translate the binary JSONB representation of JSON beginning at pParse->aBlob[i] into a JSON text string. Append the
+# JSON text onto the end of pOut. Return the index in pParse->aBlob[] of the first byte past the end of the element that
+# is translated.
+#
+# This is a variant of jsonTranslateBlobToText() that "pretty-prints" the output. Extra whitespace is inserted to make
+# the JSON easier for humans to read.
+#
+# If an error is detected in the BLOB input, the pOut->eErr flag might get set to JSTRING_MALFORMED. But not all BLOB
+# input errors are detected. So a malformed JSONB input might either result in an error, or in incorrect JSON.
+#
+# The pOut->eErr JSTRING_OOM flag is set on a OOM.
+# C: jsonTranslateBlobToPrettyText
+safe func jsonTranslateBlobToPrettyText(pPretty0: JsonPretty, i: int): int {
+    let pPretty = pPretty0;
+    let pParse = pPretty.pParse;
+    let pOut = pPretty.pOut;
+    let r = jsonbPayloadSize(pParse, i);
+    if (r.0 == 0) {
+        pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+        return pParse.nBlob + 1;
+    }
+    let t = blobAt(pParse, i) & 0x0f;
+    if (t != JSONB_ARRAY && t != JSONB_OBJECT) { return jsonTranslateBlobToText(pParse, i, edits: pOut); }
+    let bObject = t == JSONB_OBJECT;
+    var j = i + r.0;
+    let iEnd = j + r.1;
+    jsonAppendChar(edits: pOut, if (bObject) { 0x7b } else { 0x5b });
+    if (j < iEnd) {
+        jsonAppendChar(edits: pOut, 0x0a);
+        pPretty.nIndent += 1;
+        while (pOut.eErr == 0) {
+            jsonPrettyIndent(pPretty);
+            if (bObject) {
+                j = jsonTranslateBlobToText(pParse, j, edits: pOut);
+                if (j > iEnd) {
+                    pOut.eErr = pOut.eErr | JSTRING_MALFORMED;
+                    break;
+                }
+                jsonAppendS(edits: pOut, ": ");
+            }
+            j = jsonTranslateBlobToPrettyText(pPretty, j);
+            if (j >= iEnd) { break; }
+            jsonAppendS(edits: pOut, ",\n");
+        }
+        jsonAppendChar(edits: pOut, 0x0a);
+        pPretty.nIndent -= 1;
+        jsonPrettyIndent(pPretty);
+    }
+    jsonAppendChar(edits: pOut, if (bObject) { 0x7d } else { 0x5d });
+    return iEnd;
+}
+
+# Return true if the input pJson
+#
+# For performance reasons, this routine does not do a detailed check of the input BLOB to ensure that it is well-formed.
+# Hence, false positives are possible. False negatives should never occur, however.
+# C: jsonFuncArgMightBeBinary
+safe func jsonFuncArgMightBeBinary(pJson: Mem): bool {
+    if (valueType(pJson) != SQLITE_BLOB) { return false; }
+    return jsonbSeemsValid(parseOfBlob(pJson));
+}
+
+# True if the blob of s is one element of JSONB, by its first header.
+func jsonbSeemsValid(s: JsonParse): bool {
+    if (s.nBlob < 1) { return false; }
+    let t = blobAt(s, 0) & 0x0f;
+    if (t > JSONB_OBJECT) { return false; }
+    let r = jsonbPayloadSize(s, 0);
+    if (r.0 == 0) { return false; }
+    if (r.0 + r.1 != s.nBlob) { return false; }
+    return t > JSONB_FALSE || r.1 == 0;
+}
+
+# Given that a JSONB_ARRAY object starts at offset i, return the number of entries in that array.
+# C: jsonbArrayCount
+func jsonbArrayCount(pParse: JsonParse, iRoot: int): int {
+    var k = 0;
+    var r = jsonbPayloadSize(pParse, iRoot);
+    var i = iRoot + r.0;
+    let iEnd = i + r.1;
+    while (r.0 > 0 && i < iEnd) {
+        r = jsonbPayloadSize(pParse, i);
+        i += r.0 + r.1;
+        k += 1;
+    }
+    return k;
+}
+
+# Edit the payload size of the element at iRoot by the amount in pParse->delta.
+# C: jsonAfterEditSizeAdjust
+safe func jsonAfterEditSizeAdjust(edits pParse: JsonParse, iRoot: int): void {
+    let nBlob = pParse.nBlob;
+    pParse.nBlob = pParse.nBlobAlloc;
+    let sz = jsonbPayloadSize(pParse, iRoot).1 + pParse.delta;
+    pParse.nBlob = nBlob;
+    pParse.delta += jsonBlobChangePayloadSize(edits: pParse, iRoot, sz);
+}
+
+# Modify the JSONB blob at pParse->aBlob by removing nDel bytes of content beginning at iDel, and replacing them with
+# nIns bytes of content given by aIns.
+#
+# nDel may be zero, in which case no bytes are removed. But iDel is still important as new bytes will be insert
+# beginning at iDel.
+#
+# aIns may be zero, in which case space is created to hold nIns bytes beginning at iDel, but that space is
+# uninitialized.
+#
+# Set pParse->oom if an OOM occurs.
+# C: jsonBlobEdit
+safe func jsonBlobEdit(edits pParse: JsonParse, iDel: int, nDel: int, aIns: Option[ByteBuf], iIns: int,
+                       nIns: int): void {
+    let d = nIns - nDel;
+    if (d != 0) {
+        if (pParse.nBlob + d > pParse.nBlobAlloc) {
+            jsonBlobExpand(edits: pParse, pParse.nBlob + d);
+            if (pParse.oom) { return; }
+        }
+        move(edits: pParse.aBlob, iDel + nIns, iDel + nDel, pParse.nBlob - (iDel + nDel));
+        pParse.nBlob += d;
+        pParse.delta += d;
+    }
+    match (aIns) {
+        Some(z) => { copy(edits: pParse.aBlob, iDel, z, iIns, nIns); }
+        None => {}
+    }
+}
+
+# Return the number of escaped newlines to be ignored. An escaped newline is a one of the following byte sequences:
+#
+#    0x5c 0x0a
+#    0x5c 0x0d
+#    0x5c 0x0d 0x0a
+#    0x5c 0xe2 0x80 0xa8
+#    0x5c 0xe2 0x80 0xa9
+# C: jsonBytesToBypass
+func jsonBytesToBypass(z: ByteBuf, off: int, n: int): int {
+    var i = 0;
+    while (i + 1 < n) {
+        if (getByte(z, off + i) != 0x5c) { return i; }
+        let c = getByte(z, off + i + 1);
+        if (c == 0x0a) {
+            i += 2;
+        } else if (c == 0x0d) {
+            i += if (i + 2 < n && getByte(z, off + i + 2) == 0x0a) { 3 } else { 2 };
+        } else if (c == 0xe2 && i + 3 < n && getByte(z, off + i + 2) == 0x80
+                   && (getByte(z, off + i + 3) == 0xa8 || getByte(z, off + i + 3) == 0xa9)) {
+            i += 4;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+# Input z[0..n] defines JSON escape sequence including the leading '\\'. Decode that escape sequence into a single
+# character. Return the number of bytes in the escape sequence, and that character (C: *piOut).
+#
+# If there is a syntax error of some kind (for example too few characters after the '\\' to complete the encoding) then
+# the character is JSON_INVALID_CHAR.
+# C: jsonUnescapeOneChar
+func jsonUnescapeOneChar(z: ByteBuf, off: int, n: int): (int, int) {
+    if (n < 2) { return (n, JSON_INVALID_CHAR); }
+    let c = getByte(z, off + 1);
+    if (c == 0x75) {
+        if (n < 6) { return (n, JSON_INVALID_CHAR); }
+        let v = jsonHexToInt4(z, off + 2);
+        if ((v & 0xfc00) == 0xd800 && n >= 12 && getByte(z, off + 6) == 0x5c && getByte(z, off + 7) == 0x75) {
+            let vlo = jsonHexToInt4(z, off + 8);
+            if ((vlo & 0xfc00) == 0xdc00) { return (12, ((v & 0x3ff) << 10) + (vlo & 0x3ff) + 0x10000); }
+        }
+        return (6, v);
+    }
+    if (c == 0x62) { return (2, 0x08); }
+    if (c == 0x66) { return (2, 0x0c); }
+    if (c == 0x6e) { return (2, 0x0a); }
+    if (c == 0x72) { return (2, 0x0d); }
+    if (c == 0x74) { return (2, 0x09); }
+    if (c == 0x76) { return (2, 0x0b); }
+    if (c == 0x30) { return (2, 0); }
+    if (c == 0x27 || c == 0x22 || c == 0x2f || c == 0x5c) { return (2, c); }
+    if (c == 0x78) {
+        if (n < 4) { return (n, JSON_INVALID_CHAR); }
+        return (4, (jsonHexToInt(getByte(z, off + 2)) << 4) | jsonHexToInt(getByte(z, off + 3)));
+    }
+    if (c == 0xe2 || c == 0x0d || c == 0x0a) {
+        let nSkip = jsonBytesToBypass(z, off, n);
+        if (nSkip == 0) {
+            return (n, JSON_INVALID_CHAR);
+        } else if (nSkip == n) {
+            return (n, 0);
+        } else if (getByte(z, off + nSkip) == 0x5c) {
+            let r = jsonUnescapeOneChar(z, off + nSkip, n - nSkip);
+            return (nSkip + r.0, r.1);
+        }
+        let r = utf8ReadLimited(z, off + nSkip, n - nSkip);
+        return (nSkip + r.0, r.1);
+    }
+    return (2, JSON_INVALID_CHAR);
+}
+
+# Reads the next character of a label of n bytes at off, which has escapes unless raw is set: (its size, it), and 0 for
+# the character at the end.
+func jsonLabelChar(z: ByteBuf, off: int, n: int, raw: bool): (int, int) {
+    if (n == 0) { return (0, 0); }
+    let c = getByte(z, off);
+    if (raw || c != 0x5c) {
+        if (c >= 0xc0) { return utf8ReadLimited(z, off, n); }
+        return (1, c);
+    }
+    return jsonUnescapeOneChar(z, off, n);
+}
+
+# Compare two object labels. Return true if they are equal and false if they differ.
+#
+# In this version, we know that one or the other or both of the two comparands contains an escape sequence.
+# C: jsonLabelCompareEscaped
+func jsonLabelCompareEscaped(zLeft: ByteBuf, iLeft0: int, nLeft0: int, rawLeft: bool, zRight: ByteBuf, iRight0: int,
+                             nRight0: int, rawRight: bool): bool {
+    var iLeft = iLeft0;
+    var nLeft = nLeft0;
+    var iRight = iRight0;
+    var nRight = nRight0;
+    while (true) {
+        let a = jsonLabelChar(zLeft, iLeft, nLeft, rawLeft);
+        iLeft += a.0;
+        nLeft -= a.0;
+        let b = jsonLabelChar(zRight, iRight, nRight, rawRight);
+        iRight += b.0;
+        nRight -= b.0;
+        if (a.1 != b.1) { return false; }
+        if (a.1 == 0) { return true; }
+    }
+}
+
+# Compare two object labels. Return true if they are equal and false if they differ.
+# C: jsonLabelCompare
+func jsonLabelCompare(zLeft: ByteBuf, iLeft: int, nLeft: int, rawLeft: bool, zRight: ByteBuf, iRight: int,
+                      nRight: int, rawRight: bool): bool {
+    if (rawLeft && rawRight) {
+        # Simpliest case: Neither label contains escapes. A simple memcmp() is sufficient.
+        if (nLeft != nRight) { return false; }
+        return compare(zLeft, iLeft, zRight, iRight, nLeft) == 0;
+    }
+    return jsonLabelCompareEscaped(zLeft, iLeft, nLeft, rawLeft, zRight, iRight, nRight, rawRight);
+}
+
+# Error returns from jsonLookupStep()
+const JSON_LOOKUP_ERROR: int = 0xffffffff;
+const JSON_LOOKUP_NOTFOUND: int = 0xfffffffe;
+const JSON_LOOKUP_PATHERROR: int = 0xfffffffd;
+
+# C: JSON_LOOKUP_ISERROR
+func jsonLookupIsError(x: int): bool {
+    return x >= JSON_LOOKUP_PATHERROR;
+}
+
+# C: emptyObject, in jsonCreateEditSubstructure
+let emptyObject: ByteBuf = fromList([JSONB_ARRAY as uint8, JSONB_OBJECT as uint8]);
+
+# This helper routine for jsonLookupStep() populates pIns with binary data that is to be inserted into pParse.
+#
+# In the common case, pIns just points to pParse->aIns and pParse->nIns. But if the zPath of the original edit operation
+# includes path elements that go deeper, additional substructure must be created.
+#
+# For example:
+#
+#     json_insert('{}', '$.a.b.c', 123);
+#
+# The search stops at '$.a' But additional substructure must be created for the ".b.c" part of the patch so that the
+# final result is: {"a":{"b":{"c"::123}}}. This routine populates pIns with the binary equivalent of {"b":{"c":123}} so
+# that it can be inserted.
+#
+# The caller is responsible for resetting pIns when it has finished using the substructure.
+# C: jsonCreateEditSubstructure (zTail is zPath from iTail on)
+safe func jsonCreateEditSubstructure(edits pParse: JsonParse, edits pIns: JsonParse, zPath: ByteBuf, iTail: int): int {
+    pIns.db = pParse.db;
+    if (textAt(zPath, iTail) == 0) {
+        # No substructure. Just insert what is given in pParse.
+        pIns.aBlob = pParse.aIns;
+        pIns.iBlob = pParse.iIns;
+        pIns.nBlob = pParse.nIns;
+        return 0;
+    }
+    # Construct the binary substructure
+    pIns.nBlob = 1;
+    pIns.aBlob = emptyObject;
+    pIns.iBlob = if (textAt(zPath, iTail) == 0x2e) { 1 } else { 0 };
+    pIns.eEdit = pParse.eEdit;
+    pIns.nIns = pParse.nIns;
+    pIns.aIns = pParse.aIns;
+    pIns.iIns = pParse.iIns;
+    let rc = jsonLookupStep(edits: pIns, 0, zPath, iTail, 0);
+    if (pIns.oom) { pParse.oom = true; }
+    return rc;    # Error code only
+}
+
+# Search along zPath, from iPath on, to find the Json element specified. Return an index into pParse->aBlob[] for the
+# start of that element's value.
+#
+# If the value found by this routine is the value half of label/value pair within an object, then set pPath->iLabel to
+# the start of the corresponding label, before returning.
+#
+# Return one of the JSON_LOOKUP error codes if problems are seen.
+#
+# This routine will also modify the blob. If pParse->eEdit is one of JEDIT_DEL, JEDIT_REPL, JEDIT_INS, or JEDIT_SET,
+# then changes might be made to the selected value. If an edit is performed, then the return value does not necessarily
+# point to the select element. If an edit is performed, the return value is only useful for detecting error conditions.
+# C: jsonLookupStep
+safe func jsonLookupStep(edits pParse: JsonParse, iRoot: int, zPath: ByteBuf, iPath: int, iLabel: int): int {
+    let c0 = textAt(zPath, iPath);
+    if (c0 == 0) {
+        var iFound = iRoot;
+        if (pParse.eEdit != 0 && jsonBlobMakeEditable(edits: pParse, pParse.nIns)) {
+            let r = jsonbPayloadSize(pParse, iRoot);
+            var sz = r.0 + r.1;
+            if (pParse.eEdit == JEDIT_DEL) {
+                if (iLabel > 0) {
+                    sz += iRoot - iLabel;
+                    iFound = iLabel;
+                }
+                jsonBlobEdit(edits: pParse, iFound, sz, None, 0, 0);
+            } else if (pParse.eEdit == JEDIT_INS) {
+                # Already exists, so json_insert() is a no-op
+            } else {
+                # json_set() or json_replace()
+                jsonBlobEdit(edits: pParse, iRoot, sz, Some(pParse.aIns), pParse.iIns, pParse.nIns);
+            }
+        }
+        pParse.iLabel = iLabel;
+        return iFound;
+    } else if (c0 == 0x2e) {
+        return jsonLookupLabel(edits: pParse, iRoot, zPath, iPath + 1);
+    } else if (c0 == 0x5b) {
+        return jsonLookupElement(edits: pParse, iRoot, zPath, iPath);
+    }
+    return JSON_LOOKUP_PATHERROR;
+}
+
+# The part of jsonLookupStep for a path that begins with '.', which is before iPath.
+safe func jsonLookupLabel(edits pParse: JsonParse, iRoot: int, zPath: ByteBuf, iPath: int): int {
+    var rawKey = true;
+    var iKey = iPath;    # C: zKey
+    var nKey = 0;
+    var i = iPath;       # The rest of the path (C: &zPath[i])
+    var x = blobAt(pParse, iRoot);
+    if (textAt(zPath, iPath) == 0x22) {
+        iKey = iPath + 1;
+        i = iKey;
+        while (textAt(zPath, i) != 0 && textAt(zPath, i) != 0x22) {
+            if (textAt(zPath, i) == 0x5c) { rawKey = false; }
+            i += 1;
+        }
+        nKey = i - iKey;
+        if (textAt(zPath, i) == 0) { return JSON_LOOKUP_PATHERROR; }
+        i += 1;
+    } else {
+        while (textAt(zPath, i) != 0 && textAt(zPath, i) != 0x2e && textAt(zPath, i) != 0x5b) { i += 1; }
+        nKey = i - iKey;
+        if (nKey == 0) { return JSON_LOOKUP_PATHERROR; }
+    }
+    if ((x & 0x0f) != JSONB_OBJECT) { return JSON_LOOKUP_NOTFOUND; }
+    let r = jsonbPayloadSize(pParse, iRoot);
+    var j = iRoot + r.0;    # j is the index of a label
+    let iEnd = j + r.1;
+    while (j < iEnd) {
+        x = blobAt(pParse, j) & 0x0f;
+        if (x < JSONB_TEXT || x > JSONB_TEXTRAW) { return JSON_LOOKUP_ERROR; }
+        let rl = jsonbPayloadSize(pParse, j);
+        if (rl.0 == 0) { return JSON_LOOKUP_ERROR; }
+        let k = j + rl.0;    # k is the index of the label text
+        let v = k + rl.1;    # v is the index of the value
+        if (v >= iEnd) { return JSON_LOOKUP_ERROR; }
+        let rawLabel = x == JSONB_TEXT || x == JSONB_TEXTRAW;
+        let bFound = jsonLabelCompare(zPath, iKey, nKey, rawKey, pParse.aBlob, pParse.iBlob + k, rl.1, rawLabel);
+        if ((blobAt(pParse, v) & 0x0f) > JSONB_OBJECT) { return JSON_LOOKUP_ERROR; }
+        let rv = jsonbPayloadSize(pParse, v);
+        if (rv.0 == 0) { return JSON_LOOKUP_ERROR; }
+        if (bFound) {
+            if (v + rv.0 + rv.1 > iEnd) { return JSON_LOOKUP_ERROR; }
+            let rc = jsonLookupStep(edits: pParse, v, zPath, i, j);
+            if (pParse.delta != 0) { jsonAfterEditSizeAdjust(edits: pParse, iRoot); }
+            return rc;
+        }
+        j = v + rv.0 + rv.1;
+    }
+    if (j > iEnd) { return JSON_LOOKUP_ERROR; }
+    if (pParse.eEdit < JEDIT_INS) { return JSON_LOOKUP_NOTFOUND; }
+    let v = JsonParse();     # BLOB encoding of the value to be inserted
+    let ix = JsonParse();    # Header of the label to be inserted
+    ix.db = pParse.db;
+    jsonBlobAppendNode(edits: ix, if (rawKey) { JSONB_TEXTRAW } else { JSONB_TEXT5 }, nKey, None, 0);
+    if (ix.oom) { pParse.oom = true; }
+    let rc = jsonCreateEditSubstructure(edits: pParse, edits: v, zPath, i);
+    let nIns = ix.nBlob + nKey + v.nBlob;    # Total bytes to insert (label+value)
+    if (!jsonLookupIsError(rc) && jsonBlobMakeEditable(edits: pParse, nIns)) {
+        jsonBlobEdit(edits: pParse, j, 0, None, 0, nIns);
+        if (!pParse.oom) {
+            let a = pParse.aBlob;
+            copy(edits: a, j, ix.aBlob, ix.iBlob, ix.nBlob);
+            var k = j + ix.nBlob;
+            copy(edits: a, k, zPath, iKey, nKey);
+            k += nKey;
+            copy(edits: a, k, v.aBlob, v.iBlob, v.nBlob);
+            if (pParse.delta != 0) { jsonAfterEditSizeAdjust(edits: pParse, iRoot); }
+        }
+    }
+    jsonParseReset(edits: v);
+    jsonParseReset(edits: ix);
+    return rc;
+}
+
+# The part of jsonLookupStep for a path that begins with '[', at iPath.
+safe func jsonLookupElement(edits pParse: JsonParse, iRoot: int, zPath: ByteBuf, iPath: int): int {
+    if ((blobAt(pParse, iRoot) & 0x0f) != JSONB_ARRAY) { return JSON_LOOKUP_NOTFOUND; }
+    let r = jsonbPayloadSize(pParse, iRoot);
+    var k = 0;
+    var i = iPath + 1;
+    while (isDigit(textAt(zPath, i))) {
+        k = (k * 10 + textAt(zPath, i) - 0x30) & 0xffffffff;
+        i += 1;
+    }
+    if (i < iPath + 2 || textAt(zPath, i) != 0x5d) {
+        if (textAt(zPath, iPath + 1) != 0x23) { return JSON_LOOKUP_PATHERROR; }
+        k = jsonbArrayCount(pParse, iRoot);
+        i = iPath + 2;
+        if (textAt(zPath, i) == 0x2d && isDigit(textAt(zPath, i + 1))) {
+            var nn = 0;
+            i += 1;
+            while (isDigit(textAt(zPath, i))) {
+                nn = (nn * 10 + textAt(zPath, i) - 0x30) & 0xffffffff;
+                i += 1;
+            }
+            if (nn > k) { return JSON_LOOKUP_NOTFOUND; }
+            k -= nn;
+        }
+        if (textAt(zPath, i) != 0x5d) { return JSON_LOOKUP_PATHERROR; }
+    }
+    var j = iRoot + r.0;
+    let iEnd = j + r.1;
+    while (j < iEnd) {
+        if (k == 0) {
+            let rc = jsonLookupStep(edits: pParse, j, zPath, i + 1, 0);
+            if (pParse.delta != 0) { jsonAfterEditSizeAdjust(edits: pParse, iRoot); }
+            return rc;
+        }
+        k -= 1;
+        let r2 = jsonbPayloadSize(pParse, j);
+        if (r2.0 == 0) { return JSON_LOOKUP_ERROR; }
+        j += r2.0 + r2.1;
+    }
+    if (j > iEnd) { return JSON_LOOKUP_ERROR; }
+    if (k > 0) { return JSON_LOOKUP_NOTFOUND; }
+    if (pParse.eEdit < JEDIT_INS) { return JSON_LOOKUP_NOTFOUND; }
+    let v = JsonParse();
+    let rc = jsonCreateEditSubstructure(edits: pParse, edits: v, zPath, i + 1);
+    if (!jsonLookupIsError(rc) && jsonBlobMakeEditable(edits: pParse, v.nBlob)) {
+        jsonBlobEdit(edits: pParse, j, 0, Some(v.aBlob), v.iBlob, v.nBlob);
+    }
+    jsonParseReset(edits: v);
+    if (pParse.delta != 0) { jsonAfterEditSizeAdjust(edits: pParse, iRoot); }
+    return rc;
+}
+
+# Convert a JSON BLOB into text and make that text the return value of an SQL function.
+# C: jsonReturnTextJsonFromBlob
+safe func jsonReturnTextJsonFromBlob(ctx: Sqlite3Context, aBlob: ByteBuf, iBlob: int, nBlob: int): void {
+    let x = JsonParse();
+    let s = JsonString();
+    x.aBlob = aBlob;
+    x.iBlob = iBlob;
+    x.nBlob = nBlob;
+    jsonStringInit(edits: s, ctx);
+    jsonTranslateBlobToText(x, 0, edits: s);
+    jsonReturnString(ctx, edits: s, None);
+}
+
+# The charge of a copy of n bytes and a terminator, which is freed at once: false, and the result is an error, if it
+# cannot be allocated.
+# C: z = sqlite3DbStrNDup(db, ..., n); if( z==0 ) goto returnfromblob_oom; ... sqlite3DbFree(db, z);
+safe func jsonDupFits(pCtx: Sqlite3Context, n: int): bool {
+    let db = Some(contextDbHandle(pCtx));
+    let charge = dbMallocRaw(db, n + 1);
+    if (charge == 0) {
+        resultErrorNomem(pCtx);
+        return false;
+    }
+    dbFree(db, charge);
+    return true;
+}
+
+# Return the value of the BLOB node at index i.
+#
+# If the value is a primitive, return it as an SQL value. If the value is an array or object, return it as either JSON
+# text or the BLOB encoding, depending on the JSON_B flag on the userdata.
+#
+# C has a parameter textOnly, which only the table-valued functions set (E23).
+# C: jsonReturnFromBlob
+safe func jsonReturnFromBlob(pParse: JsonParse, i: int, pCtx: Sqlite3Context): void {
+    let r = jsonbPayloadSize(pParse, i);
+    let sz = r.1;
+    let iIn = pParse.iBlob + i + r.0;    # The payload, in aBlob
+    let t = blobAt(pParse, i) & 0x0f;
+    if (r.0 == 0 || t > JSONB_OBJECT || (t <= JSONB_FALSE && sz != 0)
+        || (t > JSONB_FALSE && t < JSONB_TEXT && sz == 0)) {
+        resultMalformed(pCtx);
+    } else if (t == JSONB_NULL) {
+        resultNull(pCtx);
+    } else if (t == JSONB_TRUE) {
+        resultInt(pCtx, 1);
+    } else if (t == JSONB_FALSE) {
+        resultInt(pCtx, 0);
+    } else if (t == JSONB_INT || t == JSONB_INT5) {
+        let bNeg = getByte(pParse.aBlob, iIn) == 0x2d;
+        let nNeg = if (bNeg) { 1 } else { 0 };
+        if (sz <= nNeg) {
+            resultMalformed(pCtx);
+            return;
+        }
+        if (!jsonDupFits(pCtx, sz - nNeg)) { return; }
+        let d = decOrHexToI64(pParse.aBlob, iIn + nNeg, sz - nNeg);
+        if (d.0 == 0) {
+            resultInt64(pCtx, if (bNeg && d.1 != SMALLEST_INT64) { -d.1 } else { d.1 });
+        } else if (d.0 == 3 && bNeg) {
+            resultInt64(pCtx, SMALLEST_INT64);
+        } else if (d.0 == 1) {
+            resultMalformed(pCtx);
+        } else {
+            jsonReturnDouble(pCtx, pParse.aBlob, iIn, sz);
+        }
+    } else if (t == JSONB_FLOAT || t == JSONB_FLOAT5) {
+        jsonReturnDouble(pCtx, pParse.aBlob, iIn, sz);
+    } else if (t == JSONB_TEXTRAW || t == JSONB_TEXT) {
+        resultText(pCtx, Some(pParse.aBlob), iIn, sz, xdelTransient());
+    } else if (t == JSONB_TEXT5 || t == JSONB_TEXTJ) {
+        # Translate JSON formatted string into raw text
+        let charge = dbMallocRaw(Some(contextDbHandle(pCtx)), sz + 1);
+        if (charge == 0) {
+            resultErrorNomem(pCtx);
+            return;
+        }
+        var zOut: list[uint8] = [];
+        var iIn2 = 0;
+        while (iIn2 < sz) {
+            let c = getByte(pParse.aBlob, iIn + iIn2);
+            if (c == 0x5c) {
+                let u = jsonUnescapeOneChar(pParse.aBlob, iIn + iIn2, sz - iIn2);
+                # Silently ignore illegal unicode
+                if (u.1 != JSON_INVALID_CHAR) { writeUtf8(edits: zOut, u.1); }
+                iIn2 += u.0;
+            } else {
+                zOut.push(c as uint8);
+                iIn2 += 1;
+            }
+        }
+        let nOut = zOut.len();
+        let z = fromList(zOut);
+        resize(edits: z, charge);
+        resultText(pCtx, Some(z), 0, nOut, xdelDynamic(charge));
+    } else if ((userData(pCtx) & JSON_BLOB) != 0) {
+        resultBlob(pCtx, Some(pParse.aBlob), pParse.iBlob + i, r.0 + sz, xdelTransient());
+    } else {
+        jsonReturnTextJsonFromBlob(pCtx, pParse.aBlob, pParse.iBlob + i, r.0 + sz);
+    }
+}
+
+# The n bytes of a at i, as a floating point number, are the result.
+# C: to_double, in jsonReturnFromBlob
+safe func jsonReturnDouble(pCtx: Sqlite3Context, a: ByteBuf, i: int, n0: int): void {
+    if (!jsonDupFits(pCtx, n0)) { return; }
+    var n = 0;
+    while (n < n0 && getByte(a, i + n) != 0) { n += 1; }
+    let r = atoF(a, i, n, SQLITE_UTF8);
+    if (r.0 <= 0) { resultMalformed(pCtx); } else { resultDouble(pCtx, r.1); }
+}
+
+# C: aNull, in jsonFunctionArgToBlob
+let aNull: ByteBuf = fromList([0 as uint8]);
+
+# pArg is a function argument that might be an SQL value or a JSON value. Figure out what it is and encode it as a JSONB
+# blob. Return the results in pParse, a new object.
+#
+# The result will be contained in pParse->aBlob and pParse->nBlob. pParse->aBlob might be dynamically allocated (if
+# pParse->nBlobAlloc is greater than zero) in which case the caller is responsible for freeing the space allocated to
+# pParse->aBlob when it has finished with it. Or pParse->aBlob might be a static string or a value obtained from
+# sqlite3_value_blob(pArg).
+#
+# If the argument is a BLOB that is clearly not a JSONB, then this function might set an error message in ctx and return
+# false (C: non-zero). It might also set an error message and return false on an OOM error.
+# C: jsonFunctionArgToBlob
+safe func jsonFunctionArgToBlob(ctx: Sqlite3Context, pArg0: Mem, edits pParse: JsonParse): bool {
+    let pArg = pArg0;
+    let eType = valueType(pArg);
+    pParse.db = Some(contextDbHandle(ctx));
+    if (eType == SQLITE_BLOB) {
+        let px = parseOfBlob(pArg);
+        if (!jsonbSeemsValid(px)) {
+            resultErrorS(ctx, "JSON cannot hold BLOB values");
+            return false;
+        }
+        pParse.aBlob = px.aBlob;
+        pParse.iBlob = px.iBlob;
+        pParse.nBlob = px.nBlob;
+    } else if (eType == SQLITE_TEXT || eType == SQLITE_FLOAT || eType == SQLITE_INTEGER) {
+        if (!valueTextUtf8(edits: pArg)) { return false; }
+        let n = valueBytes(edits: pArg);
+        if (eType == SQLITE_TEXT) {
+            if (valueSubtype(pArg) == JSON_SUBTYPE) {
+                pParse.zJson = pArg.z;
+                pParse.iJson = pArg.zOff;
+                pParse.nJson = n;
+                if (!jsonConvertTextToBlob(edits: pParse, Some(ctx))) {
+                    resultMalformed(ctx);
+                    return false;
+                }
+            } else {
+                jsonBlobAppendNode(edits: pParse, JSONB_TEXTRAW, n, Some(pArg.z), pArg.zOff);
+            }
+        } else if (eType == SQLITE_INTEGER) {
+            jsonBlobAppendNode(edits: pParse, JSONB_INT, n, Some(pArg.z), pArg.zOff);
+        } else if (getByte(pArg.z, pArg.zOff) == 0x49) {
+            jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, 5, Some(zInf), 0);
+        } else if (getByte(pArg.z, pArg.zOff) == 0x2d && getByte(pArg.z, pArg.zOff + 1) == 0x49) {
+            jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, 6, Some(zMinusInf), 0);
+        } else {
+            jsonBlobAppendNode(edits: pParse, JSONB_FLOAT, n, Some(pArg.z), pArg.zOff);
+        }
+    } else {
+        pParse.aBlob = aNull;
+        pParse.nBlob = 1;
+        return true;
+    }
+    if (pParse.oom) {
+        resultErrorNomem(ctx);
+        return false;
+    }
+    return true;
+}
+
+# Generate a bad path error.
+# C: jsonBadPathError (with a context; the table-valued functions, E23, call it without one)
+safe func jsonBadPathError(ctx: Sqlite3Context, zPath: ByteBuf): void {
+    match (mprintf("bad JSON path: %Q", [PrintfArg.Text(zPath.d)])) {
+        Some(zMsg) => { resultError(ctx, Some(fromList(zMsg)), 0, zMsg.len()); }
+        None => { resultErrorNomem(ctx); }
+    }
+}
+
+# argv[0] is a BLOB that seems likely to be a JSONB. Subsequent arguments come in parse where each pair contains a JSON
+# path and content to insert or set at that patch. Do the updates and return the result.
+#
+# The specific operation is determined by eEdit, which can be one of JEDIT_INS, JEDIT_REPL, or JEDIT_SET.
+# C: jsonInsertIntoBlob
+safe func jsonInsertIntoBlob(ctx: Sqlite3Context, argc: int, argv: list[Mem], eEdit: int): void {
+    match (jsonParseFuncArg(ctx, argv[0], if (argc == 1) { 0 } else { JSON_EDITABLE })) {
+        Some(p0) => {
+            let p = p0;
+            for (var i = 1; i < argc - 1; i = i + 2) {
+                if (valueType(argv[i]) == SQLITE_NULL) { continue; }
+                match (textOf(argv[i])) {
+                    Some(zPath) => {
+                        if (!jsonInsertOne(ctx, edits: p, zPath, argv[i + 1], eEdit)) {
+                            jsonParseFree(p);
+                            return;
+                        }
+                    }
+                    None => {
+                        resultErrorNomem(ctx);
+                        jsonParseFree(p);
+                        return;
+                    }
+                }
+            }
+            jsonReturnParse(ctx, p);
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# One update of jsonInsertIntoBlob: false if it fails, which is then the result.
+safe func jsonInsertOne(ctx: Sqlite3Context, edits p: JsonParse, zPath: ByteBuf, pArg: Mem, eEdit: int): bool {
+    var rc = 0;
+    if (textAt(zPath, 0) != 0x24) {
+        jsonBadPathError(ctx, zPath);
+        return false;
+    }
+    let ax = JsonParse();
+    if (!jsonFunctionArgToBlob(ctx, pArg, edits: ax)) {
+        jsonParseReset(edits: ax);
+        return false;
+    }
+    if (textAt(zPath, 1) == 0) {
+        if (eEdit == JEDIT_REPL || eEdit == JEDIT_SET) {
+            jsonBlobEdit(edits: p, 0, p.nBlob, Some(ax.aBlob), ax.iBlob, ax.nBlob);
+        }
+    } else {
+        p.eEdit = eEdit;
+        p.nIns = ax.nBlob;
+        p.aIns = ax.aBlob;
+        p.iIns = ax.iBlob;
+        p.delta = 0;
+        rc = jsonLookupStep(edits: p, 0, zPath, 1, 0);
+    }
+    jsonParseReset(edits: ax);
+    if (rc == JSON_LOOKUP_NOTFOUND || !jsonLookupIsError(rc)) { return true; }
+    if (rc == JSON_LOOKUP_ERROR) { resultMalformed(ctx); } else { jsonBadPathError(ctx, zPath); }
+    return false;
+}
+
+# If pArg is a blob that seems like a JSONB blob, then initialize p to point to that JSONB and return TRUE. If pArg does
+# not seem like a JSONB blob, then return FALSE;
+#
+# This routine is only called if it is already known that pArg is a blob. The only open question is whether or not the
+# blob appears to be a JSONB blob.
+# C: jsonArgIsJsonb
+safe func jsonArgIsJsonb(pArg: Mem, edits p: JsonParse): bool {
+    let px = parseOfBlob(pArg);
+    if (!jsonbSeemsValid(px)) { return false; }
+    p.aBlob = px.aBlob;
+    p.iBlob = px.iBlob;
+    p.nBlob = px.nBlob;
+    return true;
+}
+
+# A new JsonParse, with one reference: None, and the result is an error, if memory runs out.
+# C: p = sqlite3DbMallocZero(db, sizeof(*p)); if( p==0 ) goto json_pfa_oom;
+safe func jsonParseNew(ctx: Sqlite3Context): Option[JsonParse] {
+    let db = contextDbHandle(ctx);
+    let charge = dbMallocRaw(Some(db), SIZEOF_JSONPARSE);
+    if (charge == 0) {
+        resultErrorNomem(ctx);
+        return None;
+    }
+    let p = JsonParse();
+    p.db = Some(db);
+    p.nJPRef = 1;
+    p.charge = charge;
+    return Some(p);
+}
+
+# A JsonParse of its own, that can be edited, with the JSONB of one from the cache, of which a reference is dropped.
+# None, and the result is an error, if memory runs out.
+# C: rebuild_from_cache, in jsonParseFuncArg
+safe func jsonRebuildFromCache(ctx: Sqlite3Context, pFromCache: JsonParse): Option[JsonParse] {
+    match (jsonParseNew(ctx)) {
+        Some(p0) => {
+            let p = p0;
+            let nBlob = pFromCache.nBlob;
+            p.blobCharge = dbMallocRaw(p.db, nBlob);
+            if (p.blobCharge == 0) {
+                jsonParseFree(pFromCache);
+                jsonParseFree(p);
+                resultErrorNomem(ctx);
+                return None;
+            }
+            p.aBlob = ByteBuf(nBlob);
+            copy(edits: p.aBlob, 0, pFromCache.aBlob, pFromCache.iBlob, nBlob);
+            p.nBlob = nBlob;
+            p.nBlobAlloc = nBlob;
+            p.hasNonstd = pFromCache.hasNonstd;
+            jsonParseFree(pFromCache);
+            return Some(p);
+        }
+        None => {
+            jsonParseFree(pFromCache);
+            return None;
+        }
+    }
+}
+
+# Generate a JsonParse object, containing valid JSONB in aBlob and nBlob, from the SQL function argument pArg. Return a
+# pointer to the new JsonParse object.
+#
+# Ownership of the new JsonParse object is passed to the caller. The caller should invoke jsonParseFree() on the return
+# value when it has finished using it.
+#
+# If any errors are detected, an appropriate error messages is set using sqlite3_result_error() or the equivalent and
+# this routine returns NULL. This routine also returns NULL if the pArg argument is an SQL NULL value, but no error
+# message is set in that case. This is so that SQL functions that are given NULL arguments will return a NULL value.
+# C: jsonParseFuncArg
+safe func jsonParseFuncArg(ctx: Sqlite3Context, pArg0: Mem, flgs: int): Option[JsonParse] {
+    let pArg = pArg0;
+    let bEditable = (flgs & JSON_EDITABLE) != 0;
+    let bKeepError = (flgs & JSON_KEEPERROR) != 0;
+    let eType = valueType(pArg);
+    if (eType == SQLITE_NULL) { return None; }
+    match (jsonCacheSearch(ctx, pArg)) {
+        Some(q) => {
+            let pFromCache = q;
+            pFromCache.nJPRef += 1;
+            if (!bEditable) { return Some(pFromCache); }
+            return jsonRebuildFromCache(ctx, pFromCache);
+        }
+        None => {}
+    }
+    match (jsonParseNew(ctx)) {
+        Some(p0) => {
+            let p = p0;
+            if (eType == SQLITE_BLOB && jsonArgIsJsonb(pArg, edits: p)) {
+                if (bEditable && !jsonBlobMakeEditable(edits: p, 0)) {
+                    jsonParseFree(p);
+                    resultErrorNomem(ctx);
+                    return None;
+                }
+                return Some(p);
+            }
+            # If the blob is not valid JSONB, fall through into trying to cast the blob into text which is then
+            # interpreted as JSON. (tag-20240123-a)
+            #
+            # This goes against all historical documentation about how the SQLite JSON functions were suppose to work.
+            # From the beginning, blob was reserved for expansion and a blob value should have raised an error. But it
+            # did not, due to a bug. And many applications came to depend upon this buggy behavior, espeically when
+            # using the CLI and reading JSON text using readfile(), which returns a blob. For this reason we will
+            # continue to support the bug moving forward.
+            # See for example https://sqlite.org/forum/forumpost/012136abd5292b8d
+            if (valueTextUtf8(edits: pArg)) {
+                p.zJson = pArg.z;
+                p.iJson = pArg.zOff;
+                p.nJson = valueBytes(edits: pArg);
+            }
+            if (contextDbHandle(ctx).mallocFailed) {
+                jsonParseFree(p);
+                resultErrorNomem(ctx);
+                return None;
+            }
+            if (p.nJson == 0) {
+                # C: json_pfa_malformed
+                if (bKeepError) {
+                    p.nErr = 1;
+                    return Some(p);
+                }
+                jsonParseFree(p);
+                resultMalformed(ctx);
+                return None;
+            }
+            if (!jsonConvertTextToBlob(edits: p, if (bKeepError) { None } else { Some(ctx) })) {
+                if (bKeepError) {
+                    p.nErr = 1;
+                    return Some(p);
+                }
+                jsonParseFree(p);
+                return None;
+            }
+            var bOom = false;
+            match (valueRCStr(pArg)) {
+                Some(pStr) => {
+                    rcStrRef(pStr);
+                    jsonSetRCJson(edits: p, pStr, p.nJson);
+                }
+                None => {
+                    let charge = rcStrCharge(p.nJson);
+                    if (charge == 0) {
+                        bOom = true;
+                    } else {
+                        let zNew = ByteBuf(p.nJson + 1);
+                        copy(edits: zNew, 0, p.zJson, p.iJson, p.nJson);
+                        jsonSetRCJson(edits: p, RCStr(zNew, charge), p.nJson);
+                    }
+                }
+            }
+            if (bOom || jsonCacheInsert(ctx, p) == SQLITE_NOMEM) {
+                jsonParseFree(p);
+                resultErrorNomem(ctx);
+                return None;
+            }
+            if (bEditable) { return jsonRebuildFromCache(ctx, p); }
+            return Some(p);
+        }
+        None => { return None; }
+    }
+}
+
+# Make the return value of a JSON function either the raw JSONB blob or make it JSON text, depending on whether the
+# JSON_BLOB flag is set on the function.
+# C: jsonReturnParse
+safe func jsonReturnParse(ctx: Sqlite3Context, p0: JsonParse): void {
+    let p = p0;
+    if (p.oom) {
+        resultErrorNomem(ctx);
+        return;
+    }
+    if ((userData(ctx) & JSON_BLOB) != 0) {
+        if (p.nBlobAlloc > 0 && !p.bReadOnly) {
+            jsonGiveBlob(ctx, edits: p);
+        } else {
+            resultBlob(ctx, Some(p.aBlob), p.iBlob, p.nBlob, xdelTransient());
+        }
+    } else {
+        let s = JsonString();
+        jsonStringInit(edits: s, ctx);
+        p.delta = 0;
+        jsonTranslateBlobToText(p, 0, edits: s);
+        jsonReturnString(ctx, edits: s, Some(p));
+        resultSubtype(ctx, JSON_SUBTYPE);
+    }
+}
+
+# ---- Scalar SQL function implementations
+
+# Implementation of the json_quote(VALUE) function. Return a JSON value corresponding to the SQL value input. Mostly
+# this means putting double-quotes around strings and returning the unquoted string "null" when given a NULL input.
+# C: jsonQuoteFunc
+safe func jsonQuoteFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let jx = JsonString();
+    jsonStringInit(edits: jx, ctx);
+    jsonAppendSqlValue(ctx, edits: jx, argv[0]);
+    jsonReturnString(ctx, edits: jx, None);
+    resultSubtype(ctx, JSON_SUBTYPE);
+}
+
+# Implementation of the json_array(VALUE,...) function. Return a JSON array that contains all values given in arguments.
+# Or if any argument is a BLOB, throw an error.
+# C: jsonArrayFunc
+safe func jsonArrayFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let jx = JsonString();
+    jsonStringInit(edits: jx, ctx);
+    jsonAppendChar(edits: jx, 0x5b);
+    for (var i = 0; i < argc; i = i + 1) {
+        jsonAppendSeparator(edits: jx);
+        jsonAppendSqlValue(ctx, edits: jx, argv[i]);
+    }
+    jsonAppendChar(edits: jx, 0x5d);
+    jsonReturnString(ctx, edits: jx, None);
+    resultSubtype(ctx, JSON_SUBTYPE);
+}
+
+# Reports the error of a lookup, if it is not that nothing was found.
+safe func jsonLookupError(ctx: Sqlite3Context, rc: int, zPath: ByteBuf): void {
+    if (rc == JSON_LOOKUP_NOTFOUND) {
+        # no-op
+    } else if (rc == JSON_LOOKUP_PATHERROR) {
+        jsonBadPathError(ctx, zPath);
+    } else {
+        resultMalformed(ctx);
+    }
+}
+
+# json_array_length(JSON)
+# json_array_length(JSON, PATH)
+#
+# Return the number of elements in the top-level JSON array. Return 0 if the input is not a well-formed JSON array.
+# C: jsonArrayLengthFunc
+safe func jsonArrayLengthFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonParseFuncArg(ctx, argv[0], 0)) {
+        Some(p0) => {
+            let p = p0;
+            var i = 0;
+            if (argc == 2) {
+                match (textOf(argv[1])) {
+                    Some(zPath) => {
+                        if (textAt(zPath, 0) == 0x24) {
+                            i = jsonLookupStep(edits: p, 0, zPath, 1, 0);
+                        } else {
+                            i = jsonLookupStep(edits: p, 0, zAt, 0, 0);
+                        }
+                        if (jsonLookupIsError(i)) { jsonLookupError(ctx, i, zPath); }
+                    }
+                    None => { i = JSON_LOOKUP_NOTFOUND; }
+                }
+            }
+            if (!jsonLookupIsError(i)) {
+                resultInt64(ctx, if ((blobAt(p, i) & 0x0f) == JSONB_ARRAY) { jsonbArrayCount(p, i) } else { 0 });
+            }
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# True if the string, from i to n, is all alphanumerics and underscores
+# C: jsonAllAlphanum
+func jsonAllAlphanum(z: ByteBuf, n: int): bool {
+    for (var i = 0; i < n; i = i + 1) {
+        if (!isAlnum(getByte(z, i)) && getByte(z, i) != 0x5f) { return false; }
+    }
+    return true;
+}
+
+# json_extract(JSON, PATH, ...)
+# "->"(JSON,PATH)
+# "->>"(JSON,PATH)
+#
+# Return the element described by PATH. Return NULL if that PATH element is not found.
+#
+# If JSON_JSON is set or if more that one PATH argument is supplied then always return a JSON representation of the
+# result. If JSON_SQL is set, then always return an SQL representation of the result. If neither flag is present and
+# argc==2, then return JSON for objects and arrays and SQL for all other values.
+#
+# When multiple PATH arguments are supplied, the result is a JSON array containing the result of each PATH.
+#
+# Abbreviated JSON path expressions are allows if JSON_ABPATH, for compatibility with PG.
+# C: jsonExtractFunc
+safe func jsonExtractFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc < 2) { return; }
+    match (jsonParseFuncArg(ctx, argv[0], 0)) {
+        Some(p) => {
+            let jx = JsonString();    # String for array result
+            jsonStringInit(edits: jx, ctx);
+            jsonExtractPaths(ctx, argc, argv, p, edits: jx);
+            # C: json_extract_error
+            jsonStringReset(edits: jx);
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# The body of jsonExtractFunc, which returns where C goes to json_extract_error.
+safe func jsonExtractPaths(ctx: Sqlite3Context, argc: int, argv: list[Mem], p0: JsonParse, edits jx: JsonString): void {
+    let p = p0;
+    let flags = userData(ctx);
+    if (argc > 2) { jsonAppendChar(edits: jx, 0x5b); }
+    for (var i = 1; i < argc; i = i + 1) {
+        # With a single PATH argument
+        let zText = textOf(argv[i]);
+        if (zText == None) { return; }
+        let zPath = zText.unwrap();
+        var nPath = 0;
+        while (textAt(zPath, nPath) != 0) { nPath += 1; }
+        var j = 0;
+        if (textAt(zPath, 0) == 0x24) {
+            j = jsonLookupStep(edits: p, 0, zPath, 1, 0);
+        } else if ((flags & JSON_ABPATH) != 0) {
+            # The -> and ->> operators accept abbreviated PATH arguments. This is mostly for compatibility with
+            # PostgreSQL, but also for convenience.
+            #
+            #     NUMBER   ==>  $[NUMBER]     // PG compatible
+            #     LABEL    ==>  $.LABEL       // PG compatible
+            #     [NUMBER] ==>  $[NUMBER]     // Not PG. Purely for convenience
+            jsonStringInit(edits: jx, ctx);
+            if (valueType(argv[i]) == SQLITE_INTEGER) {
+                jsonAppendS(edits: jx, "[");
+                jsonAppendRaw(edits: jx, zPath, 0, nPath);
+                jsonAppendS(edits: jx, "]");
+                jsonAppendChar(edits: jx, 0);
+            } else if (jsonAllAlphanum(zPath, nPath)) {
+                jsonAppendS(edits: jx, ".");
+                jsonAppendRaw(edits: jx, zPath, 0, nPath);
+            } else if (textAt(zPath, 0) == 0x5b && nPath >= 3 && textAt(zPath, nPath - 1) == 0x5d) {
+                jsonAppendRaw(edits: jx, zPath, 0, nPath);
+            } else {
+                jsonAppendS(edits: jx, ".\"");
+                jsonAppendRaw(edits: jx, zPath, 0, nPath);
+                jsonAppendS(edits: jx, "\"");
+            }
+            jsonStringTerminate(edits: jx);
+            j = jsonLookupStep(edits: p, 0, fromList(jx.text), 0, 0);
+            jsonStringReset(edits: jx);
+        } else {
+            jsonBadPathError(ctx, zPath);
+            return;
+        }
+        if (j < p.nBlob) {
+            if (argc == 2) {
+                if ((flags & JSON_JSON) != 0) {
+                    jsonStringInit(edits: jx, ctx);
+                    jsonTranslateBlobToText(p, j, edits: jx);
+                    jsonReturnString(ctx, edits: jx, None);
+                    jsonStringReset(edits: jx);
+                    resultSubtype(ctx, JSON_SUBTYPE);
+                } else {
+                    jsonReturnFromBlob(p, j, ctx);
+                    if ((flags & (JSON_SQL | JSON_BLOB)) == 0 && (blobAt(p, j) & 0x0f) >= JSONB_ARRAY) {
+                        resultSubtype(ctx, JSON_SUBTYPE);
+                    }
+                }
+            } else {
+                jsonAppendSeparator(edits: jx);
+                jsonTranslateBlobToText(p, j, edits: jx);
+            }
+        } else if (j == JSON_LOOKUP_NOTFOUND && argc > 2) {
+            jsonAppendSeparator(edits: jx);
+            jsonAppendRaw(edits: jx, zNull, 0, 4);
+        } else {
+            # Return NULL if not found
+            jsonLookupError(ctx, j, zPath);
+            return;
+        }
+    }
+    if (argc > 2) {
+        jsonAppendChar(edits: jx, 0x5d);
+        jsonReturnString(ctx, edits: jx, None);
+        if ((flags & JSON_BLOB) == 0) { resultSubtype(ctx, JSON_SUBTYPE); }
+    }
+}
+
+# Return codes for jsonMergePatch()
+const JSON_MERGE_OK: int = 0;           # Success
+const JSON_MERGE_BADTARGET: int = 1;    # Malformed TARGET blob
+const JSON_MERGE_BADPATCH: int = 2;     # Malformed PATCH blob
+const JSON_MERGE_OOM: int = 3;          # Out-of-memory condition
+
+# RFC-7396 MergePatch for two JSONB blobs.
+#
+# pTarget is the target. pPatch is the patch. The target is updated in place. The patch is read-only.
+#
+# The original RFC-7396 algorithm is this:
+#
+#   define MergePatch(Target, Patch):
+#     if Patch is an Object:
+#       if Target is not an Object:
+#         Target = {} # Ignore the contents and set it to an empty Object
+#     for each Name/Value pair in Patch:
+#         if Value is null:
+#           if Name exists in Target:
+#             remove the Name/Value pair from Target
+#         else:
+#           Target[Name] = MergePatch(Target[Name], Value)
+#       return Target
+#     else:
+#       return Patch
+#
+# Here is an equivalent algorithm restructured to show the actual implementation:
+#
+# 01   define MergePatch(Target, Patch):
+# 02      if Patch is not an Object:
+# 03         return Patch
+# 04      else: // if Patch is an Object
+# 05         if Target is not an Object:
+# 06            Target = {}
+# 07      for each Name/Value pair in Patch:
+# 08         if Name exists in Target:
+# 09            if Value is null:
+# 10               remove the Name/Value pair from Target
+# 11            else
+# 12               Target[name] = MergePatch(Target[Name], Value)
+# 13         else if Value is not NULL:
+# 14            if Value is not an Object:
+# 15               Target[name] = Value
+# 16            else:
+# 17               Target[name] = MergePatch('{}',value)
+# 18      return Target
+#  |
+#  ^---- Line numbers referenced in comments in the implementation
+# C: jsonMergePatch
+safe func jsonMergePatch(edits pTarget: JsonParse, iTarget: int, pPatch: JsonParse, iPatch: int): int {
+    if ((blobAt(pPatch, iPatch) & 0x0f) != JSONB_OBJECT) {    # Algorithm line 02
+        let rp = jsonbPayloadSize(pPatch, iPatch);
+        let rt = jsonbPayloadSize(pTarget, iTarget);
+        jsonBlobEdit(edits: pTarget, iTarget, rt.0 + rt.1, Some(pPatch.aBlob), pPatch.iBlob + iPatch, rp.0 + rp.1);
+        return if (pTarget.oom) { JSON_MERGE_OOM } else { JSON_MERGE_OK };    # Line 03
+    }
+    if ((blobAt(pTarget, iTarget) & 0x0f) != JSONB_OBJECT) {    # Algorithm line 05
+        let rt = jsonbPayloadSize(pTarget, iTarget);
+        jsonBlobEdit(edits: pTarget, iTarget + rt.0, rt.1, None, 0, 0);
+        putByte(edits: pTarget.aBlob, iTarget, (blobAt(pTarget, iTarget) & 0xf0) | JSONB_OBJECT);
+    }
+    let r = jsonbPayloadSize(pPatch, iPatch);
+    if (r.0 == 0) { return JSON_MERGE_BADPATCH; }
+    var iPCursor = iPatch + r.0;       # Cursor position while scanning the patch
+    let iPEnd = iPCursor + r.1;        # First byte past the end of the patch
+    let r2 = jsonbPayloadSize(pTarget, iTarget);
+    if (r2.0 == 0) { return JSON_MERGE_BADTARGET; }
+    let iTStart = iTarget + r2.0;      # First label in the target object
+    let iTEndBE = iTStart + r2.1;      # Original first byte past end of target, before edit
+
+    while (iPCursor < iPEnd) {    # Algorithm line 07
+        let iPLabel = iPCursor;        # Start of patch label
+        let ePLabel = blobAt(pPatch, iPCursor) & 0x0f;
+        if (ePLabel < JSONB_TEXT || ePLabel > JSONB_TEXTRAW) { return JSON_MERGE_BADPATCH; }
+        let pl = jsonbPayloadSize(pPatch, iPCursor);
+        if (pl.0 == 0) { return JSON_MERGE_BADPATCH; }
+        let szNew = pl.0 + pl.1;       # Size of the patch label, header and payload
+        let iPValue = iPCursor + szNew;    # Start of patch value
+        if (iPValue >= iPEnd) { return JSON_MERGE_BADPATCH; }
+        let pv = jsonbPayloadSize(pPatch, iPValue);
+        if (pv.0 == 0) { return JSON_MERGE_BADPATCH; }
+        let szPValue = pv.0 + pv.1;    # Size of the patch value, header and payload
+        iPCursor = iPValue + szPValue;
+        if (iPCursor > iPEnd) { return JSON_MERGE_BADPATCH; }
+
+        var iTCursor = iTStart;        # Cursor position while scanning the target object
+        let iTEnd = iTEndBE + pTarget.delta;    # Current first byte past end of target
+        var iTLabel = 0;               # Index of the label
+        var iTValue = 0;               # Index of the target value
+        var iTNext = 0;                # First byte past the target value
+        while (iTCursor < iTEnd) {
+            iTLabel = iTCursor;
+            let eTLabel = blobAt(pTarget, iTCursor) & 0x0f;
+            if (eTLabel < JSONB_TEXT || eTLabel > JSONB_TEXTRAW) { return JSON_MERGE_BADTARGET; }
+            let tl = jsonbPayloadSize(pTarget, iTCursor);
+            if (tl.0 == 0) { return JSON_MERGE_BADTARGET; }
+            iTValue = iTLabel + tl.0 + tl.1;
+            if (iTValue >= iTEnd) { return JSON_MERGE_BADTARGET; }
+            let tv = jsonbPayloadSize(pTarget, iTValue);
+            if (tv.0 == 0) { return JSON_MERGE_BADTARGET; }
+            iTNext = iTValue + tv.0 + tv.1;
+            if (iTNext > iTEnd) { return JSON_MERGE_BADTARGET; }
+            # true if the patch and target labels match
+            let isEqual = jsonLabelCompare(pPatch.aBlob, pPatch.iBlob + iPLabel + pl.0, pl.1,
+                                           ePLabel == JSONB_TEXT || ePLabel == JSONB_TEXTRAW,
+                                           pTarget.aBlob, pTarget.iBlob + iTLabel + tl.0, tl.1,
+                                           eTLabel == JSONB_TEXT || eTLabel == JSONB_TEXTRAW);
+            if (isEqual) { break; }
+            iTCursor = iTNext;
+        }
+        let x = blobAt(pPatch, iPValue) & 0x0f;
+        if (iTCursor < iTEnd) {
+            # A match was found. Algorithm line 08
+            if (x == 0) {
+                # Patch value is NULL. Algorithm line 09
+                jsonBlobEdit(edits: pTarget, iTLabel, iTNext - iTLabel, None, 0, 0);
+                if (pTarget.oom) { return JSON_MERGE_OOM; }
+            } else {
+                # Algorithm line 12
+                let savedDelta = pTarget.delta;
+                pTarget.delta = 0;
+                let rc = jsonMergePatch(edits: pTarget, iTValue, pPatch, iPValue);
+                if (rc != JSON_MERGE_OK) { return rc; }
+                pTarget.delta += savedDelta;
+            }
+        } else if (x > 0) {    # Algorithm line 13
+            # No match and patch value is not NULL
+            if (x != JSONB_OBJECT) {    # Line 14
+                jsonBlobEdit(edits: pTarget, iTEnd, 0, None, 0, szPValue + szNew);
+                if (pTarget.oom) { return JSON_MERGE_OOM; }
+                copy(edits: pTarget.aBlob, iTEnd, pPatch.aBlob, pPatch.iBlob + iPLabel, szNew);
+                copy(edits: pTarget.aBlob, iTEnd + szNew, pPatch.aBlob, pPatch.iBlob + iPValue, szPValue);
+            } else {
+                jsonBlobEdit(edits: pTarget, iTEnd, 0, None, 0, szNew + 1);
+                if (pTarget.oom) { return JSON_MERGE_OOM; }
+                copy(edits: pTarget.aBlob, iTEnd, pPatch.aBlob, pPatch.iBlob + iPLabel, szNew);
+                putByte(edits: pTarget.aBlob, iTEnd + szNew, 0x00);
+                let savedDelta = pTarget.delta;
+                pTarget.delta = 0;
+                let rc = jsonMergePatch(edits: pTarget, iTEnd + szNew, pPatch, iPValue);
+                if (rc != JSON_MERGE_OK) { return rc; }
+                pTarget.delta += savedDelta;
+            }
+        }
+    }
+    if (pTarget.delta != 0) { jsonAfterEditSizeAdjust(edits: pTarget, iTarget); }
+    return if (pTarget.oom) { JSON_MERGE_OOM } else { JSON_MERGE_OK };
+}
+
+# Implementation of the json_mergepatch(JSON1,JSON2) function. Return a JSON object that is the result of running the
+# RFC 7396 MergePatch() algorithm on the two arguments.
+# C: jsonPatchFunc
+safe func jsonPatchFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonParseFuncArg(ctx, argv[0], JSON_EDITABLE)) {
+        Some(q) => {
+            let pTarget = q;
+            match (jsonParseFuncArg(ctx, argv[1], 0)) {
+                Some(pPatch) => {
+                    let rc = jsonMergePatch(edits: pTarget, 0, pPatch, 0);
+                    if (rc == JSON_MERGE_OK) {
+                        jsonReturnParse(ctx, pTarget);
+                    } else if (rc == JSON_MERGE_OOM) {
+                        resultErrorNomem(ctx);
+                    } else {
+                        resultMalformed(ctx);
+                    }
+                    jsonParseFree(pPatch);
+                }
+                None => {}
+            }
+            jsonParseFree(pTarget);
+        }
+        None => {}
+    }
+}
+
+# Implementation of the json_object(NAME,VALUE,...) function. Return a JSON object that contains all name/value given in
+# arguments. Or if any name is not a string or if any value is a BLOB, throw an error.
+# C: jsonObjectFunc
+safe func jsonObjectFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if ((argc & 1) != 0) {
+        resultErrorS(ctx, "json_object() requires an even number of arguments");
+        return;
+    }
+    let jx = JsonString();
+    jsonStringInit(edits: jx, ctx);
+    jsonAppendChar(edits: jx, 0x7b);
+    for (var i = 0; i < argc; i = i + 2) {
+        let pName = argv[i];
+        if (valueType(pName) != SQLITE_TEXT) {
+            resultErrorS(ctx, "json_object() labels must be TEXT");
+            jsonStringReset(edits: jx);
+            return;
+        }
+        jsonAppendSeparator(edits: jx);
+        if (valueTextUtf8(edits: pName)) {
+            jsonAppendString(edits: jx, pName.z, pName.zOff, valueBytes(edits: pName));
+        }
+        jsonAppendChar(edits: jx, 0x3a);
+        jsonAppendSqlValue(ctx, edits: jx, argv[i + 1]);
+    }
+    jsonAppendChar(edits: jx, 0x7d);
+    jsonReturnString(ctx, edits: jx, None);
+    resultSubtype(ctx, JSON_SUBTYPE);
+}
+
+# json_remove(JSON, PATH, ...)
+#
+# Remove the named elements from JSON and return the result. malformed JSON or PATH arguments result in an error.
+# C: jsonRemoveFunc
+safe func jsonRemoveFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc < 1) { return; }
+    match (jsonParseFuncArg(ctx, argv[0], if (argc > 1) { JSON_EDITABLE } else { 0 })) {
+        Some(p0) => {
+            let p = p0;
+            var i = 1;
+            # C: goto json_remove_done, json_remove_patherror
+            while (i < argc) {
+                let zText = textOf(argv[i]);
+                if (zText == None) { break; }
+                let zPath = zText.unwrap();
+                if (textAt(zPath, 0) != 0x24) {
+                    jsonBadPathError(ctx, zPath);
+                    break;
+                }
+                # json_remove(j,'$') returns NULL
+                if (textAt(zPath, 1) == 0) { break; }
+                p.eEdit = JEDIT_DEL;
+                p.delta = 0;
+                let rc = jsonLookupStep(edits: p, 0, zPath, 1, 0);
+                if (jsonLookupIsError(rc) && rc != JSON_LOOKUP_NOTFOUND) {
+                    jsonLookupError(ctx, rc, zPath);
+                    break;
+                }
+                i += 1;
+            }
+            if (i == argc) { jsonReturnParse(ctx, p); }
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# json_replace(JSON, PATH, VALUE, ...)
+#
+# Replace the value at PATH with VALUE. If PATH does not already exist, this routine is a no-op. If JSON or PATH is
+# malformed, throw an error.
+# C: jsonReplaceFunc
+safe func jsonReplaceFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc < 1) { return; }
+    if ((argc & 1) == 0) {
+        jsonWrongNumArgs(ctx, "replace");
+        return;
+    }
+    jsonInsertIntoBlob(ctx, argc, argv, JEDIT_REPL);
+}
+
+# json_set(JSON, PATH, VALUE, ...)
+#
+# Set the value at PATH to VALUE. Create the PATH if it does not already exist. Overwrite existing values that do exist.
+# If JSON or PATH is malformed, throw an error.
+#
+# json_insert(JSON, PATH, VALUE, ...)
+#
+# Create PATH and initialize it to VALUE. If PATH already exists, this routine is a no-op. If JSON or PATH is malformed,
+# throw an error.
+# C: jsonSetFunc
+safe func jsonSetFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let bIsSet = (userData(ctx) & JSON_ISSET) != 0;
+    if (argc < 1) { return; }
+    if ((argc & 1) == 0) {
+        jsonWrongNumArgs(ctx, if (bIsSet) { "set" } else { "insert" });
+        return;
+    }
+    jsonInsertIntoBlob(ctx, argc, argv, if (bIsSet) { JEDIT_SET } else { JEDIT_INS });
+}
+
+# json_type(JSON)
+# json_type(JSON, PATH)
+#
+# Return the top-level "type" of a JSON string. json_type() raises an error if either the JSON or PATH inputs are not
+# well-formed.
+# C: jsonTypeFunc
+safe func jsonTypeFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonParseFuncArg(ctx, argv[0], 0)) {
+        Some(p0) => {
+            let p = p0;
+            var i = 0;
+            if (argc == 2) {
+                match (textOf(argv[1])) {
+                    Some(zPath) => {
+                        i = JSON_LOOKUP_PATHERROR;
+                        if (textAt(zPath, 0) == 0x24) { i = jsonLookupStep(edits: p, 0, zPath, 1, 0); }
+                        if (jsonLookupIsError(i)) { jsonLookupError(ctx, i, zPath); }
+                    }
+                    None => { i = JSON_LOOKUP_NOTFOUND; }
+                }
+            }
+            if (!jsonLookupIsError(i)) { resultTextS(ctx, jsonbType[blobAt(p, i) & 0x0f]); }
+            # C: json_type_done
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# json_pretty(JSON)
+# json_pretty(JSON, INDENT)
+#
+# Return text that is a pretty-printed rendering of the input JSON. If the argument is not valid JSON, return NULL.
+#
+# The INDENT argument is text that is used for indentation. If omitted, it defaults to four spaces (the same as
+# PostgreSQL).
+# C: jsonPrettyFunc
+safe func jsonPrettyFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonParseFuncArg(ctx, argv[0], 0)) {
+        Some(p) => {
+            let x = JsonPretty(p);
+            let s = x.pOut;
+            jsonStringInit(edits: s, ctx);
+            x.zIndent = fromList(textBytes("    "));
+            x.szIndent = 4;
+            if (argc > 1) {
+                match (textOf(argv[1])) {
+                    Some(z) => {
+                        x.zIndent = z;
+                        x.szIndent = 0;
+                        while (textAt(z, x.szIndent) != 0) { x.szIndent += 1; }
+                    }
+                    None => {}
+                }
+            }
+            jsonTranslateBlobToPrettyText(x, 0);
+            jsonReturnString(ctx, edits: s, None);
+            jsonParseFree(p);
+        }
+        None => {}
+    }
+}
+
+# json_valid(JSON)
+# json_valid(JSON, FLAGS)
+#
+# Check the JSON argument to see if it is well-formed. The FLAGS argument encodes the various constraints on what is
+# meant by "well-formed":
+#
+#     0x01      Canonical RFC-8259 JSON text
+#     0x02      JSON text with optional JSON-5 extensions
+#     0x04      Superficially appears to be JSONB
+#     0x08      Strictly well-formed JSONB
+#
+# If the FLAGS argument is omitted, it defaults to 1. Useful values for FLAGS include:
+#
+#    1          Strict canonical JSON text
+#    2          JSON text perhaps with JSON-5 extensions
+#    4          Superficially appears to be JSONB
+#    5          Canonical JSON text or superficial JSONB
+#    6          JSON-5 text or superficial JSONB
+#    8          Strict JSONB
+#    9          Canonical JSON text or strict JSONB
+#    10         JSON-5 text or strict JSONB
+#
+# Other flag combinations are redundant. For example, every canonical JSON text is also well-formed JSON-5 text, so FLAG
+# values 2 and 3 are the same. Similarly, any input that passes a strict JSONB validation will also pass the superficial
+# validation so 12 through 15 are the same as 8 through 11 respectively.
+#
+# This routine runs in linear time to validate text and when doing strict JSONB validation. Superficial JSONB validation
+# is constant time, assuming the BLOB is already in memory. The performance advantage of superficial JSONB validation is
+# why that option is provided. Application developers can choose to do fast superficial validation or slower strict
+# validation, according to their specific needs.
+#
+# Only the lower four bits of the FLAGS argument are currently used. Higher bits are reserved for future expansion. To
+# facilitate compatibility, the current implementation raises an error if any bit in FLAGS is set other than the lower
+# four bits.
+#
+# The original circa 2015 implementation of the JSON routines in SQLite only supported canonical RFC-8259 JSON text and
+# the json_valid() function only accepted one argument. That is why the default value for the FLAGS argument is 1, since
+# FLAGS=1 causes this routine to only recognize canonical RFC-8259 JSON text as valid. The extra FLAGS argument was
+# added when the JSON routines were extended to support JSON5-like extensions and binary JSONB stored in BLOBs.
+#
+# Return Values:
+#
+#   *   Raise an error if FLAGS is outside the range of 1 to 15.
+#   *   Return NULL if the input is NULL
+#   *   Return 1 if the input is well-formed.
+#   *   Return 0 if the input is not well-formed.
+# C: jsonValidFunc
+safe func jsonValidFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    var flags = 1;
+    var res = 0;
+    if (argc == 2) {
+        flags = valueInt64(argv[1]);
+        if (flags < 1 || flags > 15) {
+            resultErrorS(ctx, "FLAGS parameter to json_valid() must be between 1 and 15");
+            return;
+        }
+    }
+    let eType = valueType(argv[0]);
+    if (eType == SQLITE_NULL) { return; }
+    if (eType == SQLITE_BLOB && jsonFuncArgMightBeBinary(argv[0])) {
+        if ((flags & 0x04) != 0) {
+            # Superficial checking only - accomplished by the jsonFuncArgMightBeBinary() call above.
+            res = 1;
+        } else if ((flags & 0x08) != 0) {
+            # Strict checking. Check by translating BLOB->TEXT->BLOB. If no errors occur, call that a "strict check".
+            let px = parseOfBlob(argv[0]);
+            if (jsonbValidityCheck(px, 0, px.nBlob, 1) == 0) { res = 1; }
+        }
+    } else if ((flags & 0x3) != 0) {
+        # A blob falls through into interpreting the input as text. See note above at tag-20240123-a.
+        match (jsonParseFuncArg(ctx, argv[0], JSON_KEEPERROR)) {
+            Some(p) => {
+                if (p.oom) {
+                    resultErrorNomem(ctx);
+                } else if (p.nErr != 0) {
+                    # no-op
+                } else if ((flags & 0x02) != 0 || !p.hasNonstd) {
+                    res = 1;
+                }
+                jsonParseFree(p);
+            }
+            None => { resultErrorNomem(ctx); }
+        }
+    }
+    resultInt(ctx, res);
+}
+
+# json_error_position(JSON)
+#
+# If the argument is NULL, return NULL
+#
+# If the argument is BLOB, do a full validity check and return non-zero if the check fails. The return value is the
+# approximate 1-based offset to the byte of the element that contains the first error.
+#
+# Otherwise interpret the argument is TEXT (even if it is numeric) and return the 1-based character position for where
+# the parser first recognized that the input was not valid JSON, or return 0 if the input text looks ok. JSON-5
+# extensions are accepted.
+# C: jsonErrorFunc
+safe func jsonErrorFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pArg = argv[0];
+    var iErrPos = 0;    # Error position to be returned
+    if (jsonFuncArgMightBeBinary(pArg)) {
+        let s = parseOfBlob(pArg);
+        iErrPos = jsonbValidityCheck(s, 0, s.nBlob, 1);
+    } else {
+        let s = JsonParse();
+        s.db = Some(contextDbHandle(ctx));
+        if (!valueTextUtf8(edits: pArg)) { return; }    # NULL input or OOM
+        s.zJson = pArg.z;
+        s.iJson = pArg.zOff;
+        s.nJson = valueBytes(edits: pArg);
+        if (!jsonConvertTextToBlob(edits: s, None)) {
+            if (s.oom) {
+                resultErrorNomem(ctx);
+                return;
+            }
+            # Convert byte-offset s.iErr into a character offset
+            for (var k = 0; k < s.iErr && jsonAt(s, k) != 0; k = k + 1) {
+                if ((jsonAt(s, k) & 0xc0) != 0x80) { iErrPos += 1; }
+            }
+            iErrPos += 1;
+        }
+        jsonParseReset(edits: s);
+    }
+    resultInt64(ctx, iErrPos);
+}
+
+# ---- Aggregate SQL function implementations
+
+# The context of an aggregate, made if bNew is set, and then holding the text cOpen: None where C's
+# sqlite3_aggregate_context gives NULL.
+safe func jsonStringCtx(ctx: Sqlite3Context, bNew: bool, cOpen: int): Option[JsonString] {
+    if (aggregateContext(ctx, if (bNew) { SIZEOF_JSONSTRING } else { 0 }) == None) { return None; }
+    let pMem = ctx.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Json(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = JsonString();
+    jsonStringInit(edits: p, ctx);
+    jsonAppendChar(edits: p, cOpen);
+    pMem.pAgg = Some(AggCtx.Json(p));
+    return Some(p);
+}
+
+# Reports an allocation that failed in a step. C does this where it fails first (jsonStringOom); a later failure is
+# reported at the end.
+safe func jsonStepError(ctx: Sqlite3Context, pStr: JsonString): void {
+    if ((pStr.eErr & JSTRING_OOM) != 0 && contextDbHandle(ctx).mallocFailed) { resultErrorNomem(ctx); }
+}
+
+# json_group_array(VALUE)
+#
+# Return a JSON array composed of all values in the aggregate.
+# C: jsonArrayStep
+safe func jsonArrayStep(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonStringCtx(ctx, true, 0x5b)) {
+        Some(p) => {
+            let pStr = p;
+            if (pStr.text.len() > 1) { jsonAppendChar(edits: pStr, 0x2c); }
+            jsonAppendSqlValue(ctx, edits: pStr, argv[0]);
+            jsonStepError(ctx, pStr);
+        }
+        None => {}
+    }
+}
+
+# The aggregate's text so far, closed by cClose, is the result: zEmpty if there is none.
+# C: jsonArrayCompute, jsonObjectCompute
+safe func jsonGroupCompute(ctx: Sqlite3Context, isFinal: bool, cClose: int, zEmpty: string): void {
+    match (jsonStringCtx(ctx, false, 0)) {
+        Some(p) => {
+            let pStr = p;
+            jsonAppendChar(edits: pStr, cClose);
+            if (pStr.eErr != 0) {
+                jsonReturnString(ctx, edits: pStr, None);
+                return;
+            } else if ((userData(ctx) & JSON_BLOB) != 0) {
+                jsonReturnStringAsBlob(ctx, edits: pStr);
+                if (isFinal) { jsonStringReset(edits: pStr); } else { jsonStringTrimOneChar(edits: pStr); }
+                return;
+            }
+            let nUsed = pStr.text.len();
+            if (isFinal && !pStr.bStatic) {
+                let pRC = jsonStringTake(edits: pStr);
+                resultText(ctx, Some(pRC.z), 0, nUsed, xdelRCStr(pRC));
+            } else {
+                resultText(ctx, Some(fromList(pStr.text)), 0, nUsed, xdelTransient());
+                if (!isFinal) { jsonStringTrimOneChar(edits: pStr); }
+            }
+        }
+        None => { resultTextS(ctx, zEmpty); }
+    }
+    resultSubtype(ctx, JSON_SUBTYPE);
+}
+
+# C: jsonArrayValue
+safe func jsonArrayValue(ctx: Sqlite3Context): void {
+    jsonGroupCompute(ctx, false, 0x5d, "[]");
+}
+
+# C: jsonArrayFinal
+safe func jsonArrayFinal(ctx: Sqlite3Context): void {
+    jsonGroupCompute(ctx, true, 0x5d, "[]");
+}
+
+# This method works for both json_group_array() and json_group_object(). It works by removing the first element of the
+# group by searching forward to the first comma (",") that is not within a string and deleting all text through that
+# comma.
+# C: jsonGroupInverse
+safe func jsonGroupInverse(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # pStr is always non-NULL since jsonArrayStep() or jsonObjectStep() will always have been called to initialize it
+    match (jsonStringCtx(ctx, false, 0)) {
+        Some(p) => {
+            let pStr = p;
+            var inStr = false;
+            var nNest = 0;
+            let nUsed = pStr.text.len();
+            var i = 1;
+            while (i < nUsed) {
+                let c = pStr.text[i] as int;
+                if (c == 0x2c && !inStr && nNest == 0) { break; }
+                if (c == 0x22) {
+                    inStr = !inStr;
+                } else if (c == 0x5c) {
+                    i += 1;
+                } else if (!inStr) {
+                    if (c == 0x7b || c == 0x5b) { nNest += 1; }
+                    if (c == 0x7d || c == 0x5d) { nNest -= 1; }
+                }
+                i += 1;
+            }
+            # After an error the text is empty, and its first byte in C is an old one, which no result shows
+            var z: list[uint8] = [if (nUsed > 0) { pStr.text[0] } else { 0 as uint8 }];
+            i += 1;
+            while (i < nUsed) {
+                z.push(pStr.text[i]);
+                i += 1;
+            }
+            pStr.text = z;
+        }
+        None => {}
+    }
+}
+
+# json_group_obj(NAME,VALUE)
+#
+# Return a JSON object composed of all names and values in the aggregate.
+# C: jsonObjectStep
+safe func jsonObjectStep(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (jsonStringCtx(ctx, true, 0x7b)) {
+        Some(p) => {
+            let pStr = p;
+            if (pStr.text.len() > 1) { jsonAppendChar(edits: pStr, 0x2c); }
+            match (textOf(argv[0])) {
+                Some(z) => {
+                    var n = 0;
+                    while (textAt(z, n) != 0) { n += 1; }
+                    jsonAppendString(edits: pStr, z, 0, n);
+                }
+                None => {}
+            }
+            jsonAppendChar(edits: pStr, 0x3a);
+            jsonAppendSqlValue(ctx, edits: pStr, argv[1]);
+            jsonStepError(ctx, pStr);
+        }
+        None => {}
+    }
+}
+
+# C: jsonObjectValue
+safe func jsonObjectValue(ctx: Sqlite3Context): void {
+    jsonGroupCompute(ctx, false, 0x7d, "{}");
+}
+
+# C: jsonObjectFinal
+safe func jsonObjectFinal(ctx: Sqlite3Context): void {
+    jsonGroupCompute(ctx, true, 0x7d, "{}");
+}
 
 # Registers the JSON functions (this build has no SQLITE_DEBUG, so no json_parse()). The columns of JFUNCTION
 # are: the number of arguments, uses the cache, sqlite3_result_subtype(), sqlite3_value_subtype(), returns
@@ -59,4 +3521,24 @@ pub safe func registerJsonFunctions(): void {
     a.push(WAGGREGATE("jsonb_group_object", 2, JSON_BLOB, 0, "jsonObjectStep", "jsonObjectFinal", "jsonObjectValue",
                       "jsonGroupInverse", f));
     insertBuiltinFuncs(a);
+    registerStep("jsonQuoteFunc", jsonQuoteFunc);
+    registerStep("jsonArrayFunc", jsonArrayFunc);
+    registerStep("jsonArrayLengthFunc", jsonArrayLengthFunc);
+    registerStep("jsonExtractFunc", jsonExtractFunc);
+    registerStep("jsonPatchFunc", jsonPatchFunc);
+    registerStep("jsonObjectFunc", jsonObjectFunc);
+    registerStep("jsonRemoveFunc", jsonRemoveFunc);
+    registerStep("jsonReplaceFunc", jsonReplaceFunc);
+    registerStep("jsonSetFunc", jsonSetFunc);
+    registerStep("jsonTypeFunc", jsonTypeFunc);
+    registerStep("jsonPrettyFunc", jsonPrettyFunc);
+    registerStep("jsonValidFunc", jsonValidFunc);
+    registerStep("jsonErrorFunc", jsonErrorFunc);
+    registerStep("jsonArrayStep", jsonArrayStep);
+    registerStep("jsonGroupInverse", jsonGroupInverse);
+    registerStep("jsonObjectStep", jsonObjectStep);
+    registerFinal("jsonArrayValue", jsonArrayValue);
+    registerFinal("jsonArrayFinal", jsonArrayFinal);
+    registerFinal("jsonObjectValue", jsonObjectValue);
+    registerFinal("jsonObjectFinal", jsonObjectFinal);
 }

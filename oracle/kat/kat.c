@@ -8314,6 +8314,7 @@ static void katAttach(void){
 **   @tz 0|1|2       what localtime_r gives: nothing (as at the start), or the time in a made-up zone (ksLocaltime)
 **   @enc 1|2|3      the text encoding of a database that is not there yet: UTF-8, UTF-16le or UTF-16be
 **   @win F N SQL    the aggregate F over a window of N rows that moves over the rows of SQL (ksWindow)
+**   @heap N         no more than N bytes over what is in use now may be allocated; 0 removes the limit
 **   @reset_db       forgets every file */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
@@ -8595,6 +8596,8 @@ static void ksCommand(char *zLine){
   }else if( strcmp(a[0], "@tz")==0 ){
     ksZone = i;
     sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, i ? 2 : 1, ksLocaltime);
+  }else if( strcmp(a[0], "@heap")==0 ){
+    sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
   }else if( strcmp(a[0], "@reset_db")==0 ){
     kvReset();
     kvLogDigest = 1;

@@ -53,5 +53,5 @@ function's name, `""` for NULL), which is all the compiler reads.
 - A call looks its implementation up by name. The registry is a hash table, as `aFunc` is; the lookup can be
   cached in the definition later if a profile asks for it.
 - The registry is global, as the built-in function table is (`sqlite3BuiltinFunctions`).
-- The aux data of `sqlite3_set_auxdata` is an integer handle for now (`AuxData.pAux`): its first users that
-  need an object (json.c's parse cache, E20) will decide its type.
+- The aux data of `sqlite3_set_auxdata` is an `AuxPtr`: the JSON functions' cache of parses (`JsonCache`, E20), or
+  an integer handle for any other user. `sqlite.funcs.jsonobj` holds the JSON objects that the value layer names, below it.

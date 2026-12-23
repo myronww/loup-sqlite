@@ -18,7 +18,7 @@ oracle/run.py check --impl <cmd...>   # check another implementation, e.g. the L
 | `fetch.sh`, `build.sh` | Fetch `sqlite-amalgamation-3460000.zip` from sqlite.org (pinned SHA-256) and build; `sqlite3.c` compiles once into `build/sqlite3.o` |
 | `sqlite_oracle.c` | The reference runner |
 | `run.py` | Records and checks goldens |
-| `runner/` | The port's runner of scripts in the form of `kat/sql.cases`, `kat/funcs.cases`, `kat/window.cases`, `kat/frames.cases` and the five `kat/pragma*.cases` (see `katSql` in `kat/kat.c`), a native Loup program: `LOUPPATH=../../packages loup build --no-cache` in it, then compare `./sqlrun SCRIPT.cases` with `build/kat sql SCRIPT.cases` |
+| `runner/` | The port's runner of scripts in the form of `kat/sql.cases`, `kat/funcs.cases`, `kat/window.cases`, `kat/frames.cases`, the five `kat/pragma*.cases` and the seven `kat/json*.cases` (see `katSql` in `kat/kat.c`), a native Loup program: `LOUPPATH=../../packages loup build --no-cache` in it, then compare `./sqlrun SCRIPT.cases` with `build/kat sql SCRIPT.cases` |
 | `corpus/*.sql`, `corpus/*.expected` | Seed scripts by feature area, and their goldens |
 
 ## The canonical form
