@@ -3,22 +3,33 @@
 # Port of main.c (SQLite 3.46.0 amalgamation), the parts the engine needs before the connection API (E24):
 # sqlite3ErrStr, what ends a transaction for sqlite3VdbeHalt (sqlite3CloseSavepoints and sqlite3RollbackAll),
 # sqlite3_progress_handler and sqlite3_interrupt, with util.c's sqlite3SystemError and sqlite3Error and
-# malloc.c's sqlite3ApiExit, which set the connection's error.
+# malloc.c's sqlite3ApiExit, which set the connection's error. And what the PRAGMAs set: the busy handler, the run-time
+# limits, the checkpoints of the write-ahead log, sqlite3_db_release_memory, sqlite3_file_control and
+# sqlite3_temp_directory. (sqlite3CreateFunc, which needs sqlite.compile.callback, is in sqlite.api.createfunc.)
 #
 # sqlite3VtabRollback comes with the virtual tables (E23), and the VFS's last error in sqlite3SystemError with
 # E03. sqlite3BtreeEnterAll and sqlite3BtreeLeaveAll do nothing without a shared cache.
 # build.c's sqlite3ResetAllSchemasOfConnection is above this module: sqlite.compile.prepare's installCompiler
 # installs it.
 
-from sqlite.consts import (SQLITE_ABORT_ROLLBACK, SQLITE_ROW, SQLITE_DONE, SQLITE_IOERR_NOMEM, SQLITE_CANTOPEN,
-                           SQLITE_IOERR, SQLITE_NOMEM, SQLITE_TXN_WRITE, SQLITE_LIMIT_LENGTH);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_BUSY, SQLITE_MISUSE, SQLITE_ABORT_ROLLBACK, SQLITE_ROW,
+                           SQLITE_DONE, SQLITE_IOERR_NOMEM, SQLITE_CANTOPEN, SQLITE_IOERR, SQLITE_NOMEM,
+                           SQLITE_TXN_WRITE, SQLITE_LIMIT_LENGTH, SQLITE_CHECKPOINT_PASSIVE,
+                           SQLITE_CHECKPOINT_TRUNCATE, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_RESERVE_BYTES,
+                           SQLITE_FCNTL_RESET_CACHE);
 from sqlite.db import (Sqlite3, SQLITE_STATE_OPEN, DBFLAG_SchemaChange, SQLITE_DeferFKs, SQLITE_CorruptRdOnly,
-                       expirePreparedStatements);
+                       expirePreparedStatements, findDbName, SQLITE_N_LIMIT, SQLITE_MAX_LENGTH, SQLITE_MAX_SQL_LENGTH,
+                       SQLITE_MAX_COLUMN, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_COMPOUND_SELECT, SQLITE_MAX_VDBE_OP,
+                       SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_ATTACHED, SQLITE_MAX_LIKE_PATTERN_LENGTH,
+                       SQLITE_MAX_VARIABLE_NUMBER, SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_WORKER_THREADS, SQLITE_MAX_DB);
 from sqlite.mem.malloc import (oomClear, dbFree, tooBigToParser);
 from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
-from sqlite.btree.btreeint import (btreeOfDb);
-from sqlite.btree.btree import (btreeTxnState, btreeRollback, btreePager);
-from sqlite.os.os import (osGetLastError);
+from sqlite.btree.btreeint import (Btree, btreeOfDb, dbVfs);
+from sqlite.btree.btree import (btreeTxnState, btreeRollback, btreePager, btreeCheckpoint, btreeSetPageSize,
+                                btreeGetRequestedReserve, btreeClearCache);
+from sqlite.pager.pager import (pagerShrink, pagerFile, pagerDataVersion);
+from sqlite.os.os import (Sqlite3Vfs, IntOut, FcntlArg, osGetLastError, osSleep, osFileControl);
+from sqlite.util.printf import (PrintfArg, dbMPrintf);
 
 safe func noResetAllSchemas(db: Sqlite3): void {
     panic("sqlite.api.main: sqlite3ResetAllSchemasOfConnection is not installed (run sqlite.compile.prepare.installCompiler)");
@@ -108,6 +119,33 @@ pub safe func apiExit(db: Sqlite3, rc: int): int {
         return rc & db.errMask;
     }
     return 0;
+}
+
+# If the following global variable points to a string which is the name of a directory, then that directory will be used
+# to store temporary files.
+#
+# See also the "PRAGMA temp_store_directory" SQL command.
+# C: sqlite3_temp_directory
+var gTempDirectory: Option[list[uint8]] = None;
+
+pub func tempDirectory(): Option[list[uint8]] {
+    return gTempDirectory;
+}
+
+pub safe func setTempDirectory(z: Option[list[uint8]]): void {
+    gTempDirectory = z;
+}
+
+# Free up as much memory as we can from the given database connection.
+# C: sqlite3_db_release_memory
+pub safe func dbReleaseMemory(db: Sqlite3): int {
+    for (i in 0..db.aDb.len()) {
+        match (btreeOfDb(db.aDb[i])) {
+            Some(pBt) => { pagerShrink(btreePager(pBt)); }
+            None => {}
+        }
+    }
+    return SQLITE_OK;
 }
 
 # Close all open savepoints. This function only manipulates fields of the database handle object, it does not
@@ -206,6 +244,68 @@ pub func errStr(rc0: int): string {
     return "unknown error";
 }
 
+# The delays of the busy handler that sqlite3_busy_timeout installs, and the sum of those before each.
+# C: delays, totals
+const A_DELAY: list[int] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
+const A_TOTAL: list[int] = [0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228];
+
+# This routine implements a busy callback that sleeps and tries again until a timeout value is reached. The timeout
+# value is an integer number of milliseconds, tmout (C: ((sqlite3*)ptr)->busyTimeout). count is the number of times the
+# table has been busy.
+#
+# Return non-zero to retry the lock. Return zero to stop trying and cause SQLite to return SQLITE_BUSY.
+# C: sqliteDefaultBusyCallback (HAVE_NANOSLEEP: the VFS can sleep for a fraction of a second)
+safe func defaultBusyCallback(pVfs: Sqlite3Vfs, tmout: int, count: int): int {
+    var delay = 0;
+    var prior = 0;
+    let nDelay = A_DELAY.len();
+    if (count < nDelay) {
+        delay = A_DELAY[count];
+        prior = A_TOTAL[count];
+    } else {
+        delay = A_DELAY[nDelay - 1];
+        prior = A_TOTAL[nDelay - 1] + delay * (count - (nDelay - 1));
+    }
+    if (prior + delay > tmout) {
+        delay = tmout - prior;
+        if (delay <= 0) { return 0; }
+    }
+    osSleep(pVfs, delay * 1000);
+    return 1;
+}
+
+# This routine sets the busy callback for an Sqlite database to the given callback function, or removes it when has is
+# false (C: a NULL xBusy).
+# C: sqlite3_busy_handler
+pub safe func setBusyHandler(db0: Sqlite3, xBusy: fn(int): int, has: bool): int {
+    let db = db0;
+    db.busyHandler.xBusyHandler = xBusy;
+    db.busyHandler.hasBusyHandler = has;
+    db.busyHandler.nBusy = 0;
+    db.busyTimeout = 0;
+    return SQLITE_OK;
+}
+
+safe func noBusy(count: int): int {
+    return 0;
+}
+
+# This routine installs a default busy handler that waits for the specified number of milliseconds before returning 0.
+#
+# The handler holds the VFS and the timeout, not the connection, which holds the handler.
+# C: sqlite3_busy_timeout
+pub safe func busyTimeout(db0: Sqlite3, ms: int): int {
+    let db = db0;
+    if (ms > 0) {
+        let pVfs = dbVfs(db);
+        setBusyHandler(db, func(count: int): int { return defaultBusyCallback(pVfs, ms, count); }, true);
+        db.busyTimeout = ms;
+    } else {
+        setBusyHandler(db, noBusy, false);
+    }
+    return SQLITE_OK;
+}
+
 # Registers a function to be invoked periodically during long running calls of the interpreter: every nOps
 # instructions. hasProgress false (C: a NULL xProgress), or nOps not above zero, removes it.
 # C: sqlite3_progress_handler
@@ -232,4 +332,213 @@ pub safe func interrupt(db0: Sqlite3): void {
 # C: sqlite3_is_interrupted
 pub func isInterrupted(db: Sqlite3): bool {
     return db.isInterrupted;
+}
+
+# The sqlite3_wal_hook() callback registered by sqlite3_wal_autocheckpoint(). Invoke sqlite3_wal_checkpoint if the
+# number of frames in the log file is greater than nMax (C: sqlite3.pWalArg cast to an integer, the value configured by
+# wal_autocheckpoint()).
+# C: sqlite3WalDefaultHook
+safe func walDefaultHook(db: Sqlite3, zDb: list[uint8], nFrame: int, nMax: int): int {
+    if (nFrame >= nMax) {
+        beginBenignMalloc();
+        walCheckpointDb(db, Some(zDb));
+        endBenignMalloc();
+    }
+    return SQLITE_OK;
+}
+
+safe func noWalHook(db: Sqlite3, zDb: list[uint8], nFrame: int): int {
+    return SQLITE_OK;
+}
+
+# Configure an sqlite3_wal_hook() callback to automatically checkpoint a database after committing a transaction if
+# there are nFrame or more frames in the log file. Passing zero or a negative value as the nFrame parameter disables
+# automatic checkpoints entirely.
+#
+# The callback registered by this function replaces any existing callback registered using sqlite3_wal_hook(). Likewise,
+# registering a callback using sqlite3_wal_hook() disables the automatic checkpoint mechanism configured by this
+# function.
+# C: sqlite3_wal_autocheckpoint
+pub safe func walAutocheckpoint(db0: Sqlite3, nFrame: int): int {
+    let db = db0;
+    if (nFrame > 0) {
+        let xHook = func(d: Sqlite3, zDb: list[uint8], n: int): int { return walDefaultHook(d, zDb, n, nFrame); };
+        walHook(db, xHook, true);
+        db.nWalAutocheckpoint = nFrame;
+    } else {
+        walHook(db, noWalHook, false);
+    }
+    return SQLITE_OK;
+}
+
+# Register a callback to be invoked each time a transaction is written into the write-ahead-log by this database
+# connection; has is false to remove it (C: a NULL xCallback).
+# C: sqlite3_wal_hook
+pub safe func walHook(db0: Sqlite3, xCallback: fn(Sqlite3, list[uint8], int): int, has: bool): void {
+    let db = db0;
+    db.xWalCallback = xCallback;
+    db.hasWalCallback = has;
+    db.nWalAutocheckpoint = 0;
+}
+
+# Checkpoint database zDb, or every database when it is None or empty. eMode is one of SQLITE_CHECKPOINT_*; pnLog and
+# pnCkpt receive the size of the log in frames and the number of frames checkpointed.
+# C: sqlite3_wal_checkpoint_v2
+pub safe func walCheckpointV2(db0: Sqlite3, zDb: Option[list[uint8]], eMode: int, pnLog: Option[IntOut],
+                              pnCkpt: Option[IntOut]): int {
+    let db = db0;
+    # Initialize the output variables to -1 in case an error occurs.
+    setOut(pnLog, -1);
+    setOut(pnCkpt, -1);
+    if (eMode < SQLITE_CHECKPOINT_PASSIVE || eMode > SQLITE_CHECKPOINT_TRUNCATE) {
+        # EVIDENCE-OF: R-03996-12088 The M parameter must be a valid checkpoint mode:
+        return SQLITE_MISUSE;
+    }
+    var iDb = SQLITE_MAX_DB;   # This means process all schemas
+    match (zDb) {
+        Some(z) => { if (z.len() > 0 && z[0] != 0) { iDb = findDbName(db, zDb); } }
+        None => {}
+    }
+    var rc = SQLITE_ERROR;
+    if (iDb < 0) {
+        errorWithMsg(db, SQLITE_ERROR, dbMPrintf(db, "unknown database: %s", [PrintfArg.Text(zDb.unwrap())]));
+    } else {
+        db.busyHandler.nBusy = 0;
+        rc = checkpoint(db, iDb, eMode, pnLog, pnCkpt);
+        dbError(db, rc);
+    }
+    rc = apiExit(db, rc);
+
+    # If there are no active statements, clear the interrupt flag at this point.
+    if (db.nVdbeActive == 0) { db.isInterrupted = false; }
+    return rc;
+}
+
+safe func setOut(p: Option[IntOut], v: int): void {
+    match (p) {
+        Some(o0) => {
+            let o = o0;
+            o.v = v;
+        }
+        None => {}
+    }
+}
+
+# Checkpoint database zDb. If zDb is None, or if it is a zero-length string, all attached databases are checkpointed.
+# C: sqlite3_wal_checkpoint
+pub safe func walCheckpointDb(db: Sqlite3, zDb: Option[list[uint8]]): int {
+    # EVIDENCE-OF: R-41613-20553 The sqlite3_wal_checkpoint(D,X) is equivalent to
+    # sqlite3_wal_checkpoint_v2(D,X,SQLITE_CHECKPOINT_PASSIVE,0,0).
+    return walCheckpointV2(db, zDb, SQLITE_CHECKPOINT_PASSIVE, None, None);
+}
+
+# Run a checkpoint on database iDb. This is a no-op if database iDb is not currently open in WAL mode.
+#
+# If a transaction is open on the database being checkpointed, this function returns SQLITE_LOCKED and a checkpoint is
+# not attempted. If an error occurs while running the checkpoint, an SQLite error code is returned (i.e. SQLITE_IOERR).
+# Otherwise, SQLITE_OK.
+#
+# If iDb is passed SQLITE_MAX_DB then all attached databases are checkpointed. If an error is encountered it is returned
+# immediately - no attempt is made to checkpoint any remaining databases.
+#
+# Parameter eMode is one of SQLITE_CHECKPOINT_PASSIVE, FULL, RESTART or TRUNCATE.
+# C: sqlite3Checkpoint
+pub safe func checkpoint(db: Sqlite3, iDb: int, eMode: int, pnLog0: Option[IntOut], pnCkpt0: Option[IntOut]): int {
+    var pnLog = pnLog0;
+    var pnCkpt = pnCkpt0;
+    var rc = SQLITE_OK;
+    var bBusy = false;                  # True if SQLITE_BUSY has been encountered
+    var i = 0;
+    while (i < db.aDb.len() && rc == SQLITE_OK) {
+        if (i == iDb || iDb == SQLITE_MAX_DB) {
+            rc = btreeCheckpoint(btreeOfDb(db.aDb[i]), eMode, pnLog, pnCkpt);
+            pnLog = None;
+            pnCkpt = None;
+            if (rc == SQLITE_BUSY) {
+                bBusy = true;
+                rc = SQLITE_OK;
+            }
+        }
+        i += 1;
+    }
+    return if (rc == SQLITE_OK && bBusy) { SQLITE_BUSY } else { rc };
+}
+
+# This array defines hard upper bounds on limit values. The initializer must be kept in sync with the SQLITE_LIMIT_*
+# constants.
+# C: aHardLimit
+const A_HARD_LIMIT: list[int] = [
+    SQLITE_MAX_LENGTH, SQLITE_MAX_SQL_LENGTH, SQLITE_MAX_COLUMN, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_COMPOUND_SELECT,
+    SQLITE_MAX_VDBE_OP, SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_ATTACHED, SQLITE_MAX_LIKE_PATTERN_LENGTH,
+    SQLITE_MAX_VARIABLE_NUMBER, SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_WORKER_THREADS
+];
+
+# Change the value of a limit. Report the old value. If an invalid limit index is supplied, report -1. Make no changes
+# but still report the old value if the new limit is negative.
+#
+# A new lower limit does not shrink existing constructs. It merely prevents new constructs that exceed the limit from
+# forming.
+# C: sqlite3_limit
+pub safe func limit(db0: Sqlite3, limitId: int, newLimit0: int): int {
+    let db = db0;
+    var newLimit = newLimit0;
+    # EVIDENCE-OF: R-30189-54097 For each limit category SQLITE_LIMIT_NAME there is a hard upper bound set at
+    # compile-time by a C preprocessor macro called SQLITE_MAX_NAME. (The "_LIMIT_" in the name is changed to "_MAX_".)
+    if (limitId < 0 || limitId >= SQLITE_N_LIMIT) {
+        return -1;
+    }
+    let oldLimit = db.aLimit[limitId];
+    if (newLimit >= 0) {                              # IMP: R-52476-28732
+        if (newLimit > A_HARD_LIMIT[limitId]) {
+            newLimit = A_HARD_LIMIT[limitId];         # IMP: R-51463-25634
+        } else if (newLimit < 1 && limitId == SQLITE_LIMIT_LENGTH) {
+            newLimit = 1;
+        }
+        db.aLimit[limitId] = newLimit;
+    }
+    return oldLimit;                                  # IMP: R-53341-35419
+}
+
+# Return the Btree of a database by its schema name, or None if there is none of the name, or it is not open.
+# C: sqlite3DbNameToBtree
+pub safe func dbNameToBtree(db: Sqlite3, zDbName: Option[list[uint8]]): Option[Btree] {
+    let iDb = if (zDbName != None) { findDbName(db, zDbName) } else { 0 };
+    if (iDb < 0) { return None; }
+    return btreeOfDb(db.aDb[iDb]);
+}
+
+# Invoke the xFileControl method on a particular database. The operations that hand out a file or a VFS
+# (SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_VFS_POINTER and SQLITE_FCNTL_JOURNAL_POINTER) come with the API (E24):
+# pagerFile, pagerVfs and pagerJrnlFile give them.
+# C: sqlite3_file_control
+pub safe func fileControl(db0: Sqlite3, zDbName: Option[list[uint8]], op: int, pArg0: FcntlArg): int {
+    let db = db0;
+    let pArg = pArg0;
+    match (dbNameToBtree(db, zDbName)) {
+        Some(pBtree) => {
+            let pPager = btreePager(pBtree);
+            if (op == SQLITE_FCNTL_DATA_VERSION) {
+                pArg.i = pagerDataVersion(pPager);
+                return SQLITE_OK;
+            }
+            if (op == SQLITE_FCNTL_RESERVE_BYTES) {
+                let iNew = pArg.i;
+                pArg.i = btreeGetRequestedReserve(pBtree);
+                if (iNew >= 0 && iNew <= 255) {
+                    btreeSetPageSize(pBtree, 0, iNew, 0);
+                }
+                return SQLITE_OK;
+            }
+            if (op == SQLITE_FCNTL_RESET_CACHE) {
+                btreeClearCache(pBtree);
+                return SQLITE_OK;
+            }
+            let nSave = db.busyHandler.nBusy;
+            let rc = osFileControl(pagerFile(pPager), op, pArg);
+            db.busyHandler.nBusy = nSave;
+            return rc;
+        }
+        None => {}
+    }
+    return SQLITE_ERROR;
 }

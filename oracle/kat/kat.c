@@ -6537,9 +6537,10 @@ static int kvFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *
   return strncmp(zOut, "/sym", 4)==0 ? SQLITE_OK_SYMLINK : SQLITE_OK;
 }
 static int kvRandomness(sqlite3_vfs *pVfs, int nByte, char *zOut){ memset(zOut, 0, nByte); return nByte; }
-static int kvSleep(sqlite3_vfs *pVfs, int microseconds){ return 0; }
 static double kvNow = 0.0;      /* the clock: a julian day number, which the @time command sets */
 static double kvTick = 0.0;     /* how far it goes on each time it is read */
+/* Sleeping sets the clock forward. */
+static int kvSleep(sqlite3_vfs *pVfs, int microseconds){ kvNow += microseconds/86400000000.0; return 0; }
 static int kvCurrentTime(sqlite3_vfs *pVfs, double *pOut){ *pOut = kvNow; kvNow += kvTick; return *pOut<0.0; }
 static int kvGetLastError(sqlite3_vfs *pVfs, int n, char *z){ return 0; }
 static sqlite3_vfs kvVfs = {

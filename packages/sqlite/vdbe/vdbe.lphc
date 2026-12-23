@@ -26,14 +26,14 @@
 # - A b-tree payload has no offset into its buffer: a register that holds a part of a buffer is copied before
 #   OP_Insert or OP_IdxInsert hands it to the b-tree (bytesAtZero).
 # Left out, each with what brings it:
-# - the opcodes of virtual tables (E23), OP_Vacuum (E22), OP_Checkpoint (E07). An opcode that is
+# - the opcodes of virtual tables (E23) and OP_Vacuum (E22). An opcode that is
 #   not ported stops the program, saying which it is;
 # - the update hook and the pre-update hook of OP_Insert and OP_Delete (E24), and sqlite3VtabSavepoint in
 #   OP_Savepoint and OP_Transaction (E23);
 # - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
 #   sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
 #   SQLITE_ENABLE_STMT_SCANSTATUS add;
-# - in sqlite3Step, the profile callback (E24) and the WAL callbacks (doWalCallbacks, E07).
+# - in sqlite3Step, the profile callback (E24).
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
                            SQLITE_DONE, SQLITE_SCHEMA, SQLITE_TOOBIG, SQLITE_MISMATCH, SQLITE_CORRUPT,
@@ -47,7 +47,7 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, S
 from sqlite.db import (Sqlite3, Savepoint, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, SQLITE_QueryOnly,
                        DBFLAG_SchemaChange, SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK,
                        expirePreparedStatements, writableSchema);
-from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit, resetAllSchemas);
+from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit, resetAllSchemas, checkpoint);
 from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, memCharge);
 from sqlite.util.treeview import (setCoding);
 from sqlite.os.os import (IntOut);
@@ -55,7 +55,8 @@ from sqlite.util.ctype import (CTYPE_MAP);
 from sqlite.util.random import (randomness);
 from sqlite.pager.pager import (PAGER_JOURNALMODE_QUERY, PAGER_JOURNALMODE_OFF, PAGER_JOURNALMODE_MEMORY,
                                 PAGER_JOURNALMODE_WAL, pagerGetJournalMode, pagerSetJournalMode,
-                                pagerOkToChangeJournalMode, pagerFilename, pagerWalSupported, pagerCloseWal);
+                                pagerOkToChangeJournalMode, pagerFilename, pagerWalSupported, pagerCloseWal,
+                                pagerWalCallback);
 from sqlite.btree.btreeint import (BtCursor, BtreePayload, btreeOfDb, dbBtree, dbVfs, BTREE_OMIT_JOURNAL, BTREE_SINGLE,
                                    BTREE_UNORDERED, BTREE_BLOBKEY, BTREE_SCHEMA_VERSION, BTREE_FILE_FORMAT,
                                    BTREE_SEEK_EQ, BTREE_WRCSR, BTREE_AUXDELETE);
@@ -77,7 +78,7 @@ from sqlite.compile.objects import (OE_Ignore, OE_Abort, OPFLAG_PERMUTE, OPFLAG_
                                     COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL, COLTYPE_TEXT, stdType,
                                     fkClearTriggerCache);
 from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes, getVarint32);
-from sqlite.util.util import (strlen30, strICmp, logEst, addInt64, subInt64, mulInt64, atoF, atoi64);
+from sqlite.util.util import (strlen30, strICmp, logEst, addInt64, subInt64, mulInt64, atoF, atoi64, toInt32);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int, MEM_Real, MEM_Blob, MEM_IntReal,
                                  MEM_AffMask, MEM_FromBind, MEM_Cleared, MEM_Term, MEM_Zero, MEM_Subtype,
@@ -2617,7 +2618,7 @@ safe func opTransaction(x0: Exec, pOp: VdbeOp): int {
         }
         None => {}
     }
-    if (x.rc == SQLITE_OK && pOp.p5 != 0 && (iMeta.v != pOp.p3 || pDb.pSchema.iGeneration != pOp.p4i)) {
+    if (x.rc == SQLITE_OK && pOp.p5 != 0 && (toInt32(iMeta.v) != pOp.p3 || pDb.pSchema.iGeneration != pOp.p4i)) {
         # IMPLEMENTATION-OF: R-03189-51135 As each SQL statement runs, the schema version is checked to ensure
         # that the schema has not changed since the SQL statement was prepared.
         vdbeError(p, "database schema has changed", []);
@@ -2630,7 +2631,7 @@ safe func opTransaction(x0: Exec, pOp: VdbeOp): int {
         # queries. If such a query is out-of-date, we do not want to discard the database schema, as the user
         # code implementing the v-table would have to be ready for the sqlite3_vtab structure itself to be
         # invalidated whenever sqlite3_step() is called from within a v-table method.
-        if (db.aDb[pOp.p1].pSchema.schema_cookie != iMeta.v) {
+        if (db.aDb[pOp.p1].pSchema.schema_cookie != toInt32(iMeta.v)) {
             gResetOneSchema(db, pOp.p1);
         }
         p.link.expired = 1;
@@ -5349,11 +5350,41 @@ safe func opMaxPgcnt(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# The number of journal modes (C: where sqlite3JournalModename returns 0).
+pub const N_JOURNALMODE: int = 6;
+
 # The name of a journal mode (C: azModeName).
 # C: sqlite3JournalModename (pragma.c)
-func journalModename(eMode: int): string {
+pub func journalModename(eMode: int): string {
     let azModeName = ["delete", "persist", "off", "truncate", "memory", "wal"];
     return azModeName[eMode];
+}
+
+# Opcode: Checkpoint P1 P2 P3 * *
+#
+# Checkpoint database P1. This is a no-op if P1 is not currently in WAL mode. Parameter P2 is one of
+# SQLITE_CHECKPOINT_PASSIVE, FULL, RESTART, or TRUNCATE. Write 1 or 0 into mem[P3] if the checkpoint returns SQLITE_BUSY
+# or not, respectively. Write the number of pages in the WAL after the checkpoint into mem[P3+1] and the number of pages
+# in the WAL that have been checkpointed after the checkpoint completes into mem[P3+2]. However on an error, mem[P3+1]
+# and mem[P3+2] are initialized to -1.
+# C: case OP_Checkpoint
+safe func opCheckpoint(x0: Exec, pOp: VdbeOp): int {
+    let x = x0;
+    var busy = 0;                          # C: aRes[0]
+    let nLog = IntOut();
+    let nCkpt = IntOut();
+    nLog.v = -1;
+    nCkpt.v = -1;
+    x.rc = checkpoint(x.db, pOp.p1, pOp.p2, Some(nLog), Some(nCkpt));
+    if (x.rc != SQLITE_OK) {
+        if (x.rc != SQLITE_BUSY) { return D_ERROR; }
+        x.rc = SQLITE_OK;
+        busy = 1;
+    }
+    memSetInt64(edits: x.p.aMem[pOp.p3], busy);
+    memSetInt64(edits: x.p.aMem[pOp.p3 + 1], nLog.v);
+    memSetInt64(edits: x.p.aMem[pOp.p3 + 2], nCkpt.v);
+    return D_NEXT;
 }
 
 # Opcode: JournalMode P1 P2 P3 * *
@@ -5632,6 +5663,7 @@ safe func dispatch(x: Exec, pOp: VdbeOp): int {
         0 => { return opSavepoint(x, pOp); }            # OP_Savepoint
         1 => { return opAutoCommit(x, pOp); }           # OP_AutoCommit
         2 => { return opTransaction(x, pOp); }          # OP_Transaction
+        3 => { return opCheckpoint(x, pOp); }           # OP_Checkpoint
         4 => { return opJournalMode(x, pOp); }          # OP_JournalMode
         8 => { return opInit(x, pOp); }                 # OP_Init
         9 => { return opGoto(x, pOp); }                 # OP_Goto
@@ -5952,6 +5984,25 @@ pub safe func reset(pStmt: Option[Vdbe]): int {
     }
 }
 
+# This function is called after a transaction has been committed. It invokes callbacks registered with
+# sqlite3_wal_hook() as required.
+# C: doWalCallbacks
+safe func doWalCallbacks(db: Sqlite3): int {
+    var rc = SQLITE_OK;
+    for (i in 0..db.aDb.len()) {
+        match (btreeOfDb(db.aDb[i])) {
+            Some(pBt) => {
+                let nEntry = pagerWalCallback(btreePager(pBt));
+                if (nEntry > 0 && db.hasWalCallback && rc == SQLITE_OK) {
+                    rc = db.xWalCallback(db, db.aDb[i].zDbSName, nEntry);
+                }
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
 # Execute the statement pStmt, either until a row of data is ready, the statement is completely executed or an
 # error occurs.
 #
@@ -6009,8 +6060,7 @@ pub safe func sqlite3Step(p0: Vdbe): int {
     } else {
         p.iResultRow = -1;
         if (rc == SQLITE_DONE && db.autoCommit) {
-            # C: p->rc = doWalCallbacks(db), SQLITE_OK without a write-ahead log
-            p.rc = SQLITE_OK;
+            p.rc = doWalCallbacks(db);
         } else if (rc != SQLITE_DONE && (p.prepFlags & SQLITE_PREPARE_SAVESQL) != 0) {
             # If this statement was prepared using saved SQL and an error has occurred, then return the error
             # code in p.rc to the caller. Set the error code in the database handle as well.
