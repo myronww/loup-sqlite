@@ -21,6 +21,9 @@
 **    o_worowid               the table is WITHOUT ROWID
 **    o_shadow                keeps an (empty) shadow table, which xRename renames
 **    o_decl TEXT             declares TEXT in place of the CREATE TABLE statement that the columns give
+**    o_nodecl                does not call sqlite3_declare_vtab
+**    o_bad N                 xBestIndex gives a wrong argvIndex: with a gap (1), twice the same (2), to an unusable
+**                            constraint (3)
 ** Rows are kept when the table is disconnected, under the name of the module, the schema and the table. */
 typedef struct TvVal TvVal;
 struct TvVal { int t; sqlite3_int64 i; double r; int n; char *z; };
@@ -33,7 +36,7 @@ struct TvTab {
   sqlite3_vtab base;
   sqlite3 *db;
   char zDb[32], zName[64], zKey[120], zUse[120], zFunc[32];
-  int bQuiet, bOmit, bOrder, bIn, bRhs, iNeed, bUnique, bWoRowid, bShadow;
+  int bQuiet, bOmit, bOrder, bIn, bRhs, iNeed, bUnique, bWoRowid, bShadow, bNoDecl, iBad;
   double rCost;
   sqlite3_int64 nRows;
   TvStore *pStore;
@@ -163,6 +166,8 @@ static int tvInit(sqlite3 *db, void *pAux, int argc, const char *const*argv, sql
     else if( strcmp(z, "o_worowid")==0 ) p->bWoRowid = 1;
     else if( strcmp(z, "o_shadow")==0 ) p->bShadow = 1;
     else if( strncmp(z, "o_decl ", 7)==0 ) zDecl = z+7;
+    else if( strcmp(z, "o_nodecl")==0 ) p->bNoDecl = 1;
+    else if( strncmp(z, "o_bad ", 6)==0 ) p->iBad = atoi(z+6);
     else{
       *pzErr = sqlite3_mprintf("tv: unknown option %s", z);
       sqlite3_free(p);
@@ -176,7 +181,7 @@ static int tvInit(sqlite3 *db, void *pAux, int argc, const char *const*argv, sql
     rc = sqlite3_vtab_config(db, aCfg[k], 1);
     if( !p->bQuiet ) printf("vt config %d %d\n", aCfg[k], rc);
   }
-  rc = sqlite3_declare_vtab(db, zDecl ? zDecl : zSql);
+  rc = p->bNoDecl ? SQLITE_OK : sqlite3_declare_vtab(db, zDecl ? zDecl : zSql);
   if( rc ){
     *pzErr = sqlite3_mprintf("%s", sqlite3_errmsg(db));
     sqlite3_free(p);
@@ -227,10 +232,13 @@ static int tvBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
     }
     if( !c->usable ){
       if( c->iColumn==p->iNeed ) rc = SQLITE_CONSTRAINT;
+      if( p->iBad==3 ) pInfo->aConstraintUsage[i].argvIndex = ++nUsed;
       continue;
     }
     if( strstr(p->zUse, z)==0 ) continue;
     pInfo->aConstraintUsage[i].argvIndex = ++nUsed;
+    if( p->iBad==1 ) pInfo->aConstraintUsage[i].argvIndex = nUsed+1;
+    if( p->iBad==2 ) pInfo->aConstraintUsage[i].argvIndex = 1;
     pInfo->aConstraintUsage[i].omit = p->bOmit;
     if( bIn && p->bIn ) sqlite3_vtab_in(pInfo, i, 1); else bIn = 0;
     sprintf(z, "%d:%d:%d;", c->iColumn, c->op, bIn);
