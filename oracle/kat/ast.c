@@ -420,7 +420,8 @@ static void runOne(sqlite3 *db, const char *zSql){
 **   schema <iDb> file_format enc schemaFlags iGeneration cookie seqtab
 **   table, col, index and fkey lines, and the trees (sqlite3TreeView) of DEFAULTs, CHECKs, views, partial
 **   indexes and index expressions, each followed by "."
-**   unlink <trigger|index|table> <hex name>          (then mDbFlags and the schema of main again: schemaUnlink) */
+**   unlink <trigger|index|table> <hex name>          (then mDbFlags and the schema of main again: schemaUnlink)
+**   fires <table> <trigger>...                       (the triggers a table still lists) */
 static const char *azSchemaCase[] = {
   "CREATE TABLE t1(a, b, c)",
   "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c REAL DEFAULT 3.5, d BLOB, e VARCHAR(30) COLLATE nocase,"
@@ -532,6 +533,15 @@ static const char *azSchemaCase[] = {
   "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TEMP TRIGGER t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
   "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TEMP TRIGGER main.t INSERT ON ok BEGIN SELECT 1; END'); PRAGMA writable_schema=OFF",
   "CREATE TABLE ok(a, b); CREATE TABLE ok2(a, b); CREATE VIEW vw AS SELECT * FROM ok; PRAGMA writable_schema=ON; INSERT INTO sqlite_schema VALUES('trigger','t','ok',0,'CREATE TRIGGER t UPDATE OF nosuch ON ok BEGIN SELECT nosuch; UPDATE nosuch SET a=1; END'); PRAGMA writable_schema=OFF",
+  /* Several triggers on a table, of which schemaUnlink drops some (E13) */
+  "CREATE TABLE t1(a, b); CREATE TABLE t2(a);"
+  "CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;"
+  "CREATE TRIGGER r2 AFTER UPDATE ON t1 BEGIN SELECT 2; END;"
+  "CREATE TRIGGER r3 AFTER DELETE ON t1 BEGIN SELECT 3; END;"
+  "CREATE TRIGGER r4 BEFORE INSERT ON t1 BEGIN SELECT 4; END;"
+  "CREATE TRIGGER r5 BEFORE UPDATE ON t1 BEGIN SELECT 5; END;"
+  "CREATE TRIGGER r6 BEFORE DELETE ON t2 BEGIN SELECT 6; END;"
+  "CREATE TRIGGER r7 BEFORE INSERT ON t2 BEGIN SELECT 7; END;",
 };
 
 static void schemaStr(const char *z){
@@ -718,6 +728,18 @@ static void schemaUnlink(sqlite3 *db){
   }
   printf("mDbFlags=%x\n", db->mDbFlags);
   schemaDump(db, 0);
+  {
+    /* The triggers each table still lists */
+    HashElem *p;
+    for(p=sqliteHashFirst(&pSchema->tblHash); p; p=sqliteHashNext(p)){
+      Table *pTab = sqliteHashData(p);
+      Trigger *pTrig;
+      if( pTab->pTrigger==0 ) continue;
+      printf("fires"); schemaStr(pTab->zName);
+      for(pTrig=pTab->pTrigger; pTrig; pTrig=pTrig->pNext) schemaStr(pTrig->zName);
+      printf("\n");
+    }
+  }
 }
 static void schemaCase(int n, const char *zSql, const char *zFile){
   sqlite3 *db;
@@ -3744,6 +3766,7 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TABLE t2(k TEXT PRIMARY KEY, v UNIQUE, w COLLATE nocase, UNIQUE(w, v)); "
     "CREATE TABLE w1(x, y, z, PRIMARY KEY(y DESC, x)) WITHOUT ROWID; "
     "CREATE INDEX w1z ON w1(z); "
+    "CREATE TABLE w2(x, y UNIQUE, PRIMARY KEY(x DESC)) WITHOUT ROWID; "
     "CREATE UNIQUE INDEX w1u ON w1(z, x); "
     "CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v); "
     "CREATE TABLE gen(a, b AS (a*2), c AS (a||'x') STORED, d); "
@@ -3760,6 +3783,7 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE VIEW vbad AS SELECT * FROM gone; "
     "CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN SELECT 1; END; "
     "CREATE TRIGGER tr2 BEFORE DELETE ON t1 WHEN old.a > 1 BEGIN DELETE FROM t2 WHERE k = old.b; END; "
+    "CREATE TRIGGER trdup AFTER DELETE ON t2 BEGIN SELECT 3; END; "
     "CREATE TRIGGER vtr INSTEAD OF INSERT ON v1 BEGIN INSERT INTO t1(a, b) VALUES(new.a, new.b); END; "
     "ANALYZE; ",
     {
@@ -3873,6 +3897,11 @@ static const ResolveCase aCodegenCase[] = {
       "]:|create table aaaaaaaaaaaaaaaaaaa as select 1 as bbbbbbb, 2 as cccccc",
       "]:|create table aaaaaaaaaaaaaaaaaaa as select 1 as bbbbbb, 2 as ccccccc",
       "]:|create table aaaaaaaaaaaaaaaaaaaa as select 1 as bbbbbb, 2 as \"cc\"\"cc\"",
+      "]:|create table a2345678901234567890 as select 1 as b23456789012345678901",
+      "]:|create table a2345678901234567890 as select 1 as b2345678901234567890",
+      "]:|create table a2345678901234567890 as select 1 as \"b\"\"34567890123456789012\"",
+      "]:|create table a2345678901234567890 as select 1 as \"b\"\"3456789012345678901\"",
+      "]:|create table a2345678901234567890 as select 1 as \"b\"\"345678901234567890\"",
       "]:|create table a234567890123456 as select 1 as \"b\"\"6789012345678901\"",
       "]:|create table a234567890123456 as select 1 as \"b\"\"67890123456789012\"",
       "]:|create table a234567890123456 as select 1 as \"b\"\"678901234567890123\"",
@@ -4061,6 +4090,8 @@ static const ResolveCase aCodegenCase[] = {
       "]:|drop trigger if exists temp.nosuch",
       "]:|drop trigger if exists tr1",
       "]:|drop trigger nosuch.tr1",
+      "]:|drop trigger trdup",
+      "]:|drop trigger main.trdup",
       "]:|reindex",
       "]:|reindex t1",
       "]:|reindex main.t1",
@@ -4068,6 +4099,7 @@ static const ResolveCase aCodegenCase[] = {
       "]:|reindex main.t1x",
       "]:|reindex w1",
       "]:|reindex w1u",
+      "]:|reindex w2",
       "]:|reindex t2",
       "]:|reindex sqlite_autoindex_t2_1",
       "]:|reindex tt",
@@ -4084,6 +4116,7 @@ static const ResolveCase aCodegenCase[] = {
       "]:|reindex v1",
       "]:|reindex nosuch",
       "]:|reindex nosuch.t1",
+      "]:|reindex nocase.t1",
       "]:|reindex sqlite_master",
       "]:|begin",
       "]:|begin",
@@ -4186,6 +4219,7 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TEMP VIEW tv AS SELECT a FROM t1; "
     "CREATE TEMP TRIGGER ttr AFTER UPDATE ON main.t1 BEGIN SELECT 2; END; "
     "CREATE TEMP TRIGGER ttr2 AFTER UPDATE ON tt BEGIN SELECT 2; END; "
+    "CREATE TEMP TRIGGER trdup AFTER UPDATE ON tt BEGIN SELECT 4; END; "
     "CREATE TEMP TRIGGER ttrd AFTER UPDATE ON denied BEGIN SELECT 2; END; "
   },
   /* Statements that change the schema of a database without statistics, with the temp database not yet open */
@@ -4193,6 +4227,9 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE INDEX t1b ON t1(b); "
     "CREATE TABLE o(x); ",
     {
+      "]:|drop index if exists nosuch",
+      "]:|drop trigger if exists nosuch",
+      "]:|drop table if exists nosuch",
       "]:|explain create temp table n1(a)",
       "]:|create temp table if not exists n1(a unique)",
       "]:|create temp table n1(a)",
