@@ -18,24 +18,28 @@
 #   (buffer, offset, length). The aggregate context is the register's zMalloc, nByte zeroed bytes.
 # - The aux data of sqlite3_set_auxdata is an integer handle (decision 0007), and its destructor a closure.
 # - sqlite3_result_error_code does not set Vdbe.rcApp, which only debug builds have.
-# Left out, each with its first user: the rest of vdbeapi.c, the statement API (E24); sqlite3_value_pointer
-# and sqlite3_result_pointer (JSON, E20); the UTF-16 forms of the calls (E24); sqlite3_value_nochange and
-# sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind, sqlite3_value_dup and sqlite3_value_free (E24).
+# After them come the calls that bind values to a statement's parameters, and those that read its result:
+# sqlite3_column_count, sqlite3_column_name and the values of the current row.
+#
+# Left out, each with its first user: the rest of vdbeapi.c, the other forms of sqlite3_bind_* and the statement's other
+# calls (E24); sqlite3_value_pointer and sqlite3_result_pointer (JSON, E20); the UTF-16 forms of the calls (E24);
+# sqlite3_value_nochange and sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind, sqlite3_value_dup and
+# sqlite3_value_free (E24).
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16,
-                           SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH);
+                           SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH, SQLITE_RANGE, SQLITE_MISUSE);
 from sqlite.db import (Sqlite3);
-from sqlite.api.main import (errStr);
+from sqlite.api.main import (errStr, apiExit, dbError);
 from sqlite.compile.objects import (FuncDef);
-from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, oomClear);
 from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList);
 from sqlite.util.hash import (Hash);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Str, MEM_Blob, MEM_Agg, MEM_Subtype, XDEL_STATIC,
                                  XDEL_TRANSIENT, memInit, memSetNull, memRelease, memMove, memSetStr, memSetInt64,
                                  memSetDouble, memSetZeroBlob, memCopy, memClearAndResize, memTooBig,
                                  memZeroTerminateIfAble, changeEncoding, expandBlob, intValue, realValue, valueText,
-                                 valueBytesIn, xdelStatic, xdelTransient, installMemFinalize);
-from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, AuxData, SIZEOF_AUXDATA);
+                                 valueBytesIn, xdelStatic, xdelTransient, installMemFinalize, valueType);
+from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, AuxData, SIZEOF_AUXDATA, VDBE_READY_STATE);
 
 # ---- the registry of implementations (decision 0007)
 
@@ -503,4 +507,248 @@ pub safe func setAuxdata(pCtx0: Sqlite3Context, iArg: int, pAux: int, xDelete: f
             if (hasDelete) { xDelete(); }
         }
     }
+}
+
+# ---- vdbeapi.c: the results of a statement
+
+# ---- sqlite3_bind_*
+
+# Unbind the value bound to variable i in virtual machine p. This is the same as binding a NULL value to the column. If
+# the "i" parameter is out of range, then SQLITE_RANGE is returned. Otherwise SQLITE_OK.
+#
+# The error code stored in database p->db is overwritten with the return value in any case.
+# C: vdbeUnbind
+safe func vdbeUnbind(p: Vdbe, i: int): int {
+    let db = p.db;
+    if (p.eVdbeState != VDBE_READY_STATE) {
+        dbError(db, SQLITE_MISUSE);
+        return SQLITE_MISUSE;
+    }
+    if (i < 0 || i >= p.nVar) {
+        dbError(db, SQLITE_RANGE);
+        return SQLITE_RANGE;
+    }
+    let pVar = p.aVar[i];
+    memRelease(edits: pVar);
+    pVar.flags = MEM_Null;
+    db.errCode = SQLITE_OK;
+
+    # If the bit corresponding to this variable in Vdbe.expmask is set, then binding a new value to this variable
+    # invalidates the current query plan.
+    #
+    # IMPLEMENTATION-OF: R-57496-20354 If the specific value bound to a host parameter in the WHERE clause might
+    # influence the choice of query plan for a statement, then the statement will be automatically recompiled, as if
+    # there had been a schema change, on the first sqlite3_step() call following any change to the bindings of that
+    # parameter.
+    if (p.expmask != 0 && (p.expmask & (if (i >= 31) { 0x80000000 } else { 1 << i })) != 0) {
+        p.link.expired = 1;
+    }
+    return SQLITE_OK;
+}
+
+# Binds a copy of z, a text in the given encoding or a blob if that is 0, to parameter i.
+# C: bindText with SQLITE_TRANSIENT
+safe func bindBytes(p: Vdbe, i: int, z: list[uint8], encoding: int): int {
+    var rc = vdbeUnbind(p, i - 1);
+    if (rc != SQLITE_OK) { return rc; }
+    let pVar = p.aVar[i - 1];
+    rc = memSetStr(edits: pVar, Some(fromList(z)), 0, z.len(), encoding, xdelTransient());
+    if (rc == SQLITE_OK && encoding != 0) {
+        rc = changeEncoding(edits: pVar, p.db.enc);
+    }
+    if (rc != SQLITE_OK) {
+        dbError(p.db, rc);
+        rc = apiExit(p.db, rc);
+    }
+    return rc;
+}
+
+# C: sqlite3_bind_blob
+pub safe func bindBlob(p: Vdbe, i: int, z: list[uint8]): int {
+    return bindBytes(p, i, z, 0);
+}
+
+# C: sqlite3_bind_text
+pub safe func bindText(p: Vdbe, i: int, z: list[uint8]): int {
+    return bindBytes(p, i, z, SQLITE_UTF8);
+}
+
+# C: sqlite3_bind_double
+pub safe func bindDouble(p: Vdbe, i: int, rValue: float): int {
+    let rc = vdbeUnbind(p, i - 1);
+    if (rc == SQLITE_OK) {
+        let pVar = p.aVar[i - 1];
+        memSetDouble(edits: pVar, rValue);
+    }
+    return rc;
+}
+
+# C: sqlite3_bind_int64, sqlite3_bind_int
+pub safe func bindInt64(p: Vdbe, i: int, iValue: int): int {
+    let rc = vdbeUnbind(p, i - 1);
+    if (rc == SQLITE_OK) {
+        let pVar = p.aVar[i - 1];
+        memSetInt64(edits: pVar, iValue);
+    }
+    return rc;
+}
+
+# C: sqlite3_bind_null
+pub safe func bindNull(p: Vdbe, i: int): int {
+    return vdbeUnbind(p, i - 1);
+}
+
+# Return the number of wildcards that can be potentially bound to.
+# C: sqlite3_bind_parameter_count
+pub func bindParameterCount(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        Some(p) => { return p.nVar; }
+        None => {}
+    }
+    return 0;
+}
+
+# Set all the parameters in the compiled SQL statement to NULL.
+# C: sqlite3_clear_bindings
+pub safe func clearBindings(p0: Vdbe): int {
+    let p = p0;
+    for (i in 0..p.nVar) {
+        let pVar = p.aVar[i];
+        memRelease(edits: pVar);
+        pVar.flags = MEM_Null;
+    }
+    if (p.expmask != 0) { p.link.expired = 1; }
+    return SQLITE_OK;
+}
+
+# Return the number of columns in the result set for the statement pStmt.
+# C: sqlite3_column_count
+pub func columnCount(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        Some(p) => { return p.nResColumn; }
+        None => {}
+    }
+    return 0;
+}
+
+# Return the number of values available from the current row of the currently executing statement pStmt.
+# C: sqlite3_data_count
+pub func dataCount(pVm: Vdbe): int {
+    if (pVm.iResultRow < 0) { return 0; }
+    return pVm.nResColumn;
+}
+
+# Check to see if column iCol of the given statement is valid. If it is, return the Mem of the value in that column. If
+# iCol is not valid, return a NULL, and set the connection's error.
+# C: columnMem
+safe func columnMem(pVm: Vdbe, i: int): Mem {
+    if (pVm.iResultRow >= 0 && i < pVm.nResColumn && i >= 0) {
+        return pVm.aMem[pVm.iResultRow + i];
+    }
+    dbError(pVm.db, SQLITE_RANGE);
+    # C: columnNullValue
+    return memInit(None, MEM_Null);
+}
+
+# This function is called after invoking an sqlite3_value_XXX function on a column value (i.e. a value returned by
+# evaluating an SQL expression in the select list of a SELECT statement) that may cause a malloc() failure. If malloc()
+# has failed, the threads mallocFailed flag is cleared and the result code of statement pStmt set to SQLITE_NOMEM.
+#
+# Specifically, this is called from within: columnInt(), columnInt64(), columnText(), columnDouble(), columnBytes() and
+# columnBlob().
+# C: columnMallocFailure
+safe func columnMallocFailure(p0: Vdbe): void {
+    # If malloc() failed during an encoding conversion within an sqlite3_column_XXX API, then set the return code of the
+    # statement to SQLITE_NOMEM. The next call to _step() (if any) will return SQLITE_ERROR and _finalize() will return
+    # NOMEM.
+    let p = p0;
+    p.rc = apiExit(p.db, p.rc);
+}
+
+# The bytes of column i of the current row, None for C's NULL pointer: a NULL, or an empty blob.
+# C: sqlite3_column_blob
+pub safe func columnBlob(pStmt: Vdbe, i: int): Option[list[uint8]] {
+    let pMem = columnMem(pStmt, i);
+    var res: Option[list[uint8]] = None;
+    if (valueBlob(edits: pMem)) { res = Some(pMem.z.d[pMem.zOff : pMem.zOff + pMem.n]); }
+    columnMallocFailure(pStmt);
+    return res;
+}
+
+# C: sqlite3_column_bytes
+pub safe func columnBytes(pStmt: Vdbe, i: int): int {
+    let pMem = columnMem(pStmt, i);
+    let val = valueBytes(edits: pMem);
+    columnMallocFailure(pStmt);
+    return val;
+}
+
+# C: sqlite3_column_double
+pub safe func columnDouble(pStmt: Vdbe, i: int): float {
+    let val = valueDouble(columnMem(pStmt, i));
+    columnMallocFailure(pStmt);
+    return val;
+}
+
+# C: sqlite3_column_int
+pub safe func columnInt(pStmt: Vdbe, i: int): int {
+    let val = valueInt(columnMem(pStmt, i));
+    columnMallocFailure(pStmt);
+    return val;
+}
+
+# C: sqlite3_column_int64
+pub safe func columnInt64(pStmt: Vdbe, i: int): int {
+    let val = valueInt64(columnMem(pStmt, i));
+    columnMallocFailure(pStmt);
+    return val;
+}
+
+# The text of column i of the current row in UTF-8, all of it (C's caller may stop at its first zero byte), None for a
+# NULL.
+# C: sqlite3_column_text
+pub safe func columnText(pStmt: Vdbe, i: int): Option[list[uint8]] {
+    let pMem = columnMem(pStmt, i);
+    var res: Option[list[uint8]] = None;
+    if (valueTextUtf8(edits: pMem)) { res = Some(pMem.z.d[pMem.zOff : pMem.zOff + pMem.n]); }
+    columnMallocFailure(pStmt);
+    return res;
+}
+
+# C: sqlite3_column_type
+pub safe func columnType(pStmt: Vdbe, i: int): int {
+    let iType = valueType(columnMem(pStmt, i));
+    columnMallocFailure(pStmt);
+    return iType;
+}
+
+# Column names appropriate for EXPLAIN or EXPLAIN QUERY PLAN.
+# C: azExplainColNames8
+const EXPLAIN_COL_NAMES: list[string] = [
+    "addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment",  # EXPLAIN
+    "id", "parent", "notused", "detail"                         # EQP
+];
+
+# Return the name of the Nth column of the result set returned by SQL statement p.
+# C: sqlite3_column_name, columnName
+pub safe func columnName(p: Vdbe, N: int): Option[list[uint8]] {
+    if (N < 0) { return None; }
+    let db = p.db;
+    if (p.explain != 0) {
+        let n = if (p.explain == 1) { 8 } else { 4 };
+        if (N >= n) { return None; }
+        return Some(textBytes(EXPLAIN_COL_NAMES[N + 8 * p.explain - 8]));
+    }
+    if (N >= p.nResColumn) { return None; }
+    let prior_mallocFailed = db.mallocFailed;
+    let pName = p.aColName[N];
+    var ret: Option[list[uint8]] = None;
+    if (valueTextUtf8(edits: pName)) { ret = Some(pName.z.d[pName.zOff : pName.zOff + pName.n]); }
+    # A malloc may have failed inside of the _text() call. If this is the case, clear the mallocFailed flag and return
+    # NULL.
+    if (db.mallocFailed && !prior_mallocFailed) {
+        oomClear(db);
+        return None;
+    }
+    return ret;
 }

@@ -1,0 +1,202 @@
+@mode(host.native)
+
+# sqlite.api.open: opening and closing a connection, of main.c (SQLite 3.46.0): sqlite3_initialize, openDatabase with
+# sqlite3_open_v2, and sqlite3Close with sqlite3_close.
+#
+# Not here (E24): sqlite3_open16, sqlite3_close_v2 and the zombie connections it leaves; mutexes; the magic names of the
+# kvvfs; extensions; lookaside memory (decision 0005) and the charge of the sqlite3 object, which sqlite.db's
+# newConnection makes. sqlite3_initialize registers no file system: the unix VFS comes with E03, and until then the
+# application registers the VFS of its files. Databases in memory need none.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_IOERR_NOMEM, SQLITE_BUSY, SQLITE_MISUSE,
+                           SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_EXCLUSIVE,
+                           SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_TEMP_DB, SQLITE_OPEN_TRANSIENT_DB,
+                           SQLITE_OPEN_MAIN_JOURNAL, SQLITE_OPEN_TEMP_JOURNAL, SQLITE_OPEN_SUBJOURNAL,
+                           SQLITE_OPEN_SUPER_JOURNAL, SQLITE_OPEN_NOMUTEX, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_WAL,
+                           SQLITE_OPEN_PRIVATECACHE, SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_EXRESCODE);
+from sqlite.db import (Sqlite3, DbBtree, SQLITE_STATE_SICK, SQLITE_STATE_CLOSED, newConnection);
+from sqlite.api.main import (dbError, dbErrCode, closeSavepoints, rollbackAll);
+from sqlite.api.uri import (ParsedUri, parseUri, freeFilename);
+from sqlite.btree.btreeint import (dbBtree);
+from sqlite.btree.btree import (BtreeOut, btreeOpen, btreeClose);
+from sqlite.compile.attachfuncs import (registerAttachFunctions);
+from sqlite.compile.build import (schemaClear);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.mem.malloc import (dbFree, oomClear, oomFault);
+from sqlite.os.memdb import (memdbInit);
+from sqlite.pager.pager import (PAGER_SYNCHRONOUS_OFF, SQLITE_DEFAULT_SYNCHRONOUS);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.util.bytes import (textBytes);
+
+var gInitialized: bool = false;
+
+# Initialize SQLite. This routine must be called to initialize the memory allocation, VFS, and mutex subsystems prior to
+# doing any serious work with SQLite; openV2 calls it.
+# C: sqlite3_initialize
+pub safe func initialize(): int {
+    if (gInitialized) { return SQLITE_OK; }
+    var rc = pcacheInitialize();
+    if (rc != SQLITE_OK) { return rc; }
+    registerBuiltinFunctions();
+    installCompiler();
+    registerAttachFunctions();
+    rc = memdbInit();
+    gInitialized = rc == SQLITE_OK;
+    return rc;
+}
+
+# Forgets that SQLite is initialized: the next initialize() does its work again.
+# C: sqlite3_shutdown (which also releases the memory, VFS and mutex subsystems)
+pub safe func shutdown(): void {
+    if (gInitialized) { pcacheShutdown(); }
+    gInitialized = false;
+}
+
+# This routine does the work of opening a database on behalf of sqlite3_open() and sqlite3_open16(). The database
+# filename "zFilename" is UTF-8 encoded. The connection is returned whatever the result code is, unless there is no
+# memory for it: its errCode and its message then say what is wrong, and it can only be closed.
+# C: openDatabase, sqlite3_open_v2
+pub safe func openV2(zFilename: list[uint8], flags0: int, zVfs: Option[list[uint8]]): (int, Option[Sqlite3]) {
+    var flags = flags0;
+    var rc = initialize();
+    if (rc != SQLITE_OK) { return (rc, None); }
+    if ((flags & SQLITE_OPEN_PRIVATECACHE) != 0) {
+        flags = flags & (bnot SQLITE_OPEN_SHAREDCACHE);
+    }
+
+    # Remove harmful bits from the flags parameter
+    #
+    # The SQLITE_OPEN_NOMUTEX and SQLITE_OPEN_FULLMUTEX flags were dealt with in the previous code block. Besides these,
+    # the only valid input flags for sqlite3_open_v2() are SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE,
+    # SQLITE_OPEN_CREATE, SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_PRIVATECACHE, SQLITE_OPEN_EXRESCODE, and some reserved
+    # bits. Silently mask off all other flags.
+    flags = flags & (bnot (SQLITE_OPEN_DELETEONCLOSE | SQLITE_OPEN_EXCLUSIVE | SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_TEMP_DB
+                           | SQLITE_OPEN_TRANSIENT_DB | SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_TEMP_JOURNAL
+                           | SQLITE_OPEN_SUBJOURNAL | SQLITE_OPEN_SUPER_JOURNAL | SQLITE_OPEN_NOMUTEX
+                           | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_WAL));
+
+    # Allocate the sqlite data structure
+    let db = newConnection();
+    db.errMask = if ((flags & SQLITE_OPEN_EXRESCODE) != 0) { 0xffffffff } else { 0xff };
+    db.openFlags = flags;
+    openMain(db, zFilename, flags, zVfs);
+    rc = dbErrCode(db);
+    if ((rc & 0xff) == SQLITE_NOMEM) {
+        close(db);
+        return (rc, None);
+    } else if (rc != SQLITE_OK) {
+        db.eOpenState = SQLITE_STATE_SICK;
+    }
+    return (rc, Some(db));
+}
+
+# Opens the main database of db; the connection's error tells how it went.
+# C: openDatabase, from the parsing of the file name to opendb_out
+safe func openMain(db0: Sqlite3, zFilename: list[uint8], flags: int, zVfs: Option[list[uint8]]): void {
+    let db = db0;
+    let pUri = ParsedUri(flags);
+    var rc = SQLITE_MISUSE;
+    # Only allow sensible combinations of bits in the flags argument: READONLY, READWRITE, and READWRITE | CREATE.
+    if (((1 << (flags & 7)) & 0x46) != 0) {
+        rc = parseUri(zVfs, zFilename, pUri);
+    }
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_NOMEM) { oomFault(db); }
+        dbError(db, rc);
+        if (pUri.zErrMsg != None) {
+            db.zErrMsg = pUri.zErrMsg;
+            db.hasErr = true;
+        }
+        return;
+    }
+    let pVfs = pUri.pVfs.unwrap();
+    db.zVfs = Some(pVfs.zName);
+
+    # Open the backend database driver
+    let pOut = BtreeOut();
+    rc = btreeOpen(pVfs, pUri.zFile, db, pOut, 0, pUri.flags | SQLITE_OPEN_MAIN_DB);
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_IOERR_NOMEM) {
+            rc = SQLITE_NOMEM;
+        }
+        dbError(db, rc);
+        freeFilename(pUri);
+        return;
+    }
+    let pMain = db.aDb[0];
+    match (pOut.p) {
+        Some(bt) => {
+            let o: Option[DbBtree] = Some(bt);
+            pMain.pBt = o;
+            pMain.hasBt = true;
+            pMain.ownsFile = true;
+        }
+        None => {}
+    }
+
+    # The default safety_level for the main database is FULL; for the temp database it is OFF. This matches the pager
+    # layer defaults.
+    pMain.safety_level = SQLITE_DEFAULT_SYNCHRONOUS + 1;
+    db.aDb[1].safety_level = PAGER_SYNCHRONOUS_OFF;
+    freeFilename(pUri);
+
+    # Register all built-in functions, but do not attempt to read the database schema yet. This is delayed until the
+    # first time the database is accessed.
+    dbError(db, SQLITE_OK);
+}
+
+# C: sqlite3_open
+pub safe func open(zFilename: list[uint8]): (int, Option[Sqlite3]) {
+    return openV2(zFilename, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, None);
+}
+
+# Close an existing SQLite database. SQLITE_BUSY if the connection has statements that are not finalized.
+# C: sqlite3_close, sqlite3Close, sqlite3LeaveMutexAndCloseZombie
+pub safe func close(db0: Sqlite3): int {
+    let db = db0;
+    # Legacy behavior (sqlite3_close() behavior) is to return SQLITE_BUSY if the connection can not be closed
+    # immediately.
+    if (db.aStmt.len() != 0) {
+        dbError(db, SQLITE_BUSY);
+        db.zErrMsg = Some(textBytes("unable to close due to unfinalized statements or unfinished backups"));
+        db.hasErr = true;
+        return SQLITE_BUSY;
+    }
+
+    # If a transaction is open, roll it back. This also ensures that if any database schemas have been modified by an
+    # uncommitted transaction they are reset. And that the required b-tree mutex is held to make the pager rollback and
+    # schema reset an atomic operation.
+    rollbackAll(db, SQLITE_OK);
+
+    # Free any outstanding Savepoint structures.
+    closeSavepoints(db);
+
+    # Close all database connections
+    for (j in 0..db.aDb.len()) {
+        let pDb = db.aDb[j];
+        if (pDb.hasBt) {
+            if (pDb.pBt != None) { btreeClose(dbBtree(pDb)); }
+            pDb.pBt = None;
+            pDb.hasBt = false;
+        }
+    }
+    # Clear the schemas, that of TEMP last
+    for (j in 0..db.aDb.len()) {
+        if (j != 1) { schemaClear(db.aDb[j].pSchema); }
+    }
+    schemaClear(db.aDb[1].pSchema);
+
+    # Free up the array of auxiliary databases
+    while (db.aDb.len() > 2) { db.aDb.pop(); }
+
+    # Deallocates any cached error strings.
+    dbError(db, SQLITE_OK);
+    dbFree(Some(db), db.errBufCharge);
+    db.errBufCharge = 0;
+    dbFree(Some(db), db.errValCharge);
+    db.errValCharge = 0;
+    db.hasErr = false;
+    db.eOpenState = SQLITE_STATE_CLOSED;
+    return SQLITE_OK;
+}

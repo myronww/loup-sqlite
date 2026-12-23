@@ -1,38 +1,41 @@
 @mode(host.native)
 
-# sqlite.compile.prepare: prepare.c (SQLite 3.46.0), reading the schema: sqlite3InitCallback, sqlite3InitOne and
-# sqlite3Init build each database's schema from the rows of its schema table, by parsing their CREATE
-# statements with db.initBusy set.
+# sqlite.compile.prepare: prepare.c (SQLite 3.46.0) and legacy.c's sqlite3_exec. sqlite3InitCallback, sqlite3InitOne
+# and sqlite3Init build each database's schema from the rows of its schema table, by parsing their CREATE statements
+# with db.initBusy set. sqlite3Prepare compiles a statement, sqlite3Reprepare compiles it again after a schema change,
+# and sqlite3_exec runs all the statements of a text.
 #
-# Until sqlite3_exec (E24), initOne takes the meta values, the last page and the rows of the schema table from the Db
-# (Db.aMeta, Db.mxPage, Db.aSchemaRow). For a database that ATTACH opened (Db.ownsFile), readSchemaFile first reads them
-# from the file, in a transaction as C does; for others the caller has set them. A Db has a b-tree when Db.hasBt is
-# set.
+# Also here is what the opcodes that run statements of their own do (OP_ParseSchema, OP_SqlExec, OP_LoadAnalysis):
+# sqlite.vdbe.vdbe, which is below this module, calls them through the functions that installCompiler gives it.
 #
-# sqlite3Prepare and sqlite3_prepare come with E24, and the statements they make with E10: prepareSchemaSql is
-# the part of sqlite3Prepare that initCallback uses, which parses a statement while the schema is read and
-# leaves its result code and message on the connection.
+# initOne reads a database that has a file (Db.ownsFile) as C does. For the databases that the known-answer tests make
+# up, it takes the meta values, the last page and the rows of the schema table from the Db (Db.aMeta, Db.mxPage,
+# Db.aSchemaRow). A Db has a b-tree when Db.hasBt is set.
+#
+# Not here: sqlite3_prepare16 and its variants, and SQLITE_PREPARE_NORMALIZE (E24). sqlite3Prepare's check for schema
+# locks is for shared-cache mode, which is not in this build.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_ABORT, SQLITE_DONE, SQLITE_NOMEM, SQLITE_CORRUPT, SQLITE_INTERRUPT,
-                           SQLITE_LOCKED, SQLITE_LOCKED_SHAREDCACHE, SQLITE_UTF8, SQLITE_TXN_NONE);
-from sqlite.db import (Sqlite3, Db, SQLITE_WriteSchema, SQLITE_ResetDatabase, SQLITE_LegacyFileFmt,
-                       SQLITE_NoSchemaError, DBFLAG_EncodingFixed, DBFLAG_SchemaChange, EXTRA_SCHEMA_CHECKS,
-                       dbHasProperty, dbSetProperty, schemaTableName);
-from sqlite.btree.btreeint import (Btree, BtCursor, dbBtree);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_ABORT, SQLITE_ROW, SQLITE_DONE, SQLITE_NOMEM,
+                           SQLITE_IOERR_NOMEM, SQLITE_CORRUPT, SQLITE_INTERRUPT, SQLITE_LOCKED, SQLITE_SCHEMA,
+                           SQLITE_TOOBIG, SQLITE_ERROR_RETRY, SQLITE_UTF8, SQLITE_NULL, SQLITE_TXN_NONE,
+                           SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_SQL_LENGTH, SQLITE_PREPARE_PERSISTENT);
+from sqlite.db import (Sqlite3, SQLITE_WriteSchema, SQLITE_ResetDatabase, SQLITE_LegacyFileFmt,
+                       SQLITE_NoSchemaError, SQLITE_NullCallback, DBFLAG_EncodingFixed, DBFLAG_SchemaChange,
+                       DBFLAG_SchemaKnownOk, DBFLAG_Vacuum, EXTRA_SCHEMA_CHECKS, dbHasProperty, dbSetProperty,
+                       schemaTableName);
+from sqlite.btree.btreeint import (BTREE_SCHEMA_VERSION, dbBtree);
 from sqlite.btree.btree import (btreeTxnState, btreeBeginTransaction, btreeCommit, btreeGetMeta, btreeLastPage,
-                                btreeSetCacheSize, btreeCursorOpen, btreeCloseCursor, btreeFirst, btreeNext,
-                                btreePayloadSize, btreePayload);
+                                btreeSetCacheSize);
 from sqlite.os.os import (IntOut);
-from sqlite.vdbe.record import (serialGet, serialTypeLen);
-from sqlite.vdbe.vdbemem import (Mem, MEM_Null, memInit, memRelease);
-from sqlite.vdbe.vdbeapi import (valueTextUtf8);
-from sqlite.api.main import (errStr, installResetAllSchemas);
-from sqlite.parse.context import (Parse);
+from sqlite.vdbe.vdbeint import (Vdbe, SQLITE_PREPARE_SAVESQL, SQLITE_PREPARE_MASK);
+from sqlite.vdbe.vdbemem import (memMove);
+from sqlite.api.main import (errStr, dbError, apiExit, safetyCheckOk, installResetAllSchemas);
+from sqlite.parse.context import (Parse, parseObjectInit, parseObjectReset, parseFault);
 from sqlite.parse.tokenize import (runParser);
 from sqlite.compile.objects import (DB_SchemaLoaded, stdType);
 from sqlite.compile.build import (findIndex, indexHasDuplicateRootPage, resetOneSchema, resetAllSchemasOfConnection,
                                   unlinkAndDeleteTable, unlinkAndDeleteIndex, SQLITE_MAX_FILE_FORMAT,
-                                  commitInternalChanges, deleteTable, rootPageMoved);
+                                  commitInternalChanges, deleteTable, rootPageMoved, schemaClear);
 from sqlite.compile.callback import (setTextEncoding);
 from sqlite.compile.hooks import (installHooks, installDdlHooks);
 from sqlite.compile.ddl import (refillIndex, createTableAs);
@@ -43,13 +46,15 @@ from sqlite.compile.update import (updateCode);
 from sqlite.compile.insert import (insertCode);
 from sqlite.compile.delete import (deleteCode);
 from sqlite.compile.renamefuncs import (renameWalkWith, registerAlterFunctions);
-from sqlite.compile.analyze import (analysisLoad, registerStatFunctions);
-from sqlite.vdbe.vdbeaux import (installDeleteTable);
-from sqlite.vdbe.vdbeapi import (installFunctionCalls);
-from sqlite.vdbe.vdbe import (installSchemaHooks);
-from sqlite.mem.malloc import (oomFault);
-from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getVarint32);
-from sqlite.util.ctype import (toLower);
+from sqlite.compile.analyze import (analysisLoad, registerStatFunctions, installStatReader, StatRow, STAT_SQL_STAT1,
+                                    STAT_SQL_STAT4_COUNT, STAT_SQL_STAT4);
+from sqlite.vdbe.vdbeaux import (installDeleteTable, vdbeError, vdbeFinalize, vdbeSetSql, vdbeSwap, resetStepResult);
+from sqlite.vdbe.vdbeapi import (installFunctionCalls, columnCount, columnName, columnText, columnBlob, columnType);
+from sqlite.vdbe.vdbe import (installSchemaHooks, installStatementHooks, step, finalize);
+from sqlite.mem.malloc import (oomFault, installParseFault);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getByte);
+from sqlite.util.ctype import (toLower, isSpace);
+from sqlite.util.treeview import (setCoding);
 from sqlite.util.printf import (PrintfArg, mprintfInternal);
 from sqlite.util.util import (getUInt32, absInt32);
 
@@ -138,16 +143,18 @@ safe func corruptSchema(pData0: InitData, azObj: list[Option[list[uint8]]], zExt
 }
 
 # Sets the connection's error: its code, and its message, if any.
-# C: sqlite3ErrorWithMsg, sqlite3Error (main.c, E24)
+# C: sqlite3ErrorWithMsg (util.c)
 safe func setError(db0: Sqlite3, rc: int, zMsg: Option[list[uint8]]): void {
     let db = db0;
-    db.errCode = rc;
-    db.zErrMsg = zMsg;
-    if (zMsg != None) { db.hasErr = true; }
+    dbError(db, rc);
+    if (zMsg != None) {
+        db.zErrMsg = zMsg;
+        db.hasErr = true;
+    }
 }
 
 # The connection's error message: its own, or the text of its error code.
-# C: sqlite3_errmsg (main.c, E24)
+# C: sqlite3_errmsg (main.c)
 pub func errMsg(db: Sqlite3): list[uint8] {
     if (db.errCode != 0) {
         match (db.zErrMsg) {
@@ -158,29 +165,322 @@ pub func errMsg(db: Sqlite3): list[uint8] {
     return textBytes(errStr(db.errCode));
 }
 
-# Parses zSql while the schema is read; its CREATE statement adds an object to the schema. Returns the result
-# code, which, with the message, is also the connection's error.
-# C: sqlite3Prepare, the part that runs while the schema is read (no statement is made: E10 and E24)
-pub safe func prepareSchemaSql(db: Sqlite3, zSql: list[uint8], prepFlags: int): int {
+# What sqlite3Prepare gives back.
+# C: its parameters ppStmt and pzTail
+pub class PrepareOut {
+    pub var pStmt: Option[Vdbe] = None;   # OUT: A pointer to the prepared statement
+    pub var zTail: int = 0;               # OUT: End of parsed string, an offset in it
+
+    pub new() {}
+}
+
+# C: SQLITE_MAX_PREPARE_RETRY
+const SQLITE_MAX_PREPARE_RETRY: int = 25;
+
+# Check schema cookies in all databases. If any cookie is out of date set pParse.rc to SQLITE_SCHEMA. If all schema
+# cookies make sense then do nothing.
+# C: schemaIsValid
+safe func schemaIsValid(pParse0: Parse): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    for (iDb in 0..db.aDb.len()) {
+        # Btree database to read cookie from
+        let pDb = db.aDb[iDb];
+        if (!pDb.hasBt) { continue; }
+        let pBt = dbBtree(pDb);
+        var openedTransaction = false;
+
+        # If there is not already a read-only (or read-write) transaction opened on the b-tree database, open one now.
+        # If a transaction is opened, it will be closed immediately after reading the meta-value.
+        if (btreeTxnState(Some(pBt)) == SQLITE_TXN_NONE) {
+            let rc = btreeBeginTransaction(pBt, 0, None);
+            if (rc == SQLITE_NOMEM || rc == SQLITE_IOERR_NOMEM) {
+                oomFault(db);
+                pParse.rc = SQLITE_NOMEM;
+            }
+            if (rc != SQLITE_OK) { return; }
+            openedTransaction = true;
+        }
+
+        # Read the schema cookie from the database. If it does not match the value stored as part of the in-memory
+        # schema representation, set Parse.rc to SQLITE_SCHEMA.
+        let cookie = IntOut();
+        btreeGetMeta(pBt, BTREE_SCHEMA_VERSION, cookie);
+        if (cookie.v != pDb.pSchema.schema_cookie) {
+            if (dbHasProperty(db, iDb, DB_SchemaLoaded)) { pParse.rc = SQLITE_SCHEMA; }
+            resetOneSchema(db, iDb);
+        }
+
+        # Close the transaction, if one was opened.
+        if (openedTransaction) {
+            btreeCommit(pBt);
+        }
+    }
+}
+
+# Compile the UTF-8 encoded SQL statement that starts at zSql[iSql] into a statement handle: its first nBytes bytes, or
+# all of it up to its terminator if nBytes is negative. pReprepare is the VM being reprepared, if one is.
+# C: sqlite3Prepare
+safe func sqlite3Prepare(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pReprepare: Option[Vdbe],
+                         pOut: PrepareOut): int {
     let pParse = Parse(db);
+    parseObjectInit(pParse);
+    let rc = prepareWith(pParse, zSql, iSql, nBytes, prepFlags, pReprepare, pOut);
+    parseObjectReset();
+    return rc;
+}
+
+# C: sqlite3Prepare, between sqlite3ParseObjectInit and sqlite3ParseObjectReset
+safe func prepareWith(pParse0: Parse, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pReprepare: Option[Vdbe],
+                      pOut0: PrepareOut): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let pOut = pOut0;
+    pOut.pStmt = None;
+    match (pReprepare) {
+        Some(p) => {
+            pParse.pReprepare = pReprepare;
+            pParse.explain = p.explain;
+        }
+        None => {}
+    }
     if (db.mallocFailed) {
-        setError(db, SQLITE_NOMEM, Some(textBytes("out of memory")));
+        db.errCode = SQLITE_NOMEM;
         return SQLITE_NOMEM;
     }
+
+    # For a long-term use prepared statement avoid the use of lookaside memory.
+    if ((prepFlags & SQLITE_PREPARE_PERSISTENT) != 0) {
+        pParse.disableLookaside += 1;
+    }
     pParse.prepFlags = prepFlags & 0xff;
-    runParser(pParse, fromList(zSql), 0);
+
+    var nText = 0;
+    if (nBytes >= 0 && (nBytes == 0 || getByte(zSql, iSql + nBytes - 1) != 0)) {
+        let mxLen = db.aLimit[SQLITE_LIMIT_SQL_LENGTH];
+        if (nBytes > mxLen) {
+            setError(db, SQLITE_TOOBIG, Some(textBytes("statement too long")));
+            return apiExit(db, SQLITE_TOOBIG);
+        }
+        let zSqlCopy = fromList(cText(zSql.d[iSql : iSql + nBytes]));
+        runParser(pParse, zSqlCopy, 0);
+        nText = pParse.zTail;
+    } else {
+        runParser(pParse, zSql, iSql);
+        nText = pParse.zTail - iSql;
+    }
+    pOut.zTail = iSql + nText;
+
+    if (db.initBusy == 0 && pParse.pVdbe != None) {
+        vdbeSetSql(pParse.pVdbe, zSql.d[iSql : iSql + nText], nText, prepFlags);
+    }
     if (db.mallocFailed) {
         pParse.rc = SQLITE_NOMEM;
         pParse.checkSchema = 0;
     }
     if (pParse.rc != SQLITE_OK && pParse.rc != SQLITE_DONE) {
+        if (pParse.checkSchema != 0 && db.initBusy == 0) {
+            schemaIsValid(pParse);
+        }
+        match (pParse.pVdbe) {
+            Some(v) => { vdbeFinalize(v); }
+            None => {}
+        }
         let rc = pParse.rc;
         setError(db, rc, pParse.zErrMsg);
         return rc;
     }
-    # C: sqlite3ErrorClear
-    setError(db, SQLITE_OK, None);
+    pOut.pStmt = pParse.pVdbe;
+    errorClear(db);
     return SQLITE_OK;
+}
+
+# The text z, up to its first zero byte.
+func cText(z: list[uint8]): list[uint8] {
+    var n = 0;
+    while (n < z.len() && z[n] != 0) { n += 1; }
+    return z[0 : n];
+}
+
+# Clears the connection's error.
+# C: sqlite3ErrorClear (util.c)
+safe func errorClear(db0: Sqlite3): void {
+    let db = db0;
+    if (db.hasErr) { db.zErrMsg = None; }
+    db.errCode = SQLITE_OK;
+    db.errByteOffset = -1;
+}
+
+# Compiles a statement as sqlite3Prepare does, trying again where that may help. While it does, the parser's calls code
+# the statement (sqlite.util.treeview's setCoding).
+# C: sqlite3LockAndPrepare
+safe func lockAndPrepare(db0: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pOld: Option[Vdbe],
+                         pOut0: PrepareOut): int {
+    let db = db0;
+    let pOut = pOut0;
+    var rc = SQLITE_OK;
+    var cnt = 0;
+    pOut.pStmt = None;
+    if (!safetyCheckOk(db)) { return SQLITE_MISUSE; }
+    let wasCoding = setCoding(true);
+    while (true) {
+        # Make multiple attempts to compile the SQL, until it either succeeds or encounters a permanent error. A schema
+        # problem after one schema reset is considered a permanent error.
+        rc = sqlite3Prepare(db, zSql, iSql, nBytes, prepFlags, pOld, pOut);
+        if (rc == SQLITE_OK || db.mallocFailed) { break; }
+        cnt += 1;
+        if (rc == SQLITE_ERROR_RETRY && cnt <= SQLITE_MAX_PREPARE_RETRY) { continue; }
+        if (rc == SQLITE_SCHEMA) {
+            resetOneSchema(db, -1);
+            if (cnt == 1) { continue; }
+        }
+        break;
+    }
+    setCoding(wasCoding);
+    rc = apiExit(db, rc);
+    db.busyHandler.nBusy = 0;
+    return rc;
+}
+
+# Rerun the compilation of a statement after a schema change.
+#
+# If the statement is successfully recompiled, return SQLITE_OK. Otherwise, if the statement cannot be recompiled
+# because another connection has locked the sqlite3_schema table, return SQLITE_LOCKED. If any other error occurs,
+# return SQLITE_SCHEMA.
+# C: sqlite3Reprepare
+pub safe func reprepare(p: Vdbe): int {
+    let db = p.db;
+    let pOut = PrepareOut();
+    # Reprepare only called for prepare_v2() statements
+    let rc = lockAndPrepare(db, fromList(p.zSql.unwrap()), 0, -1, p.prepFlags, Some(p), pOut);
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_NOMEM) {
+            oomFault(db);
+        }
+        return rc;
+    }
+    let pNew = pOut.pStmt.unwrap();
+    vdbeSwap(pNew, p);
+    transferBindings(pNew, p);
+    resetStepResult(pNew);
+    vdbeFinalize(pNew);
+    return SQLITE_OK;
+}
+
+# Moves the values bound to the parameters of statement pFrom to those of pTo, which has as many.
+# C: sqlite3TransferBindings (vdbeapi.c)
+safe func transferBindings(pFrom: Vdbe, pTo: Vdbe): void {
+    for (i in 0..pFrom.nVar) {
+        let pMem = pTo.aVar[i];
+        memMove(edits: pMem, edits: pFrom.aVar[i]);
+    }
+}
+
+# The official API: the legacy version does not save the original SQL text in the prepared statement, and so if a schema
+# change occurs, SQLITE_SCHEMA is returned by sqlite3_step(). In the version 2, the original SQL text is retained and
+# the statement is automatically recompiled if an schema change occurs. Each compiles the statement that starts at
+# zSql[iSql]: pOut.pStmt is None for a comment or white space.
+# C: sqlite3_prepare
+pub safe func prepare(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, pOut: PrepareOut): int {
+    return lockAndPrepare(db, zSql, iSql, nBytes, 0, None, pOut);
+}
+
+# C: sqlite3_prepare_v2
+pub safe func prepareV2(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, pOut: PrepareOut): int {
+    return lockAndPrepare(db, zSql, iSql, nBytes, SQLITE_PREPARE_SAVESQL, None, pOut);
+}
+
+# C: sqlite3_prepare_v3
+pub safe func prepareV3(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pOut: PrepareOut): int {
+    let flags = SQLITE_PREPARE_SAVESQL | (prepFlags & SQLITE_PREPARE_MASK);
+    return lockAndPrepare(db, zSql, iSql, nBytes, flags, None, pOut);
+}
+
+# Execute SQL code. Return one of the SQLITE_ success/failure codes, and the error message if it is a failure.
+#
+# If the SQL is a query, then for each row in the query result the xCallback() function is called, with the text of the
+# row's columns (None for NULL) and the names of the columns. If hasCallback is false then no callback is invoked, even
+# for queries.
+# C: sqlite3_exec (legacy.c)
+pub safe func exec(db: Sqlite3, zText: list[uint8],
+                   xCallback: fn(list[Option[list[uint8]]], list[list[uint8]]): int,
+                   hasCallback: bool): (int, Option[list[uint8]]) {
+    if (!safetyCheckOk(db)) { return (SQLITE_MISUSE, None); }
+    var rc = SQLITE_OK;
+    # The unprocessed SQL starts at iSql
+    let zSql = fromList(cText(zText));
+    var iSql = 0;
+    let pOut = PrepareOut();
+    # The statement that a callback, or a lack of memory, stopped
+    var pStopped: Option[Vdbe] = None;
+    dbError(db, SQLITE_OK);
+    while (rc == SQLITE_OK && iSql < zSql.len()) {
+        rc = prepareV2(db, zSql, iSql, -1, pOut);
+        if (rc != SQLITE_OK) { continue; }
+        iSql = pOut.zTail;
+        if (pOut.pStmt == None) {
+            # this happens for a comment or white-space
+            continue;
+        }
+        let pStmt = pOut.pStmt.unwrap();
+        var callbackIsInit = false;
+        var azCols: list[list[uint8]] = [];
+        while (true) {
+            rc = step(pStmt);
+
+            # Invoke the callback function if required
+            if (hasCallback && (rc == SQLITE_ROW || (rc == SQLITE_DONE && !callbackIsInit
+                                                     && (db.flags & SQLITE_NullCallback) != 0))) {
+                let nCol = columnCount(Some(pStmt));
+                if (!callbackIsInit) {
+                    for (i in 0..nCol) { azCols.push(columnName(pStmt, i).unwrap()); }
+                    callbackIsInit = true;
+                }
+                var azVals: list[Option[list[uint8]]] = [];
+                if (rc == SQLITE_ROW) {
+                    for (i in 0..nCol) {
+                        match (columnText(pStmt, i)) {
+                            Some(z) => { azVals.push(Some(cText(z))); }
+                            None => {
+                                azVals.push(None);
+                                if (columnType(pStmt, i) != SQLITE_NULL) {
+                                    oomFault(db);
+                                    pStopped = Some(pStmt);
+                                }
+                            }
+                        }
+                        if (pStopped != None) { break; }
+                    }
+                    if (pStopped != None) { break; }
+                }
+                if (xCallback(azVals, azCols) != 0) {
+                    # If the callback function to sqlite3_exec() returns non-zero, then sqlite3_exec() will return
+                    # SQLITE_ABORT.
+                    rc = SQLITE_ABORT;
+                    vdbeFinalize(pStmt);
+                    dbError(db, SQLITE_ABORT);
+                    break;
+                }
+            }
+
+            if (rc != SQLITE_ROW) {
+                rc = vdbeFinalize(pStmt);
+                while (iSql < zSql.len() && isSpace(getByte(zSql, iSql))) { iSql += 1; }
+                break;
+            }
+        }
+        if (pStopped != None) { break; }
+    }
+
+    match (pStopped) {
+        Some(p) => { vdbeFinalize(p); }
+        None => {}
+    }
+    rc = apiExit(db, rc);
+    if (rc != SQLITE_OK) {
+        return (rc, Some(errMsg(db)));
+    }
+    return (rc, None);
 }
 
 # A copy of a row's list, for the connection to keep (C: db->init.azInit = argv). The native build keeps a list
@@ -227,7 +527,8 @@ pub safe func initCallback(pData0: InitData, argv: list[Option[list[uint8]]]): i
         db.initOrphanTrigger = 0;
         # A copy of the row: see copyRow.
         db.initAzInit = copyRow(argv);
-        prepareSchemaSql(db, z4, 0);
+        let pOut = PrepareOut();
+        sqlite3Prepare(db, fromList(z4), 0, -1, 0, None, pOut);
         let rc = db.errCode;
         db.initIDb = saved_iDb;
         if (rc != SQLITE_OK) {
@@ -242,6 +543,7 @@ pub safe func initCallback(pData0: InitData, argv: list[Option[list[uint8]]]): i
                 }
             }
         }
+        finalize(pOut.pStmt);
         # C: db->init.azInit = sqlite3StdType, "Any array of string ptrs will do"
         db.initAzInit = [Some(stdType(0)), Some(stdType(1)), Some(stdType(2))];
     } else if (argv[1] == None || (argv[4] != None && z4.len() > 0 && z4[0] != 0)) {
@@ -295,17 +597,34 @@ pub safe func initOne(db0: Sqlite3, iDb: int, mFlags: int): (int, Option[list[ui
     db.mDbFlags = db.mDbFlags & mask;
     if (initData.rc != SQLITE_OK) {
         rc = initData.rc;
-        return initOneEnd(db, iDb, rc, initData.zErrMsg);
+        return initOneEnd(db, iDb, rc, initData.zErrMsg, false);
     }
     # Create a cursor to hold the database open
     let pDb = db.aDb[iDb];
     if (!pDb.hasBt) {
         dbSetProperty(db, 1, DB_SchemaLoaded);
-        return initOneEnd(db, iDb, SQLITE_OK, initData.zErrMsg);
+        return initOneEnd(db, iDb, SQLITE_OK, initData.zErrMsg, false);
     }
+    # If there is not already a read-only (or read-write) transaction opened on the b-tree database, open one now. If
+    # a transaction is opened, it will be closed before this function returns.
+    var openedTransaction = false;
     if (pDb.ownsFile) {
-        let (rcRead, zErr) = readSchemaFile(db, pDb);
-        if (rcRead != SQLITE_OK) { return initOneEnd(db, iDb, rcRead, zErr); }
+        let pBt = dbBtree(pDb);
+        if (btreeTxnState(Some(pBt)) == SQLITE_TXN_NONE) {
+            rc = btreeBeginTransaction(pBt, 0, None);
+            if (rc != SQLITE_OK) {
+                return initOneEnd(db, iDb, rc, Some(textBytes(errStr(rc))), false);
+            }
+            openedTransaction = true;
+        }
+        var aMeta: list[int] = [];
+        for (i in 1..6) {
+            let v = IntOut();
+            btreeGetMeta(pBt, i, v);
+            aMeta.push(v.v);
+        }
+        pDb.aMeta = aMeta;
+        pDb.mxPage = btreeLastPage(pBt);
     }
     # Get the database meta information.
     #
@@ -336,13 +655,15 @@ pub safe func initOne(db0: Sqlite3, iDb: int, mFlags: int): (int, Option[list[ui
             # If opening the main database, set ENC(db).
             var encoding = meta[4] & 3;
             if (encoding == 0) { encoding = SQLITE_UTF8; }
-            # Statements that would make the encoding change while they run come with E10.
+            if (db.nVdbeActive > 0 && encoding != db.enc && (db.mDbFlags & DBFLAG_Vacuum) == 0) {
+                return initOneEnd(db, iDb, SQLITE_LOCKED, initData.zErrMsg, openedTransaction);
+            }
             setTextEncoding(db, encoding);
         } else {
             # If opening an attached database, the encoding much match ENC(db)
             if ((meta[4] & 3) != db.enc) {
-                return initOneEnd(db, iDb, SQLITE_ERROR,
-                                  Some(textBytes("attached databases must use the same text encoding as main database")));
+                let zErr = textBytes("attached databases must use the same text encoding as main database");
+                return initOneEnd(db, iDb, SQLITE_ERROR, Some(zErr), openedTransaction);
             }
         }
     }
@@ -363,7 +684,7 @@ pub safe func initOne(db0: Sqlite3, iDb: int, mFlags: int): (int, Option[list[ui
         pDb.pSchema.file_format = 1;
     }
     if (pDb.pSchema.file_format > SQLITE_MAX_FILE_FORMAT) {
-        return initOneEnd(db, iDb, SQLITE_ERROR, Some(textBytes("unsupported file format")));
+        return initOneEnd(db, iDb, SQLITE_ERROR, Some(textBytes("unsupported file format")), openedTransaction);
     }
     # Ticket #2804:  When we open a database in the newer file format, clear the legacy_file_format pragma flag
     # so that a VACUUM will not downgrade the database and thus invalidate any descending indices that the user
@@ -373,17 +694,25 @@ pub safe func initOne(db0: Sqlite3, iDb: int, mFlags: int): (int, Option[list[ui
     }
     # Read the schema information out of the schema tables
     initData.mxPage = pDb.mxPage;
-    # C: sqlite3_exec(db, "SELECT*FROM\"<db>\".<schema table> ORDER BY rowid", sqlite3InitCallback, ...), with
-    # the authorizer off: here the rows are taken from the database as they are, and no authorizer is called
-    for (r in 0..pDb.aSchemaRow.len()) {
-        if (initCallback(initData, pDb.aSchemaRow[r]) != 0) {
-            rc = SQLITE_ABORT;
-            break;
+    if (pDb.ownsFile) {
+        let zSql = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "SELECT*FROM\"%w\".%s ORDER BY rowid",
+                                   [PrintfArg.Text(pDb.zDbSName), PrintfArg.Text(zSchemaTabName)]);
+        # The authorizer is not told of this statement
+        let hasAuth = db.hasAuth;
+        db.hasAuth = false;
+        rc = execInit(db, zSql, initData);
+        db.hasAuth = hasAuth;
+    } else {
+        for (r in 0..pDb.aSchemaRow.len()) {
+            if (initCallback(initData, pDb.aSchemaRow[r]) != 0) {
+                rc = SQLITE_ABORT;
+                break;
+            }
         }
+        # The SELECT that sqlite3_exec runs ends in autocommit mode, where its halt (sqlite3VdbeHalt) commits:
+        # sqlite3CommitInternalChanges, whatever the rows did to the schema.
+        commitInternalChanges(db);
     }
-    # The SELECT that sqlite3_exec runs ends in autocommit mode, where its halt (sqlite3VdbeHalt) commits:
-    # sqlite3CommitInternalChanges, whatever the rows did to the schema.
-    commitInternalChanges(db);
     if (rc == SQLITE_OK) { rc = initData.rc; }
     if (rc == SQLITE_OK) {
         analysisLoad(db, iDb);
@@ -397,115 +726,41 @@ pub safe func initOne(db0: Sqlite3, iDb: int, mFlags: int): (int, Option[list[ui
         dbSetProperty(db, iDb, DB_SchemaLoaded);
         rc = SQLITE_OK;
     }
-    return initOneEnd(db, iDb, rc, initData.zErrMsg);
+    return initOneEnd(db, iDb, rc, initData.zErrMsg, openedTransaction);
+}
+
+# Runs zSql, a SELECT of rows of a schema table, and makes the object of each row. Returns the result code of the
+# SELECT.
+# C: sqlite3_exec(db, zSql, sqlite3InitCallback, &initData, 0)
+safe func execInit(db: Sqlite3, zSql: Option[list[uint8]], initData: InitData): int {
+    match (zSql) {
+        Some(z) => {
+            return exec(db, z, func(argv: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+                var res = 0;
+                safe { res = initCallback(initData, argv); }
+                return res;
+            }, true).0;
+        }
+        None => {}
+    }
+    return SQLITE_NOMEM;
 }
 
 # The end of initOne (C: initone_error_out and error_out): an error resets the schema.
-safe func initOneEnd(db0: Sqlite3, iDb: int, rc: int, zErrMsg: Option[list[uint8]]): (int, Option[list[uint8]]) {
+safe func initOneEnd(db0: Sqlite3, iDb: int, rc: int, zErrMsg: Option[list[uint8]],
+                     openedTransaction: bool): (int, Option[list[uint8]]) {
     let db = db0;
+    if (openedTransaction) {
+        btreeCommit(dbBtree(db.aDb[iDb]));
+    }
     if (rc != SQLITE_OK) {
-        if (rc == SQLITE_NOMEM) {
+        if (rc == SQLITE_NOMEM || rc == SQLITE_IOERR_NOMEM) {
             oomFault(db);
         }
         resetOneSchema(db, iDb);
     }
     db.initBusy = 0;
     return (rc, zErrMsg);
-}
-
-# Reads the meta values, the last page and the rows of the schema table of pDb from its b-tree, in a read transaction
-# of its own if none is open. The rows are those of C's "SELECT*FROM\"<db>\".<schema table> ORDER BY rowid", each
-# value as text. Returns the result code and the message of an error.
-# C: sqlite3InitOne (which reads the rows with sqlite3_exec)
-safe func readSchemaFile(db: Sqlite3, pDb0: Db): (int, Option[list[uint8]]) {
-    let pDb = pDb0;
-    let pBt = dbBtree(pDb);
-    var openedTransaction = false;
-    if (btreeTxnState(Some(pBt)) == SQLITE_TXN_NONE) {
-        let rcBegin = btreeBeginTransaction(pBt, 0, None);
-        if (rcBegin != SQLITE_OK) {
-            return (rcBegin, Some(textBytes(errStr(rcBegin))));
-        }
-        openedTransaction = true;
-    }
-    var aMeta: list[int] = [];
-    for (i in 1..6) {
-        let v = IntOut();
-        btreeGetMeta(pBt, i, v);
-        aMeta.push(v.v);
-    }
-    pDb.aMeta = aMeta;
-    pDb.mxPage = btreeLastPage(pBt);
-    # The texts are in the encoding of the main database, which the main database's own meta value gives (initOne has
-    # yet to check that of another).
-    var enc = db.enc;
-    if (pDb == db.aDb[0] && (db.mDbFlags & DBFLAG_EncodingFixed) == 0 && (aMeta[4] & 3) != 0) { enc = aMeta[4] & 3; }
-    let rc = readSchemaRows(db, pDb, pBt, enc);
-    if (openedTransaction) {
-        btreeCommit(pBt);
-    }
-    return (rc, None);
-}
-
-# Reads the rows of the schema table of pDb, whose root is page 1 of pBt and whose texts are in the encoding enc.
-safe func readSchemaRows(db: Sqlite3, pDb0: Db, pBt: Btree, enc: int): int {
-    let pDb = pDb0;
-    var aRow: list[list[Option[list[uint8]]]] = [];
-    let pCur = BtCursor();
-    var rc = btreeCursorOpen(pBt, 1, 0, None, pCur);
-    let res = IntOut();
-    if (rc == SQLITE_OK) { rc = btreeFirst(pCur, res); }
-    while (rc == SQLITE_OK && res.v == 0) {
-        let n = btreePayloadSize(pCur);
-        let pBuf = ByteBuf(n);
-        rc = btreePayload(pCur, 0, n, pBuf, 0);
-        if (rc != SQLITE_OK) { break; }
-        let row = schemaRowOf(db, pBuf, n, enc);
-        if (row.len() == 0) {
-            rc = SQLITE_CORRUPT;
-            break;
-        }
-        aRow.push(row);
-        rc = btreeNext(pCur, 0);
-    }
-    btreeCloseCursor(pCur);
-    pDb.aSchemaRow = aRow;
-    return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
-}
-
-# The five columns of the record of n bytes in pBuf, whose texts are in the encoding enc, each as UTF-8 text; no columns
-# if the record is malformed.
-# C: OP_Column, on a row of the schema table
-safe func schemaRowOf(db: Sqlite3, pBuf: ByteBuf, n: int, enc: int): list[Option[list[uint8]]] {
-    var row: list[Option[list[uint8]]] = [];
-    if (n == 0) { return row; }
-    var (iHdr, szHdr) = getVarint32(pBuf, 0);
-    if (szHdr > n) { return row; }
-    var off = szHdr;
-    for (i in 0..5) {
-        if (iHdr >= szHdr) {
-            row.push(None);
-            continue;
-        }
-        let (nType, t) = getVarint32(pBuf, iHdr);
-        iHdr += nType;
-        let len = serialTypeLen(t);
-        # The header may not end before its last type, nor may the values end before or after the record.
-        if (iHdr > szHdr || off + len > n || (iHdr == szHdr && off + len != n)) { return []; }
-        let m = memInit(Some(db), MEM_Null);
-        m.enc = enc;
-        serialGet(pBuf, off, t, edits: m);
-        off += len;
-        if (valueTextUtf8(edits: m)) {
-            var nText = 0;
-            while (nText < m.n && m.z.d[m.zOff + nText] != 0) { nText += 1; }
-            row.push(Some(m.z.d[m.zOff : m.zOff + nText]));
-        } else {
-            row.push(None);
-        }
-        memRelease(edits: m);
-    }
-    return row;
 }
 
 # Reads the schemas of all the databases that are not loaded yet: main, then the others from the last; temp
@@ -535,14 +790,114 @@ pub safe func init(db0: Sqlite3): (int, Option[list[uint8]]) {
     return (SQLITE_OK, None);
 }
 
+# What OP_ParseSchema does for database iDb of statement p: without zWhere, reads the whole schema again; with it, makes
+# the objects of the rows of the schema table that match the WHERE clause zWhere. Returns the result code.
+# C: sqlite3VdbeExec, case OP_ParseSchema
+safe func parseSchemaOp(p0: Vdbe, iDb: int, zWhere: Option[list[uint8]], p5: int): int {
+    let p = p0;
+    let db = p.db;
+    var rc = SQLITE_OK;
+    match (zWhere) {
+        None => {
+            schemaClear(db.aDb[iDb].pSchema);
+            db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaKnownOk);
+            let r = initOne(db, iDb, p5);
+            rc = r.0;
+            setVdbeMsg(p, r.1);
+            db.mDbFlags = db.mDbFlags | DBFLAG_SchemaChange;
+            p.link.expired = 0;
+        }
+        Some(zW) => {
+            let initData = InitData(db);
+            initData.iDb = iDb;
+            initData.mxPage = btreeLastPage(dbBtree(db.aDb[iDb]));
+            let zSql = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], "SELECT*FROM\"%w\".%s WHERE %s ORDER BY rowid",
+                                       [PrintfArg.Text(db.aDb[iDb].zDbSName),
+                                        PrintfArg.Text(textBytes("sqlite_master")), PrintfArg.Text(zW)]);
+            if (zSql == None) {
+                rc = SQLITE_NOMEM;
+            } else {
+                db.initBusy = 1;
+                rc = execInit(db, zSql, initData);
+                if (rc == SQLITE_OK) { rc = initData.rc; }
+                if (rc == SQLITE_OK && initData.nInitRow == 0) {
+                    # The OP_ParseSchema opcode with a non-NULL P4 argument should parse at least one SQL statement.
+                    # Any less than that indicates that the sqlite_schema table is corrupt.
+                    rc = SQLITE_CORRUPT;
+                }
+                setVdbeMsg(p, initData.zErrMsg);
+                db.initBusy = 0;
+            }
+        }
+    }
+    if (rc != SQLITE_OK) {
+        resetAllSchemasOfConnection(db);
+    }
+    return rc;
+}
+
+# Gives statement p the error message z, if there is one.
+safe func setVdbeMsg(p: Vdbe, z: Option[list[uint8]]): void {
+    match (z) {
+        Some(zMsg) => { vdbeError(p, "%s", [PrintfArg.Text(zMsg)]); }
+        None => {}
+    }
+}
+
+# What OP_SqlExec does: runs the statements zSql, without a callback.
+# C: sqlite3_exec(db, pOp->p4.z, 0, 0, &zErr)
+safe func execOp(db: Sqlite3, zSql: list[uint8]): (int, Option[list[uint8]]) {
+    return exec(db, zSql, noCallback, false);
+}
+
+func noCallback(azVals: list[Option[list[uint8]]], azCols: list[list[uint8]]): int {
+    return 0;
+}
+
+# Reads the rows of the statistics tables that sqlite3AnalysisLoad asks for: see sqlite.compile.analyze's StatReader.
+# C: sqlite3AnalysisLoad and loadStatTbl
+safe func readStat(db: Sqlite3, zDb: list[uint8], eSql: int): (int, list[StatRow]) {
+    var aRow: list[StatRow] = [];
+    var zFmt = "SELECT tbl,idx,stat FROM %Q.sqlite_stat1";
+    if (eSql == STAT_SQL_STAT4_COUNT) {
+        zFmt = "SELECT idx,count(*) FROM %Q.sqlite_stat4 GROUP BY idx COLLATE nocase";
+    } else if (eSql == STAT_SQL_STAT4) {
+        zFmt = "SELECT idx,neq,nlt,ndlt,sample FROM %Q.sqlite_stat4";
+    }
+    let zSql = mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], zFmt, [PrintfArg.Text(zDb)]);
+    if (zSql == None) { return (SQLITE_NOMEM, aRow); }
+    if (eSql == STAT_SQL_STAT1) {
+        let rcExec = exec(db, zSql.unwrap(), func(argv: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+            let row = StatRow();
+            row.a = copyRow(argv);
+            aRow.push(row);
+            return 0;
+        }, true).0;
+        return (rcExec, aRow);
+    }
+    let pOut = PrepareOut();
+    let rc = prepare(db, fromList(zSql.unwrap()), 0, -1, pOut);
+    if (rc != SQLITE_OK) { return (rc, aRow); }
+    let pStmt = pOut.pStmt.unwrap();
+    while (step(pStmt) == SQLITE_ROW) {
+        let row = StatRow();
+        for (i in 0..columnCount(Some(pStmt))) {
+            row.a.push(if (i == 4) { columnBlob(pStmt, i) } else { columnText(pStmt, i) });
+        }
+        aRow.push(row);
+    }
+    return (finalize(Some(pStmt)), aRow);
+}
+
 # Installs the compiler's upward calls (sqlite.compile.hooks): sqlite3SelectPrep, which name resolution calls for
 # the subqueries it meets, sqlite3Select, with which expr.c codes them, sqlite3Init, with which sqlite3ReadSchema
 # reads the schema, and the result-set functions a view's columns are made with; and sqlite3DeleteTable, with which
 # the program assembler (sqlite.vdbe.vdbeaux) gives back the table reference of a P4_TABLEREF operand, and
 # sqlite3ResetAllSchemasOfConnection for main.c's sqlite3RollbackAll; and the calls of the value layer to SQL
-# functions (sqlite.vdbe.vdbeapi, decision 0007). It must run before a statement is compiled, as sqlite3_initialize
-# must run before a connection is used; running it again changes nothing.
+# functions (sqlite.vdbe.vdbeapi, decision 0007); and what the opcodes that run statements call. It must run before a
+# statement is compiled, as sqlite3_initialize must run before a connection is used; running it again changes nothing.
 pub safe func installCompiler(): void {
+    installParseFault(parseFault);
     installHooks(selectPrep, init, resultSetOfSelect, columnsFromExprList, subqueryColumnTypes, selectCode,
                  updateCode, insertCode, deleteCode);
     installDeleteTable(deleteTable);
@@ -550,6 +905,8 @@ pub safe func installCompiler(): void {
     installDdlHooks(runParser, refillIndex, createTableAs, renameWalkWith);
     installSchemaHooks(resetOneSchema, rootPageMoved, unlinkAndDeleteTable, unlinkAndDeleteIndex,
                        unlinkAndDeleteTrigger);
+    installStatementHooks(parseSchemaOp, execOp, analysisLoad, reprepare);
+    installStatReader(readStat);
     installFunctionCalls();
     registerStatFunctions();
     registerAlterFunctions();

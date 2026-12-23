@@ -4,8 +4,10 @@
 # the table of built-in functions: sqlite3RegisterBuiltinFunctions, which builds the hash table that
 # sqlite3FindFunction searches, from this file's table and those of alter.c, window.c, date.c and json.c.
 #
-# The implementations of the functions come with E19 (func.c, date.c) and E20 (json.c). Until then a
-# definition names its implementation (FuncDef in sqlite.compile.objects), which is all the compiler reads.
+# After the table are the implementations that the statements SQLite runs for itself call: length(), substr(), printf()
+# (format()), count(), and LIKE and GLOB, for ALTER TABLE and for reading sqlite_stat4. The others come with E19
+# (func.c, date.c) and E20 (json.c). Until then a definition names its implementation (FuncDef in
+# sqlite.compile.objects), which is all the compiler reads, and calling it stops the program.
 # The table is that of this build (oracle/compile-options.txt): SQLITE_SOUNDEX, SQLITE_ENABLE_MATH_FUNCTIONS
 # and SQLITE_OMIT_LOAD_EXTENSION, without SQLITE_DEBUG (no fpdecode()).
 
@@ -16,7 +18,18 @@ from sqlite.compile.objects import (FuncDef, FUNCTION, VFUNCTION, DFUNCTION, FUN
                                     INLINEFUNC_iif, INLINEFUNC_unlikely, SQLITE_FUNC_UNLIKELY, SQLITE_FUNC_MINMAX,
                                     SQLITE_FUNC_ANYORDER, SQLITE_FUNC_TYPEOF, SQLITE_FUNC_LENGTH, SQLITE_FUNC_BYTELEN,
                                     SQLITE_FUNC_COUNT, SQLITE_FUNC_LIKE, SQLITE_FUNC_CASE);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_NULL, SQLITE_UTF8,
+                           SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH);
 from sqlite.compile.callback import (insertBuiltinFuncs);
+from sqlite.util.bytes import (ByteBuf, fromList, getByte, getBE, putBE, textBytes);
+from sqlite.util.ctype import (toUpper, toLower);
+from sqlite.util.printf import (PrintfArg, StrAccum, SQLITE_PRINTF_SQLFUNC);
+from sqlite.util.utf import (utf8Read);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueBlob, valueBytes, valueDouble, valueInt, valueInt64,
+                                 valueTextUtf8, resultBlob, resultError, resultInt, resultInt64, resultNull, resultText,
+                                 resultText64, userData, contextDbHandle, aggregateContext);
 from sqlite.compile.alter import (alterFunctions);
 from sqlite.compile.window import (windowFunctions);
 from sqlite.funcs.date import (registerDateTimeFunctions);
@@ -142,7 +155,7 @@ safe func builtinFuncs(): list[FuncDef] {
 }
 
 # Registers the built-in functions, once: those of alter.c, window.c, date.c and json.c, then func.c's.
-# C: sqlite3RegisterBuiltinFunctions (called by sqlite3_initialize, which comes with E24)
+# C: sqlite3RegisterBuiltinFunctions (called by sqlite3_initialize)
 pub safe func registerBuiltinFunctions(): void {
     if (gRegistered) { return; }
     gRegistered = true;
@@ -151,4 +164,473 @@ pub safe func registerBuiltinFunctions(): void {
     registerDateTimeFunctions();
     registerJsonFunctions();
     insertBuiltinFuncs(builtinFuncs());
+    registerStep("lengthFunc", lengthFunc);
+    registerStep("substrFunc", substrFunc);
+    registerStep("printfFunc", printfFunc);
+    registerStep("likeFunc", likeFunc);
+    registerStep("countStep", countStep);
+    registerStep("countInverse", countInverse);
+    registerFinal("countFinalize", countFinalize);
+}
+
+# The bytes of pVal's text, after valueTextUtf8 or valueBlob. A text goes on to its terminator, so that what follows a
+# zero byte in it is not looked at: textAt gives 0 there, and at the end.
+func bytesOf(pVal: Mem): ByteBuf {
+    return fromList(pVal.z.d[pVal.zOff : pVal.zOff + pVal.n]);
+}
+
+# Byte i of the text z, 0 from its end on.
+func textAt(z: ByteBuf, i: int): int {
+    if (i >= z.len()) { return 0; }
+    return getByte(z, i);
+}
+
+# The index of the character of z after the one at i0 (not its end).
+# C: SQLITE_SKIP_UTF8
+func skipUtf8(z: ByteBuf, i0: int): int {
+    var i = i0 + 1;
+    if (textAt(z, i0) >= 0xc0) {
+        while ((textAt(z, i) & 0xc0) == 0x80) { i += 1; }
+    }
+    return i;
+}
+
+# Implementation of the length() function
+# C: lengthFunc
+safe func lengthFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    let eType = valueType(pVal);
+    if (eType == SQLITE_BLOB || eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) {
+        resultInt(context, valueBytes(edits: pVal));
+    } else if (eType == SQLITE_TEXT) {
+        if (!valueTextUtf8(edits: pVal)) { return; }
+        let z = bytesOf(pVal);
+        var n = 0;
+        var i = 0;
+        while (textAt(z, i) != 0) {
+            i = skipUtf8(z, i);
+            n += 1;
+        }
+        resultInt(context, n);
+    } else {
+        resultNull(context);
+    }
+}
+
+# Implementation of the substr() function.
+#
+# substr(x,p1,p2) returns p2 characters of x[] beginning with p1. p1 is 1-indexed. So substr(x,1,1) returns the first
+# character of x. If x is text, then we actually count UTF-8 characters. If x is a blob, then we count bytes.
+#
+# If p1 is negative, then we begin abs(p1) from the end of x[].
+#
+# If p2 is negative, return the p2 characters preceding p1.
+# C: substrFunc
+safe func substrFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (valueType(argv[1]) == SQLITE_NULL || (argc == 3 && valueType(argv[2]) == SQLITE_NULL)) {
+        return;
+    }
+    let pVal = argv[0];
+    let bBlob = valueType(pVal) == SQLITE_BLOB;
+    var p1 = valueInt(argv[1]);
+    var len = 0;
+    if (bBlob) {
+        len = valueBytes(edits: pVal);
+        if (!valueBlob(edits: pVal)) { return; }
+    } else if (!valueTextUtf8(edits: pVal)) {
+        return;
+    }
+    let z = bytesOf(pVal);
+    if (!bBlob && p1 < 0) {
+        var i = 0;
+        while (textAt(z, i) != 0) {
+            i = skipUtf8(z, i);
+            len += 1;
+        }
+    }
+    var p2 = 0;
+    var negP2 = false;
+    if (argc == 3) {
+        p2 = valueInt(argv[2]);
+        if (p2 < 0) {
+            p2 = -p2;
+            negP2 = true;
+        }
+    } else {
+        p2 = contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH];
+    }
+    if (p1 < 0) {
+        p1 += len;
+        if (p1 < 0) {
+            p2 += p1;
+            if (p2 < 0) { p2 = 0; }
+            p1 = 0;
+        }
+    } else if (p1 > 0) {
+        p1 -= 1;
+    } else if (p2 > 0) {
+        p2 -= 1;
+    }
+    if (negP2) {
+        p1 -= p2;
+        if (p1 < 0) {
+            p2 += p1;
+            p1 = 0;
+        }
+    }
+    if (bBlob) {
+        if (p1 + p2 > len) {
+            p2 = len - p1;
+            if (p2 < 0) { p2 = 0; }
+        }
+        # (C passes a pointer past the end of an empty result)
+        resultBlob(context, Some(z), if (p1 > len) { len } else { p1 }, p2, xdelTransient());
+        return;
+    }
+    var iFrom = 0;
+    while (textAt(z, iFrom) != 0 && p1 != 0) {
+        iFrom = skipUtf8(z, iFrom);
+        p1 -= 1;
+    }
+    var iTo = iFrom;
+    while (textAt(z, iTo) != 0 && p2 != 0) {
+        iTo = skipUtf8(z, iTo);
+        p2 -= 1;
+    }
+    resultText64(context, Some(z), iFrom, iTo - iFrom, xdelTransient(), SQLITE_UTF8);
+}
+
+# Implementation of the printf() function.
+# C: printfFunc
+safe func printfFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc < 1) { return; }
+    let pFormat = argv[0];
+    if (!valueTextUtf8(edits: pFormat)) { return; }
+    let z = bytesOf(pFormat);
+    var n = 0;
+    while (textAt(z, n) != 0) { n += 1; }
+    var args: list[PrintfArg] = [];
+    for (i in 1..argc) { args.push(printfArgOf(edits: argv[i])); }
+    let str0 = StrAccum(0, contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH]);
+    str0.printfFlags = SQLITE_PRINTF_SQLFUNC;
+    str0.appendfBytes(z.d[0 : n], args);
+    let nChar = str0.length();
+    match (str0.finish()) {
+        Some(zOut) => { resultText(context, Some(fromList(zOut + [0 as uint8])), 0, nChar, xdelTransient()); }
+        None => { resultText(context, None, 0, nChar, xdelTransient()); }
+    }
+}
+
+# An argument of printf(), as the conversions read it.
+# C: getIntArg, getDoubleArg, getTextArg (printf.c)
+safe func printfArgOf(edits pVal: Mem): PrintfArg {
+    let eType = valueType(pVal);
+    if (eType == SQLITE_INTEGER) { return PrintfArg.Int(valueInt64(pVal)); }
+    if (eType == SQLITE_FLOAT) { return PrintfArg.Float(valueDouble(pVal)); }
+    if (eType == SQLITE_NULL) { return PrintfArg.Null; }
+    if (!valueTextUtf8(edits: pVal)) { return PrintfArg.Null; }
+    return PrintfArg.Text(bytesOf(pVal).d);
+}
+
+# C: struct CountCtx, which holds the count in its first 8 bytes
+const SIZEOF_COUNTCTX: int = 8;
+
+# Adds nAdd to the count of the context, for a row whose argument, if there is one, is not NULL.
+safe func countAdd(context: Sqlite3Context, argc: int, argv: list[Mem], nAdd: int): void {
+    match (aggregateContext(context, SIZEOF_COUNTCTX)) {
+        Some(p) => {
+            if (argc == 0 || valueType(argv[0]) != SQLITE_NULL) {
+                let iOff = context.pMem.unwrap().zOff;
+                putBE(edits: p, iOff, 8, (getBE(p, iOff, 8) as int + nAdd) as uint64);
+            }
+        }
+        None => {}
+    }
+}
+
+# Routines to implement the count() aggregate function.
+# C: countStep
+safe func countStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    countAdd(context, argc, argv, 1);
+}
+
+# C: countFinalize
+safe func countFinalize(context: Sqlite3Context): void {
+    match (aggregateContext(context, 0)) {
+        Some(p) => { resultInt64(context, getBE(p, context.pMem.unwrap().zOff, 8) as int); }
+        None => { resultInt64(context, 0); }
+    }
+}
+
+# C: countInverse
+safe func countInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    countAdd(context, argc, argv, -1);
+}
+
+# A structure defining how to do GLOB-style comparisons.
+# C: struct compareInfo
+class CompareInfo {
+    pub var matchAll: int;          # "*" or "%"
+    pub var matchOne: int;          # "?" or "_"
+    pub var matchSet: int;          # "[" or 0
+    pub var noCase: bool;           # true to ignore case differences
+
+    pub new(matchAll: int, matchOne: int, matchSet: int, noCase: bool) {
+        this.matchAll = matchAll;
+        this.matchOne = matchOne;
+        this.matchSet = matchSet;
+        this.noCase = noCase;
+    }
+}
+
+# Possible error returns from patternMatch()
+const SQLITE_MATCH: int = 0;
+const SQLITE_NOMATCH: int = 1;
+const SQLITE_NOWILDCARDMATCH: int = 2;
+
+# Reads the character of z at i: (the character, 0 at the end; the index after it).
+# C: Utf8Read, sqlite3Utf8Read
+func readAt(z: ByteBuf, i: int): (int, int) {
+    if (i >= z.len()) { return (0, i + 1); }
+    let r = utf8Read(z, i, z.len() - i);
+    return (r.0, i + r.1);
+}
+
+# Compare two UTF-8 strings for equality where the first string is a GLOB or LIKE expression. Return values:
+#
+#    SQLITE_MATCH:            Match
+#    SQLITE_NOMATCH:          No match
+#    SQLITE_NOWILDCARDMATCH:  No match in spite of having * or % wildcards.
+#
+# Globbing rules:
+#
+#      '*'       Matches any sequence of zero or more characters.
+#
+#      '?'       Matches exactly one character.
+#
+#     [...]      Matches one character from the enclosed list of characters.
+#
+#     [^...]     Matches one character not in the enclosed list.
+#
+# With the [...] and [^...] matching, a ']' character can be included in the list by making it the first character after
+# '[' or '^'. A range of characters can be specified using '-'. Example: "[a-z]" matches any single lower-case letter.
+# To match a '-', make it the last character in the list.
+#
+# Like matching rules:
+#
+#      '%'       Matches any sequence of zero or more characters
+#
+#      '_'       Matches any one character
+#
+#      Ec        Where E is the "esc" character and c is any other character, including '%', '_', and esc, match
+#                exactly c.
+#
+# The comments within this routine usually assume glob matching.
+#
+# This routine is usually quick, but can be N**2 in the worst case.
+# C: patternCompare, of the pattern from iPat0 and the string from iStr0
+func patternCompare(zPattern: ByteBuf, iPat0: int, zString: ByteBuf, iStr0: int, pInfo: CompareInfo,
+                    matchOther: int): int {
+    var iPat = iPat0;
+    var iStr = iStr0;
+    var c = 0;                          # Next pattern and input string chars
+    var c2 = 0;
+    let matchOne = pInfo.matchOne;      # "?" or "_"
+    let matchAll = pInfo.matchAll;      # "*" or "%"
+    let noCase = pInfo.noCase;          # True if uppercase==lowercase
+    var r = (0, 0);
+    var iEscaped = -1;                  # One past the last escaped input char
+
+    while (true) {
+        r = readAt(zPattern, iPat);
+        c = r.0;
+        iPat = r.1;
+        if (c == 0) { break; }
+        if (c == matchAll) {
+            # Match "*"
+            #
+            # Skip over multiple "*" characters in the pattern. If there are also "?" characters, skip those as well,
+            # but consume a single character of the input string for each "?" skipped
+            while (true) {
+                r = readAt(zPattern, iPat);
+                c = r.0;
+                iPat = r.1;
+                if (c != matchAll && (c != matchOne || matchOne == 0)) { break; }
+                if (c == matchOne) {
+                    r = readAt(zString, iStr);
+                    c2 = r.0;
+                    iStr = r.1;
+                    if (c2 == 0) { return SQLITE_NOWILDCARDMATCH; }
+                }
+            }
+            if (c == 0) {
+                return SQLITE_MATCH;    # "*" at the end of the pattern matches
+            } else if (c == matchOther) {
+                if (pInfo.matchSet == 0) {
+                    r = readAt(zPattern, iPat);
+                    c = r.0;
+                    iPat = r.1;
+                    if (c == 0) { return SQLITE_NOWILDCARDMATCH; }
+                } else {
+                    # "[...]" immediately follows the "*". We have to do a slow recursive search in this case, but it is
+                    # an unusual case.
+                    while (textAt(zString, iStr) != 0) {
+                        let bMatch = patternCompare(zPattern, iPat - 1, zString, iStr, pInfo, matchOther);
+                        if (bMatch != SQLITE_NOMATCH) { return bMatch; }
+                        iStr = skipUtf8(zString, iStr);
+                    }
+                    return SQLITE_NOWILDCARDMATCH;
+                }
+            }
+
+            # At this point variable c contains the first character of the pattern string past the "*". Search in the
+            # input string for the first matching character and recursively continue the match from that point.
+            #
+            # For a case-insensitive search, set variable cx to be the same as c but in the other case and search the
+            # input string for either c or cx.
+            if (c < 0x80) {
+                let cUp = if (noCase) { toUpper(c) } else { c };
+                let cx = if (noCase) { toLower(c) } else { c };
+                while (true) {
+                    var b = textAt(zString, iStr);
+                    while (b != 0 && b != cUp && b != cx) {
+                        iStr += 1;
+                        b = textAt(zString, iStr);
+                    }
+                    if (b == 0) { break; }
+                    iStr += 1;
+                    let bMatch = patternCompare(zPattern, iPat, zString, iStr, pInfo, matchOther);
+                    if (bMatch != SQLITE_NOMATCH) { return bMatch; }
+                }
+            } else {
+                while (true) {
+                    r = readAt(zString, iStr);
+                    c2 = r.0;
+                    iStr = r.1;
+                    if (c2 == 0) { break; }
+                    if (c2 != c) { continue; }
+                    let bMatch = patternCompare(zPattern, iPat, zString, iStr, pInfo, matchOther);
+                    if (bMatch != SQLITE_NOMATCH) { return bMatch; }
+                }
+            }
+            return SQLITE_NOWILDCARDMATCH;
+        }
+        if (c == matchOther) {
+            if (pInfo.matchSet == 0) {
+                r = readAt(zPattern, iPat);
+                c = r.0;
+                iPat = r.1;
+                if (c == 0) { return SQLITE_NOMATCH; }
+                iEscaped = iPat;
+            } else {
+                var prior_c = 0;
+                var seen = false;
+                var invert = false;
+                r = readAt(zString, iStr);
+                c = r.0;
+                iStr = r.1;
+                if (c == 0) { return SQLITE_NOMATCH; }
+                r = readAt(zPattern, iPat);
+                c2 = r.0;
+                iPat = r.1;
+                if (c2 == 0x5e) {
+                    # '^'
+                    invert = true;
+                    r = readAt(zPattern, iPat);
+                    c2 = r.0;
+                    iPat = r.1;
+                }
+                if (c2 == 0x5d) {
+                    # ']'
+                    if (c == 0x5d) { seen = true; }
+                    r = readAt(zPattern, iPat);
+                    c2 = r.0;
+                    iPat = r.1;
+                }
+                while (c2 != 0 && c2 != 0x5d) {
+                    let cNext = textAt(zPattern, iPat);
+                    if (c2 == 0x2d && cNext != 0x5d && cNext != 0 && prior_c > 0) {
+                        # '-'
+                        r = readAt(zPattern, iPat);
+                        c2 = r.0;
+                        iPat = r.1;
+                        if (c >= prior_c && c <= c2) { seen = true; }
+                        prior_c = 0;
+                    } else {
+                        if (c == c2) {
+                            seen = true;
+                        }
+                        prior_c = c2;
+                    }
+                    r = readAt(zPattern, iPat);
+                    c2 = r.0;
+                    iPat = r.1;
+                }
+                if (c2 == 0 || seen == invert) {
+                    return SQLITE_NOMATCH;
+                }
+                continue;
+            }
+        }
+        r = readAt(zString, iStr);
+        c2 = r.0;
+        iStr = r.1;
+        if (c == c2) { continue; }
+        if (noCase && c < 0x80 && c2 < 0x80 && toLower(c) == toLower(c2)) {
+            continue;
+        }
+        if (c == matchOne && iPat != iEscaped && c2 != 0) { continue; }
+        return SQLITE_NOMATCH;
+    }
+    return if (textAt(zString, iStr) == 0) { SQLITE_MATCH } else { SQLITE_NOMATCH };
+}
+
+# Implementation of the like() SQL function. This function implements the build-in LIKE operator. The first argument to
+# the function is the pattern and the second argument is the string. So, the SQL statements:
+#
+#       A LIKE B
+#
+# is implemented as like(B,A).
+#
+# This same function (with a different compareInfo structure) computes the GLOB operator.
+# C: likeFunc
+safe func likeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDbHandle(context);
+    # C: likeInfoNorm and globInfo
+    let bGlob = userData(context) == USERDATA_GLOBINFO;
+    let pInfo = if (bGlob) { CompareInfo(0x2a, 0x3f, 0x5b, false) } else { CompareInfo(0x25, 0x5f, 0, true) };
+    let pB = argv[0];
+    let pA = argv[1];
+
+    # Limit the length of the LIKE or GLOB pattern to avoid problems of deep recursion and N*N behavior in
+    # patternCompare().
+    if (valueBytes(edits: pB) > db.aLimit[SQLITE_LIMIT_LIKE_PATTERN_LENGTH]) {
+        resultErrorS(context, "LIKE or GLOB pattern too complex");
+        return;
+    }
+    var escape = pInfo.matchSet;
+    if (argc == 3) {
+        # The escape character string must consist of a single UTF-8 character. Otherwise, return an error.
+        let pEsc = argv[2];
+        if (!valueTextUtf8(edits: pEsc)) { return; }
+        let zEsc = bytesOf(pEsc);
+        let r = readAt(zEsc, 0);
+        if (r.0 == 0 || textAt(zEsc, r.1) != 0) {
+            resultErrorS(context, "ESCAPE expression must be a single character");
+            return;
+        }
+        escape = r.0;
+        if (escape == pInfo.matchAll) { pInfo.matchAll = 0; }
+        if (escape == pInfo.matchOne) { pInfo.matchOne = 0; }
+    }
+    if (valueTextUtf8(edits: pB) && valueTextUtf8(edits: pA)) {
+        let bMatch = patternCompare(bytesOf(pB), 0, bytesOf(pA), 0, pInfo, escape) == SQLITE_MATCH;
+        resultInt(context, if (bMatch) { 1 } else { 0 });
+    }
+}
+
+# C: sqlite3_result_error(context, z, -1)
+safe func resultErrorS(context: Sqlite3Context, z: string): void {
+    let b = textBytes(z);
+    resultError(context, Some(fromList(b)), 0, b.len());
 }

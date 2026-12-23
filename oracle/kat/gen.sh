@@ -33,6 +33,9 @@ echo "wrote tests/data/btree.kat ($(wc -l < "$OUT/btree.kat") lines)"
 # The opcodes that run on b-trees: programs of the interpreter on the same harness, written by vbtree-cases.py.
 "$BIN" btree "$DIR/vbtree.cases" > "$OUT/vbtree.kat"
 echo "wrote tests/data/vbtree.kat ($(wc -l < "$OUT/vbtree.kat") lines)"
+# SQL text run from end to end, from scripts.
+"$BIN" sql "$DIR/sql.cases" > "$OUT/sql.kat"
+echo "wrote tests/data/sql.kat ($(wc -l < "$OUT/sql.kat") lines)"
 # The AST oracle (decision 0006): its own amalgamation, patched so that the grammar's actions call the hooks of
 # ast-hooks.h in place of the code generators, built with SQLITE_DEBUG for sqlite3TreeView.
 AST_SRC="$ORACLE/build/sqlite3-ast.c"

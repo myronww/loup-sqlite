@@ -8291,6 +8291,266 @@ static void katAttach(void){
   }
   sqlite3_close(db);
 }
+/* ---- SQL text run from end to end (sqlite3_open, sqlite3_prepare_v2, sqlite3_step, sqlite3_finalize, sqlite3_exec,
+** sqlite3_close) on the VFS "kv". The script's lines are printed after "> "; a line that begins with "@" is a command,
+** and the lines between two commands are SQL, whose results follow it, up to a line ".":
+**   @open N FILE    opens connection N (0 to 9) and makes it the current one
+**   @use N          makes connection N the current one, if it is there
+**   @close N        closes it
+**   @prep K SQL     prepares statement K (0 to 9)      @step K   steps it once     @reset K, @fin K
+**   @bind K I V     binds V to parameter I of statement K: n, i:INTEGER, r:QUARTERS, t:TEXT or b:HEX     @clear K
+**   @exec SQL       runs the text with sqlite3_exec
+**   @flag N 0|1     clears or sets the bits N (in hex) of sqlite3.flags     @opt N: sets dbOptFlags to N
+**   @auth 0|1       prints the calls of the authorizer, or stops     @deny OP Z: the authorizer denies OP on Z
+**   @schema         prints the schemas in memory     @files: prints the files and a hash of each
+**   @put FILE OFF HEX  changes bytes of a file     @ext 0|1  extended result codes
+**   @fault OP N RC  makes the N-th call OP of the VFS from here on fail with RC
+**   @reset_db       forgets every file */
+static sqlite3 *ksDb[10];
+static sqlite3_stmt *ksStmt[10];
+static int ksCur = 0, ksAuthOn = 0, ksDenyOp = 0;
+static char ksDenyName[64];
+static void ksText(const unsigned char *z, int n){
+  int i;
+  for(i=0; i<n; i++){
+    if( z[i]<0x20 || z[i]>=0x7f || z[i]=='\\' || z[i]=='"' ) printf("\\x%02x", z[i]);
+    else putchar(z[i]);
+  }
+}
+static int ksAuth(void *p, int op, const char *z1, const char *z2, const char *z3, const char *z4){
+  if( ksAuthOn ) printf("auth %d %s %s %s %s\n", op, z1?z1:"-", z2?z2:"-", z3?z3:"-", z4?z4:"-");
+  if( op==ksDenyOp && z1 && strcmp(z1, ksDenyName)==0 ) return SQLITE_DENY;
+  return SQLITE_OK;
+}
+static void ksErr(sqlite3 *db, int rc){
+  printf("error %d %d ", rc, sqlite3_extended_errcode(db));
+  ksText((const unsigned char*)sqlite3_errmsg(db), (int)strlen(sqlite3_errmsg(db)));
+  printf(" at %d\n", sqlite3_error_offset(db));
+}
+static void ksRow(sqlite3_stmt *st){
+  int k, i, n, nc = sqlite3_column_count(st);
+  printf("row");
+  for(k=0; k<nc; k++){
+    switch( sqlite3_column_type(st, k) ){
+      case SQLITE_NULL: printf(" n"); break;
+      case SQLITE_INTEGER: printf(" i:%lld", sqlite3_column_int64(st, k)); break;
+      case SQLITE_FLOAT: {
+        double r = sqlite3_column_double(st, k);
+        sqlite3_uint64 u;
+        memcpy(&u, &r, 8);
+        printf(" r:%016llx", u);
+        break;
+      }
+      case SQLITE_TEXT:
+        printf(" t:\"");
+        ksText(sqlite3_column_text(st, k), sqlite3_column_bytes(st, k));
+        putchar('"');
+        break;
+      default: {
+        const unsigned char *z = sqlite3_column_blob(st, k);
+        n = sqlite3_column_bytes(st, k);
+        printf(" b:");
+        for(i=0; i<n; i++) printf("%02x", z[i]);
+      }
+    }
+  }
+  putchar('\n');
+}
+static void ksDone(sqlite3 *db){
+  printf("ok %lld %lld %lld\n", sqlite3_changes64(db), sqlite3_total_changes64(db), sqlite3_last_insert_rowid(db));
+}
+static void ksSql(sqlite3 *db, const char *z){
+  while( *z ){
+    sqlite3_stmt *st = 0;
+    const char *tail = 0;
+    int k, nc, rc = sqlite3_prepare_v2(db, z, -1, &st, &tail);
+    if( rc!=SQLITE_OK ){
+      ksErr(db, rc);
+      /* The next line that follows a line ending in ";" */
+      z = strstr(z, ";\n");
+      if( z==0 ) return;
+      z += 2;
+      continue;
+    }
+    z = tail;
+    if( st==0 ) continue;
+    nc = sqlite3_column_count(st);
+    if( nc ){
+      printf("cols");
+      for(k=0; k<nc; k++){
+        const char *zName = sqlite3_column_name(st, k);
+        printf(" \"");
+        ksText((const unsigned char*)zName, (int)strlen(zName));
+        putchar('"');
+      }
+      putchar('\n');
+    }
+    while( (rc = sqlite3_step(st))==SQLITE_ROW ) ksRow(st);
+    if( rc!=SQLITE_DONE ) ksErr(db, rc);
+    rc = sqlite3_finalize(st);
+    if( rc!=SQLITE_OK ) printf("finalize %d\n", rc);
+    else ksDone(db);
+  }
+}
+static int ksExecRow(void *p, int n, char **azVal, char **azCol){
+  int i;
+  printf("exec");
+  for(i=0; i<n; i++){
+    printf(" %s=", azCol[i]);
+    if( azVal==0 || azVal[i]==0 ) printf("-");
+    else ksText((const unsigned char*)azVal[i], (int)strlen(azVal[i]));
+  }
+  putchar('\n');
+  return n>0 && azVal && azVal[0] && strcmp(azVal[0], "stop")==0;
+}
+static void ksSchema(sqlite3 *db){
+  int i, j;
+  HashElem *e;
+  if( !sqlite3SafetyCheckOk(db) ){ printf("sick\n"); return; }
+  printf("conn %d %d %x %d %d\n", db->autoCommit, db->nVdbeActive, db->mDbFlags, db->nDeferredCons, db->enc);
+  for(i=0; i<db->nDb; i++){
+    Schema *p = db->aDb[i].pSchema;
+    printf("db %d %s %d %d %d %d %x %d\n", i, db->aDb[i].zDbSName, p->schema_cookie, p->file_format, p->enc,
+           p->cache_size, p->schemaFlags, p->pSeqTab!=0);
+    for(e=sqliteHashFirst(&p->tblHash); e; e=sqliteHashNext(e)){
+      Table *t = sqliteHashData(e);
+      printf("tab %s %d %x %d %d %d\n", t->zName, (int)t->tnum, t->tabFlags, t->nCol, t->nTabRef, t->nRowLogEst);
+    }
+    for(e=sqliteHashFirst(&p->idxHash); e; e=sqliteHashNext(e)){
+      Index *x = sqliteHashData(e);
+      printf("idx %s %d %d %d", x->zName, (int)x->tnum, x->hasStat1, x->nSample);
+      for(j=0; j<=x->nKeyCol; j++) printf(" %d", x->aiRowLogEst[j]);
+      putchar('\n');
+    }
+    for(e=sqliteHashFirst(&p->trigHash); e; e=sqliteHashNext(e)){
+      Trigger *t = sqliteHashData(e);
+      printf("trig %s %s\n", t->zName, t->table);
+    }
+  }
+}
+static void ksCommand(char *zLine){
+  char *a[4];
+  int n = 0, i;
+  sqlite3 *db = ksDb[ksCur];
+  a[n++] = zLine;
+  while( n<4 && (zLine = strchr(zLine, ' '))!=0 ){
+    *zLine++ = 0;
+    a[n++] = zLine;
+    if( n==2 && strcmp(a[0], "@exec")==0 ) break;
+    if( n==3 && strncmp(a[0], "@prep", 5)==0 ) break;
+  }
+  while( n<4 ) a[n++] = "";
+  i = atoi(a[1]);
+  if( strcmp(a[0], "@open")==0 ){
+    int rc = sqlite3_open(a[2], &ksDb[i]);
+    if( ksDb[i]==0 ){ printf("no connection %d\n", rc); return; }
+    ksCur = i;
+    if( rc ) ksErr(ksDb[i], rc); else printf("open\n");
+  }else if( strcmp(a[0], "@use")==0 ){ if( ksDb[i] ) ksCur = i;
+  }else if( strcmp(a[0], "@close")==0 ){
+    int rc = sqlite3_close(ksDb[i]);
+    if( rc ) ksErr(ksDb[i], rc); else{ ksDb[i] = 0; printf("closed\n"); }
+  }else if( strcmp(a[0], "@prep")==0 ){
+    int rc = sqlite3_prepare_v2(db, a[2], -1, &ksStmt[i], 0);
+    if( rc ) ksErr(db, rc);
+  }else if( strcmp(a[0], "@prep1")==0 ){
+    int rc = sqlite3_prepare(db, a[2], -1, &ksStmt[i], 0);
+    if( rc ) ksErr(db, rc);
+  }else if( strcmp(a[0], "@step")==0 ){
+    sqlite3 *d = sqlite3_db_handle(ksStmt[i]);
+    int rc = sqlite3_step(ksStmt[i]);
+    if( rc==SQLITE_ROW ) ksRow(ksStmt[i]);
+    else if( rc==SQLITE_DONE ) ksDone(d);
+    else ksErr(d, rc);
+    printf("st %d %d %d\n", sqlite3_column_count(ksStmt[i]), sqlite3_data_count(ksStmt[i]),
+           sqlite3_stmt_status(ksStmt[i], SQLITE_STMTSTATUS_REPREPARE, 0));
+  }else if( strcmp(a[0], "@reset")==0 ){ printf("reset %d\n", sqlite3_reset(ksStmt[i]));
+  }else if( strcmp(a[0], "@bind")==0 ){
+    sqlite3_stmt *st = ksStmt[i];
+    int k = atoi(a[2]), rc = 0;
+    const char *z = a[3][0] && a[3][1]==':' ? &a[3][2] : "";
+    switch( a[3][0] ){
+      case 'n': rc = sqlite3_bind_null(st, k); break;
+      case 'i': rc = sqlite3_bind_int64(st, k, strtoll(z, 0, 10)); break;
+      case 'r': rc = sqlite3_bind_double(st, k, atoi(z)/4.0); break;
+      case 't': rc = sqlite3_bind_text(st, k, z, -1, SQLITE_TRANSIENT); break;
+      default: {
+        sqlite3 *d = sqlite3_db_handle(st);
+        char *zBlob = sqlite3HexToBlob(d, z, (int)strlen(z)+1);
+        rc = sqlite3_bind_blob(st, k, zBlob, (int)strlen(z)/2, SQLITE_TRANSIENT);
+        sqlite3DbFree(d, zBlob);
+      }
+    }
+    printf("bind %d %d %d\n", rc, sqlite3_extended_errcode(sqlite3_db_handle(st)), sqlite3_bind_parameter_count(st));
+  }else if( strcmp(a[0], "@clear")==0 ){ printf("clear %d\n", sqlite3_clear_bindings(ksStmt[i]));
+  }else if( strcmp(a[0], "@fin")==0 ){ printf("fin %d\n", sqlite3_finalize(ksStmt[i])); ksStmt[i] = 0;
+  }else if( strcmp(a[0], "@exec")==0 ){
+    char *zErr = 0;
+    int rc = sqlite3_exec(db, a[1], ksExecRow, 0, &zErr);
+    printf("exec %d %s\n", rc, zErr ? zErr : "-");
+    sqlite3_free(zErr);
+  }else if( strcmp(a[0], "@flag")==0 ){
+    u64 m = (u64)strtoull(a[1], 0, 16);
+    if( atoi(a[2]) ) db->flags |= m; else db->flags &= ~m;
+  }else if( strcmp(a[0], "@opt")==0 ){ db->dbOptFlags = (u32)strtoull(a[1], 0, 16);
+  }else if( strcmp(a[0], "@ext")==0 ){ sqlite3_extended_result_codes(db, i);
+  }else if( strcmp(a[0], "@auth")==0 ){ ksAuthOn = i; ksDenyOp = 0; sqlite3_set_authorizer(db, i ? ksAuth : 0, 0);
+  }else if( strcmp(a[0], "@deny")==0 ){
+    ksDenyOp = i;
+    snprintf(ksDenyName, sizeof(ksDenyName), "%s", a[2]);
+    sqlite3_set_authorizer(db, ksAuth, 0);
+  }else if( strcmp(a[0], "@schema")==0 ){ ksSchema(db);
+  }else if( strcmp(a[0], "@files")==0 ){
+    KvFile *p;
+    for(p=kvFiles; p; p=p->pNext) printf("file %s %lld %08x\n", p->zName, p->n, kvHash(p->a, p->n));
+  }else if( strcmp(a[0], "@put")==0 ){
+    KvFile *p = kvFind(a[1]);
+    int off = atoi(a[2]);
+    const char *z = a[3];
+    for(; z[0] && z[1]; z+=2) p->a[off++] = (unsigned char)(sqlite3HexToInt(z[0])*16 + sqlite3HexToInt(z[1]));
+  }else if( strcmp(a[0], "@fault")==0 ){
+    snprintf(kvFailOp, sizeof(kvFailOp), "%s", a[1]);
+    kvFailN = atoi(a[2]);
+    kvFailRc = atoi(a[3]);
+    kvFailPersist = 0;
+  }else if( strcmp(a[0], "@reset_db")==0 ){
+    kvReset();
+    kvLogDigest = 1;
+  }else{ fprintf(stderr, "kat: unknown command %s\n", a[0]); exit(2); }
+}
+static void katSql(const char *zFile){
+  FILE *f = fopen(zFile, "rb");
+  static char zLine[1<<16], zSql[1<<18];
+  int nSql = 0;
+  if( f==0 ){ perror(zFile); exit(2); }
+  sqlite3_vfs_register(&kvVfs, 1);
+  kvLogDigest = 1;
+  sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
+  printf("# SQL text run from end to end (oracle/kat): see katSql in kat.c. The scripts are sql.cases.\n");
+  while( 1 ){
+    char *z = fgets(zLine, sizeof(zLine), f);
+    if( z && z[0]=='#' ) continue;
+    if( z==0 || z[0]=='@' ){
+      if( nSql>0 ){
+        zSql[nSql] = 0;
+        ksSql(ksDb[ksCur], zSql);
+        printf(".\n");
+        nSql = 0;
+      }
+      if( z==0 ) break;
+      z[strlen(z)-1] = 0;
+      printf("> %s\n", z);
+      ksCommand(z);
+      printf(".\n");
+      continue;
+    }
+    if( z[0]=='\n' ) continue;
+    printf("> %s", z);
+    memcpy(&zSql[nSql], z, strlen(z));
+    nSql += (int)strlen(z);
+  }
+  fclose(f);
+}
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -8322,6 +8582,7 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   if( strcmp(argv[1], "vfs")==0 ){ katVfs(); return 0; }
   if( strcmp(argv[1], "pager")==0 && argc>2 ){ katPager(argv[2]); return 0; }
+  if( strcmp(argv[1], "sql")==0 && argc>2 ){ katSql(argv[2]); return 0; }
   if( strcmp(argv[1], "btree")==0 && argc>2 ){ katBtree(argv[2]); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;

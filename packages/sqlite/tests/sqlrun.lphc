@@ -1,0 +1,376 @@
+@mode(host.native)
+
+# Runs the scripts of the end-to-end tests on the port, as katSql does on C SQLite (oracle/kat/kat.c, which describes
+# the commands): SQL text through sqlite3_open, sqlite3_prepare_v2, sqlite3_step, sqlite3_finalize, sqlite3_exec and
+# sqlite3_close, on the VFS "kv". Each command gives the lines that C prints for it.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_DONE, SQLITE_DENY, SQLITE_NULL, SQLITE_INTEGER, SQLITE_FLOAT,
+                           SQLITE_TEXT, SQLITE_STMTSTATUS_REPREPARE);
+from sqlite.db import (Sqlite3, expirePreparedStatements);
+from sqlite.api.main import (safetyCheckOk);
+from sqlite.api.open import (open, close);
+from sqlite.compile.prepare import (PrepareOut, prepare, prepareV2, exec, errMsg);
+from sqlite.tests.kvfs import (kvFiles, kvFind, kvHash, kvReset, kvSetFail, kvSetQuiet, hex8, hexOf, textOf);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getByte, putByte, putBE);
+from sqlite.util.util import (floatBits);
+from sqlite.vdbe.vdbe import (step, finalize, reset);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindDouble, bindText, bindBlob, bindNull, bindParameterCount, clearBindings,
+                                 columnCount, dataCount, columnName, columnType, columnInt64, columnDouble, columnText,
+                                 columnBlob);
+
+# The bytes z, those that are not printable ASCII as \xNN, and so " and \.
+# C: ksText
+func escaped(z: list[uint8]): string {
+    var s = "";
+    for (c in z) {
+        let v = c as int;
+        if (v < 0x20 || v >= 0x7f || v == 0x5c || v == 0x22) {
+            s = s + "\\x" + (if (v < 16) { "0" } else { "" }) + hexOf(v);
+        } else {
+            s = s + textOf([c]);
+        }
+    }
+    return s;
+}
+
+# The message of the connection's error, and the offset it points at.
+# C: ksErr
+safe func errLine(db: Sqlite3, rc: int): string {
+    return "error " + str(rc) + " " + str(db.errCode) + " " + escaped(errMsg(db)) + " at " + str(db.errByteOffset);
+}
+
+# C: ksRow
+safe func rowLine(st: Vdbe): string {
+    var s = "row";
+    for (k in 0..columnCount(Some(st))) {
+        let t = columnType(st, k);
+        if (t == SQLITE_NULL) {
+            s = s + " n";
+        } else if (t == SQLITE_INTEGER) {
+            s = s + " i:" + str(columnInt64(st, k));
+        } else if (t == SQLITE_FLOAT) {
+            let b = ByteBuf(8);
+            putBE(edits: b, 0, 8, floatBits(columnDouble(st, k)));
+            s = s + " r:" + hexAll(b.d);
+        } else if (t == SQLITE_TEXT) {
+            s = s + " t:\"" + escaped(columnText(st, k).unwrap()) + "\"";
+        } else {
+            s = s + " b:";
+            match (columnBlob(st, k)) {
+                Some(z) => { s = s + hexAll(z); }
+                None => {}
+            }
+        }
+    }
+    return s;
+}
+
+func hexAll(z: list[uint8]): string {
+    var s = "";
+    for (c in z) { s = s + (if (c < 16) { "0" } else { "" }) + hexOf(c as int); }
+    return s;
+}
+
+# C: ksDone
+func doneLine(db: Sqlite3): string {
+    return "ok " + str(db.nChange) + " " + str(db.nTotalChange) + " " + str(db.lastRowid);
+}
+
+func hexDigit(c: string): int {
+    return "0123456789abcdef".indexOf(c);
+}
+
+func hexNum(h: string): int {
+    var v = 0;
+    for (i in 0..h.len()) { v = v * 16 + hexDigit(h[i : i + 1]); }
+    return v;
+}
+
+func decimalOf(s: string): int {
+    var v = 0;
+    for (i in 0..s.len()) { v = v * 10 + "0123456789".indexOf(s[i : i + 1]); }
+    return v;
+}
+
+func optName(z: Option[list[uint8]]): string {
+    match (z) {
+        Some(b) => { return textOf(b); }
+        None => {}
+    }
+    return "-";
+}
+
+# A run of a script: its connections, its statements and the lines printed so far.
+pub class SqlRun {
+    pub var aDb: list[Option[Sqlite3]] = [];
+    pub var aStmt: list[Option[Vdbe]] = [];
+    pub var cur: int = 0;
+    pub var denyOp: int = 0;
+    pub var denyName: string = "";
+    pub var authOn: bool = false;
+    pub var out: list[string] = [];
+
+    pub new() {
+        for (i in 0..10) {
+            this.aDb.push(None);
+            this.aStmt.push(None);
+        }
+    }
+}
+
+# The lines printed since the last call.
+pub safe func takeOut(r0: SqlRun): list[string] {
+    let r = r0;
+    let z = r.out;
+    r.out = [];
+    return z;
+}
+
+safe func put(r0: SqlRun, s: string): void {
+    let r = r0;
+    r.out.push(s);
+}
+
+# Runs the statements of SQL text z on the current connection.
+# C: ksSql
+pub safe func runSql(r: SqlRun, text: list[uint8]): void {
+    let db = r.aDb[r.cur].unwrap();
+    let z = fromList(text);
+    var i = 0;
+    let pOut = PrepareOut();
+    while (i < z.len()) {
+        var rc = prepareV2(db, z, i, -1, pOut);
+        if (rc != SQLITE_OK) {
+            put(r, errLine(db, rc));
+            # The next line that follows a line ending in ";"
+            while (i < z.len() && !(getByte(z, i) == 0x3b && i + 1 < z.len() && getByte(z, i + 1) == 0x0a)) { i += 1; }
+            i += 2;
+            continue;
+        }
+        i = pOut.zTail;
+        if (pOut.pStmt == None) { continue; }
+        let st = pOut.pStmt.unwrap();
+        let nc = columnCount(Some(st));
+        if (nc != 0) {
+            var s = "cols";
+            for (k in 0..nc) { s = s + " \"" + escaped(columnName(st, k).unwrap()) + "\""; }
+            put(r, s);
+        }
+        rc = step(st);
+        while (rc == SQLITE_ROW) {
+            put(r, rowLine(st));
+            rc = step(st);
+        }
+        if (rc != SQLITE_DONE) { put(r, errLine(db, rc)); }
+        rc = finalize(Some(st));
+        if (rc != SQLITE_OK) {
+            put(r, "finalize " + str(rc));
+        } else {
+            put(r, doneLine(db));
+        }
+    }
+}
+
+# C: ksSchema
+safe func schemaLines(r: SqlRun, db: Sqlite3): void {
+    if (!safetyCheckOk(db)) {
+        put(r, "sick");
+        return;
+    }
+    put(r, "conn " + (if (db.autoCommit) { "1" } else { "0" }) + " " + str(db.nVdbeActive) + " "
+           + hexOf(db.mDbFlags) + " " + str(db.nDeferredCons) + " " + str(db.enc));
+    for (i in 0..db.aDb.len()) {
+        let p = db.aDb[i].pSchema;
+        put(r, "db " + str(i) + " " + textOf(db.aDb[i].zDbSName) + " " + str(p.schema_cookie) + " " + str(p.file_format)
+               + " " + str(p.enc) + " " + str(p.cache_size) + " " + hexOf(p.schemaFlags) + " "
+               + (if (p.pSeqTab != None) { "1" } else { "0" }));
+        var e = p.tblHash.firstElem();
+        while (e >= 0) {
+            let t = p.tblHash.elemData(e);
+            put(r, "tab " + textOf(t.zName) + " " + str(t.tnum) + " " + hexOf(t.tabFlags) + " "
+                   + str(t.aCol.len()) + " " + str(t.nTabRef) + " " + str(t.nRowLogEst));
+            e = p.tblHash.nextElem(e);
+        }
+        e = p.idxHash.firstElem();
+        while (e >= 0) {
+            let x = p.idxHash.elemData(e);
+            var s = "idx " + textOf(x.zName) + " " + str(x.tnum) + " " + str(x.hasStat1) + " " + str(x.nSample);
+            for (j in 0..x.nKeyCol + 1) { s = s + " " + str(x.aiRowLogEst[j]); }
+            put(r, s);
+            e = p.idxHash.nextElem(e);
+        }
+        e = p.trigHash.firstElem();
+        while (e >= 0) {
+            let t = p.trigHash.elemData(e);
+            put(r, "trig " + optName(t.zName) + " " + optName(t.table));
+            e = p.trigHash.nextElem(e);
+        }
+    }
+}
+
+# Turns the authorizer of db on (it tells of its calls if r.authOn is set, and denies r.denyOp on r.denyName) or off.
+# C: ksAuth
+safe func setAuth(r: SqlRun, db0: Sqlite3, bOn: bool): void {
+    let db = db0;
+    db.hasAuth = bOn;
+    db.xAuth = func(op: int, z1: Option[list[uint8]], z2: Option[list[uint8]], z3: Option[list[uint8]],
+                    z4: Option[list[uint8]]): int {
+        if (r.authOn) {
+            let s = "auth " + str(op) + " " + optName(z1) + " " + optName(z2) + " " + optName(z3) + " " + optName(z4);
+            safe { put(r, s); }
+        }
+        return if (op == r.denyOp && z1 != None && optName(z1) == r.denyName) { SQLITE_DENY } else { SQLITE_OK };
+    };
+    # C: sqlite3_set_authorizer expires the statements of the connection
+    if (bOn) { expirePreparedStatements(db, 1); }
+}
+
+# Runs the command zLine.
+# C: ksCommand
+pub safe func runCommand(r0: SqlRun, zLine: string): void {
+    let r = r0;
+    let f = zLine.split(" ");
+    let cmd = f[0];
+    let i = if (f.len() > 1 && f[1].len() == 1) { decimalOf(f[1]) } else { 0 };
+    if (cmd == "@open") {
+        let (rc, pDb) = open(textBytes(f[2]));
+        r.aDb[i] = pDb;
+        if (pDb == None) {
+            put(r, "no connection " + str(rc));
+            return;
+        }
+        r.cur = i;
+        put(r, if (rc != SQLITE_OK) { errLine(pDb.unwrap(), rc) } else { "open" });
+        return;
+    }
+    if (cmd == "@use") {
+        if (r.aDb[i] != None) { r.cur = i; }
+        return;
+    }
+    if (cmd == "@close") {
+        let d = r.aDb[i].unwrap();
+        let rc = close(d);
+        if (rc != SQLITE_OK) {
+            put(r, errLine(d, rc));
+        } else {
+            r.aDb[i] = None;
+            put(r, "closed");
+        }
+        return;
+    }
+    if (cmd == "@files") {
+        for (p in kvFiles()) {
+            put(r, "file " + p.zName + " " + str(p.a.len()) + " " + hex8(kvHash(p.a, 0, p.a.len())));
+        }
+        return;
+    }
+    if (cmd == "@put") {
+        let a = kvFind(f[1]).unwrap().a;
+        var off = decimalOf(f[2]);
+        for (k in 0..f[3].len() // 2) {
+            putByte(edits: a, off, hexNum(f[3][2 * k : 2 * k + 2]));
+            off += 1;
+        }
+        return;
+    }
+    if (cmd == "@fault") {
+        kvSetFail(f[1], decimalOf(f[2]), decimalOf(f[3]), false);
+        return;
+    }
+    if (cmd == "@reset_db") {
+        kvReset();
+        kvSetQuiet(true);
+        return;
+    }
+    if (cmd == "@step") {
+        let st = r.aStmt[i].unwrap();
+        let rc = step(st);
+        if (rc == SQLITE_ROW) {
+            put(r, rowLine(st));
+        } else {
+            put(r, if (rc == SQLITE_DONE) { doneLine(st.db) } else { errLine(st.db, rc) });
+        }
+        put(r, "st " + str(columnCount(Some(st))) + " " + str(dataCount(st)) + " "
+               + str(st.aCounter[SQLITE_STMTSTATUS_REPREPARE]));
+        return;
+    }
+    if (cmd == "@reset") {
+        put(r, "reset " + str(reset(r.aStmt[i])));
+        return;
+    }
+    if (cmd == "@bind") {
+        let p = r.aStmt[i].unwrap();
+        let k = decimalOf(f[2]);
+        let kind = f[3][0 : 1];
+        let z = zLine[8 + f[2].len() + (if (kind == "n") { 0 } else { 2 }) + 1 : zLine.len()];
+        var rc = 0;
+        if (kind == "n") {
+            rc = bindNull(p, k);
+        } else if (kind == "i") {
+            rc = bindInt64(p, k, if (z.startsWith("-")) { -decimalOf(z[1 : z.len()]) } else { decimalOf(z) });
+        } else if (kind == "r") {
+            rc = bindDouble(p, k, (decimalOf(z) as float) / 4.0);
+        } else if (kind == "t") {
+            rc = bindText(p, k, textBytes(z));
+        } else {
+            var a: list[uint8] = [];
+            for (n in 0..z.len() // 2) { a.push(hexNum(z[2 * n : 2 * n + 2]) as uint8); }
+            rc = bindBlob(p, k, a);
+        }
+        put(r, "bind " + str(rc) + " " + str(p.db.errCode) + " " + str(bindParameterCount(Some(p))));
+        return;
+    }
+    if (cmd == "@clear") {
+        put(r, "clear " + str(clearBindings(r.aStmt[i].unwrap())));
+        return;
+    }
+    if (cmd == "@fin") {
+        put(r, "fin " + str(finalize(r.aStmt[i])));
+        r.aStmt[i] = None;
+        return;
+    }
+    let db = r.aDb[r.cur].unwrap();
+    if (cmd == "@prep" || cmd == "@prep1") {
+        let pOut = PrepareOut();
+        let z = fromList(textBytes(zLine[cmd.len() + 3 : zLine.len()]));
+        let rc = if (cmd == "@prep") { prepareV2(db, z, 0, -1, pOut) } else { prepare(db, z, 0, -1, pOut) };
+        r.aStmt[i] = pOut.pStmt;
+        if (rc != SQLITE_OK) { put(r, errLine(db, rc)); }
+    } else if (cmd == "@exec") {
+        let (rc, zErr) = exec(db, textBytes(zLine[6 : zLine.len()]),
+                              func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+            var s = "exec";
+            for (k in 0..azCol.len()) {
+                s = s + " " + textOf(azCol[k]) + "=";
+                if (k < azVal.len() && azVal[k] != None) {
+                    s = s + escaped(azVal[k].unwrap());
+                } else {
+                    s = s + "-";
+                }
+            }
+            safe { put(r, s); }
+            return if (azVal.len() > 0 && optName(azVal[0]) == "stop") { 1 } else { 0 };
+        }, true);
+        put(r, "exec " + str(rc) + " " + optName(zErr));
+    } else if (cmd == "@flag") {
+        let m = hexNum(f[1]);
+        db.flags = if (f[2] == "1") { db.flags | m } else { db.flags & (bnot m) };
+    } else if (cmd == "@opt") {
+        db.dbOptFlags = hexNum(f[1]);
+    } else if (cmd == "@ext") {
+        db.errMask = if (i != 0) { 0xffffffff } else { 0xff };
+    } else if (cmd == "@auth") {
+        r.authOn = i != 0;
+        r.denyOp = 0;
+        setAuth(r, db, r.authOn);
+    } else if (cmd == "@deny") {
+        r.denyOp = decimalOf(f[1]);
+        r.denyName = f[2];
+        setAuth(r, db, true);
+    } else if (cmd == "@schema") {
+        schemaLines(r, db);
+    } else {
+        panic("sqlrun: unknown command " + cmd);
+    }
+}
