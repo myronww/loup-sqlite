@@ -1,0 +1,254 @@
+@mode(host.native)
+
+# sqlite.compile.attachfuncs: the SQL functions that the programs of ATTACH and DETACH (sqlite.compile.attachdb) call:
+# attach.c's sqlite_attach() and sqlite_detach() (SQLite 3.46.0; E13 s2).
+#
+# The functions hold no b-tree mutexes (sqlite3BtreeEnter, sqlite3BtreeEnterAll): the port has one thread per
+# connection. Until E24 opens a connection, its caller sets Sqlite3.zVfs, the name of the main database's VFS.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_IOERR_NOMEM, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_ATTACHED,
+                           SQLITE_OPEN_MAIN_DB, SQLITE_TXN_NONE);
+from sqlite.db import (Sqlite3, Db, DbBtree, newSchema, dbIsNamed, DBFLAG_SchemaKnownOk);
+from sqlite.api.uri import (ParsedUri, parseUri, freeFilename);
+from sqlite.mem.malloc import (oomFault);
+from sqlite.os.os import (vfsFind);
+from sqlite.pager.pager import (pagerLockingMode, SQLITE_DEFAULT_SYNCHRONOUS, PAGER_SYNCHRONOUS_FULL, PAGER_FLAGS_MASK);
+from sqlite.btree.btreeint import (btreeOfDb, dbBtree);
+from sqlite.btree.btree import (BtreeOut, btreeOpen, btreeClose, btreePager, btreeSecureDelete, btreeSetPagerFlags,
+                                btreeTxnState, btreeIsInBackup);
+from sqlite.compile.build import (resetAllSchemasOfConnection, collapseDatabaseArray);
+from sqlite.compile.prepare import (init);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem);
+from sqlite.vdbe.vdbeapi import (registerStep, valueTextUtf8, resultError, resultErrorCode);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintfInternal, snprintf);
+
+# The database connection of the statement that calls a function.
+# C: sqlite3_context_db_handle
+safe func contextDb(context: Sqlite3Context): Sqlite3 {
+    return context.pOut.unwrap().db.unwrap();
+}
+
+# The text of an argument, up to its terminator; empty for NULL.
+# C: sqlite3_value_text, of which attach.c reads a C string
+safe func argText(edits pVal: Mem): list[uint8] {
+    if (!valueTextUtf8(edits: pVal)) { return []; }
+    let z = pVal.z;
+    var n = 0;
+    while (n < pVal.n && z.d[pVal.zOff + n] != 0) { n += 1; }
+    return z.d[pVal.zOff : pVal.zOff + n];
+}
+
+# C: sqlite3MPrintf
+safe func mprintf(db: Sqlite3, fmt: string, args: list[PrintfArg]): Option[list[uint8]] {
+    return mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], fmt, args);
+}
+
+# C: attachFunc (its label attach_error)
+safe func attachError(context: Sqlite3Context, rc: int, zErr: Option[list[uint8]]): void {
+    match (zErr) {
+        Some(z) => { resultError(context, Some(fromList(z)), 0, z.len()); }
+        None => {}
+    }
+    if (rc != SQLITE_OK) { resultErrorCode(context, rc); }
+}
+
+# An SQL user-function registered to do the work of an ATTACH statement. The three arguments to the function come
+# directly from an attach statement:
+#
+#     ATTACH DATABASE x AS y KEY z
+#
+#     SELECT sqlite_attach(x, y, z)
+#
+# If the optional "KEY z" syntax is omitted, an SQL NULL is passed as the third argument.
+#
+# If the db.initReopenMemdb flag is set, then instead of attaching a new database, close the database on db.initIDb and
+# reopen it as an empty MemDB.
+# C: attachFunc
+safe func attachFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db0 = contextDb(context);
+    let db = db0;
+    let zFile = argText(edits: argv[0]);
+    let zName = argText(edits: argv[1]);
+    if (db.initReopenMemdb) {
+        reopenAsMemdb(context, db);
+        return;
+    }
+
+    # This is a real ATTACH
+    #
+    # Check for the following errors:
+    #
+    #     * Too many attached databases,
+    #     * Transaction currently open
+    #     * Specified database name already being used.
+    if (db.aDb.len() >= db.aLimit[SQLITE_LIMIT_ATTACHED] + 2) {
+        attachError(context, SQLITE_OK, mprintf(db, "too many attached databases - max %d",
+                                                [PrintfArg.Int(db.aLimit[SQLITE_LIMIT_ATTACHED])]));
+        return;
+    }
+    for (i in 0..db.aDb.len()) {
+        if (dbIsNamed(db, i, zName)) {
+            attachError(context, SQLITE_OK, mprintf(db, "database %s is already in use", [PrintfArg.Text(zName)]));
+            return;
+        }
+    }
+
+    # Open the database file. If the btree is successfully opened, use it to obtain the database schema. At this point
+    # the schema may or may not be initialized.
+    let pUri = ParsedUri(db.openFlags);
+    var rc = parseUri(db.zVfs, zFile, pUri);
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_NOMEM) { oomFault(db); }
+        match (pUri.zErrMsg) {
+            Some(z) => { resultError(context, Some(fromList(z)), 0, z.len()); }
+            None => { resultError(context, None, 0, -1); }
+        }
+        return;
+    }
+    let pNew = Db(zName, newSchema());
+    let pOut = BtreeOut();
+    rc = btreeOpen(pUri.pVfs.unwrap(), pUri.zFile, db, pOut, 0, pUri.flags | SQLITE_OPEN_MAIN_DB);
+    setBtree(pNew, pOut);
+    db.aDb.push(pNew);
+    db.noSharedCache = false;
+    # (Shared-cache mode is not in this build, so that no database is ever attached already: SQLITE_CONSTRAINT.)
+    if (rc == SQLITE_OK) { configureDb(db, pNew); }
+    pNew.safety_level = SQLITE_DEFAULT_SYNCHRONOUS + 1;
+    freeFilename(pUri);
+
+    # If the file was opened successfully, read the schema for the new database. If this fails, or if opening the file
+    # failed, then close the file and remove the entry from the db.aDb[] array. i.e. put everything back the way we
+    # found it.
+    var zErrDyn: Option[list[uint8]] = None;
+    if (rc == SQLITE_OK) {
+        db.initIDb = 0;
+        db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaKnownOk);
+        let (rcInit, zErr) = init(db);
+        rc = rcInit;
+        zErrDyn = zErr;
+    }
+    if (rc != SQLITE_OK) {
+        if (pNew.hasBt) {
+            btreeClose(dbBtree(pNew));
+            pNew.pBt = None;
+            pNew.hasBt = false;
+        }
+        resetAllSchemasOfConnection(db);
+        db.aDb.pop();
+        if (rc == SQLITE_NOMEM || rc == SQLITE_IOERR_NOMEM) {
+            oomFault(db);
+            zErrDyn = mprintf(db, "out of memory", []);
+        } else if (zErrDyn == None) {
+            zErrDyn = mprintf(db, "unable to open database: %s", [PrintfArg.Text(zFile)]);
+        }
+        attachError(context, rc, zErrDyn);
+    }
+}
+
+# Gives pDb the b-tree of pOut, whose schema is read from its file.
+safe func setBtree(pDb0: Db, pOut: BtreeOut): void {
+    let pDb = pDb0;
+    match (pOut.p) {
+        Some(bt) => {
+            let o: Option[DbBtree] = Some(bt);
+            pDb.pBt = o;
+            pDb.hasBt = true;
+            pDb.ownsFile = true;
+        }
+        None => {}
+    }
+}
+
+# Gives the new database pNew the settings of the connection.
+# C: attachFunc (rc==SQLITE_OK)
+safe func configureDb(db: Sqlite3, pNew: Db): void {
+    let pBt = dbBtree(pNew);
+    pagerLockingMode(btreePager(pBt), db.dfltLockMode);
+    btreeSecureDelete(Some(pBt), btreeSecureDelete(btreeOfDb(db.aDb[0]), -1));
+    btreeSetPagerFlags(pBt, PAGER_SYNCHRONOUS_FULL | (db.flags & PAGER_FLAGS_MASK));
+}
+
+# This is not a real ATTACH. Instead, this routine is being called from sqlite3_deserialize() to close database
+# db.initIDb and reopen it as a MemDB.
+# C: attachFunc (REOPEN_AS_MEMDB)
+safe func reopenAsMemdb(context: Sqlite3Context, db0: Sqlite3): void {
+    let db = db0;
+    let pVfsOpt = vfsFind(Some(textBytes("memdb")));
+    if (pVfsOpt == None) { return; }
+    let pOut = BtreeOut();
+    let zFile = textBytes("x") + [0 as uint8, 0 as uint8];
+    let rc = btreeOpen(pVfsOpt.unwrap(), Some(zFile), db, pOut, 0, SQLITE_OPEN_MAIN_DB);
+    if (rc != SQLITE_OK) {
+        attachError(context, rc, None);
+        return;
+    }
+    # Both the Btree and the new Schema were allocated successfully. Close the old db and update the aDb[] slot with the
+    # new memdb values.
+    let pNew = db.aDb[db.initIDb];
+    if (pNew.hasBt) { btreeClose(dbBtree(pNew)); }
+    setBtree(pNew, pOut);
+    pNew.pSchema = newSchema();
+    db.noSharedCache = false;
+    configureDb(db, pNew);
+    pNew.safety_level = SQLITE_DEFAULT_SYNCHRONOUS + 1;
+    db.initIDb = 0;
+    db.mDbFlags = db.mDbFlags & (bnot DBFLAG_SchemaKnownOk);
+}
+
+# An SQL user-function registered to do the work of an DETACH statement. The three arguments to the function come
+# directly from a detach statement:
+#
+#     DETACH DATABASE x
+#
+#     SELECT sqlite_detach(x)
+# C: detachFunc
+safe func detachFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let zName = argText(edits: argv[0]);
+    var i = 0;
+    while (i < db.aDb.len()) {
+        if (db.aDb[i].hasBt && dbIsNamed(db, i, zName)) { break; }
+        i += 1;
+    }
+
+    var zFmt = "";
+    if (i >= db.aDb.len()) {
+        zFmt = "no such database: %s";
+    } else if (i < 2) {
+        zFmt = "cannot detach database %s";
+    } else if (btreeTxnState(btreeOfDb(db.aDb[i])) != SQLITE_TXN_NONE || btreeIsInBackup(dbBtree(db.aDb[i]))) {
+        zFmt = "database %s is locked";
+    }
+    if (zFmt != "") {
+        # C: a buffer of 128 bytes
+        let z = snprintf(128, zFmt, [PrintfArg.Text(zName)]);
+        resultError(context, Some(fromList(z)), 0, z.len());
+        return;
+    }
+
+    # If any TEMP triggers reference the schema being detached, move those triggers to reference the TEMP schema itself.
+    let pDb = db.aDb[i];
+    let h = db.aDb[1].pSchema.trigHash;
+    var e = h.firstElem();
+    while (e >= 0) {
+        let pTrig = h.elemData(e);
+        if (pTrig.pTabSchema == Some(pDb.pSchema)) {
+            pTrig.pTabSchema = pTrig.pSchema;
+        }
+        e = h.nextElem(e);
+    }
+
+    btreeClose(dbBtree(pDb));
+    pDb.pBt = None;
+    pDb.hasBt = false;
+    collapseDatabaseArray(db);
+}
+
+# Installs the functions that ATTACH and DETACH call. It must run, once, before their programs do: installCompiler, in
+# the module below this one, cannot do it.
+pub safe func registerAttachFunctions(): void {
+    registerStep("attachFunc", attachFunc);
+    registerStep("detachFunc", detachFunc);
+}

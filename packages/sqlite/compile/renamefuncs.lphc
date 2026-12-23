@@ -1,0 +1,1069 @@
+@mode(host.native)
+
+# sqlite.compile.renamefuncs: the SQL functions of alter.c (SQLite 3.46.0; E13 s2) with which the statements that
+# ALTER TABLE codes (sqlite.compile.alter) edit and check the CREATE statements of the schema: sqlite_rename_column(),
+# sqlite_rename_table(), sqlite_rename_quotefix(), sqlite_rename_test() and sqlite_drop_column(). Each parses a
+# statement in PARSE_MODE_RENAME, which maps the tokens of the text to the parse tree (see sqlite.compile.rename),
+# resolves its names, and replaces the tokens of the elements that refer to what is renamed.
+#
+# The functions hold no b-tree mutexes (sqlite3BtreeEnterAll): the port has one thread per connection.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_CORRUPT, SQLITE_LIMIT_LENGTH);
+from sqlite.db import (Sqlite3, findDbName, schemaToIndex, writableSchema, SQLITE_LegacyAlter, SQLITE_ForeignKeys,
+                       SQLITE_DqsDML, SQLITE_DqsDDL);
+from sqlite.parse.token import (tokenByte);
+from sqlite.parse.tokens import (TK_TRIGGER, TK_COLUMN, TK_STRING);
+from sqlite.parse.context import (Parse, RenameToken, PARSE_MODE_RENAME, releaseTabRefs);
+from sqlite.parse.tokenize import (runParser);
+from sqlite.compile.objects import (Expr, ExprList, IdList, Select, With, Trigger, TriggerStep, Table, isView, isVirtual,
+                                    isOrdinaryTable, exprUseYTab, columnExpr, ENAME_NAME, ENAME_SPAN, SF_View,
+                                    SF_CopyCte, SF_Expanded, NC_UUpsert, EP_DblQuoted);
+from sqlite.compile.walker import (Walker, RenameCtx, NameContext, walkExpr, walkExprList, walkSelect, WRC_Continue,
+                                   WRC_Prune, WRC_Abort);
+from sqlite.compile.rename import (renameExprlistUnmap);
+from sqlite.compile.expr import (withDup);
+from sqlite.compile.build import (findTable, locateTable, viewGetColumnNames, deleteTable, deleteTrigger);
+from sqlite.compile.resolve import (resolveExprNames, resolveExprListNames);
+from sqlite.compile.select import (selectNew, selectPrep, withPush);
+from sqlite.compile.trigger import (triggerStepSrc);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, valueTextUtf8, valueInt, resultText, resultInt, resultError,
+                                 resultErrorCode, resultValue);
+from sqlite.vdbe.vdbemem import (Mem, xdelTransient);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.ctype import (isIdChar);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+from sqlite.util.util import (dequote, strICmp, strNICmp);
+
+# Iterate through the Select objects that are part of WITH clauses attached to select statement pSelect.
+# C: renameWalkWith
+pub safe func renameWalkWith(pWalker: Walker, pSelect: Select): void {
+    if (pSelect.pWith == None) { return; }
+    let pWith = pSelect.pWith.unwrap();
+    let pParse0 = pWalker.pParse.unwrap();
+    let pParse = pParse0;
+    var pCopy: Option[With] = None;
+    if ((pWith.a[0].pSelect.unwrap().selFlags & SF_Expanded) == 0) {
+        # Push a copy of the With object onto the with-stack. We use a copy here as the original will be expanded and
+        # resolved (flags SF_Expanded and SF_Resolved) below. And the parser code that uses the with-stack fails if the
+        # Select objects on it have already been expanded and resolved.
+        pCopy = withPush(pParse, withDup(pSelect.pWith), 1);
+    }
+    for (pCte in pWith.a) {
+        let p = pCte.pSelect.unwrap();
+        let sNC = NameContext(pParse);
+        if (pCopy != None) { selectPrep(pParse, p, Some(sNC)); }
+        if (pParse.db.mallocFailed) { return; }
+        walkSelect(pWalker, Some(p));
+        renameExprlistUnmap(pParse, pCte.pCols);
+    }
+    match (pCopy) {
+        Some(c) => {
+            if (pParse.pWith == pCopy) {
+                pParse.pWith = c.pOuter;
+            }
+        }
+        None => {}
+    }
+}
+
+# Search the Parse object passed as the first argument for a RenameToken object associated with parse tree element
+# iKey. If found, return it. Otherwise, return None.
+#
+# If the second argument passed to this function is not None and a matching RenameToken object is found, remove it from
+# the Parse object and add it to the list maintained by the RenameCtx object.
+# C: renameTokenFind
+safe func renameTokenFind(pParse0: Parse, pCtx: Option[RenameCtx], iKey: int): Option[RenameToken] {
+    if (iKey == 0) { return None; }
+    let pParse = pParse0;
+    var pPrev: Option[RenameToken] = None;
+    var pp = pParse.pRename;
+    while (pp != None) {
+        let pToken = pp.unwrap();
+        if (pToken.p == iKey) {
+            match (pCtx) {
+                Some(c0) => {
+                    let c = c0;
+                    match (pPrev) {
+                        Some(q0) => { let q = q0; q.pNext = pToken.pNext; }
+                        None => { pParse.pRename = pToken.pNext; }
+                    }
+                    pToken.pNext = c.pList;
+                    c.pList = pp;
+                }
+                None => {}
+            }
+            return pp;
+        }
+        pPrev = pp;
+        pp = pToken.pNext;
+    }
+    return None;
+}
+
+# This is a Walker select callback. It does nothing. It is only required because without a dummy callback, walkExpr()
+# and similar do not descend into sub-select statements.
+# C: renameColumnSelectCb
+safe func renameColumnSelectCb(pWalker: Walker, p: Select): int {
+    if ((p.selFlags & (SF_View | SF_CopyCte)) != 0) {
+        return WRC_Prune;
+    }
+    renameWalkWith(pWalker, p);
+    return WRC_Continue;
+}
+
+# This is a Walker expression callback.
+#
+# For every TK_COLUMN node in the expression tree, search to see if the column being references is the column being
+# renamed by an ALTER TABLE statement. If it is, then attach its associated RenameToken object to the list of
+# RenameToken objects being constructed in RenameCtx object at pWalker.pRename.
+# C: renameColumnExprCb
+safe func renameColumnExprCb(pWalker: Walker, pExpr: Expr): int {
+    let p = pWalker.pRename.unwrap();
+    let pParse = pWalker.pParse.unwrap();
+    if (pExpr.op == TK_TRIGGER && pExpr.iColumn == p.iCol && pParse.pTriggerTab == p.pTab) {
+        renameTokenFind(pParse, pWalker.pRename, pExpr.iRename);
+    } else if (pExpr.op == TK_COLUMN && pExpr.iColumn == p.iCol && exprUseYTab(pExpr) && p.pTab == pExpr.pTab) {
+        renameTokenFind(pParse, pWalker.pRename, pExpr.iRename);
+    }
+    return WRC_Continue;
+}
+
+# The RenameCtx contains a list of tokens that reference a column that is being renamed by an ALTER TABLE statement.
+# Return the "last" RenameToken in the RenameCtx and remove that RenameToken from the RenameContext. "Last" means the
+# last RenameToken encountered when the input SQL is parsed from left to right. Repeated calls to this routine return
+# all column name tokens in the order that they are encountered in the SQL statement.
+# C: renameColumnTokenNext
+safe func renameColumnTokenNext(pCtx0: RenameCtx): RenameToken {
+    let pCtx = pCtx0;
+    var pBest = pCtx.pList.unwrap();
+    var pToken = pBest.pNext;
+    while (pToken != None) {
+        let q = pToken.unwrap();
+        if (q.t.off > pBest.t.off) { pBest = q; }
+        pToken = q.pNext;
+    }
+    var pPrev = pCtx.pList.unwrap();
+    if (pPrev == pBest) {
+        pCtx.pList = pBest.pNext;
+        return pBest;
+    }
+    while (pPrev.pNext.unwrap() != pBest) { pPrev = pPrev.pNext.unwrap(); }
+    pPrev.pNext = pBest.pNext;
+    return pBest;
+}
+
+# The text of an argument, up to its terminator; None for NULL.
+# C: sqlite3_value_text, of which alter.c reads a C string
+safe func argText(edits pVal: Mem): Option[list[uint8]] {
+    if (!valueTextUtf8(edits: pVal)) { return None; }
+    let z = pVal.z;
+    var n = 0;
+    while (n < pVal.n && z.d[pVal.zOff + n] != 0) { n += 1; }
+    return Some(z.d[pVal.zOff : pVal.zOff + n]);
+}
+
+safe func optArg(z: Option[list[uint8]]): PrintfArg {
+    match (z) {
+        Some(t) => { return PrintfArg.Text(t); }
+        None => { return PrintfArg.Null; }
+    }
+}
+
+# C: sqlite3MPrintf
+safe func mprintf(db: Sqlite3, fmt: string, args: list[PrintfArg]): Option[list[uint8]] {
+    return mprintfInternal(db.aLimit[SQLITE_LIMIT_LENGTH], fmt, args);
+}
+
+# The result is the text z.
+# C: sqlite3_result_text(pCtx, z, -1, SQLITE_TRANSIENT)
+safe func resultBytes(pCtx: Sqlite3Context, z: list[uint8]): void {
+    resultText(pCtx, Some(fromList(z)), 0, z.len(), xdelTransient());
+}
+
+# An error occurred while parsing or otherwise processing a database object (either pParse.pNewTable, pNewIndex or
+# pNewTrigger) as part of an ALTER TABLE RENAME COLUMN program. The error message emitted by the sub-routine is
+# currently stored in pParse.zErrMsg. This function adds context to the error message and then stores it in pCtx.
+# C: renameColumnParseError
+safe func renameColumnParseError(pCtx: Sqlite3Context, zWhen: list[uint8], zT: Option[list[uint8]],
+                                 zN: Option[list[uint8]], pParse: Parse): void {
+    let zErr = mprintf(pParse.db, "error in %s %s%s%s: %s",
+                       [optArg(zT), optArg(zN),
+                        PrintfArg.Text(textBytes(if (zWhen.len() > 0) { " " } else { "" })), PrintfArg.Text(zWhen),
+                        optArg(pParse.zErrMsg)]);
+    match (zErr) {
+        Some(z) => { resultError(pCtx, Some(fromList(z)), 0, z.len()); }
+        None => { resultError(pCtx, None, 0, -1); }
+    }
+}
+
+# For each name in the the expression-list pEList (i.e. each pEList.a[i].zEName) that matches the string in zOld,
+# extract the corresponding rename-token from Parse object pParse and add it to the RenameCtx pCtx.
+# C: renameColumnElistNames
+safe func renameColumnElistNames(pParse: Parse, pCtx: RenameCtx, pEList: Option[ExprList], zOld: list[uint8]): void {
+    match (pEList) {
+        Some(l) => {
+            for (it in l.a) {
+                if (it.eEName == ENAME_NAME && it.zEName != None && strICmp(it.zEName.unwrap(), zOld) == 0) {
+                    renameTokenFind(pParse, Some(pCtx), it.iRename);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# For each name in the the id-list pIdList (i.e. each pIdList.a[i].zName) that matches the string in zOld, extract the
+# corresponding rename-token from Parse object pParse and add it to the RenameCtx pCtx.
+# C: renameColumnIdlistNames
+safe func renameColumnIdlistNames(pParse: Parse, pCtx: RenameCtx, pIdList: Option[IdList], zOld: list[uint8]): void {
+    match (pIdList) {
+        Some(l) => {
+            for (it in l.a) {
+                if (it.zName != None && strICmp(it.zName.unwrap(), zOld) == 0) {
+                    renameTokenFind(pParse, Some(pCtx), it.iRename);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# Parse the SQL statement zSql, of schema zDb (or of temp if bTemp is set), using the new Parse object p0.
+# C: renameParseSql (whose callers have the Parse, which this function initializes)
+safe func renameParseSql(p0: Parse, zDb: Option[list[uint8]], zSql: Option[list[uint8]], bTemp: bool): int {
+    let p = p0;
+    let db0 = p.db;
+    let db = db0;
+    if (zSql == None) {
+        return SQLITE_NOMEM;
+    }
+    let z = zSql.unwrap();
+    if (strNICmp(z, textBytes("CREATE "), 7) != 0) {
+        return SQLITE_CORRUPT;
+    }
+    db.initIDb = if (bTemp) { 1 } else { findDbName(db, zDb) };
+    p.eParseMode = PARSE_MODE_RENAME;
+    p.nQueryLoop = 1;
+    var rc = runParser(p, fromList(z), 0);
+    if (db.mallocFailed) { rc = SQLITE_NOMEM; }
+    if (rc == SQLITE_OK && p.pNewTable == None && p.pNewIndex == None && p.pNewTrigger == None) {
+        rc = SQLITE_CORRUPT;
+    }
+    db.initIDb = 0;
+    return rc;
+}
+
+# This function edits SQL statement zSql, replacing each token identified by the linked list pRename with the text of
+# zNew. If argument bQuote is true, then zNew is always quoted first. If no error occurs, the result is loaded into
+# context object pCtx as the result.
+#
+# Or, if an error occurs (i.e. an OOM condition), an SQLite error code is returned.
+# C: renameEditSql
+safe func renameEditSql(pCtx: Sqlite3Context, db: Sqlite3, pRename: RenameCtx, zSql: list[uint8],
+                        zNew: Option[list[uint8]], bQuote: bool): int {
+    # Set zQuot to a quoted copy of the identifier zNew, with a space after it. If the corresponding identifier in the
+    # original ALTER TABLE statement was quoted (bQuote==1), then all substitutions are made using the quoted version of
+    # the new column name.
+    var zQuot: list[uint8] = [];
+    var zPlain: list[uint8] = [];
+    match (zNew) {
+        Some(z) => {
+            let q = mprintf(db, "\"%w\" ", [PrintfArg.Text(z)]);
+            if (q == None) { return SQLITE_NOMEM; }
+            zQuot = q.unwrap();
+            zPlain = z;
+        }
+        None => {}
+    }
+
+    # At this point pRename.pList contains a list of RenameToken objects corresponding to all tokens in the input SQL
+    # that must be replaced with the new column name, or with single-quoted versions of themselves. All that remains is
+    # to construct and return the edited SQL string.
+    var zOut = zSql;
+    while (pRename.pList != None) {
+        let pBest = renameColumnTokenNext(pRename);
+        let t = pBest.t;
+        var zReplace: list[uint8] = [];
+        if (zNew != None) {
+            if (!bQuote && isIdChar(tokenByte(t, 0))) {
+                zReplace = zPlain;
+            } else if (tokenByte(t, t.n) == 0x22) {
+                zReplace = zQuot;
+            } else {
+                zReplace = zQuot[0 : zQuot.len() - 1];
+            }
+        } else {
+            # Dequote the double-quoted token. Then requote it again, this time using single quotes. If the character
+            # immediately following the original token within the input SQL was a single quote ('), then add another
+            # space after the new, single-quoted version of the token. This is so that (SELECT "string"'alias') maps to
+            # (SELECT 'string' 'alias'), and not (SELECT 'string''alias').
+            let zBuf = dequote(zSql[t.off : t.off + t.n]);
+            zReplace = mprintf(db, "%Q%s", [PrintfArg.Text(zBuf),
+                                            PrintfArg.Text(textBytes(if (tokenByte(t, t.n) == 0x27) { " " }
+                                                                     else { "" }))]).unwrap();
+        }
+        zOut = zOut[0 : t.off] + zReplace + zOut[t.off + t.n : zOut.len()];
+    }
+    resultBytes(pCtx, zOut);
+    return SQLITE_OK;
+}
+
+# Set all pEList.a[].eEName fields in the expression-list to val.
+# C: renameSetENames
+safe func renameSetENames(pEList: Option[ExprList], val: int): void {
+    match (pEList) {
+        Some(l) => {
+            for (i in 0..l.a.len()) {
+                let it = l.a[i];
+                it.eEName = val;
+            }
+        }
+        None => {}
+    }
+}
+
+# Resolve all symbols in the trigger at pParse.pNewTrigger, assuming it was read from the schema of database zDb.
+# Return SQLITE_OK if successful. Otherwise, return an SQLite error code and leave an error message in the Parse object.
+# C: renameResolveTrigger
+safe func renameResolveTrigger(pParse0: Parse): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let pNew = pParse.pNewTrigger.unwrap();
+    let sNC = NameContext(pParse);
+    var rc = SQLITE_OK;
+
+    pParse.pTriggerTab = findTable(db, pNew.table.unwrap(),
+                                   Some(db.aDb[schemaToIndex(db, pNew.pTabSchema)].zDbSName));
+    pParse.eTriggerOp = pNew.op;
+    # If the table of the trigger does not exist, the error would have been hit before this point
+    match (pParse.pTriggerTab) {
+        Some(t) => { rc = viewGetColumnNames(pParse, t); }
+        None => {}
+    }
+
+    # Resolve symbols in WHEN clause
+    if (rc == SQLITE_OK && pNew.pWhen != None) {
+        rc = resolveExprNames(sNC, pNew.pWhen);
+    }
+
+    var pStep = pNew.stepList;
+    while (rc == SQLITE_OK && pStep != None) {
+        let s = pStep.unwrap();
+        match (s.pSelect) {
+            Some(pSel) => {
+                selectPrep(pParse, pSel, Some(sNC));
+                if (pParse.nErr != 0) { rc = pParse.rc; }
+            }
+            None => {}
+        }
+        if (rc == SQLITE_OK && s.zTarget != None) {
+            rc = resolveStepTarget(pParse, sNC, s);
+        }
+        pStep = s.pNext;
+    }
+    return rc;
+}
+
+# Resolve the symbols in the step pStep, which writes a table.
+# C: renameResolveTrigger (the body of its loop for a step with a target)
+safe func resolveStepTarget(pParse: Parse, sNC0: NameContext, pStep: TriggerStep): int {
+    let sNC = sNC0;
+    var rc = SQLITE_OK;
+    let pSrc = triggerStepSrc(pParse, pStep);
+    if (pSrc == None) { return SQLITE_NOMEM; }
+    match (selectNew(pParse, pStep.pExprList, pSrc, None, None, None, None, 0, None)) {
+        Some(pSel) => {
+            # pStep.pExprList contains an expression-list used for an UPDATE statement. So the a[].zEName values are the
+            # RHS of the "<col> = <expr>" clauses of the UPDATE statement. So, before running selectPrep(), change all
+            # the eEName values in pStep.pExprList to ENAME_SPAN (from their current value of ENAME_NAME). This is to
+            # prevent any ids in ON() clauses that are part of pSrc from being incorrectly resolved against the
+            # a[].zEName values as if they were column aliases.
+            renameSetENames(pStep.pExprList, ENAME_SPAN);
+            selectPrep(pParse, pSel, None);
+            renameSetENames(pStep.pExprList, ENAME_NAME);
+            rc = if (pParse.nErr != 0) { SQLITE_ERROR } else { SQLITE_OK };
+        }
+        None => { rc = SQLITE_NOMEM; }
+    }
+    match (pStep.pFrom) {
+        Some(pFrom) => {
+            for (it in pFrom.a) {
+                if (rc != SQLITE_OK) { break; }
+                match (it.pSelect) {
+                    Some(q) => { selectPrep(pParse, q, None); }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+
+    if (pParse.db.mallocFailed) {
+        rc = SQLITE_NOMEM;
+    }
+    sNC.pSrcList = pSrc;
+    if (rc == SQLITE_OK && pStep.pWhere != None) {
+        rc = resolveExprNames(sNC, pStep.pWhere);
+    }
+    if (rc == SQLITE_OK) {
+        rc = resolveExprListNames(sNC, pStep.pExprList);
+    }
+    match (pStep.pUpsert) {
+        Some(u) => {
+            if (rc == SQLITE_OK) {
+                u.pUpsertSrc = pSrc;
+                sNC.pUpsert = pStep.pUpsert;
+                sNC.ncFlags = NC_UUpsert;
+                rc = resolveExprListNames(sNC, u.pUpsertTarget);
+                if (rc == SQLITE_OK) {
+                    rc = resolveExprListNames(sNC, u.pUpsertSet);
+                }
+                if (rc == SQLITE_OK) {
+                    rc = resolveExprNames(sNC, u.pUpsertWhere);
+                }
+                if (rc == SQLITE_OK) {
+                    rc = resolveExprNames(sNC, u.pUpsertTargetWhere);
+                }
+                sNC.ncFlags = 0;
+            }
+        }
+        None => {}
+    }
+    sNC.pSrcList = None;
+    return rc;
+}
+
+# Invoke walkExpr() or walkSelect() on all Select or Expr objects that are part of the trigger passed as the second
+# argument.
+# C: renameWalkTrigger
+safe func renameWalkTrigger(pWalker: Walker, pTrigger: Trigger): void {
+    # Find tokens to edit in WHEN clause
+    walkExpr(pWalker, pTrigger.pWhen);
+
+    # Find tokens to edit in trigger steps
+    var pStep = pTrigger.stepList;
+    while (pStep != None) {
+        let s = pStep.unwrap();
+        walkSelect(pWalker, s.pSelect);
+        walkExpr(pWalker, s.pWhere);
+        walkExprList(pWalker, s.pExprList);
+        match (s.pUpsert) {
+            Some(u) => {
+                walkExprList(pWalker, u.pUpsertTarget);
+                walkExprList(pWalker, u.pUpsertSet);
+                walkExpr(pWalker, u.pUpsertWhere);
+                walkExpr(pWalker, u.pUpsertTargetWhere);
+            }
+            None => {}
+        }
+        match (s.pFrom) {
+            Some(pFrom) => {
+                for (it in pFrom.a) {
+                    walkSelect(pWalker, it.pSelect);
+                }
+            }
+            None => {}
+        }
+        pStep = s.pNext;
+    }
+}
+
+# Free the contents of Parse object pParse0: of what C frees, the objects that refer to the schema.
+# C: renameParseCleanup
+safe func renameParseCleanup(pParse0: Parse): void {
+    let pParse = pParse0;
+    releaseTabRefs(pParse, 0);
+    deleteTable(pParse.pNewTable);
+    pParse.pNewTable = None;
+    pParse.pNewIndex = None;
+    match (pParse.pNewTrigger) {
+        Some(t) => { deleteTrigger(t); }
+        None => {}
+    }
+    pParse.pNewTrigger = None;
+    pParse.pRename = None;
+}
+
+# Report the failure rc of a function: with writable_schema=ON, an error in the SQL gives back the argument pSql
+# unchanged.
+# C: the end of renameColumnFunc and renameTableFunc
+safe func renameFail(context: Sqlite3Context, rc: int, pSql: Mem, zT: Option[list[uint8]], zN: Option[list[uint8]],
+                     pParse: Parse): void {
+    if (rc == SQLITE_ERROR && writableSchema(pParse.db)) {
+        resultValue(context, pSql);
+    } else if (pParse.zErrMsg != None) {
+        renameColumnParseError(context, [], zT, zN, pParse);
+    } else {
+        resultErrorCode(context, rc);
+    }
+}
+
+# A Walker of a statement parsed into pParse, which adds to sCtx.
+safe func renameWalker(pParse: Parse, sCtx: RenameCtx, xExprCallback: fn(Walker, Expr): int,
+                       xSelectCallback: fn(Walker, Select): int): Walker {
+    let sWalker = Walker();
+    sWalker.pParse = Some(pParse);
+    sWalker.xExprCallback = xExprCallback;
+    sWalker.xSelectCallback = xSelectCallback;
+    sWalker.hasSelectCallback = true;
+    sWalker.pRename = Some(sCtx);
+    return sWalker;
+}
+
+# The database connection of the statement that calls a function.
+# C: sqlite3_context_db_handle
+safe func contextDb(context: Sqlite3Context): Sqlite3 {
+    return context.pOut.unwrap().db.unwrap();
+}
+
+# SQL function:
+#
+#     sqlite_rename_column(SQL,TYPE,OBJ,DB,TABLE,COL,NEWNAME,QUOTE,TEMP)
+#
+#   0. zSql:     SQL statement to rewrite
+#   1. type:     Type of object ("table", "view" etc.)
+#   2. object:   Name of object
+#   3. Database: Database name (e.g. "main")
+#   4. Table:    Table name
+#   5. iCol:     Index of column to rename
+#   6. zNew:     New column name
+#   7. bQuote:   Non-zero if the new column name should be quoted.
+#   8. bTemp:    True if zSql comes from temp schema
+#
+# Do a column rename operation on the CREATE statement given in zSql. The iCol-th column (left-most is 0) of table
+# zTable is renamed from zCol into zNew. The name should be quoted if bQuote is true.
+#
+# This function is used internally by the ALTER TABLE RENAME COLUMN command. It is only accessible to SQL created using
+# nestedParse(). It is not reachable from ordinary SQL passed into sqlite3_prepare() unless the
+# SQLITE_TESTCTRL_INTERNAL_FUNCTIONS test setting is enabled.
+# C: renameColumnFunc
+safe func renameColumnFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let zSql = argText(edits: argv[0]);
+    let zDb = argText(edits: argv[3]);
+    let zTable = argText(edits: argv[4]);
+    let iCol = valueInt(argv[5]);
+    let zNew = argText(edits: argv[6]);
+    let bQuote = valueInt(argv[7]) != 0;
+    let bTemp = valueInt(argv[8]) != 0;
+
+    if (zSql == None || zTable == None || zNew == None || iCol < 0) { return; }
+    let pTabOpt = findTable(db, zTable.unwrap(), zDb);
+    if (pTabOpt == None || iCol >= pTabOpt.unwrap().nCol()) {
+        return;
+    }
+    let hasAuth = db.hasAuth;
+    db.hasAuth = false;
+    let sParse = Parse(db);
+    let sCtx = RenameCtx();
+    var rc = renameParseSql(sParse, zDb, zSql, bTemp);
+    if (rc == SQLITE_OK) {
+        rc = findColumnTokens(sParse, sCtx, pTabOpt.unwrap(), zDb, zTable.unwrap(), iCol);
+    }
+    if (rc == SQLITE_OK) {
+        rc = renameEditSql(context, db, sCtx, zSql.unwrap(), zNew, bQuote);
+    }
+    if (rc != SQLITE_OK) {
+        renameFail(context, rc, argv[0], argText(edits: argv[1]), argText(edits: argv[2]), sParse);
+    }
+    renameParseCleanup(sParse);
+    db.hasAuth = hasAuth;
+}
+
+# Adds to sCtx the tokens of the statement parsed into sParse that name column iCol of pTab, the table zTable of
+# database zDb.
+# C: renameColumnFunc (the part that finds the tokens that need to be replaced)
+safe func findColumnTokens(sParse0: Parse, sCtx0: RenameCtx, pTab: Table, zDb: Option[list[uint8]],
+                           zTable: list[uint8], iCol: int): int {
+    let sParse = sParse0;
+    let sCtx = sCtx0;
+    let ctx = Some(sCtx);
+    let zOld = pTab.aCol[iCol].zCnName;
+    sCtx.iCol = if (iCol == pTab.iPKey) { -1 } else { iCol };
+    sCtx.pTab = Some(pTab);
+    let sWalker = renameWalker(sParse, sCtx, renameColumnExprCb, renameColumnSelectCb);
+
+    match (sParse.pNewTable) {
+        Some(pNew) => {
+            if (isView(pNew)) {
+                let pSelect = pNew.pSelect.unwrap();
+                pSelect.selFlags = pSelect.selFlags & (bnot SF_View);
+                sParse.rc = SQLITE_OK;
+                selectPrep(sParse, pSelect, None);
+                let rc = if (sParse.db.mallocFailed) { SQLITE_NOMEM } else { sParse.rc };
+                if (rc == SQLITE_OK) {
+                    walkSelect(sWalker, pNew.pSelect);
+                }
+                return rc;
+            }
+            if (!isOrdinaryTable(pNew)) { return SQLITE_OK; }
+            # A regular table
+            let bFKOnly = strICmp(zTable, pNew.zName) != 0;
+            sCtx.pTab = sParse.pNewTable;
+            if (!bFKOnly) {
+                if (iCol < pNew.nCol()) {
+                    renameTokenFind(sParse, ctx, pNew.aCol[iCol].iRename);
+                }
+                if (sCtx.iCol < 0) {
+                    renameTokenFind(sParse, ctx, -pNew.iRename);
+                }
+                walkExprList(sWalker, pNew.pCheck);
+                for (pFirst in [pNew.pIndex, sParse.pNewIndex]) {
+                    var pIdx = pFirst;
+                    while (pIdx != None) {
+                        walkExprList(sWalker, pIdx.unwrap().aColExpr);
+                        pIdx = pIdx.unwrap().pNext;
+                    }
+                }
+                for (c in pNew.aCol) {
+                    walkExpr(sWalker, columnExpr(pNew, c));
+                }
+            }
+
+            var pFKey = pNew.pFKey;
+            while (pFKey != None) {
+                let k = pFKey.unwrap();
+                for (c in k.aCol) {
+                    if (!bFKOnly && c.iFrom == iCol) {
+                        renameTokenFind(sParse, ctx, c.iRename);
+                    }
+                    if (strICmp(k.zTo, zTable) == 0 && c.zCol != None && strICmp(c.zCol.unwrap(), zOld) == 0) {
+                        renameTokenFind(sParse, ctx, -c.iRename);
+                    }
+                }
+                pFKey = k.pNextFrom;
+            }
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+    match (sParse.pNewIndex) {
+        Some(pIdx) => {
+            walkExprList(sWalker, pIdx.aColExpr);
+            walkExpr(sWalker, pIdx.pPartIdxWhere);
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+
+    # A trigger
+    let rc = renameResolveTrigger(sParse);
+    if (rc != SQLITE_OK) { return rc; }
+    let pTrigger = sParse.pNewTrigger.unwrap();
+    var pStep = pTrigger.stepList;
+    while (pStep != None) {
+        let s = pStep.unwrap();
+        if (s.zTarget != None) {
+            if (locateTable(sParse, 0, s.zTarget.unwrap(), zDb) == Some(pTab)) {
+                match (s.pUpsert) {
+                    Some(u) => { renameColumnElistNames(sParse, sCtx, u.pUpsertSet, zOld); }
+                    None => {}
+                }
+                renameColumnIdlistNames(sParse, sCtx, s.pIdList, zOld);
+                renameColumnElistNames(sParse, sCtx, s.pExprList, zOld);
+            }
+        }
+        pStep = s.pNext;
+    }
+
+    # Find tokens to edit in UPDATE OF clause
+    if (sParse.pTriggerTab == Some(pTab)) {
+        renameColumnIdlistNames(sParse, sCtx, pTrigger.pColumns, zOld);
+    }
+
+    # Find tokens to edit in various expressions and selects
+    renameWalkTrigger(sWalker, pTrigger);
+    return SQLITE_OK;
+}
+
+# Walker expression callback used by "RENAME TABLE".
+# C: renameTableExprCb
+safe func renameTableExprCb(pWalker: Walker, pExpr: Expr): int {
+    if (pExpr.op == TK_COLUMN && exprUseYTab(pExpr) && pWalker.pRename.unwrap().pTab == pExpr.pTab) {
+        renameTokenFind(pWalker.pParse.unwrap(), pWalker.pRename, -pExpr.iRename);
+    }
+    return WRC_Continue;
+}
+
+# Walker select callback used by "RENAME TABLE".
+# C: renameTableSelectCb
+safe func renameTableSelectCb(pWalker: Walker, pSelect: Select): int {
+    if ((pSelect.selFlags & (SF_View | SF_CopyCte)) != 0) {
+        return WRC_Prune;
+    }
+    match (pSelect.pSrc) {
+        Some(pSrc) => {
+            for (pItem in pSrc.a) {
+                if (pItem.pTab == pWalker.pRename.unwrap().pTab) {
+                    renameTokenFind(pWalker.pParse.unwrap(), pWalker.pRename, pItem.iRename);
+                }
+            }
+        }
+        None => { return WRC_Abort; }
+    }
+    renameWalkWith(pWalker, pSelect);
+    return WRC_Continue;
+}
+
+# This function implements an SQL user function that is used by SQL code generated by the ALTER TABLE ... RENAME command
+# to modify the definition of any foreign key constraints that use the table being renamed as the parent table. It is
+# passed these arguments:
+#
+#   0: The database containing the table being renamed.
+#   1. type:     Type of object ("table", "view" etc.)
+#   2. object:   Name of object
+#   3: The complete text of the schema statement being modified,
+#   4: The old name of the table being renamed, and
+#   5: The new name of the table being renamed.
+#   6: True if the schema statement comes from the temp db.
+#
+# It returns the new schema statement. For example:
+#
+# sqlite_rename_table('main', 'CREATE TABLE t1(a REFERENCES t2)','t2','t3',0)
+#       -> 'CREATE TABLE t1(a REFERENCES t3)'
+# C: renameTableFunc
+safe func renameTableFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let zDb = argText(edits: argv[0]);
+    let zInput = argText(edits: argv[3]);
+    let zOld = argText(edits: argv[4]);
+    let zNew = argText(edits: argv[5]);
+    let bTemp = valueInt(argv[6]) != 0;
+
+    if (zInput == None || zOld == None || zNew == None) { return; }
+    let hasAuth = db.hasAuth;
+    db.hasAuth = false;
+    let sParse = Parse(db);
+    let sCtx = RenameCtx();
+    sCtx.pTab = findTable(db, zOld.unwrap(), zDb);
+    var rc = renameParseSql(sParse, zDb, zInput, bTemp);
+    if (rc == SQLITE_OK) {
+        rc = findTableTokens(sParse, sCtx, zOld.unwrap());
+    }
+    if (rc == SQLITE_OK) {
+        rc = renameEditSql(context, db, sCtx, zInput.unwrap(), zNew, true);
+    }
+    if (rc != SQLITE_OK) {
+        renameFail(context, rc, argv[3], argText(edits: argv[1]), argText(edits: argv[2]), sParse);
+    }
+    renameParseCleanup(sParse);
+    db.hasAuth = hasAuth;
+}
+
+# Adds to sCtx the tokens of the statement parsed into sParse that name the table zOld.
+# C: renameTableFunc (the part that finds the tokens that need to be replaced)
+safe func findTableTokens(sParse: Parse, sCtx0: RenameCtx, zOld: list[uint8]): int {
+    let sCtx = sCtx0;
+    let ctx = Some(sCtx);
+    let db = sParse.db;
+    let isLegacy = (db.flags & SQLITE_LegacyAlter) != 0;
+    let sWalker = renameWalker(sParse, sCtx, renameTableExprCb, renameTableSelectCb);
+    match (sParse.pNewTable) {
+        Some(pTab) => {
+            if (isView(pTab)) {
+                if (!isLegacy) {
+                    let pSelect = pTab.pSelect.unwrap();
+                    pSelect.selFlags = pSelect.selFlags & (bnot SF_View);
+                    selectPrep(sParse, pSelect, Some(NameContext(sParse)));
+                    if (sParse.nErr != 0) {
+                        return sParse.rc;
+                    }
+                    walkSelect(sWalker, pTab.pSelect);
+                }
+                return SQLITE_OK;
+            }
+            # Modify any FK definitions to point to the new table.
+            if ((!isLegacy || (db.flags & SQLITE_ForeignKeys) != 0) && !isVirtual(pTab)) {
+                var pFKey = pTab.pFKey;
+                while (pFKey != None) {
+                    let k = pFKey.unwrap();
+                    if (strICmp(k.zTo, zOld) == 0) {
+                        renameTokenFind(sParse, ctx, k.iRename);
+                    }
+                    pFKey = k.pNextFrom;
+                }
+            }
+
+            # If this is the table being altered, fix any table refs in CHECK expressions. Also update the name that
+            # appears right after the "CREATE [VIRTUAL] TABLE" bit.
+            if (strICmp(zOld, pTab.zName) == 0) {
+                sCtx.pTab = sParse.pNewTable;
+                if (!isLegacy) {
+                    walkExprList(sWalker, pTab.pCheck);
+                }
+                renameTokenFind(sParse, ctx, pTab.iRename);
+            }
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+    match (sParse.pNewIndex) {
+        Some(pIdx) => {
+            renameTokenFind(sParse, ctx, pIdx.iRename);
+            if (!isLegacy) {
+                walkExpr(sWalker, pIdx.pPartIdxWhere);
+            }
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+
+    let pTrigger = sParse.pNewTrigger.unwrap();
+    if (strICmp(pTrigger.table.unwrap(), zOld) == 0 && sCtx.pTab.unwrap().pSchema == pTrigger.pTabSchema) {
+        renameTokenFind(sParse, ctx, pTrigger.iRename);
+    }
+    if (isLegacy) { return SQLITE_OK; }
+    let rc = renameResolveTrigger(sParse);
+    if (rc != SQLITE_OK) { return rc; }
+    renameWalkTrigger(sWalker, pTrigger);
+    var pStep = pTrigger.stepList;
+    while (pStep != None) {
+        let s = pStep.unwrap();
+        if (s.zTarget != None && strICmp(s.zTarget.unwrap(), zOld) == 0) {
+            renameTokenFind(sParse, ctx, s.iRename);
+        }
+        match (s.pFrom) {
+            Some(pFrom) => {
+                for (pItem in pFrom.a) {
+                    if (pItem.zName != None && strICmp(pItem.zName.unwrap(), zOld) == 0) {
+                        renameTokenFind(sParse, ctx, pItem.iRename);
+                    }
+                }
+            }
+            None => {}
+        }
+        pStep = s.pNext;
+    }
+    return SQLITE_OK;
+}
+
+# C: renameQuotefixExprCb
+safe func renameQuotefixExprCb(pWalker: Walker, pExpr: Expr): int {
+    if (pExpr.op == TK_STRING && (pExpr.flags & EP_DblQuoted) != 0) {
+        renameTokenFind(pWalker.pParse.unwrap(), pWalker.pRename, pExpr.iRename);
+    }
+    return WRC_Continue;
+}
+
+# SQL function: sqlite_rename_quotefix(DB,SQL)
+#
+# Rewrite the DDL statement "SQL" so that any string literals that use double-quotes use single quotes instead.
+#
+# Two arguments must be passed:
+#
+#   0: Database name ("main", "temp" etc.).
+#   1: SQL statement to edit.
+#
+# The returned value is the modified SQL statement. For example, given the database schema:
+#
+#   CREATE TABLE t1(a, b, c);
+#
+#   SELECT sqlite_rename_quotefix('main',
+#       'CREATE VIEW v1 AS SELECT "a", "string" FROM t1'
+#   );
+#
+# returns the string:
+#
+#   CREATE VIEW v1 AS SELECT "a", 'string' FROM t1
+#
+# If there is a error in the input SQL, then raise an error, except if PRAGMA writable_schema=ON, then just return the
+# input string unmodified following an error.
+# C: renameQuotefixFunc
+safe func renameQuotefixFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let zDb = argText(edits: argv[0]);
+    let zInput = argText(edits: argv[1]);
+    if (zDb == None || zInput == None) { return; }
+    let hasAuth = db.hasAuth;
+    db.hasAuth = false;
+    let sParse = Parse(db);
+    var rc = renameParseSql(sParse, zDb, zInput, false);
+    if (rc == SQLITE_OK) {
+        # Walker to find tokens that need to be replaced.
+        let sCtx = RenameCtx();
+        rc = findQuotedStrings(sParse, renameWalker(sParse, sCtx, renameQuotefixExprCb, renameColumnSelectCb));
+        if (rc == SQLITE_OK) {
+            rc = renameEditSql(context, db, sCtx, zInput.unwrap(), None, false);
+        }
+    }
+    if (rc != SQLITE_OK) {
+        if (writableSchema(db) && rc == SQLITE_ERROR) {
+            resultValue(context, argv[1]);
+        } else {
+            resultErrorCode(context, rc);
+        }
+    }
+    renameParseCleanup(sParse);
+    db.hasAuth = hasAuth;
+}
+
+# Walks the statement parsed into sParse, once its names are resolved.
+# C: renameQuotefixFunc (the part that finds the tokens that need to be replaced)
+safe func findQuotedStrings(sParse0: Parse, sWalker: Walker): int {
+    let sParse = sParse0;
+    match (sParse.pNewTable) {
+        Some(pTab) => {
+            if (isView(pTab)) {
+                let pSelect = pTab.pSelect.unwrap();
+                pSelect.selFlags = pSelect.selFlags & (bnot SF_View);
+                sParse.rc = SQLITE_OK;
+                selectPrep(sParse, pSelect, None);
+                let rc = if (sParse.db.mallocFailed) { SQLITE_NOMEM } else { sParse.rc };
+                if (rc == SQLITE_OK) {
+                    walkSelect(sWalker, pTab.pSelect);
+                }
+                return rc;
+            }
+            walkExprList(sWalker, pTab.pCheck);
+            for (c in pTab.aCol) {
+                walkExpr(sWalker, columnExpr(pTab, c));
+            }
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+    match (sParse.pNewIndex) {
+        Some(pIdx) => {
+            walkExprList(sWalker, pIdx.aColExpr);
+            walkExpr(sWalker, pIdx.pPartIdxWhere);
+            return SQLITE_OK;
+        }
+        None => {}
+    }
+    let rc = renameResolveTrigger(sParse);
+    if (rc == SQLITE_OK) {
+        renameWalkTrigger(sWalker, sParse.pNewTrigger.unwrap());
+    }
+    return rc;
+}
+
+# Function:  sqlite_rename_test(DB,SQL,TYPE,NAME,ISTEMP,WHEN,DQS)
+#
+# An SQL user function that checks that there are no parse or symbol resolution problems in a CREATE
+# TRIGGER|TABLE|VIEW|INDEX statement. After an ALTER TABLE .. RENAME operation is performed and the schema reloaded,
+# this function is called on each SQL statement in the schema to ensure that it is still usable.
+#
+#   0: Database name ("main", "temp" etc.).
+#   1: SQL statement.
+#   2: Object type ("view", "table", "trigger" or "index").
+#   3: Object name.
+#   4: True if object is from temp schema.
+#   5: "when" part of error message.
+#   6: True to disable the DQS quirk when parsing SQL.
+#
+# The return value is computed as follows:
+#
+#   A. If an error is seen and not in PRAGMA writable_schema=ON mode, then raise the error.
+#   B. Else if a trigger is created and the the table that the trigger is attached to is in database zDb, then return 1.
+#   C. Otherwise return NULL.
+# C: renameTableTest
+safe func renameTableTest(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let zDb = argText(edits: argv[0]);
+    let zInput = argText(edits: argv[1]);
+    let bTemp = valueInt(argv[4]) != 0;
+    let isLegacy = (db.flags & SQLITE_LegacyAlter) != 0;
+    let zWhen = argText(edits: argv[5]);
+    let bNoDQS = valueInt(argv[6]) != 0;
+    if (zDb == None || zInput == None) { return; }
+    let hasAuth = db.hasAuth;
+    db.hasAuth = false;
+    let sParse = Parse(db);
+    let flags = db.flags;
+    if (bNoDQS) { db.flags = db.flags & (bnot (SQLITE_DqsDML | SQLITE_DqsDDL)); }
+    var rc = renameParseSql(sParse, zDb, zInput, bTemp);
+    db.flags = db.flags | (flags & (SQLITE_DqsDML | SQLITE_DqsDDL));
+    if (rc == SQLITE_OK) {
+        var isAView = false;
+        match (sParse.pNewTable) {
+            Some(t) => { isAView = isView(t); }
+            None => {}
+        }
+        if (!isLegacy && isAView) {
+            selectPrep(sParse, sParse.pNewTable.unwrap().pSelect.unwrap(), Some(NameContext(sParse)));
+            if (sParse.nErr != 0) { rc = sParse.rc; }
+        } else if (sParse.pNewTrigger != None) {
+            if (!isLegacy) {
+                rc = renameResolveTrigger(sParse);
+            }
+            if (rc == SQLITE_OK) {
+                let i1 = schemaToIndex(db, sParse.pNewTrigger.unwrap().pTabSchema);
+                let i2 = findDbName(db, zDb);
+                if (i1 == i2) {
+                    # Handle output case B
+                    resultInt(context, 1);
+                }
+            }
+        }
+    }
+
+    if (rc != SQLITE_OK && zWhen != None && !writableSchema(db)) {
+        # Output case A
+        renameColumnParseError(context, zWhen.unwrap(), argText(edits: argv[2]), argText(edits: argv[3]), sParse);
+    }
+    renameParseCleanup(sParse);
+    db.hasAuth = hasAuth;
+}
+
+# The implementation of internal UDF sqlite_drop_column().
+#
+# Arguments:
+#
+#  argv[0]: An integer - the index of the schema containing the table
+#  argv[1]: CREATE TABLE statement to modify.
+#  argv[2]: An integer - the index of the column to remove.
+#
+# The value returned is a string containing the CREATE TABLE statement with column argv[2] removed.
+# C: dropColumnFunc
+safe func dropColumnFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDb(context);
+    let iSchema = valueInt(argv[0]);
+    let zSql = argText(edits: argv[1]);
+    let iCol = valueInt(argv[2]);
+    let zDb = db.aDb[iSchema].zDbSName;
+    let hasAuth = db.hasAuth;
+    db.hasAuth = false;
+    let sParse = Parse(db);
+    var rc = renameParseSql(sParse, Some(zDb), zSql, iSchema == 1);
+    if (rc == SQLITE_OK) {
+        match (sParse.pNewTable) {
+            Some(pTab) => {
+                if (pTab.nCol() == 1 || iCol >= pTab.nCol()) {
+                    # This can happen if the sqlite_schema table is corrupt
+                    rc = SQLITE_CORRUPT;
+                } else {
+                    dropColumnText(context, sParse, pTab, zSql.unwrap(), iCol);
+                }
+            }
+            None => { rc = SQLITE_CORRUPT; }
+        }
+    }
+    renameParseCleanup(sParse);
+    db.hasAuth = hasAuth;
+    if (rc != SQLITE_OK) {
+        resultErrorCode(context, rc);
+    }
+}
+
+# The result is zSql, whose table is pTab, without column iCol.
+# C: dropColumnFunc (its editing)
+safe func dropColumnText(context: Sqlite3Context, sParse: Parse, pTab: Table, zSql: list[uint8], iCol: int): void {
+    var iBegin = renameTokenFind(sParse, None, pTab.aCol[iCol].iRename).unwrap().t.off;
+    var iEnd = pTab.addColOffset;
+    if (iCol < pTab.nCol() - 1) {
+        iEnd = renameTokenFind(sParse, None, pTab.aCol[iCol + 1].iRename).unwrap().t.off;
+    } else {
+        while (zSql[iBegin] != 0x2C) { iBegin -= 1; }
+    }
+    resultBytes(context, zSql[0 : iBegin] + zSql[iEnd : zSql.len()]);
+}
+
+# Installs the functions that sqlite.compile.alter's alterFunctions names.
+pub safe func registerAlterFunctions(): void {
+    registerStep("renameColumnFunc", renameColumnFunc);
+    registerStep("renameTableFunc", renameTableFunc);
+    registerStep("renameTableTest", renameTableTest);
+    registerStep("dropColumnFunc", dropColumnFunc);
+    registerStep("renameQuotefixFunc", renameQuotefixFunc);
+}

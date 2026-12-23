@@ -14,7 +14,7 @@ if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$DIR/parse_corpus.h" -nt "$BIN"
 fi
 OUT="$ORACLE/../packages/sqlite/tests/data"
 mkdir -p "$OUT"
-for k in varint atof atoi fpdecode int64totext arith logest utf random hash keyword bitvec rowset complete printf malloc mem record token parser func vdbe vfs; do
+for k in varint atof atoi fpdecode int64totext arith logest utf random hash keyword bitvec rowset complete printf malloc mem record token parser func vdbe vfs attach; do
     "$BIN" "$k" > "$OUT/$k.kat"
     echo "wrote tests/data/$k.kat ($(wc -l < "$OUT/$k.kat") lines)"
 done
@@ -59,3 +59,11 @@ if [[ ! -x "$CG_BIN" || "$AST_SRC" -nt "$CG_BIN" || "$DIR/ast.c" -nt "$CG_BIN" |
 fi
 "$CG_BIN" codegen "$ORACLE/build/codegen-case.db" > "$OUT/codegen.kat"
 echo "wrote tests/data/codegen.kat ($(wc -l < "$OUT/codegen.kat") lines)"
+# The functions with which ALTER TABLE edits the schema, called through SQL on the plain amalgamation.
+RN_BIN="$ORACLE/build/rename"
+if [[ ! -x "$RN_BIN" || "$ORACLE/vendor/sqlite3.c" -nt "$RN_BIN" || "$DIR/rename.c" -nt "$RN_BIN" ||
+      "$DIR/rename_cases.h" -nt "$RN_BIN" ]]; then
+    "${CC:-gcc}" -O1 -w -I"$DIR" -I"$ORACLE/vendor" "${OPTS[@]}" -o "$RN_BIN" "$DIR/rename.c" -lm -lpthread
+fi
+"$RN_BIN" "$ORACLE/build/rename-case.db" > "$OUT/rename.kat"
+echo "wrote tests/data/rename.kat ($(wc -l < "$OUT/rename.kat") lines)"

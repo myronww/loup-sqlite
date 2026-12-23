@@ -1,0 +1,304 @@
+@mode(host.scripted)
+
+# Tests of the functions with which ALTER TABLE edits the CREATE statements of the schema, sqlite_rename_column(),
+# sqlite_rename_table(), sqlite_rename_quotefix(), sqlite_rename_test() and sqlite_drop_column()
+# (sqlite.compile.renamefuncs, E13 s2), and of the rename-token map they work with (sqlite.compile.rename). Known
+# answers come from C SQLite 3.46.0 (tests/data/rename.kat; oracle/kat/rename.c, whose first comment gives the format):
+# for each case, C called the functions on the statement of each object of the schema, and on statements that are not
+# in it, many of them with errors, for each column of the tables of the case, under several settings of the
+# connection. The port makes the same calls and compares each result.
+#
+# The statements with window functions are renamed as C renames them, but no other object reads a view that has one:
+# resolving window functions outside a rename comes with E17.
+
+from sqlite.consts import (SQLITE_NULL, SQLITE_INTEGER, SQLITE_UTF8, SQLITE_DENY);
+from sqlite.db import (Sqlite3, DbBtree, newConnection, SQLITE_LegacyAlter, SQLITE_ForeignKeys, SQLITE_WriteSchema,
+                       SQLITE_DqsDML, SQLITE_DqsDDL);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.parse.context import (Parse);
+from sqlite.compile.auth import (setAuthorizer);
+from sqlite.compile.build import (setDdlCode, setReturningCode, readSchema);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.btree.btree import (BtreeOut, btreeOpen, btreeClose);
+from sqlite.btree.btreeint import (dbBtree);
+from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.mem.malloc import (mallocEnd);
+from sqlite.os.os import (Sqlite3Vfs);
+from sqlite.tests.kvfs import (kvVfs);
+from sqlite.util.bytes import (fromList);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, memInit, memSetInt64, memSetStr, intValue, valueType,
+                                 xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (callStep, valueTextUtf8);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) {
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+func hexDigit(c: string): int {
+    return "0123456789abcdef".indexOf(c);
+}
+
+func fromHex(h: string): list[uint8] {
+    var out: list[uint8] = [];
+    if (h == "-") {
+        return out;
+    }
+    var i = 0;
+    while (i + 1 < h.len()) {
+        out.push((hexDigit(h[i : i + 1]) * 16 + hexDigit(h[i + 1 : i + 2])) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+func toHex(b: list[uint8]): string {
+    if (b.len() == 0) {
+        return "-";
+    }
+    let digits = "0123456789abcdef";
+    var s = "";
+    for (x in b) {
+        let v = x as int;
+        s = s + digits[v // 16 : v // 16 + 1] + digits[v % 16 : v % 16 + 1];
+    }
+    return s;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    for (i in 0..s.len()) {
+        v = v * 10 + "0123456789".indexOf(s[i : i + 1]);
+    }
+    return v;
+}
+
+# A column of a row: None for "!", empty for "-".
+func colOf(h: string): Option[list[uint8]] {
+    if (h == "!") { return None; }
+    if (h == "-") { return Some([]); }
+    return Some(fromHex(h));
+}
+
+# A connection whose main and temp databases hold the rows of sqlite_schema and the meta values of a case, not read
+# yet, with empty b-trees of the VFS kv in the place of their files.
+func openCase(rows: list[string], dbLine: string, tempLine: string, kv: Sqlite3Vfs): Sqlite3 {
+    let db = newConnection();
+    let d = dbLine.split(" ");
+    let pDb = db.aDb[0];
+    safe {
+        pDb.hasBt = d[3] == "1";
+        var meta: list[int] = [];
+        for (i in 0..5) { meta.push(decimal(d[4 + i])); }
+        pDb.aMeta = meta;
+        pDb.mxPage = decimal(d[9]);
+        var aRow: list[list[Option[list[uint8]]]] = [];
+        for (r in rows) {
+            let f = r.split(" ");
+            if (f[1] != "0") { continue; }
+            aRow.push([colOf(f[2]), colOf(f[3]), colOf(f[4]), colOf(f[5]), colOf(f[6])]);
+        }
+        pDb.aSchemaRow = aRow;
+        let t = tempLine.split(" ");
+        if (t[3] == "1") {
+            let pTemp = db.aDb[1];
+            pTemp.hasBt = true;
+            var tempMeta: list[int] = [];
+            for (i in 0..5) { tempMeta.push(decimal(t[4 + i])); }
+            pTemp.aMeta = tempMeta;
+            pTemp.mxPage = decimal(t[9]);
+            var aTemp: list[list[Option[list[uint8]]]] = [];
+            for (r in rows) {
+                let f = r.split(" ");
+                if (f[1] == "1") {
+                    aTemp.push([colOf(f[2]), colOf(f[3]), colOf(f[4]), colOf(f[5]), colOf(f[6])]);
+                }
+            }
+            pTemp.aSchemaRow = aTemp;
+        }
+        for (i in 0..2) {
+            if (!db.aDb[i].hasBt) { continue; }
+            let po = BtreeOut();
+            expectEq(btreeOpen(kv, Some(fromHex("2f63672e646200")), db, po, 0, 262), 0, "open a b-tree");
+            match (po.p) {
+                Some(bt) => {
+                    let o: Option[DbBtree] = Some(bt);
+                    let q = db.aDb[i];
+                    q.pBt = o;
+                }
+                None => {}
+            }
+        }
+    }
+    return db;
+}
+
+# An authorizer that denies everything: the functions turn it off while they parse.
+func denyAll(iCode: int, z1: Option[list[uint8]], z2: Option[list[uint8]], z3: Option[list[uint8]],
+             z4: Option[list[uint8]]): int {
+    return SQLITE_DENY;
+}
+
+# Sets the connection's flags to those of the mode m of rename.c.
+func setMode(db0: Sqlite3, m: int): void {
+    safe {
+        let db = db0;
+        let aBit = [SQLITE_LegacyAlter, SQLITE_ForeignKeys, SQLITE_WriteSchema];
+        db.flags = db.flags | SQLITE_DqsDML | SQLITE_DqsDDL;
+        for (i in 0..3) {
+            db.flags = db.flags & bnot aBit[i];
+            if ((m // (1 << i)) % 2 != 0) { db.flags = db.flags | aBit[i]; }
+        }
+        if ((m & 8) != 0) { db.flags = db.flags & bnot (SQLITE_DqsDML | SQLITE_DqsDDL); }
+        setAuthorizer(db, denyAll, (m & 16) != 0);
+    }
+}
+
+safe func textMem(db: Sqlite3, b: list[uint8]): Mem {
+    let m = memInit(Some(db), MEM_Null);
+    memSetStr(edits: m, Some(fromList(b)), 0, b.len(), SQLITE_UTF8, xdelTransient());
+    return m;
+}
+
+# The argument f of a call.
+safe func argOf(db: Sqlite3, f: string, aSql: list[string], aText: list[string]): Mem {
+    if (f.startsWith("#")) {
+        let m = memInit(Some(db), MEM_Null);
+        let z = f[1 : f.len()];
+        memSetInt64(edits: m, if (z == "-1") { -1 } else { decimal(z) });
+        return m;
+    }
+    var z = f;
+    if (f.startsWith("@")) { z = aSql[decimal(f[1 : f.len()])]; }
+    if (f.startsWith("$")) { z = aText[decimal(f[1 : f.len()])]; }
+    if (z == "!") { return memInit(Some(db), MEM_Null); }
+    return textMem(db, fromHex(z));
+}
+
+# Calls the function named zName with the arguments argv: its result as the kat writes it.
+safe func resultOf(db: Sqlite3, zName: string, argv: list[Mem]): string {
+    let ctx = Sqlite3Context();
+    let pOut = memInit(Some(db), MEM_Null);
+    ctx.pOut = Some(pOut);
+    ctx.enc = SQLITE_UTF8;
+    ctx.argc = argv.len();
+    ctx.argv = argv;
+    callStep(zName, ctx, argv.len(), argv);
+    let t = valueType(pOut);
+    var s = "!";
+    if (t == SQLITE_INTEGER) {
+        s = "#" + str(intValue(pOut));
+    } else if (t != SQLITE_NULL) {
+        valueTextUtf8(edits: pOut);
+        s = toHex(pOut.z.d[pOut.zOff : pOut.zOff + pOut.n]);
+    }
+    if (ctx.isError != 0) {
+        return "E " + str(ctx.isError) + " " + s;
+    }
+    return s;
+}
+
+# The function that a line's letter names.
+func functionOf(c: string): string {
+    if (c == "C") { return "renameColumnFunc"; }
+    if (c == "T") { return "renameTableFunc"; }
+    if (c == "Q") { return "renameQuotefixFunc"; }
+    if (c == "K") { return "renameTableTest"; }
+    return "dropColumnFunc";
+}
+
+# Makes the calls of case iCase.
+func runCase(iCase: int, nWant: int): void {
+    # As sqlite3_initialize does
+    safe {
+        pcacheShutdown();
+        mallocEnd();
+        configCoreMutex(true);
+        configPagecache(false, 0, 20);
+        pcacheInitialize();
+    }
+    registerBuiltinFunctions();
+    safe {
+        installCompiler();
+        setDdlCode(true);
+        setReturningCode(true);
+    }
+    let lines = katLines("rename.kat");
+    var i = 0;
+    while (lines[i] != "case " + str(iCase)) { i += 1; }
+    i += 1;
+    let zCase = "case " + str(iCase);
+    var rows: list[string] = [];
+    var aSql: list[string] = [];
+    while (lines[i].startsWith("row ")) {
+        rows.push(lines[i]);
+        aSql.push(lines[i].split(" ")[6]);
+        i += 1;
+    }
+    var kv: Option[Sqlite3Vfs] = None;
+    safe { kv = Some(kvVfs()); }
+    let db = openCase(rows, lines[i], lines[i + 1], kv.unwrap());
+    i += 2;
+    var aText: list[string] = [];
+    while (lines[i].startsWith("t ")) {
+        aText.push(lines[i].split(" ")[2]);
+        i += 1;
+    }
+    safe { expectEq(readSchema(Parse(db)), 0, zCase + ": schema"); }
+    var nCall = 0;
+    var zFlags = "";
+    while (i < lines.len() && !lines[i].startsWith("case ")) {
+        if (lines[i].startsWith("flags ")) {
+            zFlags = lines[i];
+            setMode(db, decimal(zFlags.split(" ")[1]));
+            i += 1;
+            continue;
+        }
+        let f = lines[i].split(" ");
+        safe {
+            let hadAuth = db.hasAuth;
+            var argv: list[Mem] = [];
+            for (k in 1..f.len()) { argv.push(argOf(db, f[k], aSql, aText)); }
+            expectEq(resultOf(db, functionOf(f[0]), argv), lines[i + 1][2 : lines[i + 1].len()],
+                     zCase + " " + zFlags + ": " + lines[i]);
+            expectEq(db.hasAuth, hadAuth, "the authorizer is put back");
+        }
+        nCall += 1;
+        i += 2;
+    }
+    safe {
+        setAuthorizer(db, denyAll, false);
+        setDdlCode(false);
+        setReturningCode(false);
+        # C closes the connection: its pages leave the page cache, which later tests measure
+        for (k in 0..2) {
+            let q = db.aDb[k];
+            if (q.pBt != None) {
+                expectEq(btreeClose(dbBtree(q)), 0, zCase + ": close");
+                q.pBt = None;
+            }
+        }
+    }
+    expectEq(nCall, nWant, zCase + ": calls");
+}
+
+func test_rename_tables_and_views(): void {
+    runCase(0, 3903);
+}
+
+func test_rename_triggers(): void {
+    runCase(1, 1552);
+}
+
+func test_rename_modes(): void {
+    runCase(2, 1428);
+}

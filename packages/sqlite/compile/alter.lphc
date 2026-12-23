@@ -1,49 +1,624 @@
 @mode(host.native)
 
-# sqlite.compile.alter: alter.c (SQLite 3.46.0). ALTER TABLE comes with E21: until then its entry points are
-# stubs that record their calls (decision 0006).
+# sqlite.compile.alter: alter.c (SQLite 3.46.0): the code of ALTER TABLE ... RENAME TO, ADD COLUMN, RENAME COLUMN and
+# DROP COLUMN (E13 s2). The statements change the text of the schema table's rows with nested UPDATE statements, whose
+# SQL functions (sqlite_rename_table and the others that alterFunctions registers) edit it.
+#
+# The statements are coded while sqlite.compile.build's setDdlCode is on; otherwise the parser's calls are recorded
+# (decision 0006).
+#
+# ADD COLUMN with a CHECK constraint, a NOT NULL generated column or a STRICT table verifies the rows of the table
+# through the table-valued function pragma_quick_check, which needs PRAGMA (E21) and virtual tables (E23): until then
+# it stops the program. The xRename method of a virtual table comes with E23.
 
-from sqlite.parse.token import (Token);
-from sqlite.parse.context import (Parse);
-from sqlite.compile.objects import (SrcList, FuncDef, INTERNAL_FUNCTION);
+from sqlite.consts import (SQLITE_OK, SQLITE_UTF8, SQLITE_ALTER_TABLE);
+from sqlite.db import (schemaToIndex, SQLITE_ForeignKeys);
+from sqlite.parse.token import (Token, tokenByte, tokenText);
+from sqlite.parse.tokens import (TK_NULL);
+from sqlite.parse.context import (Parse, errorMsg, errorMsgT);
+from sqlite.compile.objects import (SrcList, FuncDef, INTERNAL_FUNCTION, Table, Column, ExprListItem, isView, isVirtual,
+                                    hasRowid, columnExpr, primaryKeyIndex, tableColumnToIndex, TF_Eponymous, TF_Shadow,
+                                    TF_Strict, COLFLAG_PRIMKEY, COLFLAG_UNIQUE, COLFLAG_GENERATED, COLFLAG_STORED,
+                                    COLFLAG_VIRTUAL, SQLITE_AFF_BLOB, SQLITE_AFF_REAL, SQLITE_AFF_NUMERIC,
+                                    OPFLAG_SAVEPOSITION);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.build import (recordsDdl, ddlPrintf, nestedParse, changeCookie, findTable, findIndex, locateTableItem,
+                                  checkObjectName, viewGetColumnNames, readOnlyShadowTables);
 from sqlite.compile.callback import (insertBuiltinFuncs);
+from sqlite.compile.cursor import (openTable);
+from sqlite.compile.expr import (getVdbe, getTempReg, releaseTempReg, nameFromToken, exprListDup,
+                                 exprCodeGetColumnOfTable);
+from sqlite.compile.select import (columnIndex);
+from sqlite.btree.btreeint import (BTREE_FILE_FORMAT);
+from sqlite.vdbe.opcodes import (OP_ReadCookie, OP_AddImm, OP_IfPos, OP_SetCookie, OP_OpenWrite, OP_Rewind, OP_Rowid,
+                                 OP_Column, OP_Null, OP_MakeRecord, OP_IdxInsert, OP_Insert, OP_Next);
+from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3, addOp4Int, addParseSchemaOp, changeP5, currentAddr, jumpHere,
+                                 mayAbort, usesBtree);
+from sqlite.vdbe.vdbemem import (valueFromExpr, valueFree);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.ctype import (isQuote, isSpace);
+from sqlite.util.printf import (PrintfArg);
 from sqlite.util.treeview import (recCall, recTok, recSrcList);
+from sqlite.util.utf import (utf8CharLen);
+from sqlite.util.util import (strICmp, strIHash, strNICmp);
 
-# C: sqlite3AlterRenameTable (E21)
+# C: INITFLAG_AlterRename, INITFLAG_AlterDrop, INITFLAG_AlterAdd (sqlite.compile.prepare, which is above this module):
+# why the schema is read again, for the message if it cannot be
+const INITFLAG_AlterRename: int = 0x0001;
+const INITFLAG_AlterDrop: int = 0x0002;
+const INITFLAG_AlterAdd: int = 0x0003;
+
+func txt(z: string): PrintfArg {
+    return PrintfArg.Text(textBytes(z));
+}
+func boolArg(b: bool): PrintfArg {
+    return PrintfArg.Int(if (b) { 1 } else { 0 });
+}
+
+# Parameter pTab is a table that is about to be altered (either with ALTER TABLE ... RENAME TO or ALTER TABLE ... ADD
+# COLUMN). If the table is a system table, this function leaves an error message in pParse.zErrMsg (system tables may
+# not be altered) and returns false.
+# C: isAlterableTable (which returns non-zero for a system table)
+safe func isAlterableTable(pParse: Parse, pTab: Table): bool {
+    if (strNICmp(pTab.zName, textBytes("sqlite_"), 7) == 0 || (pTab.tabFlags & TF_Eponymous) != 0
+        || ((pTab.tabFlags & TF_Shadow) != 0 && readOnlyShadowTables(pParse.db))) {
+        errorMsg(pParse, "table %s may not be altered", [PrintfArg.Text(pTab.zName)]);
+        return false;
+    }
+    return true;
+}
+
+# Generate code to verify that the schemas of database zDb and, if bTemp is not true, database "temp", can still be
+# parsed. This is called at the end of the generation of an ALTER TABLE ... RENAME ... statement to ensure that the
+# operation has not rendered any schema objects unusable. zWhen is the "when" part of the error message, and bNoDQS
+# does not allow DQS in the schema.
+# C: renameTestSchema
+safe func renameTestSchema(pParse0: Parse, zDb: list[uint8], bTemp: bool, zWhen: string, bNoDQS: bool): void {
+    let pParse = pParse0;
+    pParse.colNamesSet = true;
+    nestedParse(pParse, "SELECT 1 FROM \"%w\".sqlite_master WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
+                        + " AND sql NOT LIKE 'create virtual%%'"
+                        + " AND sqlite_rename_test(%Q, sql, type, name, %d, %Q, %d)=NULL ",
+                [PrintfArg.Text(zDb), PrintfArg.Text(zDb), boolArg(bTemp), txt(zWhen), boolArg(bNoDQS)]);
+
+    if (!bTemp) {
+        nestedParse(pParse, "SELECT 1 FROM temp.sqlite_master WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'"
+                            + " AND sql NOT LIKE 'create virtual%%'"
+                            + " AND sqlite_rename_test(%Q, sql, type, name, 1, %Q, %d)=NULL ",
+                    [PrintfArg.Text(zDb), txt(zWhen), boolArg(bNoDQS)]);
+    }
+}
+
+# Generate VM code to replace any double-quoted strings (but not double-quoted identifiers) within the "sql" column of
+# the sqlite_schema table in database zDb with their single-quoted equivalents. If argument bTemp is not true,
+# similarly update all SQL statements in the sqlite_schema table of the temp db.
+# C: renameFixQuotes
+safe func renameFixQuotes(pParse: Parse, zDb: list[uint8], bTemp: bool): void {
+    nestedParse(pParse, "UPDATE \"%w\".sqlite_master SET sql = sqlite_rename_quotefix(%Q, sql)"
+                        + "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%'",
+                [PrintfArg.Text(zDb), PrintfArg.Text(zDb)]);
+    if (!bTemp) {
+        nestedParse(pParse, "UPDATE temp.sqlite_master SET sql = sqlite_rename_quotefix('temp', sql)"
+                            + "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%'", []);
+    }
+}
+
+# Generate code to reload the schema for database iDb. And, if iDb!=1, for the temp database as well.
+# C: renameReloadSchema
+safe func renameReloadSchema(pParse: Parse, iDb: int, p5: int): void {
+    match (pParse.pVdbe) {
+        Some(v) => {
+            changeCookie(pParse, iDb);
+            addParseSchemaOp(pParse, v, iDb, None, p5);
+            if (iDb != 1) {
+                addParseSchemaOp(pParse, v, 1, None, p5);
+            }
+        }
+        None => {}
+    }
+}
+
+# Generate code to implement the "ALTER TABLE xxx RENAME TO yyy" command.
+# C: sqlite3AlterRenameTable
 pub safe func alterRenameTable(pParse: Parse, pSrc: Option[SrcList], pName: Token): void {
-    recCall("sqlite3AlterRenameTable");
-    recSrcList("pSrc", pSrc);
-    recTok("pName", Some(pName));
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3AlterRenameTable");
+        recSrcList("pSrc", pSrc);
+        recTok("pName", Some(pName));
+        return;
+    }
+    let pTabOpt = locateTableItem(pParse, 0, pSrc.unwrap().a[0]);
+    if (pTabOpt == None) { return; }
+    let pTab = pTabOpt.unwrap();
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    let zDb = db.aDb[iDb].zDbSName;
+
+    # Get a NULL terminated version of the new table name.
+    let zNameOpt = nameFromToken(pName);
+    if (zNameOpt == None) { return; }
+    let zName = zNameOpt.unwrap();
+
+    # Check that a table or index named 'zName' does not already exist in database iDb. If so, this is an error.
+    # (C: or a shadow table of pTab, sqlite3IsShadowTableOf, if it is a virtual table, E23)
+    if (findTable(db, zName, Some(zDb)) != None || findIndex(db, zName, Some(zDb)) != None) {
+        errorMsg(pParse, "there is already another table or index with this name: %s", [PrintfArg.Text(zName)]);
+        return;
+    }
+
+    # Make sure it is not a system table being altered, or a reserved name that the table is being renamed to.
+    if (!isAlterableTable(pParse, pTab)) { return; }
+    if (checkObjectName(pParse, zName, "table", zName) != SQLITE_OK) { return; }
+
+    if (isView(pTab)) {
+        errorMsg(pParse, "view %s may not be altered", [PrintfArg.Text(pTab.zName)]);
+        return;
+    }
+
+    # Invoke the authorization callback.
+    if (authCheck(pParse, SQLITE_ALTER_TABLE, Some(zDb), Some(pTab.zName), None) != 0) { return; }
+
+    if (viewGetColumnNames(pParse, pTab) != 0) { return; }
+
+    # Begin a transaction for database iDb. Then modify the schema cookie (since the ALTER TABLE modifies the schema).
+    # Call mayAbort(), as the scalar functions (e.g. sqlite_rename_table()) invoked by the nested SQL may raise an
+    # exception.
+    if (getVdbe(pParse) == None) { return; }
+    mayAbort(pParse);
+
+    # figure out how many UTF-8 characters are in zName
+    let zTabName = pTab.zName;
+    let nTabName = utf8CharLen(fromList(zTabName), 0, -1);
+    let aDb = PrintfArg.Text(zDb);
+    let aTab = PrintfArg.Text(zTabName);
+    let aName = PrintfArg.Text(zName);
+
+    # Rewrite all CREATE TABLE, INDEX, TRIGGER or VIEW statements in the schema to use the new table name.
+    nestedParse(pParse, "UPDATE \"%w\".sqlite_master SET sql = sqlite_rename_table(%Q, type, name, sql, %Q, %Q, %d) "
+                        + "WHERE (type!='index' OR tbl_name=%Q COLLATE nocase)"
+                        + "AND   name NOT LIKE 'sqliteX_%%' ESCAPE 'X'",
+                [aDb, aDb, aTab, aName, boolArg(iDb == 1), aTab]);
+
+    # Update the tbl_name and name columns of the sqlite_schema table as required.
+    nestedParse(pParse, "UPDATE %Q.sqlite_master SET tbl_name = %Q, name = CASE WHEN type='table' THEN %Q "
+                        + "WHEN name LIKE 'sqliteX_autoindex%%' ESCAPE 'X'      AND type='index' THEN "
+                        + "'sqlite_autoindex_' || %Q || substr(name,%d+18) ELSE name END "
+                        + "WHERE tbl_name=%Q COLLATE nocase AND "
+                        + "(type='table' OR type='index' OR type='trigger');",
+                [aDb, aName, aName, aName, PrintfArg.Int(nTabName), aTab]);
+
+    # If the sqlite_sequence table exists in this database, then update it with the new table name.
+    if (findTable(db, textBytes("sqlite_sequence"), Some(zDb)) != None) {
+        nestedParse(pParse, "UPDATE \"%w\".sqlite_sequence set name = %Q WHERE name = %Q", [aDb, aName, aTab]);
+    }
+
+    # If the table being renamed is not itself part of the temp database, edit view and trigger definitions within the
+    # temp database as required.
+    if (iDb != 1) {
+        nestedParse(pParse, "UPDATE sqlite_temp_schema SET "
+                            + "sql = sqlite_rename_table(%Q, type, name, sql, %Q, %Q, 1), "
+                            + "tbl_name = CASE WHEN tbl_name=%Q COLLATE nocase AND "
+                            + "  sqlite_rename_test(%Q, sql, type, name, 1, 'after rename', 0) "
+                            + "THEN %Q ELSE tbl_name END WHERE type IN ('view', 'trigger')",
+                    [aDb, aTab, aName, aTab, aDb, aName]);
+    }
+
+    # If this is a virtual table, C invokes the xRename() function here, if one is defined (OP_VRename, E23).
+
+    renameReloadSchema(pParse, iDb, INITFLAG_AlterRename);
+    renameTestSchema(pParse, zDb, iDb == 1, "after rename", false);
 }
 
-# C: sqlite3AlterFinishAddColumn (E21)
+# Write code that will raise an error if the table described by zDb and zTab is not empty.
+# C: sqlite3ErrorIfNotEmpty
+safe func errorIfNotEmpty(pParse: Parse, zDb: list[uint8], zTab: list[uint8], zErr: string): void {
+    nestedParse(pParse, "SELECT raise(ABORT,%Q) FROM \"%w\".\"%w\"",
+                [txt(zErr), PrintfArg.Text(zDb), PrintfArg.Text(zTab)]);
+}
+
+# This function is called after an "ALTER TABLE ... ADD" statement has been parsed. Argument pColDef contains the text
+# of the new column definition.
+#
+# The Table structure pParse.pNewTable was extended to include the new column during parsing.
+# C: sqlite3AlterFinishAddColumn
 pub safe func alterFinishAddColumn(pParse: Parse, pColDef: Token): void {
-    recCall("sqlite3AlterFinishAddColumn");
-    recTok("pColDef", Some(pColDef));
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3AlterFinishAddColumn");
+        recTok("pColDef", Some(pColDef));
+        return;
+    }
+    if (pParse.nErr != 0) { return; }
+    let pNew = pParse.pNewTable.unwrap();
+
+    let iDb = schemaToIndex(db, pNew.pSchema);
+    let zDb = db.aDb[iDb].zDbSName;
+    # Skip the "sqlite_altertab_" prefix on the name
+    let zTab = pNew.zName[16 : pNew.zName.len()];
+    let pCol = pNew.aCol[pNew.nCol() - 1];
+    var pDflt = columnExpr(pNew, pCol);
+    let pTab = findTable(db, zTab, Some(zDb)).unwrap();
+
+    # Invoke the authorization callback.
+    if (authCheck(pParse, SQLITE_ALTER_TABLE, Some(zDb), Some(pTab.zName), None) != 0) { return; }
+
+    # Check that the new column is not specified as PRIMARY KEY or UNIQUE. If there is a NOT NULL constraint, then the
+    # default value for the column must not be NULL.
+    if ((pCol.colFlags & COLFLAG_PRIMKEY) != 0) {
+        errorMsg(pParse, "Cannot add a PRIMARY KEY column", []);
+        return;
+    }
+    if (pNew.pIndex != None) {
+        errorMsg(pParse, "Cannot add a UNIQUE column", []);
+        return;
+    }
+    if ((pCol.colFlags & COLFLAG_GENERATED) == 0) {
+        # If the default value for the new column was specified with a literal NULL, then set pDflt to 0. This
+        # simplifies checking for an SQL NULL default below.
+        if (pDflt != None && pDflt.unwrap().pLeft.unwrap().op == TK_NULL) {
+            pDflt = None;
+        }
+        if ((db.flags & SQLITE_ForeignKeys) != 0 && pNew.pFKey != None && pDflt != None) {
+            errorIfNotEmpty(pParse, zDb, zTab, "Cannot add a REFERENCES column with non-NULL default value");
+        }
+        if (pCol.notNull != 0 && pDflt == None) {
+            errorIfNotEmpty(pParse, zDb, zTab, "Cannot add a NOT NULL column with default value NULL");
+        }
+
+        # Ensure the default expression is something that valueFromExpr() can handle (i.e. not CURRENT_TIME etc.)
+        if (pDflt != None) {
+            let (rc, pValOpt) = valueFromExpr(db, pDflt, SQLITE_UTF8, SQLITE_AFF_BLOB);
+            if (rc != SQLITE_OK) { return; }
+            match (pValOpt) {
+                Some(pVal) => { valueFree(edits: pVal); }
+                None => { errorIfNotEmpty(pParse, zDb, zTab, "Cannot add a column with non-constant default"); }
+            }
+        }
+    } else if ((pCol.colFlags & COLFLAG_STORED) != 0) {
+        errorIfNotEmpty(pParse, zDb, zTab, "cannot add a STORED column");
+    }
+
+    # Modify the CREATE TABLE statement.
+    var nCol = pColDef.n;
+    while (nCol > 1 && (tokenByte(pColDef, nCol - 1) == 0x3B || isSpace(tokenByte(pColDef, nCol - 1)))) { nCol -= 1; }
+    let zCol = pColDef.z.d[pColDef.off : pColDef.off + nCol];
+    # substr() operations on characters, but addColOffset is in bytes. So we have to use printf() to translate between
+    # these units:
+    nestedParse(pParse, "UPDATE \"%w\".sqlite_master SET sql = printf('%%.%ds, ',sql) || %Q"
+                        + " || substr(sql,1+length(printf('%%.%ds',sql))) WHERE type = 'table' AND name = %Q",
+                [PrintfArg.Text(zDb), PrintfArg.Int(pNew.addColOffset), PrintfArg.Text(zCol),
+                 PrintfArg.Int(pNew.addColOffset), PrintfArg.Text(zTab)]);
+
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            # Make sure the schema version is at least 3. But do not upgrade from less than 3 to 4, as that will
+            # corrupt any preexisting DESC index.
+            let r1 = getTempReg(pParse);
+            addOp3(v, OP_ReadCookie, iDb, r1, BTREE_FILE_FORMAT);
+            usesBtree(v, iDb);
+            addOp2(v, OP_AddImm, r1, -2);
+            addOp2(v, OP_IfPos, r1, currentAddr(v) + 2);
+            addOp3(v, OP_SetCookie, iDb, BTREE_FILE_FORMAT, 3);
+            releaseTempReg(pParse, r1);
+
+            # Reload the table definition
+            renameReloadSchema(pParse, iDb, INITFLAG_AlterAdd);
+
+            # Verify that constraints are still satisfied
+            if (pNew.pCheck != None || (pCol.notNull != 0 && (pCol.colFlags & COLFLAG_GENERATED) != 0)
+                || (pTab.tabFlags & TF_Strict) != 0) {
+                panic("sqlite.compile.alter: ADD COLUMN that must check the table's rows needs pragma_quick_check "
+                      + "(E21, E23)");
+            }
+        }
+        None => {}
+    }
 }
 
-# C: sqlite3AlterDropColumn (E21)
-pub safe func alterDropColumn(pParse: Parse, pSrc: Option[SrcList], pName: Token): void {
-    recCall("sqlite3AlterDropColumn");
-    recSrcList("pSrc", pSrc);
-    recTok("pName", Some(pName));
+# This function is called by the parser after the table-name in an "ALTER TABLE <table-name> ADD" statement is parsed.
+# Argument pSrc is the full-name of the table being altered.
+#
+# This routine makes a (partial) copy of the Table structure for the table being altered and sets Parse.pNewTable to
+# point to it. Routines called by the parser as the column definition is parsed (i.e. addColumn()) add the new Column
+# data to the copy. The copy of the Table structure is deleted by sqlite.parse.tokenize after parsing is finished.
+#
+# Routine alterFinishAddColumn() will be called to complete coding the "ALTER TABLE ... ADD" statement.
+# C: sqlite3AlterBeginAddColumn
+pub safe func alterBeginAddColumn(pParse0: Parse, pSrc: Option[SrcList]): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3AlterBeginAddColumn");
+        recSrcList("pSrc", pSrc);
+        return;
+    }
+
+    # Look up the table being altered.
+    let pTabOpt = locateTableItem(pParse, 0, pSrc.unwrap().a[0]);
+    if (pTabOpt == None) { return; }
+    let pTab = pTabOpt.unwrap();
+    if (isVirtual(pTab)) {
+        errorMsg(pParse, "virtual tables may not be altered", []);
+        return;
+    }
+
+    # Make sure this is not an attempt to ALTER a view.
+    if (isView(pTab)) {
+        errorMsg(pParse, "Cannot add a column to a view", []);
+        return;
+    }
+    if (!isAlterableTable(pParse, pTab)) { return; }
+
+    mayAbort(pParse);
+
+    # Put a copy of the Table struct in Parse.pNewTable for the addColumn() function and friends to modify. But modify
+    # the name by adding an "sqlite_altertab_" prefix. By adding this prefix, we insure that the name will not collide
+    # with an existing table because user table are not allowed to have the "sqlite_" prefix on their name.
+    let pNew = Table();
+    pParse.pNewTable = Some(pNew);
+    pNew.nTabRef = 1;
+    pNew.zName = ddlPrintf(pParse, "sqlite_altertab_%s", [PrintfArg.Text(pTab.zName)]).unwrap();
+    # C zeroes the rest of the Table
+    pNew.iPKey = 0;
+    for (c in pTab.aCol) {
+        pNew.aCol.push(columnCopy(c));
+    }
+    pNew.pDfltList = exprListDup(pTab.pDfltList, 0);
+    pNew.pSchema = pTab.pSchema;
+    pNew.addColOffset = pTab.addColOffset;
 }
 
-# C: sqlite3AlterBeginAddColumn (E21)
-pub safe func alterBeginAddColumn(pParse: Parse, pSrc: Option[SrcList]): void {
-    recCall("sqlite3AlterBeginAddColumn");
-    recSrcList("pSrc", pSrc);
+# A copy of column c (C: memcpy of the Column, with its own name).
+safe func columnCopy(c: Column): Column {
+    let p = Column();
+    p.zCnName = c.zCnName;
+    p.zCnType = c.zCnType;
+    p.zCnColl = c.zCnColl;
+    p.notNull = c.notNull;
+    p.eCType = c.eCType;
+    p.affinity = c.affinity;
+    p.szEst = c.szEst;
+    p.hName = strIHash(c.zCnName);
+    p.iDflt = c.iDflt;
+    p.colFlags = c.colFlags;
+    return p;
 }
 
-# C: sqlite3AlterRenameColumn (E21)
+# Parameter pTab is the subject of an ALTER TABLE ... RENAME COLUMN command. This function checks if the table is a view
+# or virtual table (columns of views or virtual tables may not be renamed). If so, it loads an error message into
+# pParse and returns false.
+# C: isRealTable (which returns non-zero for a view or a virtual table)
+safe func isRealTable(pParse: Parse, pTab: Table, bDrop: bool): bool {
+    var zType = "";
+    if (isView(pTab)) { zType = "view"; }
+    if (isVirtual(pTab)) { zType = "virtual table"; }
+    if (zType != "") {
+        errorMsg(pParse, "cannot %s %s \"%s\"",
+                 [txt(if (bDrop) { "drop column from" } else { "rename columns of" }), txt(zType),
+                  PrintfArg.Text(pTab.zName)]);
+        return false;
+    }
+    return true;
+}
+
+# Handles the following parser reduction:
+#
+#  cmd ::= ALTER TABLE pSrc RENAME COLUMN pOld TO pNew
+# C: sqlite3AlterRenameColumn
 pub safe func alterRenameColumn(pParse: Parse, pSrc: Option[SrcList], pOld: Token, pNew: Token): void {
-    recCall("sqlite3AlterRenameColumn");
-    recSrcList("pSrc", pSrc);
-    recTok("pOld", Some(pOld));
-    recTok("pNew", Some(pNew));
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3AlterRenameColumn");
+        recSrcList("pSrc", pSrc);
+        recTok("pOld", Some(pOld));
+        recTok("pNew", Some(pNew));
+        return;
+    }
+
+    # Locate the table to be altered
+    let pTabOpt = locateTableItem(pParse, 0, pSrc.unwrap().a[0]);
+    if (pTabOpt == None) { return; }
+    let pTab = pTabOpt.unwrap();
+
+    # Cannot alter a system table
+    if (!isAlterableTable(pParse, pTab)) { return; }
+    if (!isRealTable(pParse, pTab, false)) { return; }
+
+    # Which schema holds the table to be altered
+    let iSchema = schemaToIndex(db, pTab.pSchema);
+    let zDb = db.aDb[iSchema].zDbSName;
+
+    # Invoke the authorization callback.
+    if (authCheck(pParse, SQLITE_ALTER_TABLE, Some(zDb), Some(pTab.zName), None) != 0) { return; }
+
+    # Make sure the old name really is a column name in the table to be altered. Set iCol to be the index of the column
+    # being renamed
+    let zOldOpt = nameFromToken(pOld);
+    if (zOldOpt == None) { return; }
+    let zOld = zOldOpt.unwrap();
+    var iCol = 0;
+    while (iCol < pTab.nCol()) {
+        if (strICmp(pTab.aCol[iCol].zCnName, zOld) == 0) { break; }
+        iCol += 1;
+    }
+    if (iCol == pTab.nCol()) {
+        errorMsgT(pParse, "no such column: \"%T\"", pOld);
+        return;
+    }
+
+    # Ensure the schema contains no double-quoted strings
+    renameTestSchema(pParse, zDb, iSchema == 1, "", false);
+    renameFixQuotes(pParse, zDb, iSchema == 1);
+
+    # Do the rename operation using a recursive UPDATE statement that uses the sqlite_rename_column() SQL function to
+    # compute the new CREATE statement text for the sqlite_schema table.
+    mayAbort(pParse);
+    let zNewOpt = nameFromToken(pNew);
+    if (zNewOpt == None) { return; }
+    let zNew = zNewOpt.unwrap();
+    # C: sqlite3Isquote, the 0x80 bit of the character's class rather than 1
+    let bQuote = PrintfArg.Int(if (isQuote(tokenByte(pNew, 0))) { 0x80 } else { 0 });
+    nestedParse(pParse, "UPDATE \"%w\".sqlite_master SET "
+                        + "sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, %d) "
+                        + "WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X'  AND (type != 'index' OR tbl_name = %Q)",
+                [PrintfArg.Text(zDb), PrintfArg.Text(zDb), PrintfArg.Text(pTab.zName), PrintfArg.Int(iCol),
+                 PrintfArg.Text(zNew), bQuote, boolArg(iSchema == 1), PrintfArg.Text(pTab.zName)]);
+
+    nestedParse(pParse, "UPDATE temp.sqlite_master SET "
+                        + "sql = sqlite_rename_column(sql, type, name, %Q, %Q, %d, %Q, %d, 1) "
+                        + "WHERE type IN ('trigger', 'view')",
+                [PrintfArg.Text(zDb), PrintfArg.Text(pTab.zName), PrintfArg.Int(iCol), PrintfArg.Text(zNew),
+                 bQuote]);
+
+    # Drop and reload the database schema.
+    renameReloadSchema(pParse, iSchema, INITFLAG_AlterRename);
+    renameTestSchema(pParse, zDb, iSchema == 1, "after rename", true);
 }
 
-# Registers the internal functions ALTER TABLE uses; they come with E21.
+# This function is called by the parser upon parsing an
+#
+#     ALTER TABLE pSrc DROP COLUMN pName
+#
+# statement. Argument pSrc contains the possibly qualified name of the table being edited, and token pName the name of
+# the column to drop.
+# C: sqlite3AlterDropColumn
+pub safe func alterDropColumn(pParse0: Parse, pSrc: Option[SrcList], pName: Token): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3AlterDropColumn");
+        recSrcList("pSrc", pSrc);
+        recTok("pName", Some(pName));
+        return;
+    }
+
+    # Look up the table being altered.
+    let pTabOpt = locateTableItem(pParse, 0, pSrc.unwrap().a[0]);
+    if (pTabOpt == None) { return; }
+    let pTab = pTabOpt.unwrap();
+
+    # Make sure this is not an attempt to ALTER a view, virtual table or system table.
+    if (!isAlterableTable(pParse, pTab)) { return; }
+    if (!isRealTable(pParse, pTab, true)) { return; }
+
+    # Find the index of the column being dropped.
+    let zColOpt = nameFromToken(pName);
+    if (zColOpt == None) { return; }
+    let zCol = zColOpt.unwrap();
+    let iCol = columnIndex(pTab, zCol);
+    if (iCol < 0) {
+        errorMsgT(pParse, "no such column: \"%T\"", pName);
+        return;
+    }
+
+    # Do not allow the user to drop a PRIMARY KEY column or a column constrained by a UNIQUE constraint.
+    let colFlags = pTab.aCol[iCol].colFlags;
+    if ((colFlags & (COLFLAG_PRIMKEY | COLFLAG_UNIQUE)) != 0) {
+        errorMsg(pParse, "cannot drop %s column: \"%s\"",
+                 [txt(if ((colFlags & COLFLAG_PRIMKEY) != 0) { "PRIMARY KEY" } else { "UNIQUE" }),
+                  PrintfArg.Text(zCol)]);
+        return;
+    }
+
+    # Do not allow the number of columns to go to zero
+    if (pTab.nCol() <= 1) {
+        errorMsg(pParse, "cannot drop column \"%s\": no other columns exist", [PrintfArg.Text(zCol)]);
+        return;
+    }
+
+    # Edit the sqlite_schema table
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    let zDb = db.aDb[iDb].zDbSName;
+    # Invoke the authorization callback.
+    if (authCheck(pParse, SQLITE_ALTER_TABLE, Some(zDb), Some(pTab.zName), Some(zCol)) != 0) { return; }
+    renameTestSchema(pParse, zDb, iDb == 1, "", false);
+    renameFixQuotes(pParse, zDb, iDb == 1);
+    nestedParse(pParse, "UPDATE \"%w\".sqlite_master SET sql = sqlite_drop_column(%d, sql, %d) "
+                        + "WHERE (type=='table' AND tbl_name=%Q COLLATE nocase)",
+                [PrintfArg.Text(zDb), PrintfArg.Int(iDb), PrintfArg.Int(iCol), PrintfArg.Text(pTab.zName)]);
+
+    # Drop and reload the database schema.
+    renameReloadSchema(pParse, iDb, INITFLAG_AlterDrop);
+    renameTestSchema(pParse, zDb, iDb == 1, "after drop column", true);
+
+    # Edit rows of table on disk
+    if (pParse.nErr == 0 && (pTab.aCol[iCol].colFlags & COLFLAG_VIRTUAL) == 0) {
+        dropColumnRows(pParse, pTab, iDb, iCol);
+    }
+}
+
+# Codes the loop that writes each row of pTab, of database iDb, again without its column iCol.
+# C: the last part of sqlite3AlterDropColumn
+safe func dropColumnRows(pParse0: Parse, pTab: Table, iDb: int, iCol: int): void {
+    let pParse = pParse0;
+    # Number of non-virtual columns after drop
+    var nField = 0;
+    let v = getVdbe(pParse).unwrap();
+    let iCur = pParse.nTab;
+    pParse.nTab += 1;
+    openTable(pParse, iCur, iDb, pTab, OP_OpenWrite);
+    let addr = addOp1(v, OP_Rewind, iCur);
+    pParse.nMem += 1;
+    let reg = pParse.nMem;
+    let pPk = if (hasRowid(pTab)) { None } else { primaryKeyIndex(pTab) };
+    match (pPk) {
+        None => {
+            addOp2(v, OP_Rowid, iCur, reg);
+            pParse.nMem += pTab.nCol();
+        }
+        Some(x) => {
+            pParse.nMem += x.aiColumn.len();
+            for (i in 0..x.nKeyCol) {
+                addOp3(v, OP_Column, iCur, i, reg + i + 1);
+            }
+            nField = x.nKeyCol;
+        }
+    }
+    pParse.nMem += 1;
+    let regRec = pParse.nMem;
+    for (i in 0..pTab.nCol()) {
+        if (i == iCol || (pTab.aCol[i].colFlags & COLFLAG_VIRTUAL) != 0) { continue; }
+        var regOut = reg + 1 + nField;
+        match (pPk) {
+            Some(x) => {
+                let iPos = tableColumnToIndex(x, i);
+                let iColPos = tableColumnToIndex(x, iCol);
+                if (iPos < x.nKeyCol) { continue; }
+                regOut = reg + 1 + iPos - (if (iPos > iColPos) { 1 } else { 0 });
+            }
+            None => {}
+        }
+        if (i == pTab.iPKey) {
+            addOp2(v, OP_Null, 0, regOut);
+        } else {
+            let pCol = pTab.aCol[i];
+            let aff = pCol.affinity;
+            if (aff == SQLITE_AFF_REAL) {
+                pCol.affinity = SQLITE_AFF_NUMERIC;
+            }
+            exprCodeGetColumnOfTable(pParse, pTab, iCur, i, regOut);
+            pCol.affinity = aff;
+        }
+        nField += 1;
+    }
+    if (nField == 0) {
+        # dbsqlfuzz 5f09e7bcc78b4954d06bf9f2400d7715f48d1fef
+        pParse.nMem += 1;
+        addOp2(v, OP_Null, 0, reg + 1);
+        nField = 1;
+    }
+    addOp3(v, OP_MakeRecord, reg + 1, nField, regRec);
+    match (pPk) {
+        Some(x) => { addOp4Int(v, OP_IdxInsert, iCur, regRec, reg + 1, x.nKeyCol); }
+        None => { addOp3(v, OP_Insert, iCur, regRec, reg); }
+    }
+    changeP5(v, OPFLAG_SAVEPOSITION);
+
+    addOp2(v, OP_Next, iCur, addr + 1);
+    jumpHere(v, addr);
+}
+
+# Register built-in functions used to help implement ALTER TABLE
 # C: sqlite3AlterFunctions
 pub safe func alterFunctions(): void {
     var a: list[FuncDef] = [];

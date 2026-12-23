@@ -8012,11 +8012,291 @@ static void katBtree(const char *zFile){
          "# and a hash (\"< io\"), the state of each open b-tree (\"< bt\") and cursor (\"< cu\") and the memory in\n"
          "# use (\"< mem\"), the last three when they changed\n");
 }
+
+/* ATTACH and DETACH (attach.c's attachFunc and detachFunc, E13 s2) and sqlite3ParseUri, on the kv VFS.
+**
+**   u flags hexuri                        sqlite3ParseUri(0, uri), then: rc flags vfs hexname hexerr ("-" empty; "!"
+**                                         NULL). The name goes on to the end of its query parameters.
+**   file name hexcontent                  a file of the kv VFS, for all the cases
+**   case                                  a new connection
+**   > command                             then "< rc hexmessage" ("<p" if the statement was not compiled, as the
+**                                         schemas could not be read), and the state: a line "s" for each database and one
+**                                         "o" for each of its tables, indexes and triggers
+*/
+static void kaHex(const char *z){
+  if( z==0 ){ printf(" !"); return; }
+  printf(" ");
+  hexStr(z, (int)strlen(z));
+}
+/* A file name with its URI parameters */
+static void kaFilename(const char *z){
+  const char *zEnd;
+  if( z==0 ){ printf(" !"); return; }
+  zEnd = z + strlen(z) + 1;
+  while( zEnd[0] ){
+    zEnd += strlen(zEnd) + 1;
+    zEnd += strlen(zEnd) + 1;
+  }
+  printf(" ");
+  hexStr(z, (int)(zEnd - z));
+}
+static void kaUri(unsigned flags, const char *zUri){
+  sqlite3_vfs *pVfs = 0;
+  char *zFile = 0, *zErr = 0;
+  int rc;
+  printf("u %u", flags);
+  kaHex(zUri);
+  rc = sqlite3ParseUri(0, zUri, &flags, &pVfs, &zFile, &zErr);
+  printf(" %d %u %s", rc, flags, pVfs ? pVfs->zName : "!");
+  kaFilename(zFile);
+  kaHex(zErr);
+  printf("\n");
+  sqlite3_free(zErr);
+  sqlite3_free_filename(zFile);
+}
+static void kaMust(sqlite3 *db, const char *zSql){
+  char *zErr = 0;
+  if( sqlite3_exec(db, zSql, 0, 0, &zErr)!=SQLITE_OK ){ fprintf(stderr, "kat attach: %s: %s\n", zSql, zErr); exit(1); }
+}
+/* Makes the file zName with the statements zSql, then sets n bytes at iOff to those of a */
+static void kaFile(const char *zName, const char *zSql, int iOff, const char *a, int n){
+  sqlite3 *db;
+  KvFile *p;
+  int i;
+  sqlite3_open_v2(zName, &db, SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE, "kv");
+  kaMust(db, "PRAGMA page_size=512");
+  kaMust(db, zSql);
+  sqlite3_close(db);
+  p = kvFind(zName);
+  for(i=0; i<n; i++) p->a[iOff+i] = a[i];
+  printf("file %s ", zName);
+  hexStr((const char*)p->a, p->n);
+  printf("\n");
+}
+static void kaState(sqlite3 *db){
+  int i;
+  HashElem *e;
+  for(i=0; i<db->nDb; i++){
+    Db *pDb = &db->aDb[i];
+    Schema *s = pDb->pSchema;
+    printf("s %d", i);
+    kaHex(pDb->zDbSName);
+    if( i>=2 ){
+      Pager *p = sqlite3BtreePager(pDb->pBt);
+      printf(" %d %d %d %d %d", s->schema_cookie, s->file_format, s->enc, s->cache_size, s->schemaFlags);
+      printf(" %d %d %d %d", pDb->safety_level, sqlite3BtreeTxnState(pDb->pBt), sqlite3BtreeSecureDelete(pDb->pBt, -1),
+             sqlite3BtreeGetPageSize(pDb->pBt));
+      printf(" %d %d %d %d %d %d %d %x %d", p->exclusiveMode, p->noSync, p->fullSync, p->extraSync, p->syncFlags,
+             p->walSyncFlags, p->doNotSpill, p->vfsFlags, p->readOnly);
+      /* A negative size (in KiB) gives a number of pages that depends on the size of C's structs */
+      printf(" %d", s->cache_size<=0 ? 0 : p->pPCache->szCache);
+      kaFilename(p->zFilename);
+    }
+    printf("\n");
+    if( s==0 ) continue;
+    for(e=sqliteHashFirst(&s->tblHash); e; e=sqliteHashNext(e)){
+      Table *t = (Table*)sqliteHashData(e);
+      printf("o t"); kaHex(t->zName); printf(" %u %d\n", t->tnum, t->nCol);
+    }
+    for(e=sqliteHashFirst(&s->idxHash); e; e=sqliteHashNext(e)){
+      Index *x = (Index*)sqliteHashData(e);
+      printf("o i"); kaHex(x->zName); printf(" %u %d\n", x->tnum, x->nColumn);
+    }
+    for(e=sqliteHashFirst(&s->trigHash); e; e=sqliteHashNext(e)){
+      Trigger *t = (Trigger*)sqliteHashData(e);
+      printf("o r"); kaHex(t->zName); printf(" %d\n", sqlite3SchemaToIndex(db, t->pTabSchema));
+    }
+  }
+}
+static int kaRow(void *p, int n, char **az, char **azCol){
+  int i;
+  printf("row");
+  for(i=0; i<n; i++) kaHex(az[i]);
+  printf("\n");
+  return 0;
+}
+/* Runs an ATTACH or DETACH statement whose arguments are bound */
+static void kaRun(sqlite3 *db, const char *zSql, const char *z1, const char *z2){
+  sqlite3_stmt *pStmt;
+  int rc;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)!=SQLITE_OK ){
+    /* Reading the schemas failed, before the function ran */
+    printf("<p %d", sqlite3_errcode(db));
+    kaHex(sqlite3_errmsg(db));
+    printf("\n");
+    return;
+  }
+  if( z1 ) sqlite3_bind_text(pStmt, 1, z1, -1, SQLITE_STATIC);
+  if( z2 ) sqlite3_bind_text(pStmt, 2, z2, -1, SQLITE_STATIC);
+  sqlite3_step(pStmt);
+  rc = sqlite3_finalize(pStmt);
+  printf("< %d", rc);
+  kaHex(rc ? sqlite3_errmsg(db) : "");
+  printf("\n");
+}
+static void katAttach(void){
+  static const char *azUri[] = {
+    "", "a.db", "file:a.db", "file", "FILE:a.db", "file:", "file:/a/b", "file:///a/b", "file://localhost/a/b",
+    "file://localhostx/a", "file://host/a", "file://", "file:///", "file://localhost", "file:a%20b%2", "file:a%2fb%Aac%zz",
+    "file:a%00b?x=1", "file:a?x%00y=1&z=2", "file:a?x=1%00y&z=2", "file:a?%00=1", "file:a#frag?mode=ro", "file:a%00b#c?x=1", "file:a?x%00y#z=1&b=2", "file:a?x=1#mode=ro",
+    "file:a?", "file:a?&", "file:a?=v", "file:a?=v&b=c", "file:a?b", "file:a?b&c", "file:a?b=", "file:a?b=c=d&e=f?g",
+    "file:a?mode=ro", "file:a?mode=rw", "file:a?mode=rwc", "file:a?mode=memory", "file:a?mode=RO", "file:a?mode=",
+    "file:a?mode", "file:a?cache=shared", "file:a?cache=private", "file:a?cache=x", "file:a?vfs=kv", "file:a?vfs=nosuch",
+    "file:a?vfs=", "file:a?vfs=kv&vfs=nosuch", "file:a?mode=ro&cache=private&x=y&vfs=kv", "file:a?mode=rw&mode=rwc",
+    "file:a?mode=ro&mode=rw", "file:a?mode=ro#", "file:a?&&b=c", "file:%61?%6dode=%72o", "file:a?mode=rw&", "file:a?b=c&=d&e=f",
+    "file:a%3Fb?c%3dd=e%26f", "file:?mode=ro", "a.db?mode=ro", "file:a?modex=ro&mod=1&caches=1&vfsx=2", 0
+  };
+  static const unsigned aFlags[] = { SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE,
+    SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI, SQLITE_OPEN_READONLY|SQLITE_OPEN_URI,
+    SQLITE_OPEN_READWRITE|SQLITE_OPEN_URI|SQLITE_OPEN_SHAREDCACHE };
+  /* "=" opens the main database: its flags and file. "a": ATTACH file AS name; "d": DETACH name; "-" is NULL. "t": makes
+  ** a temp object. "b", "c": opens a transaction on a database, commits it. "f": makes a call of the VFS fail. "m":
+  ** reopens a database as a MemDB. The others are settings. */
+  static const char *azCmd[] = {
+    "=|6|main.db", "a|one.db|x", "a|one.db|y", "a|two.db|X", "a|two.db|main", "a|two.db|TEMP", "a|two.db|temp", "d|nosuch",
+      "d|main", "d|temp", "d|x", "a|two.db|x", "d|Y", "d|y", "a|one.db|z", "d|-", "a|-|-", "d|", "a|one.db|", "d|-",
+    "=|6|main.db", "a|new.db|n", "a|:memory:|m1", "a|:memory:|m2", "a||e", "a|empty.db|z", "d|m1", "d|e", "d|n", "d|z",
+    "=|6|main.db", "a|one.db|x", "a|junk.db|j", "a|one.db|y", "a|utf16.db|u", "a|fmt.db|f", "a|bad.db|b", "a|root.db|r",
+      "a|hdr.db|h", "a|noenc.db|e", "a|old.db|o", "a|type.db|t", "a|one.db|z", "a|cache.db|c", "a|hdr0.db|h0",
+    "=|6|utf16.db", "a|one.db|x", "a|utf16.db|y", "a|utf16be.db|z", "a|noenc.db|n", "a|new2.db|w",
+    "=|6|main.db", "limit|2", "a|one.db|a1", "a|two.db|a2", "a|one.db|a3", "d|a1", "a|one.db|a3", "limit|0", "a|one.db|a4",
+    "=|6|main.db", "lock|1", "a|one.db|x", "lock|0", "a|one.db|y", "secure|1", "a|one.db|z", "secure|2", "a|one.db|w",
+      "a|:memory:|m",
+    "=|6|main.db", "sync|fullfsync", "a|one.db|x", "sync|checkpoint_fullfsync", "a|one.db|y", "sync|cache_spill",
+      "a|one.db|z",
+    "=|6|main.db", "a|one.db|x", "a|two.db|y", "b|2", "d|x", "d|y", "c|2", "d|x",
+    "=|6|main.db", "a|one.db|x", "a|two.db|y", "t|CREATE TEMP TRIGGER g1 AFTER INSERT ON x.t1 BEGIN SELECT 1; END",
+      "t|CREATE TEMP TRIGGER g2 AFTER INSERT ON y.b1 BEGIN SELECT 1; END",
+      "t|CREATE TEMP TRIGGER g3 AFTER INSERT ON main.m BEGIN SELECT 1; END", "d|x", "d|y",
+    "=|6|main.db", "a|one.db|x", "f|open|1|14", "a|two.db|y", "f|read|1|266", "a|two.db|y", "f|read|2|266", "a|two.db|y",
+      "f|read|3|266", "a|two.db|y", "f|lock|1|5", "a|two.db|y", "a|two.db|y", "f|read|1|3082", "a|one.db|z",
+    "=|6|main.db", "a|file:one.db|x", "a|nodir/verylongnameverylongnameverylongnameverylongnameverylongname|l",
+    "=|66|file:main.db", "a|file:one.db?mode=ro|x", "a|file:nosuch.db?mode=ro|y", "a|file:nosuch.db?mode=rw|y",
+      "a|file:mm?mode=memory&cache=private|m", "a|file:one.db?mode=zz|y", "a|file:one.db?vfs=nosuch|y",
+      "a|file:one.db?vfs=kv&k=v|y", "a|file://host/x|z", "a|file:%6fne.db|z", "a|ro.db|r",
+    "=|65|file:main.db", "a|one.db|x", "a|file:one.db?mode=rw|y", "a|nosuch3.db|z",
+    "=|6|main.db", "a|one.db|x", "a|two.db|y", "m|2", "secure|1", "m|3", "a|one.db|z", "d|x",
+    0
+  };
+  sqlite3 *db = 0;
+  int i, j;
+  sqlite3_initialize();
+  sqlite3_vfs_register(&kvVfs, 0);
+  kvLogDigest = 1;
+  printf("# ATTACH and DETACH, and the parsing of file names (oracle/kat): see katAttach in kat.c\n");
+  for(j=0; j<(int)(sizeof(aFlags)/sizeof(aFlags[0])); j++){
+    for(i=0; azUri[i]; i++) kaUri(aFlags[j], azUri[i]);
+  }
+  sqlite3GlobalConfig.bOpenUri = 1;
+  printf("uri 1\n");
+  for(i=0; azUri[i]; i++) if( i%5==0 ) kaUri(aFlags[0], azUri[i]);
+  sqlite3GlobalConfig.bOpenUri = 0;
+  printf("uri 0\n");
+  kaFile("/main.db", "CREATE TABLE m(a, b UNIQUE); CREATE TABLE m2(x);", 0, 0, 0);
+  kaFile("/one.db", "PRAGMA cache_size=100; CREATE TABLE t1(a INTEGER PRIMARY KEY, b, c); CREATE INDEX i1 ON t1(b, c);"
+     "CREATE TABLE t2(x PRIMARY KEY, y); CREATE VIEW v AS SELECT * FROM t1; CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;"
+     "CREATE TABLE \"it's a long name, longer than a quarter of the page, so that its row of the schema table overflows onto a page"
+     " of its own, which the reader has to follow to the end of it to have the whole of the text of the statement\"(aaaaaaaaaaaaaaaaaaaa,"
+     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, ccccccccccccccccccccccccccccccccccccccc, ddddddddddddddddddddddddddddddddddddd);", 0, 0, 0);
+  kaFile("/two.db", "CREATE TABLE b1(k); CREATE TABLE b2(k); CREATE TABLE b3(k); CREATE TABLE b4(k); CREATE TABLE b5(k);"
+     "CREATE TABLE b6(k); CREATE TABLE b7(k); CREATE TABLE b8(k); CREATE TABLE b9(k); CREATE TABLE b10(k);", 0, 0, 0);
+  kaFile("/utf16.db", "PRAGMA encoding='UTF-16le'; CREATE TABLE w(a, \"\303\251\"); CREATE INDEX wi ON w(a);", 0, 0, 0);
+  kaFile("/utf16be.db", "PRAGMA encoding='UTF-16be'; CREATE TABLE w(a);", 0, 0, 0);
+  kaFile("/junk.db", "CREATE TABLE a(a);", 0, "This is not a database", 22);
+  kaFile("/fmt.db", "CREATE TABLE a(a);", 44, "\0\0\0\5", 4);
+  kaFile("/old.db", "CREATE TABLE a(a);", 44, "\0\0\0\1", 4);
+  kaFile("/noenc.db", "CREATE TABLE a(a);", 56, "\0\0\0\0", 4);
+  kaFile("/cache.db", "CREATE TABLE a(a);", 48, "\377\377\377\0", 4);
+  kaFile("/bad.db", "CREATE TABLE a(a); CREATE TABLE b(b); PRAGMA writable_schema=ON;"
+     "UPDATE sqlite_schema SET sql='CREATE TABLE b(b' WHERE name='b';", 0, 0, 0);
+  kaFile("/root.db", "CREATE TABLE a(a); CREATE TABLE b(b); PRAGMA writable_schema=ON;"
+     "UPDATE sqlite_schema SET rootpage=99 WHERE name='b';", 0, 0, 0);
+  kaFile("/type.db", "CREATE TABLE a(a); CREATE TABLE b(b); PRAGMA writable_schema=ON;"
+     "UPDATE sqlite_schema SET rootpage=NULL, name=x'6200', type=12 WHERE name='b';", 0, 0, 0);
+  kaFile("/empty.db", "SELECT 1", 0, 0, 0);
+  kaFile("/ro.db", "CREATE TABLE ro(a);", 0, 0, 0);
+  /* The record of the only row begins 2 bytes after its cell: its header's size is made too large, then 0 */
+  kaFile("/hdr.db", "CREATE TABLE a(a);", 0, 0, 0);
+  {
+    KvFile *p = kvFind("/hdr.db");
+    int iCell = p->a[108]*256 + p->a[109];
+    printf("patch /hdr.db %d 8\n", iCell+2);
+    p->a[iCell+2] = 8;
+  }
+  kaFile("/hdr0.db", "CREATE TABLE a(a);", 0, 0, 0);
+  {
+    KvFile *p = kvFind("/hdr0.db");
+    int iCell = p->a[108]*256 + p->a[109];
+    printf("patch /hdr0.db %d 0\n", iCell+2);
+    p->a[iCell+2] = 0;
+  }
+  kvFind("/ro.db")->bReadonly = 1;
+  printf("readonly /ro.db\n");
+  for(i=0; azCmd[i]; i++){
+    char z[300];
+    char *a[4] = { 0, 0, 0, 0 };
+    int n = 0;
+    char *p = z;
+    snprintf(z, sizeof(z), "%s", azCmd[i]);
+    a[n++] = z;
+    while( *p && n<4 ){
+      if( *p=='|' && !(z[0]=='t' && n>1) ){ *p = 0; a[n++] = p+1; }
+      p++;
+    }
+    for(j=1; j<n; j++) if( strcmp(a[j], "-")==0 ) a[j] = 0;
+    if( z[0]=='=' ){
+      if( db ) sqlite3_close(db);
+      printf("case %s %s\n", a[1], a[2]);
+      sqlite3_open_v2(a[2], &db, atoi(a[1]), "kv");
+      kaMust(db, "SELECT * FROM sqlite_schema");
+      kaState(db);
+      continue;
+    }
+    printf("> %s\n", azCmd[i]);
+    if( strcmp(z, "a")==0 ) kaRun(db, "ATTACH ?1 AS ?2", a[1], a[2]);
+    else if( strcmp(z, "d")==0 ) kaRun(db, "DETACH ?1", a[1], 0);
+    else if( strcmp(z, "limit")==0 ){ sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, atoi(a[1])); continue; }
+    else if( strcmp(z, "lock")==0 ){ db->dfltLockMode = atoi(a[1]); continue; }
+    else if( strcmp(z, "secure")==0 ){ sqlite3BtreeSecureDelete(db->aDb[0].pBt, atoi(a[1])); continue; }
+    else if( strcmp(z, "sync")==0 ){
+      db->flags ^= strcmp(a[1], "fullfsync")==0 ? SQLITE_FullFSync : strcmp(a[1], "cache_spill")==0 ? SQLITE_CacheSpill
+                 : SQLITE_CkptFullFSync;
+      continue;
+    }
+    else if( strcmp(z, "b")==0 ){ sqlite3BtreeBeginTrans(db->aDb[atoi(a[1])].pBt, 0, 0); continue; }
+    else if( strcmp(z, "c")==0 ){ sqlite3BtreeCommit(db->aDb[atoi(a[1])].pBt); continue; }
+    else if( strcmp(z, "f")==0 ){
+      snprintf(kvFailOp, sizeof(kvFailOp), "%s", a[1]);
+      kvFailN = atoi(a[2]);
+      kvFailRc = atoi(a[3]);
+      kvFailPersist = 0;
+      continue;
+    }
+    else if( strcmp(z, "t")==0 ){
+      kaMust(db, a[1]);
+      sqlite3_exec(db, "SELECT * FROM temp.sqlite_schema ORDER BY rowid", kaRow, 0, 0);
+    }
+    else if( strcmp(z, "m")==0 ){
+      sqlite3_stmt *pStmt;
+      int rc;
+      sqlite3_prepare_v2(db, "ATTACH x AS main", -1, &pStmt, 0);
+      db->init.iDb = (u8)atoi(a[1]);
+      db->init.reopenMemdb = 1;
+      sqlite3_step(pStmt);
+      db->init.reopenMemdb = 0;
+      rc = sqlite3_finalize(pStmt);
+      printf("< %d -\n", rc);
+    }
+    kaState(db);
+  }
+  sqlite3_close(db);
+}
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
   sqlite3_initialize();
   sqlite3_test_control(SQLITE_TESTCTRL_USELONGDOUBLE, 0);
+  if( strcmp(argv[1], "attach")==0 ){ katAttach(); return 0; }
   if( strcmp(argv[1], "varint")==0 ){ katVarint(); return 0; }
   if( strcmp(argv[1], "atof")==0 ){ katAtoF(); return 0; }
   if( strcmp(argv[1], "atoi")==0 ){ katAtoi(); return 0; }

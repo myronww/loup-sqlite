@@ -890,7 +890,7 @@ static void katDropTrigger(Parse *pParse, SrcList *pName, int noErr){
   sqlite3SrcListDelete(pParse->db, pName);
 }
 static void katAttach(Parse *pParse, Expr *p, Expr *pDbname, Expr *pKey){
-  if( KAT_PASS(pParse) ){ sqlite3Attach(pParse, p, pDbname, pKey); return; }
+  if( KAT_DDL(pParse) ){ sqlite3Attach(pParse, p, pDbname, pKey); return; }
   recCall("sqlite3Attach");
   recExpr("p", p);
   recExpr("pDbname", pDbname);
@@ -900,7 +900,7 @@ static void katAttach(Parse *pParse, Expr *p, Expr *pDbname, Expr *pKey){
   sqlite3ExprDelete(pParse->db, pKey);
 }
 static void katDetach(Parse *pParse, Expr *pDbname){
-  if( KAT_PASS(pParse) ){ sqlite3Detach(pParse, pDbname); return; }
+  if( KAT_DDL(pParse) ){ sqlite3Detach(pParse, pDbname); return; }
   recCall("sqlite3Detach");
   recExpr("pDbname", pDbname);
   sqlite3ExprDelete(pParse->db, pDbname);
@@ -919,32 +919,32 @@ static void katAnalyze(Parse *pParse, Token *pName1, Token *pName2){
   recTok("pName2", pName2);
 }
 static void katAlterRenameTable(Parse *pParse, SrcList *pSrc, Token *pName){
-  if( KAT_PASS(pParse) ){ sqlite3AlterRenameTable(pParse, pSrc, pName); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AlterRenameTable(pParse, pSrc, pName); return; }
   recCall("sqlite3AlterRenameTable");
   recSrcList("pSrc", pSrc);
   recTok("pName", pName);
   sqlite3SrcListDelete(pParse->db, pSrc);
 }
 static void katAlterFinishAddColumn(Parse *pParse, Token *pColDef){
-  if( KAT_PASS(pParse) ){ sqlite3AlterFinishAddColumn(pParse, pColDef); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AlterFinishAddColumn(pParse, pColDef); return; }
   recCall("sqlite3AlterFinishAddColumn");
   recTok("pColDef", pColDef);
 }
 static void katAlterDropColumn(Parse *pParse, SrcList *pSrc, const Token *pName){
-  if( KAT_PASS(pParse) ){ sqlite3AlterDropColumn(pParse, pSrc, pName); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AlterDropColumn(pParse, pSrc, pName); return; }
   recCall("sqlite3AlterDropColumn");
   recSrcList("pSrc", pSrc);
   recTok("pName", pName);
   sqlite3SrcListDelete(pParse->db, pSrc);
 }
 static void katAlterBeginAddColumn(Parse *pParse, SrcList *pSrc){
-  if( KAT_PASS(pParse) ){ sqlite3AlterBeginAddColumn(pParse, pSrc); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AlterBeginAddColumn(pParse, pSrc); return; }
   recCall("sqlite3AlterBeginAddColumn");
   recSrcList("pSrc", pSrc);
   sqlite3SrcListDelete(pParse->db, pSrc);
 }
 static void katAlterRenameColumn(Parse *pParse, SrcList *pSrc, Token *pOld, Token *pNew){
-  if( KAT_PASS(pParse) ){ sqlite3AlterRenameColumn(pParse, pSrc, pOld, pNew); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AlterRenameColumn(pParse, pSrc, pOld, pNew); return; }
   recCall("sqlite3AlterRenameColumn");
   recSrcList("pSrc", pSrc);
   recTok("pOld", pOld);

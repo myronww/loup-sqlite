@@ -1,0 +1,422 @@
+@mode(host.scripted)
+
+# Tests of the functions behind ATTACH and DETACH (sqlite.compile.attachfuncs, attach.c's attachFunc and detachFunc,
+# E13 s2), of reading an attached database's schema from its file (sqlite.compile.prepare), and of the parsing of file
+# names (sqlite.api.uri, main.c's sqlite3ParseUri). Known answers come from C SQLite 3.46.0 (tests/data/attach.kat;
+# oracle/kat/kat.c katAttach, whose first comment gives the format): C made database files on the test VFS
+# (tests/kvfs.lphc), some of them damaged, and then attached and detached them in several connections. The port opens
+# the same files, makes the same calls, and compares each result and the state of the connection after it: its
+# databases, their settings and pagers, and the objects of their schemas.
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_OPEN_MAIN_DB);
+from sqlite.db import (Sqlite3, DbBtree, newConnection, schemaToIndex, SQLITE_CacheSpill);
+from sqlite.api.main import (errStr);
+from sqlite.api.uri import (ParsedUri, parseUri, freeFilename, configUri);
+from sqlite.funcs.core import (registerBuiltinFunctions);
+from sqlite.parse.context import (Parse);
+from sqlite.compile.attachfuncs import (registerAttachFunctions);
+from sqlite.compile.build import (readSchema, schemaClear);
+from sqlite.compile.prepare import (installCompiler);
+from sqlite.btree.btree import (BtreeOut, btreeOpen, btreeClose, btreeCommit, btreeBeginTransaction, btreeTxnState,
+                                btreePager, btreeSecureDelete, btreeGetPageSize);
+from sqlite.btree.btreeint import (btreeOfDb, dbBtree);
+from sqlite.pager.pcache1 import (configPagecache, configCoreMutex);
+from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
+from sqlite.mem.malloc import (mallocEnd, memoryUsed);
+from sqlite.os.memdb import (memdbInit);
+from sqlite.os.os import (Sqlite3Vfs, vfsFind, vfsRegister, vfsUnregister);
+from sqlite.tests.kvfs import (KvFile, kvVfs, kvReset, kvSetQuiet, kvCreate, kvFind, kvSetFail, hexOf, textOf);
+from sqlite.util.bytes import (fromList, putByte, textBytes);
+from sqlite.vdbe.vdbemem import (Mem, MEM_Null, memInit, memRelease, memSetStr, xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (callStep, valueTextUtf8);
+from debug.assert import (expectEq);
+from io.fs import (readText);
+
+func katLines(name: string): list[string] {
+    var out: list[string] = [];
+    for (line in readText("tests/data/" + name).split("\n")) {
+        if (line.len() > 0 && !line.startsWith("#")) {
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+func hexDigit(c: string): int {
+    return "0123456789abcdef".indexOf(c);
+}
+
+func fromHex(h: string): list[uint8] {
+    var out: list[uint8] = [];
+    if (h == "-") {
+        return out;
+    }
+    var i = 0;
+    while (i + 1 < h.len()) {
+        out.push((hexDigit(h[i : i + 1]) * 16 + hexDigit(h[i + 1 : i + 2])) as uint8);
+        i += 2;
+    }
+    return out;
+}
+
+func toHex(b: list[uint8]): string {
+    if (b.len() == 0) {
+        return "-";
+    }
+    let digits = "0123456789abcdef";
+    var s = "";
+    for (x in b) {
+        let v = x as int;
+        s = s + digits[v // 16 : v // 16 + 1] + digits[v % 16 : v % 16 + 1];
+    }
+    return s;
+}
+
+func decimal(s: string): int {
+    var v = 0;
+    for (i in 0..s.len()) {
+        v = v * 10 + "0123456789".indexOf(s[i : i + 1]);
+    }
+    return v;
+}
+
+func bit(b: bool): string {
+    return if (b) { "1" } else { "0" };
+}
+
+func optHex(z: Option[list[uint8]]): string {
+    match (z) {
+        Some(b) => { return toHex(b); }
+        None => {}
+    }
+    return "!";
+}
+
+# A file name, with its URI parameters but not the zeros after them, as C's kaFilename writes it.
+func filenameHex(z: list[uint8]): string {
+    var i = 0;
+    while (i < z.len() && z[i] != 0) { i += 1; }
+    i += 1;
+    while (i < z.len() && z[i] != 0) {
+        for (k in 0..2) {
+            while (z[i] != 0) { i += 1; }
+            i += 1;
+        }
+    }
+    return toHex(if (i <= z.len()) { z[0 : i] } else { z + [0 as uint8] });
+}
+
+# As sqlite3_initialize does, with the test VFS under two names: "unix", which is C's default, and "kv".
+func initialize(): void {
+    safe {
+        pcacheShutdown();
+        mallocEnd();
+        configCoreMutex(true);
+        configPagecache(false, 0, 20);
+        pcacheInitialize();
+    }
+    registerBuiltinFunctions();
+    safe {
+        installCompiler();
+        registerAttachFunctions();
+        kvReset();
+        kvSetQuiet(true);
+        let pUnix = kvVfs();
+        pUnix.zName = textBytes("unix");
+        vfsRegister(pUnix, true);
+        vfsRegister(kvVfs(), false);
+        memdbInit();
+    }
+}
+
+# Takes the VFSes that initialize registered away again: the tests of other modules list them.
+func cleanup(): void {
+    safe {
+        for (z in ["unix", "kv", "memdb"]) {
+            match (vfsFind(Some(textBytes(z)))) {
+                Some(v) => { vfsUnregister(v); }
+                None => {}
+            }
+        }
+        kvReset();
+    }
+}
+
+func test_parse_uri(): void {
+    initialize();
+    var n = 0;
+    for (line in katLines("attach.kat")) {
+        let f = line.split(" ");
+        safe {
+            if (f[0] == "uri") { configUri(f[1] == "1"); }
+            if (f[0] != "u") { continue; }
+            let nUsed = memoryUsed();
+            let p = ParsedUri(decimal(f[1]));
+            let rc = parseUri(None, fromHex(f[2]), p);
+            var zVfs = "!";
+            match (p.pVfs) {
+                Some(v) => { zVfs = textOf(v.zName); }
+                None => {}
+            }
+            var zFile = "!";
+            match (p.zFile) {
+                Some(z) => { zFile = filenameHex(z); }
+                None => {}
+            }
+            expectEq(str(rc) + " " + str(p.flags) + " " + zVfs + " " + zFile + " " + optHex(p.zErrMsg),
+                     f[3] + " " + f[4] + " " + f[5] + " " + f[6] + " " + f[7], line);
+            expectEq(memoryUsed() > nUsed, rc == 0, line + ": the name is charged");
+            freeFilename(p);
+            expectEq(memoryUsed(), nUsed, line + ": memory");
+        }
+        n += 1;
+    }
+    expectEq(n, 244, "names");
+    cleanup();
+}
+
+# Opens the main database: a new connection, as sqlite3_open_v2 makes one.
+func openMain(zName: string, flags: int): Sqlite3 {
+    let db = newConnection();
+    safe {
+        db.zVfs = Some(textBytes("kv"));
+        db.openFlags = flags;
+        let p = ParsedUri(flags);
+        expectEq(parseUri(db.zVfs, textBytes(zName), p), 0, zName);
+        let po = BtreeOut();
+        expectEq(btreeOpen(p.pVfs.unwrap(), p.zFile, db, po, 0, p.flags | SQLITE_OPEN_MAIN_DB), 0, zName);
+        freeFilename(p);
+        let pDb = db.aDb[0];
+        match (po.p) {
+            Some(bt) => {
+                let o: Option[DbBtree] = Some(bt);
+                pDb.pBt = o;
+            }
+            None => {}
+        }
+        pDb.hasBt = true;
+        pDb.ownsFile = true;
+        expectEq(readSchema(Parse(db)), 0, zName + ": schema");
+    }
+    return db;
+}
+
+func closeAll(db: Sqlite3): void {
+    safe {
+        for (i in 0..db.aDb.len()) {
+            let pDb = db.aDb[i];
+            if (pDb.pBt != None) {
+                btreeClose(dbBtree(pDb));
+                pDb.pBt = None;
+            }
+        }
+    }
+}
+
+# The state of the connection, as C's kaState writes it.
+func stateOf(db: Sqlite3): list[string] {
+    var out: list[string] = [];
+    for (i in 0..db.aDb.len()) {
+        let pDb = db.aDb[i];
+        let s = pDb.pSchema;
+        var z = "s " + str(i) + " " + toHex(pDb.zDbSName);
+        if (i >= 2) {
+            safe {
+                let bt = dbBtree(pDb);
+                let p = btreePager(bt);
+                z = z + " " + str(s.schema_cookie) + " " + str(s.file_format) + " " + str(s.enc) + " "
+                    + str(s.cache_size) + " " + str(s.schemaFlags) + " " + str(pDb.safety_level) + " " + str(btreeTxnState(Some(bt))) + " "
+                    + str(btreeSecureDelete(Some(bt), -1)) + " " + str(btreeGetPageSize(bt));
+                z = z + " " + bit(p.exclusiveMode) + " " + bit(p.noSync) + " " + bit(p.fullSync) + " " + bit(p.extraSync)
+                    + " " + str(p.syncFlags) + " " + str(p.walSyncFlags) + " " + str(p.doNotSpill) + " "
+                    + hexOf(p.vfsFlags) + " " + bit(p.readOnly) + " "
+                    + str(if (s.cache_size <= 0) { 0 } else { p.pPCache.cachesize() }) + " "
+                    + filenameHex(p.zFilename);
+            }
+        }
+        out.push(z);
+        var e = s.tblHash.firstElem();
+        while (e >= 0) {
+            let t = s.tblHash.elemData(e);
+            out.push("o t " + toHex(t.zName) + " " + str(t.tnum) + " " + str(t.nCol()));
+            e = s.tblHash.nextElem(e);
+        }
+        e = s.idxHash.firstElem();
+        while (e >= 0) {
+            let x = s.idxHash.elemData(e);
+            out.push("o i " + toHex(x.zName) + " " + str(x.tnum) + " " + str(x.nColumn));
+            e = s.idxHash.nextElem(e);
+        }
+        e = s.trigHash.firstElem();
+        while (e >= 0) {
+            let t = s.trigHash.elemData(e);
+            out.push("o r " + optHex(t.zName) + " " + str(schemaToIndex(db, t.pTabSchema)));
+            e = s.trigHash.nextElem(e);
+        }
+    }
+    return out;
+}
+
+# The argument z of a statement: "-" is NULL.
+safe func argOf(db: Sqlite3, z: string): Mem {
+    let m = memInit(Some(db), MEM_Null);
+    if (z != "-") {
+        let b = textBytes(z);
+        memSetStr(edits: m, Some(fromList(b)), 0, b.len(), SQLITE_UTF8, xdelTransient());
+    }
+    return m;
+}
+
+safe func releaseAll(argv: list[Mem]): void {
+    for (i in 0..argv.len()) {
+        memRelease(edits: argv[i]);
+    }
+}
+
+# Runs ATTACH or DETACH as its statement does: the schemas are read, then its function is called. The result code and
+# the message.
+safe func runFunction(db0: Sqlite3, zFunc: string, argv: list[Mem]): string {
+    let db = db0;
+    if (!db.initReopenMemdb) {
+        let pParse = Parse(db);
+        let rcRead = readSchema(pParse);
+        if (rcRead != 0) {
+            releaseAll(argv);
+            return "<p " + str(rcRead & 0xFF) + " " + optHex(pParse.zErrMsg);
+        }
+    }
+    let ctx = Sqlite3Context();
+    let pOut = memInit(Some(db), MEM_Null);
+    ctx.pOut = Some(pOut);
+    ctx.enc = SQLITE_UTF8;
+    ctx.argc = argv.len();
+    ctx.argv = argv;
+    callStep(zFunc, ctx, argv.len(), argv);
+    var z = "< 0 -";
+    if (db.mallocFailed) {
+        # As sqlite3ApiExit does
+        db.mallocFailed = false;
+        z = "< 7 " + toHex(textBytes(errStr(7)));
+    } else if (ctx.isError != 0) {
+        # What the statement gives for the function's error is its text in UTF-8, or that of the code.
+        valueTextUtf8(edits: pOut);
+        z = "< " + str(ctx.isError & 0xFF) + " " + toHex(pOut.z.d[pOut.zOff : pOut.zOff + pOut.n]);
+    }
+    memRelease(edits: pOut);
+    releaseAll(argv);
+    return z;
+}
+
+func test_attach_and_detach(): void {
+    initialize();
+    var db: Option[Sqlite3] = None;
+    let lines = katLines("attach.kat");
+    var i = 0;
+    var nRun = 0;
+    var nSet = 0;
+    var zCase = "";
+    var nUsed = 0;
+    while (i < lines.len()) {
+        let line = lines[i];
+        let f = line.split(" ");
+        i += 1;
+        if (f[0] == "file") {
+            safe {
+                let p = kvCreate(f[1]);
+                p.a = fromList(fromHex(f[2]));
+            }
+            continue;
+        }
+        if (f[0] == "patch") {
+            safe {
+                let p = kvFind(f[1]).unwrap();
+                putByte(edits: p.a, decimal(f[2]), decimal(f[3]));
+            }
+            continue;
+        }
+        if (f[0] == "readonly") {
+            safe {
+                let p = kvFind(f[1]).unwrap();
+                p.bReadonly = true;
+            }
+            continue;
+        }
+        if (f[0] == "case") {
+            match (db) {
+                Some(d) => {
+                    closeAll(d);
+                    safe { expectEq(memoryUsed(), nUsed, zCase + ": memory once closed"); }
+                }
+                None => {}
+            }
+            zCase = str(i) + " " + line;
+            safe { nUsed = memoryUsed(); }
+            db = Some(openMain(f[2], decimal(f[1])));
+        } else if (f[0] == ">") {
+            let d = db.unwrap();
+            let a = line[2 : line.len()].split("|");
+            safe {
+                if (a[0] == "a") {
+                    expectEq(runFunction(d, "attachFunc", [argOf(d, a[1]), argOf(d, a[2]), argOf(d, "-")]), lines[i],
+                             zCase + ": " + line);
+                } else if (a[0] == "d") {
+                    expectEq(runFunction(d, "detachFunc", [argOf(d, a[1])]), lines[i], zCase + ": " + line);
+                } else if (a[0] == "m") {
+                    # sqlite3_deserialize sets these once the statement is compiled
+                    expectEq(readSchema(Parse(d)), 0, zCase + ": " + line);
+                    d.initReopenMemdb = true;
+                    d.initIDb = decimal(a[1]);
+                    expectEq(runFunction(d, "attachFunc", [argOf(d, "x"), argOf(d, "main"), argOf(d, "-")]), lines[i],
+                             zCase + ": " + line);
+                    d.initReopenMemdb = false;
+                } else if (a[0] == "t") {
+                    # The temp schema, as C holds it after CREATE TEMP TRIGGER
+                    var aRow: list[list[Option[list[uint8]]]] = [];
+                    while (lines[i].startsWith("row ")) {
+                        let r = lines[i].split(" ");
+                        aRow.push([Some(fromHex(r[1])), Some(fromHex(r[2])), Some(fromHex(r[3])), Some(fromHex(r[4])),
+                                   Some(fromHex(r[5]))]);
+                        i += 1;
+                    }
+                    let pTemp = d.aDb[1];
+                    pTemp.hasBt = true;
+                    pTemp.aMeta = [1, 4, 0, 0, 1];
+                    pTemp.aSchemaRow = aRow;
+                    schemaClear(pTemp.pSchema);
+                    expectEq(readSchema(Parse(d)), 0, zCase + ": " + line);
+                    i -= 1;
+                } else {
+                    if (a[0] == "limit") { d.aLimit[7] = decimal(a[1]); }
+                    if (a[0] == "lock") { d.dfltLockMode = decimal(a[1]); }
+                    if (a[0] == "secure") { btreeSecureDelete(btreeOfDb(d.aDb[0]), decimal(a[1])); }
+                    if (a[0] == "sync") {
+                        d.flags = d.flags ^ (if (a[1] == "fullfsync") { 8 } else if (a[1] == "cache_spill") {
+                            SQLITE_CacheSpill } else { 16 });
+                    }
+                    if (a[0] == "b") { btreeBeginTransaction(dbBtree(d.aDb[decimal(a[1])]), 0, None); }
+                    if (a[0] == "c") { btreeCommit(dbBtree(d.aDb[decimal(a[1])])); }
+                    if (a[0] == "f") { kvSetFail(a[1], decimal(a[2]), decimal(a[3]), false); }
+                    nSet += 1;
+                    continue;
+                }
+            }
+            nRun += 1;
+            i += 1;
+            if (lines[i - 1].startsWith("<p")) { continue; }
+        } else {
+            continue;
+        }
+        for (z in stateOf(db.unwrap())) {
+            expectEq(z, lines[i], zCase + ": " + line);
+            i += 1;
+        }
+        expectEq(i == lines.len() || (!lines[i].startsWith("s ") && !lines[i].startsWith("o ")), true,
+                 zCase + ": " + line + ": the end of the state");
+    }
+    closeAll(db.unwrap());
+    safe { expectEq(memoryUsed(), nUsed, zCase + ": memory once closed"); }
+    expectEq(nRun, 102, "calls");
+    expectEq(nSet, 18, "settings");
+    cleanup();
+}

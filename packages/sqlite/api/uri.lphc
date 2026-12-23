@@ -1,0 +1,252 @@
+@mode(host.native)
+
+# sqlite.api.uri: the names of database files, of main.c (SQLite 3.46.0): sqlite3ParseUri, which sqlite3_open_v2 and
+# ATTACH open a file by.
+#
+# C hands back a file name in a block of memory with zeros after it, where the keys and values of a URI's query follow
+# the name. Here the name is a list that holds the same bytes: the name, the keys and the values, each with its
+# terminator, and four zeros. What C allocates for it is charged (decision 0005) until freeFilename() gives it back.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_PERM, SQLITE_OPEN_URI,
+                           SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY,
+                           SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_PRIVATECACHE);
+from sqlite.db import (SQLITE_MAX_LENGTH);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.os.os import (Sqlite3Vfs, vfsFind);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.ctype import (isXdigit, hexToInt);
+from sqlite.util.printf import (PrintfArg, mprintfInternal);
+
+# What parseUri gives back.
+# C: the parameters pFlags, ppVfs, pzFile and pzErrMsg of sqlite3ParseUri
+pub class ParsedUri {
+    pub var flags: int = 0;                          # IN/OUT: SQLITE_OPEN_XXX flags
+    pub var pVfs: Option[Sqlite3Vfs] = None;         # OUT: VFS to use
+    pub var zFile: Option[list[uint8]] = None;       # OUT: Filename component of URI
+    pub var zErrMsg: Option[list[uint8]] = None;     # OUT: Error message (if rc!=SQLITE_OK)
+    pub var charge: int = 0;                         # What the file name is charged
+
+    pub new(flags: int) {
+        this.flags = flags;
+    }
+}
+
+# True if every file name may be a URI, whatever the flags of the open say.
+# C: sqlite3GlobalConfig.bOpenUri (SQLITE_USE_URI, which is 0)
+var gOpenUri: bool = false;
+
+# C: sqlite3_config(SQLITE_CONFIG_URI, bOn)
+pub safe func configUri(bOn: bool): void {
+    gOpenUri = bOn;
+}
+
+# Gives back the file name of a ParsedUri.
+# C: sqlite3_free_filename
+pub safe func freeFilename(p0: ParsedUri): void {
+    let p = p0;
+    memRelease(p.charge);
+    p.charge = 0;
+}
+
+# The byte at z[i], 0 from its end on.
+func at(z: list[uint8], i: int): int {
+    return if (i < z.len()) { z[i] as int } else { 0 };
+}
+
+# The text at z[i], up to its terminator.
+func textAt(z: list[uint8], i: int): list[uint8] {
+    var n = i;
+    while (n < z.len() && z[n] != 0) { n += 1; }
+    return z[i : n];
+}
+
+# C: sqlite3_mprintf
+safe func mprintf(fmt: string, args: list[PrintfArg]): Option[list[uint8]] {
+    return mprintfInternal(SQLITE_MAX_LENGTH, fmt, args);
+}
+
+# This function is used to parse both URIs and non-URI filenames passed by the user to API functions sqlite3_open() or
+# sqlite3_open_v2(), and for database URIs specified as part of ATTACH statements.
+#
+# The first argument to this function is the name of the VFS to use (or an empty one to signify the default VFS) if the
+# URI does not contain a "vfs=xxx" query parameter. The second argument contains the URI (or non-URI filename) itself.
+# When this function is called pOut.flags should contain the default flags to open the database handle with. The value
+# stored there may be updated before returning if the URI filename contains "cache=xxx" or "mode=xxx" query parameters.
+#
+# If successful, SQLITE_OK is returned. In this case pOut.pVfs is set to the VFS that should be used to open the
+# database file, and pOut.zFile to the name of the file to open. It is the responsibility of the caller to eventually
+# call freeFilename() to release it.
+#
+# If an error occurs, then an SQLite error code is returned and pOut.zErrMsg may be set to an error message.
+# C: sqlite3ParseUri
+pub safe func parseUri(zDefaultVfs: Option[list[uint8]], zUri: list[uint8], pOut0: ParsedUri): int {
+    let pOut = pOut0;
+    var rc = SQLITE_OK;
+    var zVfs = zDefaultVfs;
+    let nUri = zUri.len();
+    var zFile: list[uint8] = [];
+
+    if (((pOut.flags & SQLITE_OPEN_URI) != 0 || gOpenUri) && nUri >= 5 && zUri[0 : 5] == textBytes("file:")) {
+        # Make sure the SQLITE_OPEN_URI flag is set to indicate to the VFS xOpen method that there may be extra
+        # parameters following the file-name.
+        pOut.flags = pOut.flags | SQLITE_OPEN_URI;
+
+        var nByte = nUri + 8;   # Bytes of space to allocate
+        for (c in zUri) {
+            if (c == 0x26) { nByte += 1; }
+        }
+        pOut.charge = memCharge(nByte);
+        if (pOut.charge == 0) { return SQLITE_NOMEM; }
+
+        var iIn = 5;            # Input character index
+        # Discard the scheme and authority segments of the URI.
+        if (at(zUri, 5) == 0x2F && at(zUri, 6) == 0x2F) {
+            iIn = 7;
+            while (iIn < nUri && zUri[iIn] != 0x2F) { iIn += 1; }
+            if (iIn != 7 && (iIn != 16 || zUri[7 : 16] != textBytes("localhost"))) {
+                pOut.zErrMsg = mprintf("invalid uri authority: %s", [PrintfArg.Text(zUri[7 : iIn])]);
+                rc = SQLITE_ERROR;
+            }
+        }
+        if (rc == SQLITE_OK) {
+            zFile = decodeUri(zUri, iIn);
+            for (i in 0..4) { zFile.push(0); }   # end-of-options + empty journal filenames
+            # Check if there were any options specified that should be interpreted here. Options that are interpreted
+            # here include "vfs" and those that correspond to flags that may be passed to the sqlite3_open_v2() method.
+            var iOpt = textAt(zFile, 0).len() + 1;
+            while (at(zFile, iOpt) != 0 && rc == SQLITE_OK) {
+                let zOpt = textAt(zFile, iOpt);
+                let zVal = textAt(zFile, iOpt + zOpt.len() + 1);
+                if (zOpt == textBytes("vfs")) {
+                    zVfs = Some(zVal);
+                } else {
+                    rc = uriOption(pOut, zOpt, zVal);
+                }
+                iOpt += zOpt.len() + 1 + zVal.len() + 1;
+            }
+        }
+    } else {
+        pOut.charge = memCharge(nUri + 8);
+        if (pOut.charge == 0) { return SQLITE_NOMEM; }
+        zFile = zUri + [0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8];
+        pOut.flags = pOut.flags & (bnot SQLITE_OPEN_URI);
+    }
+
+    if (rc == SQLITE_OK) {
+        pOut.pVfs = vfsFind(zVfs);
+        if (pOut.pVfs == None) {
+            match (zVfs) {
+                Some(v) => { pOut.zErrMsg = mprintf("no such vfs: %s", [PrintfArg.Text(v)]); }
+                None => { pOut.zErrMsg = mprintf("no such vfs: %s", [PrintfArg.Null]); }
+            }
+            rc = SQLITE_ERROR;
+        }
+    }
+    if (rc != SQLITE_OK) {
+        freeFilename(pOut);
+        return rc;
+    }
+    pOut.zFile = Some(zFile);
+    return rc;
+}
+
+# Copy the filename and any query parameters of zUri, which begin at zUri[iIn], into the result. Decode %HH escape
+# codes along the way. The name, and each key and value, ends with a zero.
+#
+# Within this function, variable eState may be set to 0, 1 or 2, depending on the parsing context. As follows:
+#
+#   0: Parsing file-name.
+#   1: Parsing name section of a name=value query parameter.
+#   2: Parsing value section of a name=value query parameter.
+# C: sqlite3ParseUri (its loop over the text)
+func decodeUri(zUri: list[uint8], iFrom: int): list[uint8] {
+    var iIn = iFrom;
+    var zFile: list[uint8] = [];
+    var eState = 0;
+    while (at(zUri, iIn) != 0 && at(zUri, iIn) != 0x23) {
+        var c = at(zUri, iIn);
+        iIn += 1;
+        if (c == 0x25 && isXdigit(at(zUri, iIn)) && isXdigit(at(zUri, iIn + 1))) {
+            c = hexToInt(at(zUri, iIn)) * 16 + hexToInt(at(zUri, iIn + 1));
+            iIn += 2;
+            if (c == 0) {
+                # This branch is taken when "%00" appears within the URI. In this case we ignore all text in the
+                # remainder of the path, name or value currently being parsed. So ignore the current character and skip
+                # to the next "?", "=" or "&", as appropriate.
+                while (!endsUriPart(eState, at(zUri, iIn))) { iIn += 1; }
+                continue;
+            }
+        } else if (eState == 1 && (c == 0x26 || c == 0x3D)) {
+            if (zFile[zFile.len() - 1] == 0) {
+                # An empty option name. Ignore this option altogether.
+                while (at(zUri, iIn) != 0 && at(zUri, iIn) != 0x23 && at(zUri, iIn - 1) != 0x26) { iIn += 1; }
+                continue;
+            }
+            if (c == 0x26) {
+                zFile.push(0);
+            } else {
+                eState = 2;
+            }
+            c = 0;
+        } else if ((eState == 0 && c == 0x3F) || (eState == 2 && c == 0x26)) {
+            c = 0;
+            eState = 1;
+        }
+        zFile.push(c as uint8);
+    }
+    if (eState == 1) { zFile.push(0); }
+    return zFile;
+}
+
+# True if c ends the part of a URI that eState says is being parsed.
+func endsUriPart(eState: int, c: int): bool {
+    if (c == 0 || c == 0x23) { return true; }
+    if (eState == 0) { return c == 0x3F; }
+    if (eState == 1) { return c == 0x3D || c == 0x26; }
+    return c == 0x26;
+}
+
+# Applies the query parameter zOpt=zVal, if it is "cache" or "mode", to pOut.flags.
+# C: sqlite3ParseUri (struct OpenMode)
+safe func uriOption(pOut0: ParsedUri, zOpt: list[uint8], zVal: list[uint8]): int {
+    let pOut = pOut0;
+    var aName: list[string] = [];
+    var aMode: list[int] = [];
+    var zModeType = "";
+    var mask = 0;
+    var limit = 0;
+    if (zOpt == textBytes("cache")) {
+        aName = ["shared", "private"];
+        aMode = [SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_PRIVATECACHE];
+        mask = SQLITE_OPEN_SHAREDCACHE | SQLITE_OPEN_PRIVATECACHE;
+        limit = mask;
+        zModeType = "cache";
+    } else if (zOpt == textBytes("mode")) {
+        aName = ["ro", "rw", "rwc", "memory"];
+        aMode = [SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                 SQLITE_OPEN_MEMORY];
+        mask = SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY;
+        limit = mask & pOut.flags;
+        zModeType = "access";
+    } else {
+        return SQLITE_OK;
+    }
+    var mode = 0;
+    for (i in 0..aName.len()) {
+        if (zVal == textBytes(aName[i])) {
+            mode = aMode[i];
+            break;
+        }
+    }
+    if (mode == 0) {
+        pOut.zErrMsg = mprintf("no such %s mode: %s", [PrintfArg.Text(textBytes(zModeType)), PrintfArg.Text(zVal)]);
+        return SQLITE_ERROR;
+    }
+    if ((mode & (bnot SQLITE_OPEN_MEMORY)) > limit) {
+        pOut.zErrMsg = mprintf("%s mode not allowed: %s",
+                               [PrintfArg.Text(textBytes(zModeType)), PrintfArg.Text(zVal)]);
+        return SQLITE_PERM;
+    }
+    pOut.flags = (pOut.flags & (bnot mask)) | mode;
+    return SQLITE_OK;
+}
