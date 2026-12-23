@@ -8370,8 +8370,8 @@ static void ksRow(sqlite3_stmt *st){
   putchar('\n');
 }
 /* The aggregate zFunc over a window of nWin rows that moves over the rows of zSql, which are its arguments: xStep of
-** each row, xInverse of the one that leaves the window, and xValue; at the end xFinalize. Window functions call them so,
-** and the port has none yet (E17). */
+** each row, xInverse of the one that leaves the window, and xValue; at the end xFinalize, as window functions call
+** them. */
 static void ksWindow(sqlite3 *db, const char *zFunc, int nWin, const char *zSql){
   sqlite3_stmt *st, *stColl;
   int iColl = 0;

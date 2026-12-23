@@ -1055,6 +1055,30 @@ static const ResolveCase aResolveCase[] = {
       0
     }
   },
+  /* Window functions (E17): each SELECT's list of them, with the windows they take their parts from. A window that
+  ** is not there is not among them: sqlite3TreeViewWinFunc reads the function that sqlite3WindowUpdate then left out */
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b, c);"
+    "CREATE VIEW v1 AS SELECT a, sum(b) OVER w AS s FROM t1 WINDOW w AS (ORDER BY c)",
+    {
+      "select row_number() over () from t1",
+      "select a, sum(b) over (partition by c order by a), max(c) over (order by b desc nulls last) from t1",
+      "select sum(b) filter (where a>1) over w, count(*) over w from t1 window w as (partition by c order by a rows 1 preceding)",
+      "select sum(b) over w2, sum(b) over (w order by a) from t1 window w as (partition by c), w2 as (w order by b groups between 1 following and 2 following exclude ties)",
+      "select rank() over w, ntile(3) over w, lag(b, 1, 0) over w from t1 window w as (order by a range between 1 preceding and current row)",
+      "select first_value(b) over (rows between unbounded preceding and unbounded following exclude group) from t1",
+      "select s from v1 where a>1",
+      "select (select sum(a) over (order by x.b) from t1) from t1 as x",
+      "select (select sum(x.a) over () from t1) from t1 as x",
+      "select b, sum(count(*)) over (order by b) from t1 group by b order by rank() over (order by count(*))",
+      "select a from t1 order by sum(a) over ()",
+      "select sum(sum(a) over ()) over () from t1",
+      "select row_number() from t1",
+      "select a from t1 where rank() over ()",
+      "select nosuch(a) over () from t1",
+      "select sum(distinct a) over () from t1",
+      0
+    }
+  },
 };
 
 static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
@@ -4483,6 +4507,32 @@ static const ResolveCase aCodegenCase[] = {
       "]:|alter table t1 rename to n1",
       "]:|alter table t1 drop column b",
       "]:|alter table t1 rename column a to n",
+      0
+    }
+  },
+  /* Window functions (E17): their programs, the analysis of expressions that hold them, and the authorizer's calls.
+  ** oracle/kat/window.cases runs many more. */
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b, c);"
+    "INSERT INTO t1 VALUES(1,'x',5),(2,'y',3),(3,'x',NULL),(4,'x',5),(5,'y',1);"
+    "CREATE INDEX i1 ON t1(b, c);"
+    "CREATE VIEW v1 AS SELECT a, b, sum(c) OVER (PARTITION BY b ORDER BY a) AS s FROM t1;",
+    {
+      "select a, row_number() over () from t1",
+      "select a, sum(c) over (partition by b order by c) from t1",
+      "select a, sum(c) over (order by a rows between 1 preceding and 1 following exclude current row) from t1",
+      "select a, max(c) over (order by a rows 2 preceding), lead(b,1,'q') over (order by a) from t1",
+      "select a, sum(c) over (order by c desc nulls last range between 1 preceding and 2 following) from t1",
+      "select a, rank() over (order by c), rank() over (order by b) from t1 order by a",
+      "select b, sum(count(*)) over (order by b) from t1 group by b",
+      "select * from v1 where b='x' and s>5",
+      "@select a, sum(c) over w from t1 window w as (order by a)",
+      "?select a+1, sum(c) over (order by b), (select max(a) over () from t1) from t1 where a>1",
+      "*select a, sum(c) over (partition by b order by c) from t1",
+      "-select a, sum(1+1) over (order by a) from t1",
+      "+select sum(a) over (order by b), 1+2 from t1",
+      "=select sum(a) over (order by b) from t1",
+      ":insert into t1(b) select sum(a) over (order by a) from t1",
+      ":update t1 set c=(select max(s) from v1)",
       0
     }
   },

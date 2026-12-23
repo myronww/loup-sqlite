@@ -1,5 +1,4 @@
-/* The cases of rename.c. No other object may read a view whose SELECT has a window function: the port resolves window
-** functions only while it renames, until E17. */
+/* The cases of rename.c. */
 static const Case aCase[] = {
   /* 0: tables, constraints, indexes and views */
   {
@@ -29,6 +28,7 @@ static const Case aCase[] = {
     "CREATE VIEW v8 AS SELECT a AS aa, b FROM t1 UNION ALL SELECT x, y FROM t2 EXCEPT SELECT i, a FROM t4 ORDER BY aa, b;"
     "CREATE VIEW v9 AS SELECT row_number() OVER (PARTITION BY a ORDER BY b), sum(c) OVER w, lag(c, 1) OVER (w ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)\n"
     "   FROM t1 WINDOW w AS (PARTITION BY c, d), w2 AS (ORDER BY a DESC);"
+    "CREATE VIEW v18 AS SELECT v9.*, max(c) OVER (ORDER BY v9.\"sum(c) OVER w\") FROM v9, t1 WHERE t1.a=1;"
     "CREATE VIEW v10 AS SELECT (a, b) IN (SELECT x, y FROM t2 WHERE t2.x=t1.c), (SELECT b FROM t1 AS i WHERE i.a=t1.a), CASE a WHEN 1 THEN b ELSE c END,\n"
     "   CAST(a AS TEXT), a BETWEEN b AND c, b LIKE 'x' ESCAPE c, a IS NULL, NOT b FROM t1 WHERE (a,b)<(c,d) AND a IN (1,b) AND rowid>1 AND _rowid_ IS t1.oid;"
     "CREATE VIEW v11 AS SELECT a.b, z.a FROM (SELECT a, b FROM t1) AS a, (t1 AS z LEFT JOIN t4 ON z.a=t4.i) WHERE a.a=z.a;"

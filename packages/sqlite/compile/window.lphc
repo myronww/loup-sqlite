@@ -1,18 +1,21 @@
 @mode(host.native)
 
-# sqlite.compile.window: window.c (SQLite 3.46.0), the parts the parser needs (E11): making a window, its
-# frame and its base, and attaching it to a function call. Copying windows (sqlite3WindowDup) lives in
-# sqlite.compile.expr, which needs it; code generation for window functions comes with E17.
+# sqlite.compile.window: window.c (SQLite 3.46.0), the parts the parser and name resolution need: the
+# table of the built-in window functions; making a window, its frame and its base, and attaching it to a function call;
+# and what follows from the function it is attached to. Copying, comparing and linking windows (sqlite3WindowDup,
+# sqlite3WindowCompare, sqlite3WindowLink) live in sqlite.compile.expr, which needs them; the code generation is in
+# sqlite.compile.windowcode, and the functions' implementations in sqlite.funcs.window.
 
 from sqlite.db import (SQLITE_WindowFunc);
-from sqlite.parse.tokens import (TK_RANGE, TK_CURRENT, TK_PRECEDING, TK_FOLLOWING, TK_NO, TK_NULL, TK_FILTER);
+from sqlite.parse.tokens import (TK_RANGE, TK_CURRENT, TK_PRECEDING, TK_FOLLOWING, TK_NO, TK_NULL, TK_FILTER,
+                                 TK_ROWS, TK_GROUPS, TK_UNBOUNDED, TK_INTEGER);
 from sqlite.parse.token import (Token, tokenText);
 from sqlite.parse.context import (Parse, errorMsg, inRenameObject);
 from sqlite.compile.rename import (renameExprUnmap);
-from sqlite.compile.objects import (Expr, ExprList, Window, Select, EP_WinFunc, EP_FullSize, EP_Distinct, FuncDef,
+from sqlite.compile.objects import (Expr, ExprList, Window, EP_WinFunc, EP_FullSize, EP_Distinct, FuncDef,
                                     SQLITE_FUNC_BUILTIN, SQLITE_FUNC_WINDOW, funcDef);
 from sqlite.compile.callback import (insertBuiltinFuncs);
-from sqlite.compile.expr import (exprIsConstant, exprAlloc, exprListDup);
+from sqlite.compile.expr import (exprIsConstant, exprAlloc, exprStr, exprDup, exprListDup);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.util.util import (strICmp);
@@ -38,7 +41,7 @@ safe func WINDOWFUNCX(name: string, nArg: int, extra: int): FuncDef {
                    name + "ValueFunc", name + "ValueFunc", "noopStepFunc", name);
 }
 
-# Registers the built-in window functions; they come with E17.
+# Registers the built-in window functions that are not also aggregates.
 # C: sqlite3WindowFunctions
 pub safe func windowFunctions(): void {
     var a: list[FuncDef] = [];
@@ -193,19 +196,101 @@ pub safe func windowAttach(pParse: Parse, p0: Option[Expr], pWin0: Option[Window
     }
 }
 
-# Resolving window functions in a SELECT comes with E17: a CHECK constraint, index expression or generated
-# column may not hold one, so reading a schema never gets here.
-# C: sqlite3WindowUpdate (E17)
-pub safe func windowUpdate(pParse: Parse, pList: Option[Window], pWin: Window, pFunc: Option[FuncDef]): void {
-    panic("sqlite.compile.window: sqlite3WindowUpdate comes with E17");
+# This function is called immediately after resolving the function name for a window function within a SELECT statement.
+# Argument pList is a linked list of WINDOW definitions for the current SELECT statement. Argument pFunc is the
+# function definition just resolved and pWin is the Window object representing the associated OVER clause. This function
+# updates the contents of pWin as follows:
+#
+#   * If the OVER clause referred to a named window (as in "max(x) OVER win"), search list pList for a matching WINDOW
+#     definition, and update pWin accordingly. If no such WINDOW clause can be found, leave an error in pParse.
+#
+#   * If the function is a built-in window function that requires the window to be coerced (see "BUILT-IN WINDOW
+#     FUNCTIONS" at the top of sqlite.compile.windowcode), pWin is updated here.
+# C: sqlite3WindowUpdate
+pub safe func windowUpdate(pParse: Parse, pList: Option[Window], pWin0: Window, pFunc: FuncDef): void {
+    let pWin = pWin0;
+    let db = pParse.db;
+    if (pWin.zName != None && pWin.eFrmType == 0) {
+        let p0 = windowFind(pParse, pList, pWin.zName.unwrap());
+        if (p0 == None) { return; }
+        let p = p0.unwrap();
+        pWin.pPartition = exprListDup(p.pPartition, 0);
+        pWin.pOrderBy = exprListDup(p.pOrderBy, 0);
+        pWin.pStart = exprDup(db, p.pStart, 0);
+        pWin.pEnd = exprDup(db, p.pEnd, 0);
+        pWin.eStart = p.eStart;
+        pWin.eEnd = p.eEnd;
+        pWin.eFrmType = p.eFrmType;
+        pWin.eExclude = p.eExclude;
+    } else {
+        windowChain(pParse, pWin, pList);
+    }
+    var nOrderBy = 0;
+    match (pWin.pOrderBy) { Some(l) => { nOrderBy = l.a.len(); } None => {} }
+    if (pWin.eFrmType == TK_RANGE && (pWin.pStart != None || pWin.pEnd != None) && nOrderBy != 1) {
+        errorMsg(pParse, "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression", []);
+    } else if ((pFunc.funcFlags & SQLITE_FUNC_WINDOW) != 0) {
+        if (pWin.pFilter != None) {
+            errorMsg(pParse, "FILTER clause may only be used with aggregate window functions", []);
+        } else {
+            # C: struct WindowUpdate aUp[]
+            let aUp = [
+                ("row_number", TK_ROWS, TK_UNBOUNDED, TK_CURRENT),
+                ("dense_rank", TK_RANGE, TK_UNBOUNDED, TK_CURRENT),
+                ("rank", TK_RANGE, TK_UNBOUNDED, TK_CURRENT),
+                ("percent_rank", TK_GROUPS, TK_CURRENT, TK_UNBOUNDED),
+                ("cume_dist", TK_GROUPS, TK_FOLLOWING, TK_UNBOUNDED),
+                ("ntile", TK_ROWS, TK_CURRENT, TK_UNBOUNDED),
+                ("lead", TK_ROWS, TK_UNBOUNDED, TK_UNBOUNDED),
+                ("lag", TK_ROWS, TK_UNBOUNDED, TK_CURRENT)
+            ];
+            for (i in 0..aUp.len()) {
+                let up = aUp[i];
+                if (pFunc.zName == textBytes(up.0)) {
+                    pWin.pEnd = None;
+                    pWin.pStart = None;
+                    pWin.eFrmType = up.1;
+                    pWin.eStart = up.2;
+                    pWin.eEnd = up.3;
+                    pWin.eExclude = 0;
+                    if (pWin.eStart == TK_FOLLOWING) {
+                        pWin.pStart = Some(exprStr(db, TK_INTEGER, Some(textBytes("1"))));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    pWin.pWFunc = Some(pFunc);
 }
 
-# C: sqlite3WindowLink (E17)
-pub safe func windowLink(pSel: Option[Select], pWin: Window): void {
-    panic("sqlite.compile.window: sqlite3WindowLink comes with E17");
-}
-
-# C: sqlite3WindowUnlinkFromSelect (E17)
-pub safe func windowUnlinkFromSelect(pWin: Window): void {
-    panic("sqlite.compile.window: sqlite3WindowUnlinkFromSelect comes with E17");
+# Unlink the Window object from the Select to which it is attached, if it is attached.
+# C: sqlite3WindowUnlinkFromSelect
+pub safe func windowUnlinkFromSelect(p0: Window): void {
+    let p = p0;
+    match (p.pThisSelect) {
+        Some(s0) => {
+            let s = s0;
+            s.pWin = p.pNextWin;
+        }
+        None => {
+            match (p.pThisWin) {
+                Some(w0) => {
+                    let w = w0;
+                    w.pNextWin = p.pNextWin;
+                }
+                None => { return; }
+            }
+        }
+    }
+    match (p.pNextWin) {
+        Some(n0) => {
+            let n = n0;
+            n.pThisSelect = p.pThisSelect;
+            n.pThisWin = p.pThisWin;
+        }
+        None => {}
+    }
+    p.pThisSelect = None;
+    p.pThisWin = None;
 }

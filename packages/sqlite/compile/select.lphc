@@ -12,7 +12,7 @@
 # a compound with an ORDER BY (multiSelectOrderBy) and the rows of a VALUES clause. s2 part C ports subqueries and
 # views in FROM: flattening (flattenSubquery), WHERE terms pushed down into a subquery, unused result columns
 # NULLed, co-routines, materializations reused by a self-join or a CTE, the count-of-view rewrite, and recursive
-# common table expressions (generateWithRecursiveQuery). Window functions (E17) panic until they come. The
+# common table expressions (generateWithRecursiveQuery). Window functions are coded by sqlite.compile.windowcode. The
 # parser's entry point (select) still records its call (decision 0006) unless setSelectCode turns the coder on,
 # which the codegen oracle's mode 4096 does: the other known-answer tests record what the parser asked for.
 #
@@ -68,6 +68,7 @@ from sqlite.compile.expr import (exprListAppend, exprStr, pExpr, exprAnd, exprFu
                                  exprIfFalse, exprCanBeNull, exprIsConstantOrGroupBy, codeVerifySchema,
                                  exprAddCollateString, exprIsVector, vectorErrorMsg, exprTruthValue,
                                  exprIsSingleTableConstraint, pExprAddSelect, selectExprHeight, clearTempRegCache);
+from sqlite.compile.hooks import (hookWindowRewrite, hookWindowCodeInit, hookWindowCodeStep);
 from sqlite.compile.walker import (NameContext, Walker, walkSelect, exprWalkNoop, selectWalkNoop, WRC_Continue,
                                    WRC_Prune, WRC_Abort, walkExpr);
 from sqlite.compile.resolve import (resolveSelectNames, createColumnExpr, matchEName, exprCopyAll,
@@ -4161,7 +4162,7 @@ safe func agginfoPersistExprCb(pWalker: Walker, pExpr: Expr): int {
 
 # Initialize a Walker object so that will persist AggInfo entries referenced by the tree that is walked.
 # C: sqlite3AggInfoPersistWalkerInit
-safe func aggInfoPersistWalkerInit(pWalker0: Walker, pParse: Parse): void {
+pub safe func aggInfoPersistWalkerInit(pWalker0: Walker, pParse: Parse): void {
     let pWalker = pWalker0;
     pWalker.pParse = Some(pParse);
     pWalker.xExprCallback = agginfoPersistExprCb;
@@ -6184,8 +6185,6 @@ safe func multiSelectOrderBy(pParse0: Parse, p0: Select, pDest: SelectDest): int
 # left in pParse.zErrMsg.
 #
 # This routine does NOT free the Select structure passed in. The calling function needs to do that.
-#
-# So far (E15 s1 and s2) any SELECT but one with window functions (E17) or the SELECT of an UPDATE FROM (E14).
 # C: sqlite3Select
 pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
     let pParse = pParse0;
@@ -6249,8 +6248,9 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         generateColumnNames(pParse, p);
     }
 
-    if (p.pWin != None) {
-        panic("select: window functions (sqlite3WindowRewrite) come with E17");
+    if (hookWindowRewrite(pParse, p) != 0) {
+        explainPop(pParse);
+        return 1;
     }
     var pTabList = selectSrc(p);
     var isAgg = (p.selFlags & SF_Aggregate) != 0;
@@ -6486,6 +6486,8 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
         # No aggregate functions and no GROUP BY clause
         let wctrlFlags = (if (sDistinct.isTnct != 0) { WHERE_WANT_DISTINCT } else { 0 })
                          | (p.selFlags & SF_FixedLimit);
+        # pWin, the main window object (or NULL)
+        if (p.pWin != None) { hookWindowCodeInit(pParse, p); }
 
         # Begin the database scan.
         let pWInfoOpt = whereBegin(pParse, pTabList, pWhere, sSort.pOrderBy, Some(pEList), Some(p), wctrlFlags,
@@ -6519,14 +6521,33 @@ pub safe func selectCode(pParse0: Parse, p0: Select, pDest0: SelectDest): int {
                     changeToNoop(v, sSort.addrSortIndex);
                 }
 
-                # Use the standard inner loop.
                 let oSort: Option[SortCtx] = Some(sSort);
                 let oDistinct: Option[DistinctCtx] = Some(sDistinct);
-                selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, whereContinueLabel(pWInfo),
-                                whereBreakLabel(pWInfo));
+                if (p.pWin != None) {
+                    let addrGosub = makeLabel(pParse);
+                    let iCont = makeLabel(pParse);
+                    let iBreak = makeLabel(pParse);
+                    pParse.nMem += 1;
+                    let regGosub = pParse.nMem;
 
-                # End the database scan loop.
-                whereEnd(pWInfo);
+                    hookWindowCodeStep(pParse, p, pWInfo, regGosub, addrGosub);
+
+                    addOp2(v, OP_Goto, 0, iBreak);
+                    resolveLabel(pParse, v, addrGosub);
+                    sSort.labelOBLopt = 0;
+                    # The inner-loop subroutine
+                    selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, iCont, iBreak);
+                    resolveLabel(pParse, v, iCont);
+                    addOp1(v, OP_Return, regGosub);
+                    resolveLabel(pParse, v, iBreak);
+                } else {
+                    # Use the standard inner loop.
+                    selectInnerLoop(pParse, p, -1, oSort, oDistinct, pDest, whereContinueLabel(pWInfo),
+                                    whereBreakLabel(pWInfo));
+
+                    # End the database scan loop.
+                    whereEnd(pWInfo);
+                }
             }
         }
     } else {

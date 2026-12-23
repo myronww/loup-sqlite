@@ -1,0 +1,505 @@
+@mode(host.native)
+
+# Port of window.c (SQLite 3.46.0 amalgamation), the built-in window functions: row_number(), rank(), dense_rank(),
+# percent_rank(), cume_dist(), ntile(), last_value(), and the "slow mode" of nth_value() and first_value(), which
+# otherwise, as lead() and lag() always do, run as VDBE instructions (sqlite.compile.windowcode). Their table is in
+# sqlite.compile.window.
+#
+# The context of each is an object of AggCtx (sqlite.vdbe.vdbemem) beside the bytes that sqlite3_aggregate_context
+# allocates, which stand for their charge.
+
+from sqlite.consts import (SQLITE_INTEGER, SQLITE_FLOAT);
+from sqlite.funcs.args import (resultErrorS);
+from sqlite.vdbe.vdbemem import (Mem, AggCtx, CallCount, NthValueCtx, NtileCtx, LastValueCtx, valueFree,
+                                 valueNumericType);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueDouble, valueInt64, valueDup, resultDouble,
+                                 resultInt64, resultValue, resultErrorNomem, aggregateContext);
+
+# C: sizeof(i64), sizeof(struct CallCount), sizeof(struct NthValueCtx), sizeof(struct NtileCtx) and
+# sizeof(struct LastValueCtx)
+const SIZEOF_I64: int = 8;
+const SIZEOF_CALLCOUNT: int = 24;
+const SIZEOF_NTHVALUECTX: int = 16;
+const SIZEOF_NTILECTX: int = 24;
+const SIZEOF_LASTVALUECTX: int = 16;
+
+# 2^63, the first double past the 64-bit integers
+const TWO_POW_63: float = 9223372036854775808.0;
+
+# Registers the implementations below, under the names that the table of sqlite.compile.window gives them.
+pub safe func registerWindowFunctions(): void {
+    registerStep("noopStepFunc", noopStepFunc);
+    registerFinal("noopValueFunc", noopValueFunc);
+    registerStep("row_numberStepFunc", row_numberStepFunc);
+    registerFinal("row_numberValueFunc", row_numberValueFunc);
+    registerStep("dense_rankStepFunc", dense_rankStepFunc);
+    registerFinal("dense_rankValueFunc", dense_rankValueFunc);
+    registerStep("rankStepFunc", rankStepFunc);
+    registerFinal("rankValueFunc", rankValueFunc);
+    registerStep("percent_rankStepFunc", percent_rankStepFunc);
+    registerStep("percent_rankInvFunc", percent_rankInvFunc);
+    registerFinal("percent_rankValueFunc", percent_rankValueFunc);
+    registerFinal("percent_rankFinalizeFunc", percent_rankValueFunc);
+    registerStep("cume_distStepFunc", cume_distStepFunc);
+    registerStep("cume_distInvFunc", cume_distInvFunc);
+    registerFinal("cume_distValueFunc", cume_distValueFunc);
+    registerFinal("cume_distFinalizeFunc", cume_distValueFunc);
+    registerStep("ntileStepFunc", ntileStepFunc);
+    registerStep("ntileInvFunc", ntileInvFunc);
+    registerFinal("ntileValueFunc", ntileValueFunc);
+    registerFinal("ntileFinalizeFunc", ntileValueFunc);
+    registerStep("last_valueStepFunc", last_valueStepFunc);
+    registerStep("last_valueInvFunc", last_valueInvFunc);
+    registerFinal("last_valueValueFunc", last_valueValueFunc);
+    registerFinal("last_valueFinalizeFunc", last_valueFinalizeFunc);
+    registerStep("nth_valueStepFunc", nth_valueStepFunc);
+    registerStep("nth_valueInvFunc", noopStepFunc);
+    registerFinal("nth_valueValueFunc", noopValueFunc);
+    registerFinal("nth_valueFinalizeFunc", nth_valueFinalizeFunc);
+    registerStep("first_valueStepFunc", first_valueStepFunc);
+    registerStep("first_valueInvFunc", noopStepFunc);
+    registerFinal("first_valueValueFunc", noopValueFunc);
+    registerFinal("first_valueFinalizeFunc", first_valueFinalizeFunc);
+}
+
+# ---- The contexts: each function gives None where C's sqlite3_aggregate_context gives NULL. nByte is 0 to look for a
+# context without making one.
+
+safe func callCount(pCtx: Sqlite3Context, nByte: int): Option[CallCount] {
+    if (aggregateContext(pCtx, nByte) == None) { return None; }
+    let pMem = pCtx.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Calls(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = CallCount();
+    pMem.pAgg = Some(AggCtx.Calls(p));
+    return Some(p);
+}
+
+safe func nthValueCtx(pCtx: Sqlite3Context, nByte: int): Option[NthValueCtx] {
+    if (aggregateContext(pCtx, nByte) == None) { return None; }
+    let pMem = pCtx.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Nth(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = NthValueCtx();
+    pMem.pAgg = Some(AggCtx.Nth(p));
+    return Some(p);
+}
+
+safe func ntileCtx(pCtx: Sqlite3Context): Option[NtileCtx] {
+    if (aggregateContext(pCtx, SIZEOF_NTILECTX) == None) { return None; }
+    let pMem = pCtx.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Ntile(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = NtileCtx();
+    pMem.pAgg = Some(AggCtx.Ntile(p));
+    return Some(p);
+}
+
+safe func lastValueCtx(pCtx: Sqlite3Context, nByte: int): Option[LastValueCtx] {
+    if (aggregateContext(pCtx, nByte) == None) { return None; }
+    let pMem = pCtx.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Last(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = LastValueCtx();
+    pMem.pAgg = Some(AggCtx.Last(p));
+    return Some(p);
+}
+
+# Frees the value a context holds, if any.
+safe func freeHeld(pVal: Option[Mem]): void {
+    match (pVal) {
+        Some(p) => {
+            let q = p;
+            valueFree(edits: q);
+        }
+        None => {}
+    }
+}
+
+# ---- row_number()
+
+# Implementation of built-in window function row_number(). Assumes that the window frame has been coerced to:
+#
+#   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+#
+# C's context is one i64, the count.
+# C: row_numberStepFunc
+safe func row_numberStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (callCount(pCtx, SIZEOF_I64)) {
+        Some(p0) => {
+            let p = p0;
+            p.nValue += 1;
+        }
+        None => {}
+    }
+}
+
+# C: row_numberValueFunc
+safe func row_numberValueFunc(pCtx: Sqlite3Context): void {
+    match (callCount(pCtx, SIZEOF_I64)) {
+        Some(p) => { resultInt64(pCtx, p.nValue); }
+        None => { resultInt64(pCtx, 0); }
+    }
+}
+
+# ---- dense_rank() and rank()
+
+# Implementation of built-in window function dense_rank(). Assumes that the window frame has been set to:
+#
+#   RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+# C: dense_rankStepFunc
+safe func dense_rankStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            p.nStep = 1;
+        }
+        None => {}
+    }
+}
+
+# C: dense_rankValueFunc
+safe func dense_rankValueFunc(pCtx: Sqlite3Context): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            if (p.nStep != 0) {
+                p.nValue += 1;
+                p.nStep = 0;
+            }
+            resultInt64(pCtx, p.nValue);
+        }
+        None => {}
+    }
+}
+
+# Implementation of built-in window function rank(). Assumes that the window frame has been set to:
+#
+#   RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+# C: rankStepFunc
+safe func rankStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            p.nStep += 1;
+            if (p.nValue == 0) {
+                p.nValue = p.nStep;
+            }
+        }
+        None => {}
+    }
+}
+
+# C: rankValueFunc
+safe func rankValueFunc(pCtx: Sqlite3Context): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            resultInt64(pCtx, p.nValue);
+            p.nValue = 0;
+        }
+        None => {}
+    }
+}
+
+# ---- percent_rank() and cume_dist()
+
+# Implementation of built-in window function percent_rank(). Assumes that the window frame has been set to:
+#
+#   GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+# C: percent_rankStepFunc
+safe func percent_rankStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            p.nTotal += 1;
+        }
+        None => {}
+    }
+}
+
+# C: percent_rankInvFunc
+safe func percent_rankInvFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            p.nStep += 1;
+        }
+        None => {}
+    }
+}
+
+# Also xFinalize (C: percent_rankFinalizeFunc).
+# C: percent_rankValueFunc
+safe func percent_rankValueFunc(pCtx: Sqlite3Context): void {
+    match (callCount(pCtx, SIZEOF_CALLCOUNT)) {
+        Some(p0) => {
+            let p = p0;
+            p.nValue = p.nStep;
+            if (p.nTotal > 1) {
+                resultDouble(pCtx, (p.nValue as float) / ((p.nTotal - 1) as float));
+            } else {
+                resultDouble(pCtx, 0.0);
+            }
+        }
+        None => {}
+    }
+}
+
+# Implementation of built-in window function cume_dist(). Assumes that the window frame has been set to:
+#
+#   GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
+# C: cume_distStepFunc
+safe func cume_distStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    percent_rankStepFunc(pCtx, nArg, apArg);
+}
+
+# C: cume_distInvFunc
+safe func cume_distInvFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    percent_rankInvFunc(pCtx, nArg, apArg);
+}
+
+# Also xFinalize (C: cume_distFinalizeFunc).
+# C: cume_distValueFunc
+safe func cume_distValueFunc(pCtx: Sqlite3Context): void {
+    match (callCount(pCtx, 0)) {
+        Some(p) => { resultDouble(pCtx, (p.nStep as float) / (p.nTotal as float)); }
+        None => {}
+    }
+}
+
+# ---- ntile()
+
+# Implementation of ntile(). This assumes that the window frame has been coerced to:
+#
+#   ROWS CURRENT ROW AND UNBOUNDED FOLLOWING
+# C: ntileStepFunc
+safe func ntileStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (ntileCtx(pCtx)) {
+        Some(p0) => {
+            let p = p0;
+            if (p.nTotal == 0) {
+                p.nParam = valueInt64(apArg[0]);
+                if (p.nParam <= 0) {
+                    resultErrorS(pCtx, "argument of ntile must be a positive integer");
+                }
+            }
+            p.nTotal += 1;
+        }
+        None => {}
+    }
+}
+
+# C: ntileInvFunc
+safe func ntileInvFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (ntileCtx(pCtx)) {
+        Some(p0) => {
+            let p = p0;
+            p.iRow += 1;
+        }
+        None => {}
+    }
+}
+
+# Also xFinalize (C: ntileFinalizeFunc).
+# C: ntileValueFunc
+safe func ntileValueFunc(pCtx: Sqlite3Context): void {
+    match (ntileCtx(pCtx)) {
+        Some(p) => {
+            if (p.nParam > 0) {
+                # C keeps the size in an int, which a partition of fewer than 2^31 rows fits
+                let nSize = p.nTotal / p.nParam;
+                if (nSize == 0) {
+                    resultInt64(pCtx, p.iRow + 1);
+                } else {
+                    let nLarge = p.nTotal - p.nParam * nSize;
+                    let iSmall = nLarge * (nSize + 1);
+                    let iRow = p.iRow;
+                    if (iRow < iSmall) {
+                        resultInt64(pCtx, 1 + iRow / (nSize + 1));
+                    } else {
+                        resultInt64(pCtx, 1 + nLarge + (iRow - iSmall) / nSize);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# ---- last_value()
+
+# Implementation of last_value().
+# C: last_valueStepFunc
+safe func last_valueStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (lastValueCtx(pCtx, SIZEOF_LASTVALUECTX)) {
+        Some(p0) => {
+            let p = p0;
+            freeHeld(p.pVal);
+            p.pVal = valueDup(apArg[0]);
+            if (p.pVal == None) {
+                resultErrorNomem(pCtx);
+            } else {
+                p.nVal += 1;
+            }
+        }
+        None => {}
+    }
+}
+
+# C: last_valueInvFunc
+safe func last_valueInvFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (lastValueCtx(pCtx, SIZEOF_LASTVALUECTX)) {
+        Some(p0) => {
+            let p = p0;
+            p.nVal -= 1;
+            if (p.nVal == 0) {
+                freeHeld(p.pVal);
+                p.pVal = None;
+            }
+        }
+        None => {}
+    }
+}
+
+# C: last_valueValueFunc
+safe func last_valueValueFunc(pCtx: Sqlite3Context): void {
+    match (lastValueCtx(pCtx, 0)) {
+        Some(p) => {
+            match (p.pVal) {
+                Some(pVal) => { resultValue(pCtx, pVal); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# C: last_valueFinalizeFunc
+safe func last_valueFinalizeFunc(pCtx: Sqlite3Context): void {
+    match (lastValueCtx(pCtx, SIZEOF_LASTVALUECTX)) {
+        Some(p0) => {
+            let p = p0;
+            match (p.pVal) {
+                Some(pVal) => {
+                    resultValue(pCtx, pVal);
+                    freeHeld(p.pVal);
+                    p.pVal = None;
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# ---- nth_value() and first_value()
+
+# The second argument of nth_value(): 0 unless it is a positive integer.
+safe func nthIndex(pArg0: Mem): int {
+    let pArg = pArg0;
+    let eType = valueNumericType(edits: pArg);
+    if (eType == SQLITE_INTEGER) {
+        let iVal = valueInt64(pArg);
+        return if (iVal > 0) { iVal } else { 0 };
+    }
+    if (eType == SQLITE_FLOAT) {
+        let fVal = valueDouble(pArg);
+        # C: ((i64)fVal)!=fVal, where a value out of range becomes the smallest integer
+        if (!(fVal > 0.0 && fVal < TWO_POW_63)) { return 0; }
+        let iVal = fVal as int;
+        return if ((iVal as float) == fVal) { iVal } else { 0 };
+    }
+    return 0;
+}
+
+# Implementation of built-in window function nth_value(). This implementation is used in "slow mode" only - when the
+# EXCLUDE clause is not set to the default value "NO OTHERS".
+# C: nth_valueStepFunc
+safe func nth_valueStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (nthValueCtx(pCtx, SIZEOF_NTHVALUECTX)) {
+        Some(p0) => {
+            let p = p0;
+            let iVal = nthIndex(apArg[1]);
+            if (iVal == 0) {
+                resultErrorS(pCtx, "second argument to nth_value must be a positive integer");
+                return;
+            }
+            p.nStep += 1;
+            if (iVal == p.nStep) {
+                p.pValue = valueDup(apArg[0]);
+                if (p.pValue == None) {
+                    resultErrorNomem(pCtx);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# Returns the value p holds, and frees it.
+safe func returnNthValue(pCtx: Sqlite3Context, p0: NthValueCtx): void {
+    let p = p0;
+    match (p.pValue) {
+        Some(pValue) => {
+            resultValue(pCtx, pValue);
+            freeHeld(p.pValue);
+            p.pValue = None;
+        }
+        None => {}
+    }
+}
+
+# C: nth_valueFinalizeFunc
+safe func nth_valueFinalizeFunc(pCtx: Sqlite3Context): void {
+    match (nthValueCtx(pCtx, 0)) {
+        Some(p) => { returnNthValue(pCtx, p); }
+        None => {}
+    }
+}
+
+# C: first_valueStepFunc
+safe func first_valueStepFunc(pCtx: Sqlite3Context, nArg: int, apArg: list[Mem]): void {
+    match (nthValueCtx(pCtx, SIZEOF_NTHVALUECTX)) {
+        Some(p0) => {
+            let p = p0;
+            if (p.pValue == None) {
+                p.pValue = valueDup(apArg[0]);
+                if (p.pValue == None) {
+                    resultErrorNomem(pCtx);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# C: first_valueFinalizeFunc
+safe func first_valueFinalizeFunc(pCtx: Sqlite3Context): void {
+    match (nthValueCtx(pCtx, SIZEOF_NTHVALUECTX)) {
+        Some(p) => { returnNthValue(pCtx, p); }
+        None => {}
+    }
+}
+
+# ---- No-op implementations of xStep() and xFinalize(). Used as place-holders for built-in window functions that never
+# call those interfaces.
+#
+# The noopValueFunc() is called but is expected to do nothing. The noopStepFunc() is never called.
+
+# C: noopStepFunc
+safe func noopStepFunc(p: Sqlite3Context, n: int, a: list[Mem]): void {
+    panic("sqlite.funcs.window: noopStepFunc is never called");
+}
+
+# C: noopValueFunc
+safe func noopValueFunc(p: Sqlite3Context): void {}
