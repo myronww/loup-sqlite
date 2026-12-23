@@ -1090,9 +1090,13 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode.
 ** ':' codes INSERT, DELETE, UPDATE and RETURNING too, '<' turns PRAGMA count_changes on, '@' the triggers of the
 ** main schema off, '/' PRAGMA recursive_triggers on, and ',' records the authorizer's calls (katAuth).
+** ';' turns PRAGMA foreign_keys on, ')' PRAGMA defer_foreign_keys on, '(' SQLITE_FkNoAction on, and ']' makes a
+** DELETE code what DROP TABLE does to the foreign keys of its table (sqlite3FkDropTable).
 ** A case whose schema has sqlite_stat1 or sqlite_stat4 gives, after its rows of sqlite_schema, the rows of the
 ** SELECTs sqlite3AnalysisLoad runs on them (t1, t4c and t4 lines: see statRows), and after its statements the
-** statistics C loaded (st, si and ss lines: see statDump). */
+** statistics C loaded (st, si and ss lines: see statDump). A case whose foreign keys have come to hold triggers for
+** their actions ends with their number in main and in temp, before and after sqlite3FkClearTriggerCache of main
+** (ft). */
 static const ResolveCase aCodegenCase[] = {
   { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL DEFAULT 1.5, d BLOB, e INT DEFAULT -7,"
     " f NUMERIC DEFAULT 'x', g DEFAULT (1+2), h TEXT COLLATE nocase DEFAULT x'00ff', i DEFAULT true,"
@@ -3295,6 +3299,409 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TEMP TRIGGER tvi INSTEAD OF INSERT ON tv BEGIN INSERT INTO plain VALUES(new.a, new.b); END; "
     "CREATE TEMP TRIGGER v4i INSTEAD OF INSERT ON v4 BEGIN INSERT INTO b4 VALUES(new.a, new.b); END; "
   },
+  /* Foreign keys (E18 s2): each kind of key, action and statement, with the flags that change them, and DROP TABLE */
+  { "CREATE TABLE p1(id INTEGER PRIMARY KEY, x, y); "
+    "CREATE TABLE c1(a, b REFERENCES p1, c REFERENCES p1(id) ON DELETE CASCADE ON UPDATE CASCADE); "
+    "CREATE TABLE p2(k TEXT PRIMARY KEY, v UNIQUE, w COLLATE nocase UNIQUE); "
+    "CREATE TABLE c2(a INTEGER PRIMARY KEY, k REFERENCES p2 ON DELETE SET NULL ON UPDATE SET NULL, v INT DEFAULT 7 REFERENCES p2(v) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, w REFERENCES p2(w) ON DELETE RESTRICT ON UPDATE RESTRICT); "
+    "CREATE TABLE p3(a, b, c, d, PRIMARY KEY(a, b), UNIQUE(c, d)); "
+    "CREATE TABLE c3(x, y, z, t, FOREIGN KEY(x, y) REFERENCES p3 ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY(z, t) REFERENCES p3(d, c) ON UPDATE SET DEFAULT ON DELETE SET DEFAULT DEFERRABLE INITIALLY DEFERRED); "
+    "CREATE TABLE p4(k, j, v, PRIMARY KEY(k, j)) WITHOUT ROWID; "
+    "CREATE TABLE c4(k, j, n, PRIMARY KEY(n), FOREIGN KEY(j, k) REFERENCES p4(j, k) ON DELETE CASCADE ON UPDATE CASCADE) WITHOUT ROWID; "
+    "CREATE TABLE s1(id INTEGER PRIMARY KEY, up REFERENCES s1 ON DELETE CASCADE ON UPDATE CASCADE, n); "
+    "CREATE TABLE s2(k TEXT UNIQUE, up TEXT REFERENCES s2(k) ON DELETE SET NULL); "
+    "CREATE TABLE s3(id INTEGER PRIMARY KEY, b, c, d, UNIQUE(b, id), FOREIGN KEY(c, d) REFERENCES s3(b, id)); "
+    "CREATE TABLE s4(a, b, c, d, PRIMARY KEY(a, b), FOREIGN KEY(c, d) REFERENCES s4 ON UPDATE CASCADE) WITHOUT ROWID; "
+    "CREATE TABLE s5(a INTEGER PRIMARY KEY REFERENCES s5(a), b); "
+    "CREATE TABLE d1(a PRIMARY KEY, b); "
+    "CREATE TABLE d2(a REFERENCES d1 DEFERRABLE INITIALLY DEFERRED, b); "
+    "CREATE TABLE d3(a INTEGER PRIMARY KEY REFERENCES p1(id) DEFERRABLE INITIALLY DEFERRED, b REFERENCES d1); "
+    "CREATE TABLE g1(a, v AS (a+1) VIRTUAL, k INT UNIQUE, s AS (a*2) STORED, u UNIQUE); "
+    "CREATE TABLE g2(a, v AS (a+1) VIRTUAL, k REFERENCES g1(k) ON UPDATE CASCADE, u AS (a+5) STORED REFERENCES g1(u), w AS (a) REFERENCES g1(k), h AS (a||'x') VIRTUAL UNIQUE); "
+    "CREATE TABLE g3(a REFERENCES g2(h)); "
+    "CREATE TABLE m1(a, b, c); "
+    "CREATE UNIQUE INDEX m1a ON m1(a) WHERE b > 0; "
+    "CREATE UNIQUE INDEX m1b ON m1(b COLLATE nocase); "
+    "CREATE UNIQUE INDEX m1c ON m1(c+1); "
+    "CREATE INDEX m1n ON m1(c); "
+    "CREATE TABLE e1(x REFERENCES m1(a)); "
+    "CREATE TABLE e2(x REFERENCES m1(b)); "
+    "CREATE TABLE e3(x REFERENCES m1(c)); "
+    "CREATE TABLE e4(x REFERENCES m1); "
+    "CREATE TABLE e5(x REFERENCES nosuch, y REFERENCES nosuch2(q) DEFERRABLE INITIALLY DEFERRED); "
+    "CREATE TABLE e6(x, y, FOREIGN KEY(x, y) REFERENCES d4); "
+    "CREATE TABLE d4(a PRIMARY KEY, b); "
+    "CREATE TABLE m2(a, b); "
+    "CREATE UNIQUE INDEX m2a ON m2(a); "
+    "CREATE UNIQUE INDEX m2b ON m2(b, a); "
+    "CREATE UNIQUE INDEX m2c ON m2(a) WHERE b > 0; "
+    "CREATE INDEX m2d ON m2(a); "
+    "CREATE TABLE e9(x REFERENCES m2(a) ON DELETE CASCADE, y REFERENCES m2(a) ON UPDATE SET NULL); "
+    "CREATE TABLE g6(a, u AS (a+5) STORED REFERENCES g5(u) ON DELETE SET DEFAULT); "
+    "CREATE TABLE g5(u UNIQUE); "
+    "CREATE TABLE \"e \"\"7\"(x REFERENCES vw(a)); "
+    "CREATE TABLE e8(x, y, z REFERENCES p1, FOREIGN KEY(x, y) REFERENCES nosuch(a, b)); "
+    "CREATE VIEW vw AS SELECT a, b FROM m1; "
+    "CREATE TABLE q1(a REAL UNIQUE, b TEXT COLLATE rtrim UNIQUE, c BLOB UNIQUE); "
+    "CREATE TABLE q2(a TEXT REFERENCES q1(a) ON UPDATE CASCADE ON DELETE NO ACTION, b INT REFERENCES q1(b) ON DELETE CASCADE, c REFERENCES q1(c)); "
+    "CREATE INDEX q2b ON q2(b); "
+    "CREATE TABLE big(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31 REFERENCES d1, c32, c33 UNIQUE); "
+    "CREATE TABLE big2(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32 REFERENCES big(c33), c33); "
+    "CREATE TABLE log(a, b); "
+    "CREATE TABLE t1(id INTEGER PRIMARY KEY, r REFERENCES p1 ON DELETE SET NULL, u UNIQUE); "
+    "CREATE TABLE t2(r REFERENCES t1 ON DELETE CASCADE ON UPDATE CASCADE); "
+    "CREATE TRIGGER t1b BEFORE DELETE ON t1 BEGIN INSERT INTO log VALUES(old.id, old.r); END; "
+    "CREATE TRIGGER t1a AFTER UPDATE OF r ON t1 BEGIN INSERT INTO c1(b) VALUES(new.r); END; "
+    "CREATE TRIGGER t2d AFTER DELETE ON t2 BEGIN DELETE FROM c1 WHERE c=old.r; UPDATE p1 SET id=id+1 WHERE id=old.r; END; "
+    "CREATE TRIGGER t2i AFTER INSERT ON t2 BEGIN INSERT INTO d2 VALUES(new.r, 1); INSERT OR REPLACE INTO p2 VALUES(new.r, 2, 3); END; "
+    "CREATE TABLE h1(hidden UNIQUE, secret UNIQUE, badrc UNIQUE, a UNIQUE, UNIQUE(hidden, a), UNIQUE(a, secret)); "
+    "CREATE TABLE h2(x REFERENCES h1(hidden), y); "
+    "CREATE TABLE h3(x REFERENCES h1(secret)); "
+    "CREATE TABLE h4(x REFERENCES h1(badrc)); "
+    "CREATE TABLE h5(x, y, FOREIGN KEY(x, y) REFERENCES h1(hidden, a)); "
+    "CREATE TABLE w1(a INTEGER PRIMARY KEY, b REFERENCES w2(a) ON DELETE CASCADE); "
+    "CREATE TABLE w2(a INTEGER PRIMARY KEY, b REFERENCES w1(a) ON DELETE CASCADE); "
+    "CREATE TABLE c5(x REFERENCES t1(u) ON UPDATE CASCADE); "
+    "CREATE TABLE g7(a, v AS (a+1) VIRTUAL, r REFERENCES p1 ON DELETE SET DEFAULT, q REFERENCES nosuch DEFERRABLE INITIALLY DEFERRED); "
+    "CREATE TABLE r1(a PRIMARY KEY); "
+    "CREATE TABLE r2(x REFERENCES r1 ON DELETE RESTRICT ON UPDATE RESTRICT); "
+    "CREATE TABLE auto(id INTEGER PRIMARY KEY AUTOINCREMENT, r REFERENCES p1); ",
+    {
+      ";:|insert into c1 values (1, 2, 3)",
+      ";:|insert into c1 values (1, 2, 3), (4, 5, 6)",
+      ";:|insert into c1 select x, y, id from p1",
+      ";:|insert or replace into c1 values (1, 2, 3)",
+      ";:|insert into c1 default values",
+      ";:|insert into p1 values (1, 2, 3)",
+      ";:|insert into p1 select a, b, c from c1",
+      ";:|insert or replace into p1 values (1, 2, 3)",
+      ";:|insert or replace into p1 select a, b, c from c1",
+      ";:|insert into p1 values (1, 2, 3) on conflict(id) do update set id = id + 1",
+      ";:|insert into p1 values (1, 2, 3) on conflict(id) do update set x = excluded.x",
+      ";:|insert into p1 values (1, 2, 3) returning id, x",
+      ";:|replace into p2 values ('a', 'b', 'c')",
+      ";:|insert into c2 values (1, 2, 3, 4)",
+      ";:|insert into c2(a) values (1)",
+      ";:|insert into c3 values (1, 2, 3, 4)",
+      ";:|insert into p3 values (1, 2, 3, 4)",
+      ";:|insert into p3 select x, y, z, t from c3",
+      ";:|insert or replace into p3 values (1, 2, 3, 4)",
+      ";:|insert into c4 values (1, 2, 3)",
+      ";:|insert into p4 values (1, 2, 3)",
+      ";:|insert or replace into p4 values (1, 2, 3)",
+      ";:|insert into s1 values (1, 2, 3)",
+      ";:|insert into s1 select a, b, c from c1",
+      ";:|insert into s2 values ('a', 'b')",
+      ";:|insert into s2 select a, b from log",
+      ";:|insert into s3 values (1, 2, 3, 4)",
+      ";:|insert into s3 select * from s4",
+      ";:|insert into s4 values (1, 2, 3, 4)",
+      ";:|insert into s4 select * from s3",
+      ";:|insert into s5 values (1, 2)",
+      ";:|insert into d2 values (1, 2)",
+      ";:|insert into d2 select a, b from log",
+      ";:|insert into d1 values (1, 2)",
+      ";:|insert into d1 select a, b from log",
+      ";:|insert into d3 values (1, 2)",
+      ";:|insert into d3 values (1, 2), (3, 4)",
+      ";:|insert into g1(a, k, u) values (1, 2, 3)",
+      ";:|insert into g2(a, k) values (1, 2)",
+      ";:|insert into g2(a, k) select a, b from log",
+      ";:|insert into g3 values (1)",
+      ";:|insert into e1 values (1)",
+      ";:|insert into e2 values (1)",
+      ";:|insert into e3 values (1)",
+      ";:|insert into e4 values (1)",
+      ";:|insert into e5 values (1, 2)",
+      ";:|insert into e6 values (1, 2)",
+      ";:|insert into \"e \"\"7\" values (1)",
+      ";:|insert into e8 values (1, 2, 3)",
+      ";:|insert into m1 values (1, 2, 3)",
+      ";:|insert into m1 select a, b, 1 from log",
+      ";:|insert into q1 values (1, 2, 3)",
+      ";:|insert into q2 values (1, 2, 3)",
+      ";:|insert into q2 select a, b, a from log",
+      ";:|insert into big(c31) values (1)",
+      ";:|insert into big2(c32) values (1)",
+      ";:|insert into t1 values (1, 2, 3)",
+      ";:|insert or replace into t1 values (1, 2, 3)",
+      ";:|insert into t2 values (1)",
+      ";:|insert into t2 select a from log",
+      ";:|insert into w1 values (1, 2)",
+      ";:|insert into auto(r) values (1)",
+      ";:|insert into log values (1, 2)",
+      ";:|insert into c1 select * from c1",
+      ";:|delete from p1",
+      ";:|delete from p1 where id = 1",
+      ";:|delete from p1 where x = 1",
+      ";:|delete from p1 where id = 1 returning x, y",
+      ";:|delete from c1",
+      ";:|delete from c1 where b = 1",
+      ";:|delete from p2",
+      ";:|delete from p2 where k = 'x'",
+      ";:|delete from c2",
+      ";:|delete from c2 where a = 1",
+      ";:|delete from p3 where a = 1",
+      ";:|delete from c3 where x = 1",
+      ";:|delete from p4",
+      ";:|delete from p4 where k = 1 and j = 2",
+      ";:|delete from c4 where n = 1",
+      ";:|delete from s1 where id = 1",
+      ";:|delete from s1",
+      ";:|delete from s2 where k = 'a'",
+      ";:|delete from s3 where id = 1",
+      ";:|delete from s4 where a = 1 and b = 2",
+      ";:|delete from s4",
+      ";:|delete from s5 where a = 1",
+      ";:|delete from d1 where a = 1",
+      ";:|delete from d2",
+      ";:|delete from d3 where a = 1",
+      ";:|delete from g1 where a = 1",
+      ";:|delete from g2 where a = 1",
+      ";:|delete from g3",
+      ";:|delete from m1",
+      ";:|delete from e1",
+      ";:|delete from e5",
+      ";:|delete from e8 where x = 1",
+      ";:|delete from q1 where a = 1",
+      ";:|delete from q2 where b = 1",
+      ";:|delete from big where c0 = 1",
+      ";:|delete from big2 where c0 = 1",
+      ";:|delete from t1 where id = 1",
+      ";:|delete from t1",
+      ";:|delete from t2 where r = 1",
+      ";:|delete from w1",
+      ";:|delete from w2 where a = 1",
+      ";:|delete from g5",
+      ";:|delete from m2 where a = 1",
+      ";:|update m2 set a = 1",
+      ";:|delete from d4",
+      ";:|insert into c5 values (1)",
+      ";:|delete from c5",
+      ";:|update c5 set x = 1",
+      ";:|insert into g7(a, r) values (1, 2)",
+      ";:|update g7 set r = 1",
+      ";:|update d3 set rowid = 5",
+      ";:|update s5 set rowid = 5 where b = 1",
+      ";:|delete from r1",
+      ";:|update r1 set a = 1",
+      ";:|insert into d4 values (1, 2), (3, 4)",
+      ";:|insert into e9 values (1, 2)",
+      ";:|delete from log",
+      ";:|update p1 set id = 5 where id = 1",
+      ";:|update p1 set id = id + 1",
+      ";:|update p1 set x = 5 where id = 1",
+      ";:|update p1 set rowid = 5, x = 1",
+      ";:|update c1 set b = 5",
+      ";:|update c1 set c = 5 where a = 1",
+      ";:|update c1 set a = 5",
+      ";:|update c1 set rowid = 5",
+      ";:|update p2 set k = 'a' where v = 1",
+      ";:|update p2 set v = 1",
+      ";:|update p2 set w = 'a', v = 2 where k = 'a'",
+      ";:|update c2 set k = 'a'",
+      ";:|update c2 set a = 1, v = 2, w = 3 where a = 5",
+      ";:|update c2 set a = 5",
+      ";:|update p3 set a = 1 where b = 1",
+      ";:|update p3 set d = 1",
+      ";:|update p3 set a = 1, b = 2, c = 3, d = 4 where a = 5",
+      ";:|update c3 set x = 1",
+      ";:|update c3 set t = 1 where x = 2",
+      ";:|update p4 set k = 1",
+      ";:|update p4 set j = 1, k = 2 where k = 3 and j = 4",
+      ";:|update p4 set v = 1",
+      ";:|update c4 set j = 1 where n = 2",
+      ";:|update c4 set n = 1",
+      ";:|update s1 set up = 1 where id = 2",
+      ";:|update s1 set id = 1 where n = 2",
+      ";:|update s1 set id = up, up = id",
+      ";:|update s2 set k = 'a'",
+      ";:|update s2 set up = 'a' where k = 'b'",
+      ";:|update s3 set id = 1",
+      ";:|update s3 set b = 1 where id = 2",
+      ";:|update s3 set c = 1, d = 2 where id = 3",
+      ";:|update s4 set a = 1 where b = 1",
+      ";:|update s4 set c = 1, d = 2",
+      ";:|update s4 set b = 1, c = 1 where a = 1 and b = 2",
+      ";:|update s5 set a = 1 where a = 2",
+      ";:|update d1 set a = 1",
+      ";:|update d1 set b = 1",
+      ";:|update d2 set a = 1 where b = 1",
+      ";:|update d3 set a = 1 where a = 2",
+      ";:|update d3 set b = 1",
+      ";:|update g1 set k = 1 where a = 1",
+      ";:|update g1 set u = 1",
+      ";:|update g1 set a = 1",
+      ";:|update g2 set a = 1",
+      ";:|update g2 set k = 1 where a = 2",
+      ";:|update m1 set a = 1",
+      ";:|update m1 set b = 1",
+      ";:|update e2 set x = 1",
+      ";:|update e5 set x = 1",
+      ";:|update q1 set a = 1",
+      ";:|update q1 set b = 1, c = 2 where a = 1",
+      ";:|update q2 set a = 1, b = 2, c = 3",
+      ";:|update big set c33 = 1 where c0 = 1",
+      ";:|update big set c31 = 1",
+      ";:|update big2 set c32 = 1",
+      ";:|update t1 set id = 1 where id = 2",
+      ";:|update t1 set r = 1",
+      ";:|update t1 set r = 1 where u = 1 returning id, r",
+      ";:|update t2 set r = 1",
+      ";:|update w1 set a = 1",
+      ";:|update w2 set b = 1 where a = 1",
+      ";:|update or replace p1 set id = 1 where x = 1",
+      ";:|update or ignore c1 set b = 1 where a = 1",
+      ";:|update or replace t1 set u = 1",
+      ";:|update p1 set id = log.a from log where log.b = p1.x",
+      ";:|update c1 set b = log.a from log where log.b = c1.a",
+      ";:|insert into tc values (1, 2)",
+      ";:|insert into tp values (1, 2)",
+      ";:|delete from tp where a = 1",
+      ";:|delete from tc",
+      ";:|update tp set a = 1",
+      ";:|update tc set b = 1 where a = 2",
+      ";:|insert into tm values (1)",
+      ";):|insert into c1 values (1, 2, 3)",
+      ";):|insert into c1 values (1, 2, 3), (4, 5, 6)",
+      ";):|insert into p1 values (1, 2, 3)",
+      ";):|insert into s1 values (1, 2, 3)",
+      ";):|insert into s4 values (1, 2, 3, 4)",
+      ";):|insert or replace into p2 values (1, 2, 3)",
+      ";):|insert into d2 values (1, 2)",
+      ";):|insert into t2 values (1)",
+      ";):|delete from p1 where id = 1",
+      ";):|delete from p2 where k = 'x'",
+      ";):|delete from p3 where a = 1",
+      ";):|delete from s1 where id = 1",
+      ";):|delete from t1 where id = 1",
+      ";):|delete from d1",
+      ";):|delete from c1",
+      ";):|update p1 set id = 5 where id = 1",
+      ";):|update p2 set k = 'a', v = 1, w = 2 where v = 1",
+      ";):|update p3 set a = 1, c = 2",
+      ";):|update c1 set b = 5",
+      ";):|update s1 set id = 1 where n = 2",
+      ";):|update s4 set b = 1, c = 1 where a = 1 and b = 2",
+      ";):|update p4 set j = 1 where k = 3",
+      ";):|update q1 set a = 1, b = 2, c = 3",
+      ";(:|insert into c1 values (1, 2, 3)",
+      ";(:|insert into c1 values (1, 2, 3), (4, 5, 6)",
+      ";(:|insert into p1 values (1, 2, 3)",
+      ";(:|insert into s1 values (1, 2, 3)",
+      ";(:|insert into s4 values (1, 2, 3, 4)",
+      ";(:|insert or replace into p2 values (1, 2, 3)",
+      ";(:|insert into d2 values (1, 2)",
+      ";(:|insert into t2 values (1)",
+      ";(:|delete from p1 where id = 1",
+      ";(:|delete from p2 where k = 'x'",
+      ";(:|delete from p3 where a = 1",
+      ";(:|delete from s1 where id = 1",
+      ";(:|delete from t1 where id = 1",
+      ";(:|delete from d1",
+      ";(:|delete from c1",
+      ";(:|update p1 set id = 5 where id = 1",
+      ";(:|update p2 set k = 'a', v = 1, w = 2 where v = 1",
+      ";(:|update p3 set a = 1, c = 2",
+      ";(:|update c1 set b = 5",
+      ";(:|update s1 set id = 1 where n = 2",
+      ";(:|update s4 set b = 1, c = 1 where a = 1 and b = 2",
+      ";(:|update p4 set j = 1 where k = 3",
+      ";(:|update q1 set a = 1, b = 2, c = 3",
+      ";)(:|delete from p1 where id = 1",
+      ";)(:|delete from p2",
+      ";)(:|update p2 set w = 1",
+      ";/:|delete from p1 where id = 1",
+      ";/:|update p1 set id = 5",
+      ";/:|delete from t1",
+      ";/:|insert into t2 values (1)",
+      ";/:|insert into p2 values (1, 2, 3)",
+      ";@:|delete from t1 where id = 1",
+      ";@:|insert into t2 values (1)",
+      ";@:|update t1 set r = 1",
+      ";@:|delete from p1",
+      ";<:|delete from p1 where id = 1",
+      ";<:|insert into c1 values (1, 2, 3)",
+      ";<:|insert or replace into p1 values (1, 2, 3)",
+      ";,:|insert into c1 values (1, 2, 3)",
+      ";,:|insert into c3 values (1, 2, 3, 4)",
+      ";,:|insert into c3 select a, b, a, b from log",
+      ";,:|insert into h2 values (1, 2)",
+      ";,:|insert into h2 select a, b from log",
+      ";,:|insert into h3 values (1)",
+      ";,:|insert into h4 values (1)",
+      ";,:|insert into h5 values (1, 2)",
+      ";,:|update h2 set x = 1",
+      ";,:|update h5 set y = 1",
+      ";,:|delete from h2",
+      ";,:|delete from h5 where x = 1",
+      ";,:|delete from h1 where a = 1",
+      ";,:|delete from p2 where v = 1",
+      ";,:|update p1 set id = 5 where id = 1",
+      ";,:|delete from t1 where id = 1",
+      ";]:|delete from g7",
+      ";]:|delete from r1",
+      ";]:|delete from p1",
+      ";]:|delete from c1",
+      ";]:|delete from p2",
+      ";]:|delete from c2",
+      ";]:|delete from p3",
+      ";]:|delete from c3",
+      ";]:|delete from p4",
+      ";]:|delete from c4",
+      ";]:|delete from s1",
+      ";]:|delete from s2",
+      ";]:|delete from s3",
+      ";]:|delete from s4",
+      ";]:|delete from s5",
+      ";]:|delete from d1",
+      ";]:|delete from d2",
+      ";]:|delete from d3",
+      ";]:|delete from g1",
+      ";]:|delete from g2",
+      ";]:|delete from g3",
+      ";]:|delete from m1",
+      ";]:|delete from e1",
+      ";]:|delete from e5",
+      ";]:|delete from e6",
+      ";]:|delete from e8",
+      ";]:|delete from q1",
+      ";]:|delete from q2",
+      ";]:|delete from t1",
+      ";]:|delete from t2",
+      ";]:|delete from w1",
+      ";]:|delete from big",
+      ";]:|delete from log",
+      ";]:|delete from tp",
+      ";]:|delete from tc",
+      ";]:|delete from vw",
+      ";]:|delete from nosuch",
+      ";)]:|delete from p1",
+      ";)]:|delete from c1",
+      ";)]:|delete from p2",
+      ";)]:|delete from c2",
+      ";)]:|delete from c3",
+      ";)]:|delete from d1",
+      ";)]:|delete from d2",
+      ";)]:|delete from s1",
+      ";)]:|delete from e1",
+      ";)]:|delete from e5",
+      ";)]:|delete from e8",
+      ";)]:|delete from t1",
+      ";)]:|delete from log",
+      "]:|delete from p1",
+      "]:|delete from c3",
+      ":|delete from p1",
+      ":|delete from p1 where id = 1",
+      ":|insert into c1 values (1, 2, 3)",
+      0
+    },
+    "CREATE TEMP TABLE tp(a INTEGER PRIMARY KEY, b); "
+    "CREATE TEMP TABLE tc(a, b REFERENCES tp ON DELETE CASCADE ON UPDATE SET NULL); "
+    "CREATE TEMP TABLE r2(x); "
+    "CREATE TEMP TABLE tm(a REFERENCES p1); "
+    "CREATE TEMP TRIGGER p3d AFTER DELETE ON main.p3 BEGIN DELETE FROM tp WHERE a=old.a; END; "
+  },
 };
 
 /* The rows of a SELECT that sqlite3AnalysisLoad runs on the statistics tables, if zTab exists: a line each,
@@ -3371,6 +3778,19 @@ static void statDump(sqlite3 *db){
       printf("\n");
     }
   }
+}
+
+/* The number of triggers that the foreign keys of schema iDb hold (FKey.apTrigger). */
+static int fkTriggers(sqlite3 *db, int iDb){
+  HashElem *k;
+  int n = 0;
+  for(k=sqliteHashFirst(&db->aDb[iDb].pSchema->tblHash); k; k=sqliteHashNext(k)){
+    Table *pTab = sqliteHashData(k);
+    FKey *p;
+    if( !IsOrdinaryTable(pTab) ) continue;
+    for(p=pTab->u.tab.pFKey; p; p=p->pNextFrom) n += (p->apTrigger[0]!=0) + (p->apTrigger[1]!=0);
+  }
+  return n;
 }
 
 static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
@@ -3455,6 +3875,10 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]=='@' ){ mode |= 131072; zSql++; continue; }
       if( zSql[0]=='/' ){ mode |= 262144; zSql++; continue; }
       if( zSql[0]==',' ){ mode |= 524288; zSql++; continue; }
+      if( zSql[0]==']' ){ mode |= 1048576; zSql++; continue; }
+      if( zSql[0]==';' ){ mode |= 2097152; zSql++; continue; }
+      if( zSql[0]==')' ){ mode |= 4194304; zSql++; continue; }
+      if( zSql[0]=='(' ){ mode |= 8388608; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -3478,6 +3902,9 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     if( mode & 65536 ) db->flags |= SQLITE_CountRows;
     if( mode & 131072 ) db->flags &= ~(u64)SQLITE_EnableTrigger;
     if( mode & 262144 ) db->flags |= SQLITE_RecTriggers;
+    if( mode & 2097152 ) db->flags |= SQLITE_ForeignKeys;
+    if( mode & 4194304 ) db->flags |= SQLITE_DeferFKs;
+    if( mode & 8388608 ) db->flags |= SQLITE_FkNoAction;
     if( mode & 524288 ){
       katAuthMode = 1;
       sqlite3_set_authorizer(db, katAuth, 0);
@@ -3495,7 +3922,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     db->nAnalysisLimit = 0;
     db->flags &= ~(u64)SQLITE_FullColNames;
     db->flags |= SQLITE_ShortColNames;
-    db->flags &= ~(u64)(SQLITE_CountRows|SQLITE_RecTriggers);
+    db->flags &= ~(u64)(SQLITE_CountRows|SQLITE_RecTriggers|SQLITE_ForeignKeys|SQLITE_DeferFKs|SQLITE_FkNoAction);
     db->flags |= SQLITE_EnableTrigger;
     if( mode & 524288 ){
       katAuthMode = 0;
@@ -3505,6 +3932,12 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
   katCodegen = 0;
   katCodegenMode = 0;
   if( bStat ) statDump(db);
+  /* The foreign keys of main and temp that hold a trigger for an action, then with main's cache cleared */
+  if( fkTriggers(db, 0) ){
+    printf("ft %d %d", fkTriggers(db, 0), fkTriggers(db, 1));
+    sqlite3FkClearTriggerCache(db, 0);
+    printf(" %d %d\n", fkTriggers(db, 0), fkTriggers(db, 1));
+  }
   sqlite3_mutex_leave(db->mutex);
   sqlite3_close(db);
   remove(zFile);

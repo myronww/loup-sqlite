@@ -765,6 +765,17 @@ static int katSelect(Parse *pParse, Select *p, SelectDest *pDest){
   return 0;
 }
 static void katDeleteFrom(Parse *pParse, SrcList *pTabList, Expr *pWhere, ExprList *pOrderBy, Expr *pLimit){
+  if( !KAT_PASS(pParse) && (katCodegenMode & 1048576) ){
+    /* What sqlite3DropTable codes before it drops the table */
+    Table *pTab = sqlite3LocateTableItem(pParse, 0, &pTabList->a[0]);
+    if( pTab && sqlite3GetVdbe(pParse) ){
+      sqlite3BeginWriteOperation(pParse, 1, sqlite3SchemaToIndex(pParse->db, pTab->pSchema));
+      sqlite3FkDropTable(pParse, pTabList, pTab);
+    }
+    sqlite3SrcListDelete(pParse->db, pTabList);
+    sqlite3ExprDelete(pParse->db, pWhere);
+    return;
+  }
   if( KAT_PASS(pParse) || (katCodegenMode & 32768) ){
     sqlite3DeleteFrom(pParse, pTabList, pWhere, pOrderBy, pLimit);
     return;
