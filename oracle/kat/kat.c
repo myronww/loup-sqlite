@@ -8298,6 +8298,7 @@ static void katAttach(void){
 **   @use N          makes connection N the current one, if it is there
 **   @close N        closes it
 **   @prep K SQL     prepares statement K (0 to 9)      @step K   steps it once     @reset K, @fin K
+**   @prepn K N SQL  prepares the first N bytes of SQL     @limit ID N  sqlite3_limit
 **   @bind K I V     binds V to parameter I of statement K: n, i:INTEGER, r:QUARTERS, t:TEXT or b:HEX     @clear K
 **   @exec SQL       runs the text with sqlite3_exec
 **   @flag N 0|1     clears or sets the bits N (in hex) of sqlite3.flags     @opt N: sets dbOptFlags to N
@@ -8456,6 +8457,10 @@ static void ksCommand(char *zLine){
   }else if( strcmp(a[0], "@prep1")==0 ){
     int rc = sqlite3_prepare(db, a[2], -1, &ksStmt[i], 0);
     if( rc ) ksErr(db, rc);
+  }else if( strcmp(a[0], "@prepn")==0 ){
+    int rc = sqlite3_prepare_v2(db, strchr(a[2], ' ')+1, atoi(a[2]), &ksStmt[i], 0);
+    if( rc ) ksErr(db, rc);
+  }else if( strcmp(a[0], "@limit")==0 ){ sqlite3_limit(db, i, atoi(a[2]));
   }else if( strcmp(a[0], "@step")==0 ){
     sqlite3 *d = sqlite3_db_handle(ksStmt[i]);
     int rc = sqlite3_step(ksStmt[i]);
