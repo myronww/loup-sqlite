@@ -295,7 +295,7 @@ static int katDumpOps(sqlite3 *db, Vdbe *v, Op *aOp, int nOp){
     }
     if( pOp->opcode==OP_OpenRead || pOp->opcode==OP_Transaction || pOp->opcode==OP_Function
      || pOp->opcode==OP_PureFunc || pOp->opcode==OP_AggStep || pOp->opcode==OP_AggFinal
-     || pOp->opcode==OP_Program ){
+     || pOp->opcode==OP_Program || pOp->opcode==OP_JournalMode ){
       canRun = 0;
     }
   }
@@ -419,7 +419,8 @@ static void runOne(sqlite3 *db, const char *zSql){
 **   init <rc> <hex message|!> enc=<db enc> flags=<db flags> mDbFlags=<db mDbFlags>
 **   schema <iDb> file_format enc schemaFlags iGeneration cookie seqtab
 **   table, col, index and fkey lines, and the trees (sqlite3TreeView) of DEFAULTs, CHECKs, views, partial
-**   indexes and index expressions, each followed by "." */
+**   indexes and index expressions, each followed by "."
+**   unlink <trigger|index|table> <hex name>          (then mDbFlags and the schema of main again: schemaUnlink) */
 static const char *azSchemaCase[] = {
   "CREATE TABLE t1(a, b, c)",
   "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c REAL DEFAULT 3.5, d BLOB, e VARCHAR(30) COLLATE nocase,"
@@ -687,6 +688,37 @@ static int schemaRow(void *pArg, int nCol, char **azVal, char **azCol){
   return 0;
 }
 
+/* Unlinks every other trigger, then index, then table of main, as OP_DropTrigger, OP_DropIndex and OP_DropTable do,
+** and dumps what is left. The tables of SQLite itself stay: DROP TABLE refuses them, and the schema keeps a pointer to
+** sqlite_sequence. */
+static void schemaUnlink(sqlite3 *db){
+  static const char *const azType[] = { "trigger", "index", "table" };
+  Schema *pSchema = db->aDb[0].pSchema;
+  Hash *aHash[3];
+  int i;
+  aHash[0] = &pSchema->trigHash;
+  aHash[1] = &pSchema->idxHash;
+  aHash[2] = &pSchema->tblHash;
+  for(i=0; i<3; i++){
+    char *azName[200];
+    int n = 0, k;
+    HashElem *p;
+    for(p=sqliteHashFirst(aHash[i]); p && n<200; p=sqliteHashNext(p)){
+      if( i<2 || sqlite3StrNICmp(p->pKey, "sqlite_", 7)!=0 ) azName[n++] = sqlite3_mprintf("%s", p->pKey);
+    }
+    for(k=0; k<n; k++){
+      if( k%2==0 ){
+        printf("unlink %s ", azType[i]); hexBytes(azName[k], strlen(azName[k])); printf("\n");
+        if( i==0 ) sqlite3UnlinkAndDeleteTrigger(db, 0, azName[k]);
+        if( i==1 ) sqlite3UnlinkAndDeleteIndex(db, 0, azName[k]);
+        if( i==2 ) sqlite3UnlinkAndDeleteTable(db, 0, azName[k]);
+      }
+      sqlite3_free(azName[k]);
+    }
+  }
+  printf("mDbFlags=%x\n", db->mDbFlags);
+  schemaDump(db, 0);
+}
 static void schemaCase(int n, const char *zSql, const char *zFile){
   sqlite3 *db;
   char *zErr = 0;
@@ -735,6 +767,7 @@ static void schemaCase(int n, const char *zSql, const char *zFile){
   if( zErr ){ hexBytes(zErr, strlen(zErr)); sqlite3DbFree(db, zErr); }else{ printf("!"); }
   printf(" enc=%d flags=%llx mDbFlags=%x\n", ENC(db), (unsigned long long)db->flags, db->mDbFlags);
   for(iDb=0; iDb<2; iDb++) schemaDump(db, iDb);
+  schemaUnlink(db);
   sqlite3_mutex_leave(db->mutex);
   sqlite3_close(db);
   remove(zFile);
@@ -1090,8 +1123,9 @@ static void resolveCase(int n, const ResolveCase *pCase, const char *zFile){
 ** of an optional "{hex}" or "{hex,n}" after it, which the stmt line gives after the mode.
 ** ':' codes INSERT, DELETE, UPDATE and RETURNING too, '<' turns PRAGMA count_changes on, '@' the triggers of the
 ** main schema off, '/' PRAGMA recursive_triggers on, and ',' records the authorizer's calls (katAuth).
-** ';' turns PRAGMA foreign_keys on, ')' PRAGMA defer_foreign_keys on, '(' SQLITE_FkNoAction on, and ']' makes a
-** DELETE code what DROP TABLE does to the foreign keys of its table (sqlite3FkDropTable).
+** ';' turns PRAGMA foreign_keys on, ')' PRAGMA defer_foreign_keys on, '(' SQLITE_FkNoAction on, ']' codes the
+** statements of build.c and trigger.c (E13), and '[' records the authorizer's calls and denies writing the
+** schema tables (katAuthMode 4).
 ** A case whose schema has sqlite_stat1 or sqlite_stat4 gives, after its rows of sqlite_schema, the rows of the
 ** SELECTs sqlite3AnalysisLoad runs on them (t1, t4c and t4 lines: see statRows), and after its statements the
 ** statistics C loaded (st, si and ss lines: see statDump). A case whose foreign keys have come to hold triggers for
@@ -3639,58 +3673,58 @@ static const ResolveCase aCodegenCase[] = {
       ";,:|delete from p2 where v = 1",
       ";,:|update p1 set id = 5 where id = 1",
       ";,:|delete from t1 where id = 1",
-      ";]:|delete from g7",
-      ";]:|delete from r1",
-      ";]:|delete from p1",
-      ";]:|delete from c1",
-      ";]:|delete from p2",
-      ";]:|delete from c2",
-      ";]:|delete from p3",
-      ";]:|delete from c3",
-      ";]:|delete from p4",
-      ";]:|delete from c4",
-      ";]:|delete from s1",
-      ";]:|delete from s2",
-      ";]:|delete from s3",
-      ";]:|delete from s4",
-      ";]:|delete from s5",
-      ";]:|delete from d1",
-      ";]:|delete from d2",
-      ";]:|delete from d3",
-      ";]:|delete from g1",
-      ";]:|delete from g2",
-      ";]:|delete from g3",
-      ";]:|delete from m1",
-      ";]:|delete from e1",
-      ";]:|delete from e5",
-      ";]:|delete from e6",
-      ";]:|delete from e8",
-      ";]:|delete from q1",
-      ";]:|delete from q2",
-      ";]:|delete from t1",
-      ";]:|delete from t2",
-      ";]:|delete from w1",
-      ";]:|delete from big",
-      ";]:|delete from log",
-      ";]:|delete from tp",
-      ";]:|delete from tc",
-      ";]:|delete from vw",
-      ";]:|delete from nosuch",
-      ";)]:|delete from p1",
-      ";)]:|delete from c1",
-      ";)]:|delete from p2",
-      ";)]:|delete from c2",
-      ";)]:|delete from c3",
-      ";)]:|delete from d1",
-      ";)]:|delete from d2",
-      ";)]:|delete from s1",
-      ";)]:|delete from e1",
-      ";)]:|delete from e5",
-      ";)]:|delete from e8",
-      ";)]:|delete from t1",
-      ";)]:|delete from log",
-      "]:|delete from p1",
-      "]:|delete from c3",
+      ";]:|drop table g7",
+      ";]:|drop table r1",
+      ";]:|drop table p1",
+      ";]:|drop table c1",
+      ";]:|drop table p2",
+      ";]:|drop table c2",
+      ";]:|drop table p3",
+      ";]:|drop table c3",
+      ";]:|drop table p4",
+      ";]:|drop table c4",
+      ";]:|drop table s1",
+      ";]:|drop table s2",
+      ";]:|drop table s3",
+      ";]:|drop table s4",
+      ";]:|drop table s5",
+      ";]:|drop table d1",
+      ";]:|drop table d2",
+      ";]:|drop table d3",
+      ";]:|drop table g1",
+      ";]:|drop table g2",
+      ";]:|drop table g3",
+      ";]:|drop table m1",
+      ";]:|drop table e1",
+      ";]:|drop table e5",
+      ";]:|drop table e6",
+      ";]:|drop table e8",
+      ";]:|drop table q1",
+      ";]:|drop table q2",
+      ";]:|drop table t1",
+      ";]:|drop table t2",
+      ";]:|drop table w1",
+      ";]:|drop table big",
+      ";]:|drop table log",
+      ";]:|drop table tp",
+      ";]:|drop table tc",
+      ";]:|drop table vw",
+      ";]:|drop table nosuch",
+      ";)]:|drop table p1",
+      ";)]:|drop table c1",
+      ";)]:|drop table p2",
+      ";)]:|drop table c2",
+      ";)]:|drop table c3",
+      ";)]:|drop table d1",
+      ";)]:|drop table d2",
+      ";)]:|drop table s1",
+      ";)]:|drop table e1",
+      ";)]:|drop table e5",
+      ";)]:|drop table e8",
+      ";)]:|drop table t1",
+      ";)]:|drop table log",
+      "]:|drop table p1",
+      "]:|drop table c3",
       ":|delete from p1",
       ":|delete from p1 where id = 1",
       ":|insert into c1 values (1, 2, 3)",
@@ -3701,6 +3735,484 @@ static const ResolveCase aCodegenCase[] = {
     "CREATE TEMP TABLE r2(x); "
     "CREATE TEMP TABLE tm(a REFERENCES p1); "
     "CREATE TEMP TRIGGER p3d AFTER DELETE ON main.p3 BEGIN DELETE FROM tp WHERE a=old.a; END; "
+  },
+  /* Statements that change the schema (E13), with statistics and temp objects; transactions */
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c REAL, d); "
+    "CREATE INDEX t1b ON t1(b); "
+    "CREATE UNIQUE INDEX t1c ON t1(c DESC, d) WHERE b > 'm'; "
+    "CREATE INDEX t1x ON t1(a+c, b COLLATE nocase); "
+    "CREATE TABLE t2(k TEXT PRIMARY KEY, v UNIQUE, w COLLATE nocase, UNIQUE(w, v)); "
+    "CREATE TABLE w1(x, y, z, PRIMARY KEY(y DESC, x)) WITHOUT ROWID; "
+    "CREATE INDEX w1z ON w1(z); "
+    "CREATE UNIQUE INDEX w1u ON w1(z, x); "
+    "CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v); "
+    "CREATE TABLE gen(a, b AS (a*2), c AS (a||'x') STORED, d); "
+    "CREATE INDEX genb ON gen(b); "
+    "CREATE TABLE \"we ird\"\"t\"(\"a b\", \"c\"\"d\"); "
+    "CREATE INDEX \"in \"\"d\" ON \"we ird\"\"t\"(\"a b\"); "
+    "CREATE TABLE par(id INTEGER PRIMARY KEY, x); "
+    "CREATE TABLE chi(p REFERENCES par, q REFERENCES par ON DELETE CASCADE); "
+    "CREATE TABLE def(p REFERENCES par DEFERRABLE INITIALLY DEFERRED); "
+    "CREATE TABLE denied(a, b); "
+    "CREATE INDEX deni ON t1(d); "
+    "CREATE VIEW v1 AS SELECT a, b FROM t1; "
+    "CREATE VIEW v2(p, q) AS SELECT k, v FROM t2; "
+    "CREATE VIEW vbad AS SELECT * FROM gone; "
+    "CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN SELECT 1; END; "
+    "CREATE TRIGGER tr2 BEFORE DELETE ON t1 WHEN old.a > 1 BEGIN DELETE FROM t2 WHERE k = old.b; END; "
+    "CREATE TRIGGER vtr INSTEAD OF INSERT ON v1 BEGIN INSERT INTO t1(a, b) VALUES(new.a, new.b); END; "
+    "ANALYZE; ",
+    {
+      "]:|create table n1(a)",
+      "]:|create table n1(a, b, c);",
+      "]:|CREATE TABLE  n1 ( a , b )  ;",
+      "]:|create table main.n1(a integer primary key, b text not null default 'x', c real check (c > 0))",
+      "]:|create table n1(a int primary key, b)",
+      "]:|create table n1(a integer primary key desc, b)",
+      "]:|create table n1(a, b, primary key(b, a), unique(a), unique(a, b))",
+      "]:|create table n1(a primary key unique, b unique unique)",
+      "]:|create table n1(a unique on conflict replace, b unique, c unique on conflict ignore)",
+      "]:|create table n1(a primary key) without rowid",
+      "]:|create table n1(a, b, primary key(a, b)) without rowid",
+      "]:|create table n1(a integer primary key, b, c) without rowid;",
+      "]:|create table n1(a integer primary key desc, b unique) without rowid",
+      "]:|create table n1(a, b, c, primary key(a, a, b, a), unique(c), unique(c, a)) without rowid",
+      "]:|create table n1(a int, primary key(a desc), b unique) without rowid",
+      "]:|create table n1(a, b, c, unique(b), primary key(c desc)) without rowid",
+      "]:|create table n1(a integer primary key autoincrement, b)",
+      "]:|create table n1(a integer primary key autoincrement) strict",
+      "]:|create table n1(a int, b text, c any, d blob, e real, f integer) strict;",
+      "]:|create table n1(a int primary key, b text) strict, without rowid",
+      "]:|create table n1(a int primary key, b text) without rowid, strict ;",
+      "]:|create table n1(a, b as (a+1), c as (b||'z') stored unique)",
+      "]:|create table n1(a, b generated always as (a) virtual, check (b > 1), check (a <> b))",
+      "]:|create table n1(a constraint foo not null, constraint bar check (a > 1), constraint baz unique (a))",
+      "]:|create table n1(a references par, b references par(id) on delete cascade deferrable initially deferred, foreign key (a, b) references t1(b, c))",
+      "]:|create table n1(a default (1+2), b default -5, c default current_timestamp, d default null, e default \"x\")",
+      "]:|create table n1(a collate nocase primary key, b collate rtrim unique)",
+      "]:|create table n1(a primary key collate nocase)",
+      "]:|create table \"n \"\"1\"(\"a b\" text, [c d], `e`)",
+      "]:|create table 'n''1'(a)",
+      "]:|create table if not exists n1(a, b)",
+      "]:|create table if not exists t1(a)",
+      "]:|create table if not exists main.t1(a)",
+      "]:|create table if not exists v1(a)",
+      "]:|create table if not exists temp.tt(a)",
+      "]:|create table if not exists t1 as select 1",
+      "]:|create table t1(a)",
+      "]:|create table T1(a)",
+      "]:|create table v1(a)",
+      "]:|create table t1b(a)",
+      "]:|create table sqlite_foo(a)",
+      "]:|create table sqlite_stat3(a)",
+      "]:|create table tt(a)",
+      "]:|create table ttc(a)",
+      "]:|create table temp.n1(a, b unique)",
+      "]:|create table temp.t1(a)",
+      "]:|create temp table n1(a)",
+      "]:|create temp table n1(a integer primary key autoincrement, b unique)",
+      "]:|create temporary table temp.n1(a)",
+      "]:|create temp table main.n1(a)",
+      "]:|create temp table tt(a)",
+      "]:|create temp table if not exists tt(a)",
+      "]:|create table nosuch.n1(a)",
+      "]:|create table n1(a, a)",
+      "]:|create table n1(a, b, primary key(c))",
+      "]:|create table n1(a primary key, b primary key)",
+      "]:|create table n1(a text primary key autoincrement)",
+      "]:|create table n1(a, b) without rowid",
+      "]:|create table n1(a integer primary key autoincrement) without rowid",
+      "]:|create table n1(a, b) nosuchopt",
+      "]:|create table n1(a foo, b) strict",
+      "]:|create table n1(a, b int) strict",
+      "]:|create table n1(a as (1))",
+      "]:|create table n1(a, b as (nosuch))",
+      "]:|create table n1(a, check (nosuch > 1))",
+      "]:|create table n1(a, check (a > (select 1)))",
+      "]:|create table n1(a, check (a > ?1))",
+      "]:|create table n1(a collate nosuch unique)",
+      "]:|create table n1(a unique on conflict ignore unique on conflict fail)",
+      "]:|create table n1(a unique, unique(a) on conflict replace, unique(a) on conflict replace)",
+      "]:|create table n1(a, unique(a+1))",
+      "]:|create table n1(a, unique(a) on conflict rollback, primary key(a))",
+      "]:|create table n1(a default (b))",
+      "]:|create table n1(a, foreign key (zz) references t1)",
+      "]:|create table n1(a, foreign key (a, a) references t1(b))",
+      "]:|create table n1(a",
+      "]:|create table n1 as select 1",
+      "]:|create table n1 as select 1 as a, 'x' as b, null as c",
+      "]:|create table n1 as select * from t1",
+      "]:|create table n1 as select a, b from t1 where c > 1 order by d limit 5",
+      "]:|create table n1 as select a+1, b||'x', c*2, count(*) from t1 group by b",
+      "]:|create table n1 as select * from t1 join t2 on t1.b = t2.k",
+      "]:|create table n1 as select a from t1 union select v from t2",
+      "]:|create table n1 as select a from t1 union all select v from t2",
+      "]:|create table n1 as values (1, 2), (3, 4), (5, 6)",
+      "]:|create table n1 as with q(x) as (select a from t1) select x, x from q",
+      "]:|create table n1 as with recursive q(x) as (select 1 union all select x+1 from q where x < 10) select x from q",
+      "]:|create table n1 as select x, y as \"se lect\", z as [1abc], x as \"select\", y as \"q\"\"q\" from w1",
+      "]:|create table n1 as select id, v, 'a' as a_very_long_column_name, 'b' as another_long_column_name from ai",
+      "]:|create table \"group\" as select a as \"order\" from t1",
+      "]:|create table \"9lives\" as select a as _u, b as \"9\", c as \"a-b\" from t1",
+      "]:|create table n1 as select * from v1",
+      "]:|create table n1 as select * from v2;",
+      "]:|create table n1 as select * from gen",
+      "]:|create table n1 as select * from \"we ird\"\"t\"",
+      "]:|create table n1 as select cast(a as text), cast(a as blob), cast(b as int), cast(b as real), cast(b as numeric) from t1",
+      "]:|create table n1 as select a as x, b as x from t1",
+      "]:|create temp table n1 as select a, b from tt",
+      "]:|create table temp.n1 as select a, b from t1",
+      "]:|create table n1 as select nosuch from t1",
+      "]:|create table n1 as select * from nosuch",
+      "]:|create table n1 as select * from vbad",
+      "]:|create table n1 as select a from t1 union select k, v from t2",
+      "]:|create table n1 as select ?1",
+      "]:|create table t1 as select 1",
+      "]:|create table n1(a) as select 1",
+      "]:|create table aaaaaaaaaaaaaaaaaaa as select 1 as bbbbbbb, 2 as ccccc",
+      "]:|create table aaaaaaaaaaaaaaaaaaa as select 1 as bbbbbbb, 2 as cccccc",
+      "]:|create table aaaaaaaaaaaaaaaaaaa as select 1 as bbbbbb, 2 as ccccccc",
+      "]:|create table aaaaaaaaaaaaaaaaaaaa as select 1 as bbbbbb, 2 as \"cc\"\"cc\"",
+      "]:|create table a234567890123456 as select 1 as \"b\"\"6789012345678901\"",
+      "]:|create table a234567890123456 as select 1 as \"b\"\"67890123456789012\"",
+      "]:|create table a234567890123456 as select 1 as \"b\"\"678901234567890123\"",
+      "]:|create table a234567890123456 as select 1 as \"b\"\"6789012345678901234\"",
+      "]:|create view n1 as select 1",
+      "]:|create view n1 as select * from t1;",
+      "]:|create view main.n1(a, b) as select a, b from t1 where a > 1 -- done",
+      "]:|create view n1(a, b) as select a from t1",
+      "]:|create view n1 as select * from nosuch",
+      "]:|create temp view n1 as select a from tt",
+      "]:|create view n1 as select a from temp.tt",
+      "]:|create view if not exists n1 as select 1 ;",
+      "]:|create view if not exists v1 as select 1",
+      "]:|create view if not exists t1 as select 1",
+      "]:|create view v1 as select 1",
+      "]:|create view t1b as select 1",
+      "]:|create view tt as select 1",
+      "]:|create view temp.n1 as select 1",
+      "]:|create temp view temp.n1 as select 1",
+      "]:|create temp view main.n1 as select 1",
+      "]:|create view n1 as select ?",
+      "]:|create view \"n 1\" as with q as (select 1) select * from q",
+      "]:|create view sqlite_v as select 1",
+      "]:|create index n1 on t1(a)",
+      "]:|create index n1 on t1(b, c desc, d)",
+      "]:|create unique index n1 on t1(b)",
+      "]:|CREATE  UNIQUE  INDEX  n1  ON  t1 ( b , c ) ;",
+      "]:|create index main.n1 on t1(b) where c > 1",
+      "]:|create index n1 on t1(b collate rtrim, lower(b), a+1);",
+      "]:|create unique index n1 on t1(b||c) where b is not null",
+      "]:|create index n1 on w1(x)",
+      "]:|create index n1 on w1(x, y, z)",
+      "]:|create index n1 on w1(z collate nocase, y)",
+      "]:|create unique index n1 on w1(z) where x > 1",
+      "]:|create index n1 on gen(b, c)",
+      "]:|create index n1 on gen(c+b)",
+      "]:|create index n1 on t2(w)",
+      "]:|create index n1 on t2(w collate binary, k, v)",
+      "]:|create index \"n 1\" on \"we ird\"\"t\"(\"c\"\"d\")",
+      "]:|create index n1 on tt(a, b)",
+      "]:|create index temp.n1 on tt(b)",
+      "]:|create index temp.n1 on t1(b)",
+      "]:|create index main.n1 on tt(b)",
+      "]:|create index nosuch.n1 on t1(b)",
+      "]:|create index if not exists n1 on t1(b)",
+      "]:|create index if not exists t1b on t1(b)",
+      "]:|create index if not exists main.t1b on t1(b)",
+      "]:|create index if not exists ttc on tt(c)",
+      "]:|create index t1b on t1(b)",
+      "]:|create index T1B on t2(k)",
+      "]:|create index t2 on t1(b)",
+      "]:|create index sqlite_i on t1(b)",
+      "]:|create index n1 on nosuch(a)",
+      "]:|create index n1 on t1(nosuch)",
+      "]:|create index n1 on t1(b collate nosuch)",
+      "]:|create index n1 on t1((select 1))",
+      "]:|create index n1 on t1(random())",
+      "]:|create index n1 on t1(b) where (select 1)",
+      "]:|create index n1 on t1(b) where nosuch",
+      "]:|create index n1 on t1(b nulls first)",
+      "]:|create index n1 on v1(a)",
+      "]:|create index n1 on sqlite_master(name)",
+      "]:|create index n1 on sqlite_stat1(tbl)",
+      "]:|create index n1 on sqlite_sequence(name)",
+      "]:|create index n1 on t1(?1)",
+      "]:|create index n1 on main.t1(b)",
+      "]:|create index n1 on par(x)",
+      "]:|drop table t1",
+      "]:|drop table T1;",
+      "]:|drop table main.t1",
+      "]:|drop table t2",
+      "]:|drop table w1",
+      "]:|drop table ai",
+      "]:|drop table gen",
+      "]:|drop table par",
+      "]:|drop table chi",
+      "]:|drop table def",
+      "]:|drop table \"we ird\"\"t\"",
+      "]:|drop table tt",
+      "]:|drop table temp.tt",
+      "]:|drop table main.tt",
+      "]:|drop table tai",
+      "]:|drop table shadowed",
+      "]:|drop table nosuch",
+      "]:|drop table main.nosuch",
+      "]:|drop table nosuch.t1",
+      "]:|drop table if exists t1",
+      "]:|drop table if exists nosuch",
+      "]:|drop table if exists main.nosuch",
+      "]:|drop table if exists temp.nosuch",
+      "]:|drop table if exists nosuch.t1",
+      "]:|drop table if exists v1",
+      "]:|drop table v1",
+      "]:|drop table tv",
+      "]:|drop table sqlite_master",
+      "]:|drop table sqlite_temp_master",
+      "]:|drop table sqlite_sequence",
+      "]:|drop table sqlite_stat1",
+      "]:|drop table sqlite_stat4",
+      "]:|drop table denied",
+      "]:|drop view v1",
+      "]:|drop view main.v1",
+      "]:|drop view v2",
+      "]:|drop view vbad",
+      "]:|drop view tv",
+      "]:|drop view temp.tv",
+      "]:|drop view main.tv",
+      "]:|drop view t1",
+      "]:|drop view nosuch",
+      "]:|drop view if exists nosuch",
+      "]:|drop view if exists main.nosuch",
+      "]:|drop view if exists t1",
+      "]:|drop view if exists v1",
+      "]:|drop index t1b",
+      "]:|drop index main.t1b",
+      "]:|drop index T1C",
+      "]:|drop index t1x",
+      "]:|drop index w1z",
+      "]:|drop index genb",
+      "]:|drop index \"in \"\"d\"",
+      "]:|drop index ttc",
+      "]:|drop index temp.ttc",
+      "]:|drop index main.ttc",
+      "]:|drop index nosuch",
+      "]:|drop index main.nosuch",
+      "]:|drop index if exists nosuch",
+      "]:|drop index if exists main.nosuch",
+      "]:|drop index if exists nosuch.t1b",
+      "]:|drop index if exists t1b",
+      "]:|drop index sqlite_autoindex_t2_1",
+      "]:|drop index sqlite_autoindex_w1_1",
+      "]:|drop index if exists sqlite_autoindex_t2_2",
+      "]:|drop index t1",
+      ";]:|drop table t1",
+      ";]:|drop table par",
+      ";]:|drop table chi",
+      ";]:|drop table def",
+      ";]:|drop table tt",
+      ";]:|drop table if exists par",
+      ";]:|drop view v1",
+      ";)]:|drop table par",
+      ";)]:|drop table def",
+      "]:|create trigger n1 after insert on t1 begin select 1; end",
+      "]:|create trigger n1 after insert on t1 begin select 1; end;",
+      "]:|CREATE  TRIGGER  main.n1 BEFORE UPDATE OF b, c ON t1 FOR EACH ROW WHEN new.a > 'it''s' BEGIN UPDATE t2 SET v = 'q''q' WHERE k = old.b; INSERT INTO ai(v) VALUES(new.b); END ;",
+      "]:|create trigger n1 instead of delete on v1 begin delete from t1 where a = old.a; end",
+      "]:|create trigger n1 delete on w1 begin insert into t2 select 1, 2, 3; end",
+      "]:|create temp trigger n1 after insert on t1 begin select 1; end",
+      "]:|create temp trigger temp.n1 after insert on t1 begin select 1; end",
+      "]:|create trigger temp.n1 after insert on t1 begin select 1; end",
+      "]:|create trigger temp.n1 after insert on main.t1 begin select 1; end",
+      "]:|create trigger n1 after insert on tt begin select 1; end",
+      "]:|create trigger main.n1 after insert on tt begin select 1; end",
+      "]:|create trigger main.n1 after insert on temp.tt begin select 1; end",
+      "]:|create trigger n1 after insert on temp.tt begin select 1; end",
+      "]:|create trigger \"n 1\" after insert on \"we ird\"\"t\" begin select \"a b\" from \"we ird\"\"t\"; end",
+      "]:|create trigger if not exists n1 after insert on t1 begin select 1; end",
+      "]:|create trigger if not exists tr1 after insert on t1 begin select 1; end",
+      "]:|create trigger if not exists ttr2 after insert on tt begin select 1; end",
+      "]:|create trigger tr1 after insert on t1 begin select 1; end",
+      "]:|create trigger TR1 after insert on t1 begin select 1; end",
+      "]:|create trigger sqlite_t after insert on t1 begin select 1; end",
+      "]:|create trigger n1 after insert on nosuch begin select 1; end",
+      "]:|create trigger n1 after insert on sqlite_master begin select 1; end",
+      "]:|create trigger n1 after insert on v1 begin select 1; end",
+      "]:|create trigger n1 before insert on v1 begin select 1; end",
+      "]:|create trigger n1 instead of insert on t1 begin select 1; end",
+      "]:|create trigger nosuch.n1 after insert on t1 begin select 1; end",
+      "]:|create trigger n1 after insert on t1 begin select ?1; end",
+      "]:|create trigger n1 after insert on t1 begin insert into main.t2 values(1, 2, 3); end",
+      "]:|create trigger n1 after insert on t1 begin select * from temp.tt; end",
+      "]:|create trigger n1 after insert on t1 when (select 1 from temp.tt) begin select 1; end",
+      "]:|create trigger n1 after insert on t1 begin insert into nosuch values(1); end",
+      "]:|create trigger n1 after insert on t1 begin insert into t2 values(1, 2, 3) returning k; end",
+      "]:|drop trigger tr1",
+      "]:|drop trigger main.tr2",
+      "]:|drop trigger TR1;",
+      "]:|drop trigger vtr",
+      "]:|drop trigger ttr",
+      "]:|drop trigger temp.ttr2",
+      "]:|drop trigger main.ttr",
+      "]:|drop trigger nosuch",
+      "]:|drop trigger main.nosuch",
+      "]:|drop trigger if exists nosuch",
+      "]:|drop trigger if exists main.nosuch",
+      "]:|drop trigger if exists temp.nosuch",
+      "]:|drop trigger if exists tr1",
+      "]:|drop trigger nosuch.tr1",
+      "]:|reindex",
+      "]:|reindex t1",
+      "]:|reindex main.t1",
+      "]:|reindex t1c",
+      "]:|reindex main.t1x",
+      "]:|reindex w1",
+      "]:|reindex w1u",
+      "]:|reindex t2",
+      "]:|reindex sqlite_autoindex_t2_1",
+      "]:|reindex tt",
+      "]:|reindex temp.ttc",
+      "]:|reindex main.ttc",
+      "]:|reindex gen",
+      "]:|reindex par",
+      "]:|reindex \"in \"\"d\"",
+      "]:|reindex nocase",
+      "]:|reindex NOCASE",
+      "]:|reindex binary",
+      "]:|reindex rtrim",
+      "]:|reindex main.nocase",
+      "]:|reindex v1",
+      "]:|reindex nosuch",
+      "]:|reindex nosuch.t1",
+      "]:|reindex sqlite_master",
+      "]:|begin",
+      "]:|begin",
+      "]:|commit",
+      "]:|commit",
+      "]:|begin deferred",
+      "]:|rollback",
+      "]:|rollback",
+      "]:|begin transaction",
+      "]:|end transaction",
+      "]:|savepoint s1",
+      "]:|savepoint \"s 2\"",
+      "]:|release \"S 2\"",
+      "]:|rollback to s1",
+      "]:|release savepoint s1",
+      "]:|release nosuch",
+      "]:|rollback transaction to savepoint nosuch",
+      "]:|savepoint \"a\"\"b\"",
+      "]:|rollback to savepoint \"a\"\"b\"",
+      "]:|release \"a\"\"b\"",
+      "]:|begin immediate",
+      "]:|begin exclusive transaction",
+      "]:|begin immediate transaction",
+      "!]:|analyze t1",
+      "!]:|analyze main.t1b",
+      "!]:|analyze w1",
+      "!]:|analyze main",
+      "!]:|analyze gen",
+      ",]:|create table n1(a integer primary key autoincrement, b unique)",
+      ",]:|create temp table n1(a)",
+      ",]:|create view n1 as select a from t1",
+      ",]:|create temp view n1 as select a from t1",
+      ",]:|create index n1 on t1(b)",
+      ",]:|create index n1 on tt(b)",
+      ",]:|create table n1 as select a, b from t1",
+      ",]:|create trigger n1 after insert on t1 begin select 1; end",
+      ",]:|create temp trigger n1 after insert on t1 begin select 1; end",
+      ",]:|create trigger n1 after insert on tt begin select 1; end",
+      ",]:|drop table t1",
+      ",]:|drop table tt",
+      ",]:|drop view v1",
+      ",]:|drop view tv",
+      ",]:|drop index t1b",
+      ",]:|drop index ttc",
+      ",]:|drop trigger tr1",
+      ",]:|drop trigger ttr",
+      ",]:|drop trigger ttr2",
+      ",]:|reindex t1",
+      ",]:|begin",
+      ",]:|commit",
+      ",]:|begin",
+      ",]:|rollback",
+      ",]:|savepoint denied",
+      ",]:|savepoint ok",
+      ",]:|release denied",
+      ",]:|rollback to denied",
+      ",]:|release ok",
+      ",]:|create table denied(a)",
+      ",]:|create temp table denied(a)",
+      ",]:|create view denied as select 1",
+      ",]:|create index denied on t1(b)",
+      ",]:|create index n1 on denied(a)",
+      ",]:|create trigger denied after insert on t1 begin select 1; end",
+      ",]:|create trigger n1 after insert on denied begin select 1; end",
+      ",]:|drop table denied",
+      ",]:|drop trigger ttrd",
+      ",]:|reindex denied",
+      ",]:|reindex deni",
+      "[]:|create table n1(a)",
+      "[]:|create temp table n1(a)",
+      "[]:|create view n1 as select a from t1",
+      "[]:|create index n1 on t1(b)",
+      "[]:|create trigger n1 after insert on t1 begin select 1; end",
+      "[]:|create temp trigger n1 after insert on t1 begin select 1; end",
+      "[]:|drop table t1",
+      "[]:|drop table tt",
+      "[]:|drop view v1",
+      "[]:|drop index t1b",
+      "[]:|drop index ttc",
+      "[]:|drop trigger tr1",
+      "[]:|drop trigger ttr",
+      "]:|explain create table n1(a)",
+      "]:|explain create temp table n1(a)",
+      "]:|explain drop table t1",
+      "]:|explain query plan create index n1 on t1(b)",
+      "]:|explain begin",
+      "]:|explain query plan drop index t1b",
+      "]:|explain reindex t1b",
+      "]:|insert into v1 values (1, 2)",
+      "]:|select * from v1",
+      "]:|drop table t2",
+      "]:|select * from v2",
+      "]:|create table n1(secret, b); select 1",
+      0
+    },
+    "CREATE TEMP TABLE tt(a INTEGER PRIMARY KEY, b UNIQUE, c); "
+    "CREATE INDEX temp.ttc ON tt(c); "
+    "CREATE TEMP TABLE tai(id INTEGER PRIMARY KEY AUTOINCREMENT, v); "
+    "CREATE TEMP TABLE shadowed(a); "
+    "CREATE TEMP VIEW tv AS SELECT a FROM t1; "
+    "CREATE TEMP TRIGGER ttr AFTER UPDATE ON main.t1 BEGIN SELECT 2; END; "
+    "CREATE TEMP TRIGGER ttr2 AFTER UPDATE ON tt BEGIN SELECT 2; END; "
+    "CREATE TEMP TRIGGER ttrd AFTER UPDATE ON denied BEGIN SELECT 2; END; "
+  },
+  /* Statements that change the schema of a database without statistics, with the temp database not yet open */
+  { "CREATE TABLE t1(a INTEGER PRIMARY KEY, b); "
+    "CREATE INDEX t1b ON t1(b); "
+    "CREATE TABLE o(x); ",
+    {
+      "]:|explain create temp table n1(a)",
+      "]:|create temp table if not exists n1(a unique)",
+      "]:|create temp table n1(a)",
+      "]:|create temp view n1 as select 1",
+      "]:|create temp trigger n1 after insert on t1 begin select 1; end",
+      "]:|drop table t1",
+      "]:|drop index if exists nosuch",
+      "]:|create table n1(a integer primary key autoincrement)",
+      "]:|create temp table n1(a integer primary key autoincrement)",
+      "]:|drop table o",
+      "]:|begin immediate",
+      "]:|reindex",
+      "!]:|analyze",
+      "!]:|analyze t1",
+      "!]:|analyze main.t1b",
+      "!]:|analyze main",
+      "!$]:|analyze",
+      "!%,]:|analyze t1",
+      0
+    }
   },
 };
 
@@ -3879,6 +4391,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
       if( zSql[0]==';' ){ mode |= 2097152; zSql++; continue; }
       if( zSql[0]==')' ){ mode |= 4194304; zSql++; continue; }
       if( zSql[0]=='(' ){ mode |= 8388608; zSql++; continue; }
+      if( zSql[0]=='[' ){ mode |= 16777216; zSql++; continue; }
       if( zSql[0]=='*' || zSql[0]=='^' ){
         char *zEnd;
         mode |= zSql[0]=='*' ? 128 : 256;
@@ -3905,8 +4418,8 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     if( mode & 2097152 ) db->flags |= SQLITE_ForeignKeys;
     if( mode & 4194304 ) db->flags |= SQLITE_DeferFKs;
     if( mode & 8388608 ) db->flags |= SQLITE_FkNoAction;
-    if( mode & 524288 ){
-      katAuthMode = 1;
+    if( mode & (524288|16777216) ){
+      katAuthMode = (mode & 16777216) ? 4 : 1;
       sqlite3_set_authorizer(db, katAuth, 0);
     }
     if( mode & (128|256) ){
@@ -3924,7 +4437,7 @@ static void codegenCase(int n, const ResolveCase *pCase, const char *zFile){
     db->flags |= SQLITE_ShortColNames;
     db->flags &= ~(u64)(SQLITE_CountRows|SQLITE_RecTriggers|SQLITE_ForeignKeys|SQLITE_DeferFKs|SQLITE_FkNoAction);
     db->flags |= SQLITE_EnableTrigger;
-    if( mode & 524288 ){
+    if( mode & (524288|16777216) ){
       katAuthMode = 0;
       sqlite3_set_authorizer(db, 0, 0);
     }

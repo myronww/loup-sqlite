@@ -4,7 +4,8 @@
 ** port's stubs do (packages/sqlite/util/treeview.lphc), and generates no code. sqlite3MultiValues takes its
 ** UNION ALL way, and sqlite3MultiValuesEnd then has nothing to do, except in the codegen oracle's mode 4096,
 ** where both are C's own and a VALUES clause may become a co-routine, as the port's do while its coder is on.
-** In the codegen oracle's mode 32768, sqlite3Insert, sqlite3DeleteFrom and sqlite3Update are C's own too (E14).
+** In the codegen oracle's mode 32768, sqlite3Insert, sqlite3DeleteFrom and sqlite3Update are C's own too (E14), and in
+** its mode 1048576 the code generators of build.c and trigger.c (E13).
 **
 ** The hooks own nothing: the actions free what they pass, as they do after the real calls, except where a real
 ** code generator takes ownership. Those hooks free what they were given.
@@ -136,6 +137,9 @@ static void recTriggerSteps(const char *zName, const TriggerStep *p){
 ** code generator instead, so that statements build a real schema (the schema oracle, ast.c). */
 static int katPass = 0;
 #define KAT_PASS(pParse) (katPass || (pParse)->db->init.busy)
+/* Whether a hook of build.c or trigger.c does: also in the codegen oracle's mode 1048576 (E13) */
+static int katCodegenMode = 0;
+#define KAT_DDL(pParse) (KAT_PASS(pParse) || (katCodegenMode & 1048576))
 /* The codegen oracle (ast.c codegen): while katCodegen is set, the hook of sqlite3Select codes the SELECT it
 ** has prepared (katCodegenSelect, below), and the hook of sqlite3FinishCoding records its call, then finishes
 ** the program with the real sqlite3FinishCoding. */
@@ -150,24 +154,24 @@ static void katFinishCoding(Parse *pParse){
   pParse->rc = SQLITE_DONE;
 }
 static void katBeginTransaction(Parse *pParse, int type){
-  if( KAT_PASS(pParse) ){ sqlite3BeginTransaction(pParse, type); return; }
+  if( KAT_DDL(pParse) ){ sqlite3BeginTransaction(pParse, type); return; }
   recCall("sqlite3BeginTransaction");
   recInt("type", type);
 }
 static void katEndTransaction(Parse *pParse, int eType){
-  if( KAT_PASS(pParse) ){ sqlite3EndTransaction(pParse, eType); return; }
+  if( KAT_DDL(pParse) ){ sqlite3EndTransaction(pParse, eType); return; }
   recCall("sqlite3EndTransaction");
   recInt("eType", eType);
 }
 static void katSavepoint(Parse *pParse, int op, Token *pName){
-  if( KAT_PASS(pParse) ){ sqlite3Savepoint(pParse, op, pName); return; }
+  if( KAT_DDL(pParse) ){ sqlite3Savepoint(pParse, op, pName); return; }
   recCall("sqlite3Savepoint");
   recInt("op", op);
   recTok("pName", pName);
 }
 static void katStartTable(Parse *pParse, Token *pName1, Token *pName2, int isTemp, int isView, int isVirtual,
                           int noErr){
-  if( KAT_PASS(pParse) ){ sqlite3StartTable(pParse, pName1, pName2, isTemp, isView, isVirtual, noErr); return; }
+  if( KAT_DDL(pParse) ){ sqlite3StartTable(pParse, pName1, pName2, isTemp, isView, isVirtual, noErr); return; }
   recCall("sqlite3StartTable");
   recTok("pName1", pName1);
   recTok("pName2", pName2);
@@ -177,7 +181,7 @@ static void katStartTable(Parse *pParse, Token *pName1, Token *pName2, int isTem
   recInt("noErr", noErr);
 }
 static void katEndTable(Parse *pParse, Token *pCons, Token *pEnd, u32 tabOpts, Select *pSelect){
-  if( KAT_PASS(pParse) ){ sqlite3EndTable(pParse, pCons, pEnd, tabOpts, pSelect); return; }
+  if( KAT_DDL(pParse) ){ sqlite3EndTable(pParse, pCons, pEnd, tabOpts, pSelect); return; }
   recCall("sqlite3EndTable");
   recTok("pCons", pCons);
   recTok("pEnd", pEnd);
@@ -185,25 +189,25 @@ static void katEndTable(Parse *pParse, Token *pCons, Token *pEnd, u32 tabOpts, S
   recSelect("pSelect", pSelect);
 }
 static void katAddColumn(Parse *pParse, Token sName, Token sType){
-  if( KAT_PASS(pParse) ){ sqlite3AddColumn(pParse, sName, sType); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddColumn(pParse, sName, sType); return; }
   recCall("sqlite3AddColumn");
   recTok("sName", &sName);
   recTok("sType", &sType);
 }
 static void katAddDefaultValue(Parse *pParse, Expr *pExpr, const char *zStart, const char *zEnd){
-  if( KAT_PASS(pParse) ){ sqlite3AddDefaultValue(pParse, pExpr, zStart, zEnd); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddDefaultValue(pParse, pExpr, zStart, zEnd); return; }
   recCall("sqlite3AddDefaultValue");
   recExpr("pExpr", pExpr);
   recSpan("span", zStart, zEnd);
   sqlite3ExprDelete(pParse->db, pExpr);
 }
 static void katAddNotNull(Parse *pParse, int onError){
-  if( KAT_PASS(pParse) ){ sqlite3AddNotNull(pParse, onError); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddNotNull(pParse, onError); return; }
   recCall("sqlite3AddNotNull");
   recInt("onError", onError);
 }
 static void katAddPrimaryKey(Parse *pParse, ExprList *pList, int onError, int autoInc, int sortOrder){
-  if( KAT_PASS(pParse) ){ sqlite3AddPrimaryKey(pParse, pList, onError, autoInc, sortOrder); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddPrimaryKey(pParse, pList, onError, autoInc, sortOrder); return; }
   recCall("sqlite3AddPrimaryKey");
   recExprList("pList", pList);
   recInt("onError", onError);
@@ -213,7 +217,7 @@ static void katAddPrimaryKey(Parse *pParse, ExprList *pList, int onError, int au
 }
 static void katCreateIndex(Parse *pParse, Token *pName1, Token *pName2, SrcList *pTblName, ExprList *pList,
                            int onError, Token *pStart, Expr *pPIWhere, int sortOrder, int ifNotExist, u8 idxType){
-  if( KAT_PASS(pParse) ){
+  if( KAT_DDL(pParse) ){
     sqlite3CreateIndex(pParse, pName1, pName2, pTblName, pList, onError, pStart, pPIWhere, sortOrder,
       ifNotExist, idxType);
     return;
@@ -234,14 +238,14 @@ static void katCreateIndex(Parse *pParse, Token *pName1, Token *pName2, SrcList 
   sqlite3ExprDelete(pParse->db, pPIWhere);
 }
 static void katAddCheckConstraint(Parse *pParse, Expr *pCheckExpr, const char *zStart, const char *zEnd){
-  if( KAT_PASS(pParse) ){ sqlite3AddCheckConstraint(pParse, pCheckExpr, zStart, zEnd); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddCheckConstraint(pParse, pCheckExpr, zStart, zEnd); return; }
   recCall("sqlite3AddCheckConstraint");
   recExpr("pCheckExpr", pCheckExpr);
   recSpan("span", zStart, zEnd);
   sqlite3ExprDelete(pParse->db, pCheckExpr);
 }
 static void katCreateForeignKey(Parse *pParse, ExprList *pFromCol, Token *pTo, ExprList *pToCol, int flags){
-  if( KAT_PASS(pParse) ){ sqlite3CreateForeignKey(pParse, pFromCol, pTo, pToCol, flags); return; }
+  if( KAT_DDL(pParse) ){ sqlite3CreateForeignKey(pParse, pFromCol, pTo, pToCol, flags); return; }
   recCall("sqlite3CreateForeignKey");
   recExprList("pFromCol", pFromCol);
   recTok("pTo", pTo);
@@ -251,24 +255,24 @@ static void katCreateForeignKey(Parse *pParse, ExprList *pFromCol, Token *pTo, E
   sqlite3ExprListDelete(pParse->db, pToCol);
 }
 static void katDeferForeignKey(Parse *pParse, int isDeferred){
-  if( KAT_PASS(pParse) ){ sqlite3DeferForeignKey(pParse, isDeferred); return; }
+  if( KAT_DDL(pParse) ){ sqlite3DeferForeignKey(pParse, isDeferred); return; }
   recCall("sqlite3DeferForeignKey");
   recInt("isDeferred", isDeferred);
 }
 static void katAddCollateType(Parse *pParse, Token *pToken){
-  if( KAT_PASS(pParse) ){ sqlite3AddCollateType(pParse, pToken); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddCollateType(pParse, pToken); return; }
   recCall("sqlite3AddCollateType");
   recTok("pToken", pToken);
 }
 static void katAddGenerated(Parse *pParse, Expr *pExpr, Token *pType){
-  if( KAT_PASS(pParse) ){ sqlite3AddGenerated(pParse, pExpr, pType); return; }
+  if( KAT_DDL(pParse) ){ sqlite3AddGenerated(pParse, pExpr, pType); return; }
   recCall("sqlite3AddGenerated");
   recExpr("pExpr", pExpr);
   recTok("pType", pType);
   sqlite3ExprDelete(pParse->db, pExpr);
 }
 static void katDropTable(Parse *pParse, SrcList *pName, int isView, int noErr){
-  if( KAT_PASS(pParse) ){ sqlite3DropTable(pParse, pName, isView, noErr); return; }
+  if( KAT_DDL(pParse) ){ sqlite3DropTable(pParse, pName, isView, noErr); return; }
   recCall("sqlite3DropTable");
   recSrcList("pName", pName);
   recInt("isView", isView);
@@ -277,7 +281,7 @@ static void katDropTable(Parse *pParse, SrcList *pName, int isView, int noErr){
 }
 static void katCreateView(Parse *pParse, Token *pBegin, Token *pName1, Token *pName2, ExprList *pCNames,
                           Select *pSelect, int isTemp, int noErr){
-  if( KAT_PASS(pParse) ){
+  if( KAT_DDL(pParse) ){
     sqlite3CreateView(pParse, pBegin, pName1, pName2, pCNames, pSelect, isTemp, noErr);
     return;
   }
@@ -300,7 +304,8 @@ static int katResolve = 0;
 /* The authorizer of the resolve oracle. It records each call in the record of the statement, and answers by
 ** name, whatever the table: reading a column named "secret" is denied, one named "hidden" is ignored, and one
 ** named "badrc" gets a code that is none of the three; so do the functions upper, lower and hex. With
-** katAuthMode 2 a SELECT is denied, with 3 it gets the bad code. */
+** katAuthMode 2 a SELECT is denied, with 3 it gets the bad code. Whatever else has the name "denied" is denied, and
+** with katAuthMode 4 inserting into and deleting from the schema tables. */
 static int katAuthMode = 0;
 static const char *katAuthStr(const char *z){ return z ? z : "!"; }
 static int katAuth(void *pArg, int code, const char *z1, const char *z2, const char *z3, const char *z4){
@@ -317,6 +322,10 @@ static int katAuth(void *pArg, int code, const char *z1, const char *z2, const c
   }else if( code==SQLITE_SELECT ){
     if( katAuthMode==2 ) rc = SQLITE_DENY;
     if( katAuthMode==3 ) rc = 99;
+  }else if( (z1 && strcmp(z1, "denied")==0) || (z2 && strcmp(z2, "denied")==0) ){
+    rc = SQLITE_DENY;
+  }else if( katAuthMode==4 && (code==SQLITE_INSERT || code==SQLITE_DELETE) && strncmp(z1, "sqlite_", 7)==0 ){
+    rc = SQLITE_DENY;
   }
   printf("  auth %d %s %s %s %s -> %d\n", code, katAuthStr(z1), katAuthStr(z2), katAuthStr(z3), katAuthStr(z4), rc);
   return rc;
@@ -330,7 +339,6 @@ static int katAuth(void *pArg, int code, const char *z1, const char *z2, const c
 ** GROUP BY, HAVING, ORDER BY, LIMIT, DISTINCT, a FROM term that is not a table with a rowid, an outer join) is
 ** recorded as skipped and not coded. With bit 8, the SELECT is analyzed (katExprAnalysis) instead, and with bit
 ** 64 its WHERE clause (katWhereAnalysis). */
-static int katCodegenMode = 0;
 
 /* The codegen oracle's analysis of a prepared SELECT (katCodegenMode bit 8, in place of coding it): expr.c's
 ** analysis functions on its result columns and on the terms of its WHERE clause (which holds the ON clauses
@@ -765,17 +773,6 @@ static int katSelect(Parse *pParse, Select *p, SelectDest *pDest){
   return 0;
 }
 static void katDeleteFrom(Parse *pParse, SrcList *pTabList, Expr *pWhere, ExprList *pOrderBy, Expr *pLimit){
-  if( !KAT_PASS(pParse) && (katCodegenMode & 1048576) ){
-    /* What sqlite3DropTable codes before it drops the table */
-    Table *pTab = sqlite3LocateTableItem(pParse, 0, &pTabList->a[0]);
-    if( pTab && sqlite3GetVdbe(pParse) ){
-      sqlite3BeginWriteOperation(pParse, 1, sqlite3SchemaToIndex(pParse->db, pTab->pSchema));
-      sqlite3FkDropTable(pParse, pTabList, pTab);
-    }
-    sqlite3SrcListDelete(pParse->db, pTabList);
-    sqlite3ExprDelete(pParse->db, pWhere);
-    return;
-  }
   if( KAT_PASS(pParse) || (katCodegenMode & 32768) ){
     sqlite3DeleteFrom(pParse, pTabList, pWhere, pOrderBy, pLimit);
     return;
@@ -837,7 +834,7 @@ static void katAddReturning(Parse *pParse, ExprList *pList){
   sqlite3ExprListDelete(pParse->db, pList);
 }
 static void katDropIndex(Parse *pParse, SrcList *pName, int ifExists){
-  if( KAT_PASS(pParse) ){ sqlite3DropIndex(pParse, pName, ifExists); return; }
+  if( KAT_DDL(pParse) ){ sqlite3DropIndex(pParse, pName, ifExists); return; }
   recCall("sqlite3DropIndex");
   recSrcList("pName", pName);
   recInt("ifExists", ifExists);
@@ -859,7 +856,7 @@ static void katPragma(Parse *pParse, Token *pId1, Token *pId2, Token *pValue, in
   recInt("minusFlag", minusFlag);
 }
 static void katFinishTrigger(Parse *pParse, TriggerStep *pStepList, Token *pAll){
-  if( KAT_PASS(pParse) ){ sqlite3FinishTrigger(pParse, pStepList, pAll); return; }
+  if( KAT_DDL(pParse) ){ sqlite3FinishTrigger(pParse, pStepList, pAll); return; }
   recCall("sqlite3FinishTrigger");
   recTriggerSteps("pStepList", pStepList);
   recTok("pAll", pAll);
@@ -867,7 +864,7 @@ static void katFinishTrigger(Parse *pParse, TriggerStep *pStepList, Token *pAll)
 }
 static void katBeginTrigger(Parse *pParse, Token *pName1, Token *pName2, int tr_tm, int op, IdList *pColumns,
                             SrcList *pTableName, Expr *pWhen, int isTemp, int noErr){
-  if( KAT_PASS(pParse) ){
+  if( KAT_DDL(pParse) ){
     sqlite3BeginTrigger(pParse, pName1, pName2, tr_tm, op, pColumns, pTableName, pWhen, isTemp, noErr);
     return;
   }
@@ -886,7 +883,7 @@ static void katBeginTrigger(Parse *pParse, Token *pName1, Token *pName2, int tr_
   sqlite3ExprDelete(pParse->db, pWhen);
 }
 static void katDropTrigger(Parse *pParse, SrcList *pName, int noErr){
-  if( KAT_PASS(pParse) ){ sqlite3DropTrigger(pParse, pName, noErr); return; }
+  if( KAT_DDL(pParse) ){ sqlite3DropTrigger(pParse, pName, noErr); return; }
   recCall("sqlite3DropTrigger");
   recSrcList("pName", pName);
   recInt("noErr", noErr);
@@ -909,7 +906,7 @@ static void katDetach(Parse *pParse, Expr *pDbname){
   sqlite3ExprDelete(pParse->db, pDbname);
 }
 static void katReindex(Parse *pParse, Token *pName1, Token *pName2){
-  if( KAT_PASS(pParse) ){ sqlite3Reindex(pParse, pName1, pName2); return; }
+  if( KAT_DDL(pParse) ){ sqlite3Reindex(pParse, pName1, pName2); return; }
   recCall("sqlite3Reindex");
   recTok("pName1", pName1);
   recTok("pName2", pName2);

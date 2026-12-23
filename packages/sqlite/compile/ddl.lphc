@@ -1,0 +1,589 @@
+@mode(host.native)
+
+# sqlite.compile.ddl: the statements of build.c (SQLite 3.46.0) that build on the modules above sqlite.compile.build
+# (E13): DROP TABLE, DROP VIEW and DROP INDEX, REINDEX, the filling of an index (sqlite3RefillIndex, which CREATE INDEX
+# uses too), and that of the table of a CREATE TABLE ... AS SELECT (a part of sqlite3EndTable). build.lphc calls the
+# last two through sqlite.compile.hooks.
+#
+# The statements are coded while sqlite.compile.build's setDdlCode is on; otherwise the parser's calls are recorded
+# (decision 0006). Virtual tables wait for E23.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DELETE, SQLITE_DROP_TABLE, SQLITE_DROP_TEMP_TABLE,
+                           SQLITE_DROP_VIEW, SQLITE_DROP_TEMP_VIEW, SQLITE_DROP_INDEX, SQLITE_DROP_TEMP_INDEX,
+                           SQLITE_REINDEX);
+from sqlite.db import (schemaToIndex, schemaTableName);
+from sqlite.parse.token import (Token);
+from sqlite.parse.context import (Parse, errorMsg, inSpecialParse);
+from sqlite.compile.objects import (SrcList, Table, Index, Select, TF_Autoincrement, TF_Shadow, TF_Eponymous, OE_Abort,
+                                    SQLITE_AFF_BLOB, SRT_Coroutine, OPFLAG_P2ISREG, OPFLAG_BULKCSR,
+                                    OPFLAG_USESEEKRESULT, SQLITE_IDXTYPE_APPDEF, isView, isVirtual, isUniqueIndex,
+                                    selectDestInit);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.build import (recordsDdl, nestedParse, changeCookie, forceNotReadOnly, codeVerifyNamedSchema,
+                                  readSchema, findTable, findIndex, locateTableItem, twoPartName, beginWriteOperation,
+                                  multiWrite, uniqueConstraint, readOnlyShadowTables, viewResetAll, deleteTable);
+from sqlite.compile.callback import (findCollSeq);
+from sqlite.compile.cursor import (tableLock, keyInfoOfIndex, openTable);
+from sqlite.compile.dml import (tableAffinity);
+from sqlite.compile.expr import (getVdbe, getTempReg, releaseTempReg, nameFromToken);
+from sqlite.compile.fkey import (fkDropTable);
+from sqlite.compile.indexkey import (generateIndexKey, resolvePartIdxLabel);
+from sqlite.compile.select import (resultSetOfSelect, selectCode);
+from sqlite.compile.trigger import (triggerList, dropTriggerPtr);
+from sqlite.compile.wherecode import (srcItemLabel);
+from sqlite.vdbe.opcodes import (OP_Destroy, OP_DropTable, OP_DropIndex, OP_SorterOpen, OP_OpenRead, OP_OpenWrite,
+                                 OP_Rewind, OP_SorterInsert, OP_Next, OP_Clear, OP_SorterSort, OP_SorterCompare,
+                                 OP_SorterData, OP_SeekEnd, OP_IdxInsert, OP_SorterNext, OP_Close, OP_InitCoroutine,
+                                 OP_Yield, OP_MakeRecord, OP_NewRowid, OP_Insert);
+from sqlite.vdbe.record import (keyInfoRef);
+from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4KeyInfo, changeP5, currentAddr,
+                                 jumpHere, vdbeGoto, mayAbort, endCoroutine);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.treeview import (recCall, recInt, recTok, recSrcList);
+from sqlite.util.util import (strICmp, strNICmp);
+
+# ---- CREATE TABLE ... AS SELECT ----
+
+# Codes filling the new table p of database iDb, whose root page is in register pParse.regRoot, with the rows of
+# pSelect, whose columns become the table's. False if an error stops the statement.
+# C: sqlite3EndTable (the part for a pSelect)
+pub safe func createTableAs(pParse0: Parse, p0: Table, pSelect: Select, iDb: int): bool {
+    let pParse = pParse0;
+    let p = p0;
+    let v = getVdbe(pParse).unwrap();
+    if (inSpecialParse(pParse)) {
+        pParse.rc = SQLITE_ERROR;
+        pParse.nErr += 1;
+        return false;
+    }
+    let iCsr = pParse.nTab;             # Write cursor on the new table
+    pParse.nTab += 1;
+    let regYield = pParse.nMem + 1;     # Register holding co-routine entry-point
+    let regRec = pParse.nMem + 2;       # A record to be insert into the new table
+    let regRowid = pParse.nMem + 3;     # Rowid of the next row to insert
+    pParse.nMem += 3;
+    mayAbort(pParse);
+    addOp3(v, OP_OpenWrite, iCsr, pParse.regRoot, iDb);
+    changeP5(v, OPFLAG_P2ISREG);
+    let addrTop = currentAddr(v) + 1;   # Top of the co-routine
+    addOp3(v, OP_InitCoroutine, regYield, 0, addrTop);
+    if (pParse.nErr != 0) {
+        return false;
+    }
+    # A table that describes the SELECT results
+    match (resultSetOfSelect(pParse, pSelect, SQLITE_AFF_BLOB)) {
+        Some(pSelTab) => {
+            p.aCol = pSelTab.aCol;
+            p.nNVCol = p.nCol();
+            pSelTab.aCol = [];
+            deleteTable(Some(pSelTab));
+        }
+        None => {
+            return false;
+        }
+    }
+    let dest = selectDestInit(SRT_Coroutine, regYield);
+    selectCode(pParse, pSelect, dest);
+    if (pParse.nErr != 0) {
+        return false;
+    }
+    endCoroutine(pParse, v, regYield);
+    jumpHere(v, addrTop - 1);
+    let addrInsLoop = addOp1(v, OP_Yield, dest.iSDParm);     # Top of the loop for inserting rows
+    addOp3(v, OP_MakeRecord, dest.iSdst, dest.nSdst, regRec);
+    tableAffinity(v, p, 0);
+    addOp2(v, OP_NewRowid, iCsr, regRowid);
+    addOp3(v, OP_Insert, iCsr, regRec, regRowid);
+    vdbeGoto(v, addrInsLoop);
+    jumpHere(v, addrInsLoop);
+    addOp1(v, OP_Close, iCsr);
+    return true;
+}
+
+# ---- DROP ----
+
+# Write code to erase the table with root-page iTable from database iDb. Also write code to modify the sqlite_schema
+# table and internal schema if a root-page of another table is moved by the btree-layer whilst erasing iTable (this can
+# happen with an auto-vacuum database).
+# C: destroyRootPage
+safe func destroyRootPage(pParse: Parse, iTable: int, iDb: int): void {
+    let v = getVdbe(pParse).unwrap();
+    let r1 = getTempReg(pParse);
+    if (iTable < 2) {
+        errorMsg(pParse, "corrupt schema", []);
+    }
+    addOp3(v, OP_Destroy, iTable, r1, iDb);
+    mayAbort(pParse);
+    # OP_Destroy stores an in integer r1. If this integer is non-zero, then it is the root page number of a table moved
+    # to location iTable. The following code modifies the sqlite_schema table to reflect this.
+    #
+    # The "#NNN" in the SQL is a special constant that means whatever value is in register NNN. See grammar rules
+    # associated with the TK_REGISTER token for additional information.
+    nestedParse(pParse, "UPDATE %Q.sqlite_master SET rootpage=%d WHERE #%d AND rootpage=#%d",
+                [PrintfArg.Text(pParse.db.aDb[iDb].zDbSName), PrintfArg.Int(iTable), PrintfArg.Int(r1),
+                 PrintfArg.Int(r1)]);
+    releaseTempReg(pParse, r1);
+}
+
+# Write VDBE code to erase table pTab and all associated indices on disk. Code to update the sqlite_schema tables and
+# internal schema definitions in case a root-page belonging to another table is moved by the btree layer is also added
+# (this can happen with an auto-vacuum database).
+# C: destroyTable
+safe func destroyTable(pParse: Parse, pTab: Table): void {
+    # If the database may be auto-vacuum capable (if SQLITE_OMIT_AUTOVACUUM is not defined), then it is important to
+    # call OP_Destroy on the table and index root-pages in order, starting with the numerically largest root-page
+    # number. This guarantees that none of the root-pages to be destroyed is relocated by an earlier OP_Destroy. i.e. if
+    # the following were coded:
+    #
+    # OP_Destroy 4 0
+    # ...
+    # OP_Destroy 5 0
+    #
+    # and root page 5 happened to be the largest root-page number in the database, then root page 5 would be moved to
+    # page 4 by the "OP_Destroy 4 0" opcode. The subsequent "OP_Destroy 5 0" would hit a free-list page.
+    let iTab = pTab.tnum;
+    var iDestroyed = 0;
+    while (true) {
+        var iLargest = 0;
+        if (iDestroyed == 0 || iTab < iDestroyed) {
+            iLargest = iTab;
+        }
+        var pIdx = pTab.pIndex;
+        while (pIdx != None) {
+            let iIdx = pIdx.unwrap().tnum;
+            if ((iDestroyed == 0 || iIdx < iDestroyed) && iIdx > iLargest) {
+                iLargest = iIdx;
+            }
+            pIdx = pIdx.unwrap().pNext;
+        }
+        if (iLargest == 0) {
+            return;
+        }
+        destroyRootPage(pParse, iLargest, schemaToIndex(pParse.db, pTab.pSchema));
+        iDestroyed = iLargest;
+    }
+}
+
+# Remove entries from the sqlite_statN tables (for N in (1,2,3)) after a DROP INDEX or DROP TABLE command: those of the
+# index or table zName of database iDb (zType "idx" or "tbl").
+# C: sqlite3ClearStatTables
+safe func clearStatTables(pParse: Parse, iDb: int, zType: string, zName: list[uint8]): void {
+    let zDbName = pParse.db.aDb[iDb].zDbSName;
+    for (zTabName in ["sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"]) {
+        let zTab = textBytes(zTabName);
+        if (findTable(pParse.db, zTab, Some(zDbName)) != None) {
+            nestedParse(pParse, "DELETE FROM %Q.%s WHERE %s=%Q",
+                        [PrintfArg.Text(zDbName), PrintfArg.Text(zTab), PrintfArg.Text(textBytes(zType)),
+                         PrintfArg.Text(zName)]);
+        }
+    }
+}
+
+# Generate code to drop a table.
+# C: sqlite3CodeDropTable (the OP_VBegin and OP_VDestroy of a virtual table come with E23)
+pub safe func codeDropTable(pParse: Parse, pTab: Table, iDb: int, isAView: bool): void {
+    let db = pParse.db;
+    let pDb = db.aDb[iDb];
+    let v = getVdbe(pParse).unwrap();
+    beginWriteOperation(pParse, 1, iDb);
+
+    # Drop all triggers associated with the table being dropped. Code is generated to remove entries from sqlite_schema
+    # and/or sqlite_temp_schema if required.
+    var pTrigger = triggerList(pParse, pTab);
+    while (pTrigger != None) {
+        dropTriggerPtr(pParse, pTrigger.unwrap());
+        pTrigger = pTrigger.unwrap().pNext;
+    }
+
+    # Remove any entries of the sqlite_sequence table associated with the table being dropped. This is done before the
+    # table is dropped at the btree level, in case the sqlite_sequence table needs to move as a result of the drop (can
+    # happen in auto-vacuum mode).
+    if ((pTab.tabFlags & TF_Autoincrement) != 0) {
+        nestedParse(pParse, "DELETE FROM %Q.sqlite_sequence WHERE name=%Q",
+                    [PrintfArg.Text(pDb.zDbSName), PrintfArg.Text(pTab.zName)]);
+    }
+
+    # Drop all entries in the schema table that refer to the table. The program name loops through the schema table and
+    # deletes every row that refers to a table of the same name as the one being dropped. Triggers are handled
+    # separately because a trigger can be created in the temp database that refers to a table in another database.
+    nestedParse(pParse, "DELETE FROM %Q.sqlite_master WHERE tbl_name=%Q and type!='trigger'",
+                [PrintfArg.Text(pDb.zDbSName), PrintfArg.Text(pTab.zName)]);
+    if (!isAView && !isVirtual(pTab)) {
+        destroyTable(pParse, pTab);
+    }
+
+    # Remove the table entry from SQLite's internal schema and modify the schema cookie.
+    addOp4(v, OP_DropTable, iDb, 0, 0, Some(pTab.zName), 0);
+    changeCookie(pParse, iDb);
+    viewResetAll(db, iDb);
+}
+
+# Return true if it is not allowed to drop the given table
+# C: tableMayNotBeDropped
+func tableMayNotBeDropped(pParse: Parse, pTab: Table): bool {
+    let z = pTab.zName;
+    if (strNICmp(z, textBytes("sqlite_"), 7) == 0) {
+        if (strNICmp(z, textBytes("sqlite_stat"), 11) == 0) {
+            return false;
+        }
+        if (strNICmp(z, textBytes("sqlite_parameters"), 17) == 0) {
+            return false;
+        }
+        return true;
+    }
+    if ((pTab.tabFlags & TF_Shadow) != 0 && readOnlyShadowTables(pParse.db)) {
+        return true;
+    }
+    return (pTab.tabFlags & TF_Eponymous) != 0;
+}
+
+# This routine is called to do the work of a DROP TABLE statement, or with bView (C: LOCATE_VIEW) of a DROP VIEW. pName
+# is the name of the table to be dropped.
+# C: sqlite3DropTable (a virtual table comes with E23)
+pub safe func dropTable(pParse: Parse, pNameOpt: Option[SrcList], bView: int, noErr: int): void {
+    let db0 = pParse.db;
+    let db = db0;
+    if (recordsDdl(db)) {
+        recCall("sqlite3DropTable");
+        recSrcList("pName", pNameOpt);
+        recInt("isView", bView);
+        recInt("noErr", noErr);
+        return;
+    }
+    if (db.mallocFailed || pNameOpt == None) {
+        return;
+    }
+    let pName = pNameOpt.unwrap();
+    if (readSchema(pParse) != SQLITE_OK) {
+        return;
+    }
+    if (noErr != 0) {
+        db.suppressErr += 1;
+    }
+    let pTabOpt = locateTableItem(pParse, bView, pName.a[0]);
+    if (noErr != 0) {
+        db.suppressErr -= 1;
+    }
+
+    if (pTabOpt == None) {
+        if (noErr != 0) {
+            codeVerifyNamedSchema(pParse, pName.a[0].zDatabase);
+            forceNotReadOnly(pParse);
+        }
+        return;
+    }
+    let pTab = pTabOpt.unwrap();
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    if (isVirtual(pTab)) {
+        panic("sqlite.compile.ddl: dropping a virtual table comes with E23");
+    }
+    let zDb = db.aDb[iDb].zDbSName;
+    if (authCheck(pParse, SQLITE_DELETE, Some(schemaTableName(iDb)), None, Some(zDb)) != 0) {
+        return;
+    }
+    var code = 0;
+    if (bView != 0) {
+        code = if (iDb == 1) { SQLITE_DROP_TEMP_VIEW } else { SQLITE_DROP_VIEW };
+    } else {
+        code = if (iDb == 1) { SQLITE_DROP_TEMP_TABLE } else { SQLITE_DROP_TABLE };
+    }
+    if (authCheck(pParse, code, Some(pTab.zName), None, Some(zDb)) != 0) {
+        return;
+    }
+    if (authCheck(pParse, SQLITE_DELETE, Some(pTab.zName), None, Some(zDb)) != 0) {
+        return;
+    }
+    if (tableMayNotBeDropped(pParse, pTab)) {
+        errorMsg(pParse, "table %s may not be dropped", [PrintfArg.Text(pTab.zName)]);
+        return;
+    }
+
+    # Ensure DROP TABLE is not used on a view, and DROP VIEW is not used on a table.
+    if (bView != 0 && !isView(pTab)) {
+        errorMsg(pParse, "use DROP TABLE to delete table %s", [PrintfArg.Text(pTab.zName)]);
+        return;
+    }
+    if (bView == 0 && isView(pTab)) {
+        errorMsg(pParse, "use DROP VIEW to delete view %s", [PrintfArg.Text(pTab.zName)]);
+        return;
+    }
+
+    # Generate code to remove the table from the schema table on disk.
+    if (getVdbe(pParse) != None) {
+        beginWriteOperation(pParse, 1, iDb);
+        if (bView == 0) {
+            clearStatTables(pParse, iDb, "tbl", pTab.zName);
+            fkDropTable(pParse, pName, pTab);
+        }
+        codeDropTable(pParse, pTab, iDb, bView != 0);
+    }
+}
+
+# This routine will drop an existing named index. This routine implements the DROP INDEX statement.
+# C: sqlite3DropIndex
+pub safe func dropIndex(pParse0: Parse, pName: Option[SrcList], ifExists: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3DropIndex");
+        recSrcList("pName", pName);
+        recInt("ifExists", ifExists);
+        return;
+    }
+    if (db.mallocFailed || pName == None) {
+        return;
+    }
+    if (readSchema(pParse) != SQLITE_OK) {
+        return;
+    }
+    let pItem = pName.unwrap().a[0];
+    let pIndexOpt = findIndex(db, pItem.zName.unwrap(), pItem.zDatabase);
+    if (pIndexOpt == None) {
+        if (ifExists == 0) {
+            errorMsg(pParse, "no such index: %s", [PrintfArg.Text(srcItemLabel(pItem))]);
+        } else {
+            codeVerifyNamedSchema(pParse, pItem.zDatabase);
+            forceNotReadOnly(pParse);
+        }
+        pParse.checkSchema = 1;
+        return;
+    }
+    let pIndex = pIndexOpt.unwrap();
+    if (pIndex.idxType != SQLITE_IDXTYPE_APPDEF) {
+        errorMsg(pParse, "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped", []);
+        return;
+    }
+    let iDb = schemaToIndex(db, pIndex.pSchema);
+    let zDb = db.aDb[iDb].zDbSName;
+    if (authCheck(pParse, SQLITE_DELETE, Some(schemaTableName(iDb)), None, Some(zDb)) != 0) {
+        return;
+    }
+    let code = if (iDb == 1) { SQLITE_DROP_TEMP_INDEX } else { SQLITE_DROP_INDEX };
+    if (authCheck(pParse, code, Some(pIndex.zName), Some(pIndex.pTable.unwrap().zName), Some(zDb)) != 0) {
+        return;
+    }
+
+    # Generate code to remove the index and from the schema table
+    match (getVdbe(pParse)) {
+        Some(v) => {
+            beginWriteOperation(pParse, 1, iDb);
+            nestedParse(pParse, "DELETE FROM %Q.sqlite_master WHERE name=%Q AND type='index'",
+                        [PrintfArg.Text(zDb), PrintfArg.Text(pIndex.zName)]);
+            clearStatTables(pParse, iDb, "idx", pIndex.zName);
+            changeCookie(pParse, iDb);
+            destroyRootPage(pParse, pIndex.tnum, iDb);
+            addOp4(v, OP_DropIndex, iDb, 0, 0, Some(pIndex.zName), 0);
+        }
+        None => {}
+    }
+}
+
+# ---- Filling indexes ----
+
+# Generate code that will erase and refill index *pIdx. This is used to initialize a newly created index or to recompute
+# the content of an index in response to a REINDEX command.
+#
+# if memRootPage is not negative, it means that the index is newly created. The register specified by memRootPage
+# contains the root page number of the index. If memRootPage is negative, then the index already exists and must be
+# cleared before being refilled and the root page number of the index is taken from pIndex.tnum.
+# C: sqlite3RefillIndex
+pub safe func refillIndex(pParse0: Parse, pIndex: Index, memRootPage: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let pTab = pIndex.pTable.unwrap();  # The table that is indexed
+    let iTab = pParse.nTab;             # Btree cursor used for pTab
+    let iIdx = pParse.nTab + 1;         # Btree cursor used for pIndex
+    pParse.nTab += 2;
+    let iDb = schemaToIndex(db, pIndex.pSchema);
+    if (authCheck(pParse, SQLITE_REINDEX, Some(pIndex.zName), None, Some(db.aDb[iDb].zDbSName)) != 0) {
+        return;
+    }
+
+    # Require a write-lock on the table to perform this operation
+    tableLock(pParse, iDb, pTab.tnum, 1, pTab.zName);
+
+    let vOpt = getVdbe(pParse);
+    if (vOpt == None) {
+        return;
+    }
+    let v = vOpt.unwrap();
+    let tnum = if (memRootPage >= 0) { memRootPage } else { pIndex.tnum };     # Root page of index
+    let pKey = keyInfoOfIndex(pParse, pIndex);
+
+    # Open the sorter cursor if we are to use one.
+    let iSorter = pParse.nTab;
+    pParse.nTab += 1;
+    addOp4KeyInfo(v, OP_SorterOpen, iSorter, 0, pIndex.nKeyCol, keyInfoRef(pKey));
+
+    # Open the table. Loop through all rows of the table, inserting index records into the sorter.
+    openTable(pParse, iTab, iDb, pTab, OP_OpenRead);
+    let addrRewind = addOp2(v, OP_Rewind, iTab, 0);
+    let regRecord = getTempReg(pParse);     # Register holding assembled index record
+    multiWrite(pParse);
+
+    let key = generateIndexKey(pParse, pIndex, iTab, regRecord, false, true, None, 0);
+    addOp2(v, OP_SorterInsert, iSorter, regRecord);
+    resolvePartIdxLabel(pParse, key.1);
+    addOp2(v, OP_Next, iTab, addrRewind + 1);
+    jumpHere(v, addrRewind);
+    if (memRootPage < 0) {
+        addOp2(v, OP_Clear, tnum, iDb);
+    }
+    addOp4KeyInfo(v, OP_OpenWrite, iIdx, tnum, iDb, pKey);
+    changeP5(v, OPFLAG_BULKCSR | (if (memRootPage >= 0) { OPFLAG_P2ISREG } else { 0 }));
+
+    let addrSort = addOp2(v, OP_SorterSort, iSorter, 0);
+    var addr2 = 0;                          # Address to jump to for next iteration
+    if (isUniqueIndex(pIndex)) {
+        let j2 = vdbeGoto(v, 1);
+        addr2 = currentAddr(v);
+        addOp4Int(v, OP_SorterCompare, iSorter, j2, regRecord, pIndex.nKeyCol);
+        uniqueConstraint(pParse, OE_Abort, pIndex);
+        jumpHere(v, j2);
+    } else {
+        # Most CREATE INDEX and REINDEX statements that are not UNIQUE can not abort. The exception is if one of the
+        # indexed expressions contains a user function that throws an exception when it is evaluated. But the overhead
+        # of adding a statement journal to a CREATE INDEX statement is very small (since most of the pages written do
+        # not contain content that needs to be restored if the statement aborts), so we call mayAbort() for all CREATE
+        # INDEX statements.
+        mayAbort(pParse);
+        addr2 = currentAddr(v);
+    }
+    addOp3(v, OP_SorterData, iSorter, regRecord, iIdx);
+    if (pIndex.bAscKeyBug == 0) {
+        # This OP_SeekEnd opcode makes index insert for a REINDEX go much faster by avoiding unnecessary seeks. But the
+        # optimization does not work for UNIQUE constraint indexes on WITHOUT ROWID tables with DESC primary keys, since
+        # those indexes have there keys in a different order from the main table. See ticket:
+        # https://www.sqlite.org/src/info/bba7b69f9849b5bf
+        addOp1(v, OP_SeekEnd, iIdx);
+    }
+    addOp2(v, OP_IdxInsert, iIdx, regRecord);
+    changeP5(v, OPFLAG_USESEEKRESULT);
+    releaseTempReg(pParse, regRecord);
+    addOp2(v, OP_SorterNext, iSorter, addr2);
+    jumpHere(v, addrSort);
+
+    addOp1(v, OP_Close, iTab);
+    addOp1(v, OP_Close, iIdx);
+    addOp1(v, OP_Close, iSorter);
+}
+
+# ---- REINDEX ----
+
+# Check to see if pIndex uses the collating sequence zColl. Return true if it does and false if it does not.
+# C: collationMatch
+func collationMatch(zColl: list[uint8], pIndex: Index): bool {
+    for (i in 0..pIndex.nColumn) {
+        if (pIndex.aiColumn[i] >= 0 && strICmp(pIndex.azColl[i], zColl) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+# Recompute all indices of pTab that use the collating sequence zColl. If zColl is None then recompute all indices of
+# pTab.
+# C: reindexTable
+safe func reindexTable(pParse: Parse, pTab: Table, zColl: Option[list[uint8]]): void {
+    if (isVirtual(pTab)) {
+        return;
+    }
+    var pIndex = pTab.pIndex;       # An index associated with pTab
+    while (pIndex != None) {
+        let x = pIndex.unwrap();
+        if (zColl == None || collationMatch(zColl.unwrap(), x)) {
+            beginWriteOperation(pParse, 0, schemaToIndex(pParse.db, pTab.pSchema));
+            refillIndex(pParse, x, -1);
+        }
+        pIndex = x.pNext;
+    }
+}
+
+# Recompute all indices of all tables in all databases where the indices use the collating sequence zColl. If zColl is
+# None then recompute all indices everywhere.
+# C: reindexDatabases
+safe func reindexDatabases(pParse: Parse, zColl: Option[list[uint8]]): void {
+    let db = pParse.db;
+    for (iDb in 0..db.aDb.len()) {
+        let pSchema = db.aDb[iDb].pSchema;
+        var k = pSchema.tblHash.firstElem();
+        while (k >= 0) {
+            reindexTable(pParse, pSchema.tblHash.elemData(k), zColl);
+            k = pSchema.tblHash.nextElem(k);
+        }
+    }
+}
+
+# Generate code for the REINDEX command.
+#
+#        REINDEX                            -- 1
+#        REINDEX  <collation>               -- 2
+#        REINDEX  ?<database>.?<tablename>  -- 3
+#        REINDEX  ?<database>.?<indexname>  -- 4
+#
+# Form 1 causes all indices in all attached databases to be rebuilt. Form 2 rebuilds all indices in all databases that
+# use the named collating function. Forms 3 and 4 rebuild the named index or all indices associated with the named
+# table.
+# C: sqlite3Reindex
+pub safe func reindex(pParse: Parse, pName1Opt: Option[Token], pName2Opt: Option[Token]): void {
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3Reindex");
+        recTok("pName1", pName1Opt);
+        recTok("pName2", pName2Opt);
+        return;
+    }
+
+    # Read the database schema. If an error occurs, leave an error message and code in pParse and return.
+    if (readSchema(pParse) != SQLITE_OK) {
+        return;
+    }
+
+    if (pName1Opt == None) {
+        reindexDatabases(pParse, None);
+        return;
+    }
+    let pName1 = pName1Opt.unwrap();
+    let pName2 = pName2Opt.unwrap();
+    if (pName2.zNull) {
+        let zColl = nameFromToken(pName1);
+        if (zColl == None) {
+            return;
+        }
+        if (findCollSeq(db, db.enc, zColl, false) != None) {
+            reindexDatabases(pParse, zColl);
+            return;
+        }
+    }
+    let r = twoPartName(pParse, pName1, pName2);
+    let iDb = r.0;                  # The database index number
+    if (iDb < 0) {
+        return;
+    }
+    let zOpt = nameFromToken(r.1);  # Name of a table or index
+    if (zOpt == None) {
+        return;
+    }
+    let z = zOpt.unwrap();
+    var zDb: Option[list[uint8]] = None;
+    if (pName2.n != 0) {
+        zDb = Some(db.aDb[iDb].zDbSName);
+    }
+    match (findTable(db, z, zDb)) {
+        Some(pTab) => {
+            reindexTable(pParse, pTab, None);
+            return;
+        }
+        None => {}
+    }
+    match (findIndex(db, z, zDb)) {
+        Some(pIndex) => {
+            beginWriteOperation(pParse, 0, schemaToIndex(db, pIndex.pTable.unwrap().pSchema));
+            refillIndex(pParse, pIndex, -1);
+            return;
+        }
+        None => {}
+    }
+    errorMsg(pParse, "unable to identify the object to be reindexed", []);
+}
