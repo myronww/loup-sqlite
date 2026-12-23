@@ -1,12 +1,1309 @@
 @mode(host.native)
 
-# Port of date.c (SQLite 3.46.0 amalgamation). So far the table of its functions, which the compiler needs to
-# resolve their names; the functions themselves come with E19.
+# Port of date.c (SQLite 3.46.0 amalgamation): the date and time functions.
+#
+# There is only one exported symbol in C's file, the function sqlite3RegisterDateTimeFunctions() found at the bottom of
+# the file; setLocaltime and struct tm are the platform's. All other code has file scope.
+#
+# SQLite processes all times and dates as julian day numbers. The dates and times are stored as the number of days since
+# noon in Greenwich on November 24, 4714 B.C. according to the Gregorian calendar system.
+#
+# 1970-01-01 00:00:00 is JD 2440587.5
+# 2000-01-01 00:00:00 is JD 2451544.5
+#
+# This implementation requires years to be expressed as a 4-digit number which means that only dates between 0000-01-01
+# and 9999-12-31 can be represented, even though julian day numbers allow a much wider range of dates.
+#
+# The Gregorian calendar system is used for all dates and times, even those that predate the Gregorian calendar.
+# Historians usually use the julian calendar for dates prior to 1582-10-15 and for some dates afterwards, depending on
+# locale. Beware of this difference.
+#
+# The conversion algorithms are implemented based on descriptions in the following text:
+#
+#      Jean Meeus
+#      Astronomical Algorithms, 2nd Edition, 1998
+#      ISBN 0-943396-61-1
+#      Willmann-Bell, Inc
+#      Richmond, Virginia (USA)
+#
+# The time now is that of the connection's VFS (xCurrentTimeInt64). The local time is that of the platform, which
+# installs its localtime_r with setLocaltime; until one does, 'localtime' and 'utc' fail as they do in C when
+# localtime_r fails ("local time unavailable").
+#
+# Text is a ByteBuf and an index into it, and reading past its end gives C's terminator (textAt). In a debug build only:
+# datedebug(). This build has the functions, so not the currentTimeFunc of SQLITE_OMIT_DATETIME_FUNCS.
 
 from sqlite.compile.objects import (FuncDef, PURE_DATE, DFUNCTION);
 from sqlite.compile.callback import (insertBuiltinFuncs);
+from sqlite.consts import (SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_LIMIT_LENGTH, SQLITE_UTF8);
+from sqlite.funcs.args import (bytesOf, textAt, resultErrorS);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.ctype import (isDigit, isSpace, toLower);
+from sqlite.util.printf import (PrintfArg, StrAccum);
+from sqlite.util.util import (atoF, strICmp, strNICmp);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, valueDouble, valueTextUtf8, resultDouble, resultInt64, resultText,
+                                 resultStrAccum, contextDbHandle, stmtCurrentTime, notPureFunc);
 
-# Registers the date and time functions (this build has no SQLITE_DEBUG, so no datedebug()).
+# A structure for holding a single date and time.
+# C: struct DateTime
+class DateTime {
+    pub var iJD: int = 0;                 # The julian day number times 86400000
+    pub var Y: int = 0;                   # Year, month, and day
+    pub var M: int = 0;
+    pub var D: int = 0;
+    pub var h: int = 0;                   # Hour and minutes
+    pub var m: int = 0;
+    pub var tz: int = 0;                  # Timezone offset in minutes
+    pub var s: float = 0.0;               # Seconds
+    pub var validJD: bool = false;        # True (1) if iJD is valid
+    pub var validYMD: bool = false;       # True (1) if Y,M,D are valid
+    pub var validHMS: bool = false;       # True (1) if h,m,s are valid
+    pub var nFloor: int = 0;              # Days to implement "floor"
+    pub var rawS: bool = false;           # Raw numeric value stored in s
+    pub var isError: bool = false;        # An overflow has occurred
+    pub var useSubsec: bool = false;      # Display subsecond precision
+    pub var isUtc: bool = false;          # Time is known to be UTC
+    pub var isLocal: bool = false;        # Time is known to be localtime
+
+    pub new() {}
+}
+
+# *p = *pFrom
+func assignDate(edits p: DateTime, pFrom: DateTime): void {
+    p.iJD = pFrom.iJD;
+    p.Y = pFrom.Y;
+    p.M = pFrom.M;
+    p.D = pFrom.D;
+    p.h = pFrom.h;
+    p.m = pFrom.m;
+    p.tz = pFrom.tz;
+    p.s = pFrom.s;
+    p.validJD = pFrom.validJD;
+    p.validYMD = pFrom.validYMD;
+    p.validHMS = pFrom.validHMS;
+    p.nFloor = pFrom.nFloor;
+    p.rawS = pFrom.rawS;
+    p.isError = pFrom.isError;
+    p.useSubsec = pFrom.useSubsec;
+    p.isUtc = pFrom.isUtc;
+    p.isLocal = pFrom.isLocal;
+}
+
+func copyDate(pFrom: DateTime): DateTime {
+    let p = DateTime();
+    assignDate(edits: p, pFrom);
+    return p;
+}
+
+# The maximum value of a number that getDigits reads, by the third character of its format, from "a" on.
+# C: aMx (getDigits)
+let DIGITS_MAX: list[int] = [12, 14, 24, 31, 59, 14712];
+
+# Convert zDate, from i0 on, into one or more integers according to the conversion specifier zFormat.
+#
+# zFormat[] contains 4 characters for each integer converted, except for the last integer which is specified by three
+# characters. The meaning of a four-character format specifiers ABCD is:
+#
+#    A:   number of digits to convert.  Always "2" or "4".
+#    B:   minimum value.  Always "0" or "1".
+#    C:   maximum value, decoded as:
+#           a:  12
+#           b:  14
+#           c:  24
+#           d:  31
+#           e:  59
+#           f:  9999
+#    D:   the separator character, or \000 to indicate this is the last number to convert.
+#
+# Example:  To translate an ISO-8601 date YYYY-MM-DD, the format would be "40f-21a-20c".  The "40f-" indicates the
+# 4-digit year followed by "-". The "21a-" indicates the 2-digit month followed by "-".  The "20c" indicates the
+# 2-digit day which is the last integer in the set.
+#
+# The function returns the successful conversions.
+# C: getDigits
+func getDigits(z: ByteBuf, i0: int, zFormat: string): list[int] {
+    let f = textBytes(zFormat);
+    var a: list[int] = [];
+    var i = i0;
+    var k = 0;
+    while (true) {
+        var N = (f[k] as int) - 0x30;
+        let min = (f[k + 1] as int) - 0x30;
+        let max = DIGITS_MAX[(f[k + 2] as int) - 0x61];
+        let nextC = if (k + 3 < f.len()) { f[k + 3] as int } else { 0 };
+        var val = 0;
+        while (N > 0) {
+            if (!isDigit(textAt(z, i))) { return a; }
+            val = val * 10 + textAt(z, i) - 0x30;
+            i += 1;
+            N -= 1;
+        }
+        if (val < min || val > max || (nextC != 0 && nextC != textAt(z, i))) { return a; }
+        a.push(val);
+        i += 1;
+        k += 4;
+        if (nextC == 0) { return a; }
+    }
+    return a;
+}
+
+# Parse a timezone extension on the end of a date-time. The extension is of the form:
+#
+#        (+/-)HH:MM
+#
+# Or the "zulu" notation:
+#
+#        Z
+#
+# If the parse is successful, write the number of minutes of change in p->tz and return 0.  If a parser error occurs,
+# return non-zero.
+#
+# A missing specifier is not considered an error.
+# C: parseTimezone, true for an error
+func parseTimezone(z: ByteBuf, i0: int, edits p: DateTime): bool {
+    var i = i0;
+    while (isSpace(textAt(z, i))) { i += 1; }
+    p.tz = 0;
+    let c = textAt(z, i);
+    if (c == 0x5a || c == 0x7a) {                       # "Z"
+        i += 1;
+        p.isLocal = false;
+        p.isUtc = true;
+    } else if (c == 0x2d || c == 0x2b) {                # "-" or "+"
+        i += 1;
+        let a = getDigits(z, i, "20b:20e");
+        if (a.len() != 2) { return true; }
+        i += 5;
+        p.tz = (if (c == 0x2d) { -1 } else { 1 }) * (a[1] + a[0] * 60);
+    } else {
+        return c != 0;
+    }
+    while (isSpace(textAt(z, i))) { i += 1; }
+    return textAt(z, i) != 0;
+}
+
+# Parse times of the form HH:MM or HH:MM:SS or HH:MM:SS.FFFF. The HH, MM, and SS must each be exactly 2 digits.  The
+# fractional seconds FFFF can be one or more digits.
+#
+# Return 1 if there is a parsing error and 0 on success.
+# C: parseHhMmSs, true for an error
+func parseHhMmSs(z: ByteBuf, i0: int, edits p: DateTime): bool {
+    var i = i0;
+    var s = 0;
+    var ms = 0.0;
+    let a = getDigits(z, i, "20c:20e");
+    if (a.len() != 2) { return true; }
+    i += 5;
+    if (textAt(z, i) == 0x3a) {                         # ":"
+        i += 1;
+        let b = getDigits(z, i, "20e");
+        if (b.len() != 1) { return true; }
+        s = b[0];
+        i += 2;
+        if (textAt(z, i) == 0x2e && isDigit(textAt(z, i + 1))) {
+            var rScale = 1.0;
+            i += 1;
+            while (isDigit(textAt(z, i))) {
+                ms = ms * 10.0 + (textAt(z, i) as float) - 48.0;
+                rScale = rScale * 10.0;
+                i += 1;
+            }
+            ms = ms / rScale;
+        }
+    }
+    p.validJD = false;
+    p.rawS = false;
+    p.validHMS = true;
+    p.h = a[0];
+    p.m = a[1];
+    p.s = (s as float) + ms;
+    return parseTimezone(z, i, edits: p);
+}
+
+# Put the DateTime object into its error state.
+# C: datetimeError
+func datetimeError(edits p: DateTime): void {
+    assignDate(edits: p, DateTime());
+    p.isError = true;
+}
+
+# Convert from YYYY-MM-DD HH:MM:SS to julian day.  We always assume that the YYYY-MM-DD is according to the Gregorian
+# calendar.
+#
+# Reference:  Meeus page 61
+# C: computeJD
+func computeJD(edits p: DateTime): void {
+    if (p.validJD) { return; }
+    var Y = 2000;       # If no YMD specified, assume 2000-Jan-01
+    var M = 1;
+    var D = 1;
+    if (p.validYMD) {
+        Y = p.Y;
+        M = p.M;
+        D = p.D;
+    }
+    if (Y < -4713 || Y > 9999 || p.rawS) {
+        datetimeError(edits: p);
+        return;
+    }
+    if (M <= 2) {
+        Y -= 1;
+        M += 12;
+    }
+    let A = Y / 100;
+    let B = 2 - A + (A / 4);
+    let X1 = 36525 * (Y + 4716) / 100;
+    let X2 = 306001 * (M + 1) / 10000;
+    p.iJD = ((((X1 + X2 + D + B) as float) - 1524.5) * 86400000.0) as int;
+    p.validJD = true;
+    if (p.validHMS) {
+        p.iJD += p.h * 3600000 + p.m * 60000 + ((p.s * 1000.0 + 0.5) as int);
+        if (p.tz != 0) {
+            p.iJD -= p.tz * 60000;
+            p.validYMD = false;
+            p.validHMS = false;
+            p.tz = 0;
+            p.isUtc = true;
+            p.isLocal = false;
+        }
+    }
+}
+
+# Given the YYYY-MM-DD information current in p, determine if there is day-of-month overflow and set nFloor to the
+# number of days that would need to be subtracted from the date in order to bring the date back to the end of the
+# month.
+# C: computeFloor
+func computeFloor(edits p: DateTime): void {
+    if (p.D <= 28) {
+        p.nFloor = 0;
+    } else if (((1 << p.M) & 0x15aa) != 0) {
+        p.nFloor = 0;
+    } else if (p.M != 2) {
+        p.nFloor = if (p.D == 31) { 1 } else { 0 };
+    } else if (p.Y % 4 != 0 || (p.Y % 100 == 0 && p.Y % 400 != 0)) {
+        p.nFloor = p.D - 28;
+    } else {
+        p.nFloor = p.D - 29;
+    }
+}
+
+# Parse dates of the form
+#
+#     YYYY-MM-DD HH:MM:SS.FFF
+#     YYYY-MM-DD HH:MM:SS
+#     YYYY-MM-DD HH:MM
+#     YYYY-MM-DD
+#
+# Write the result into the DateTime structure and return 0 on success and 1 if the input string is not a well-formed
+# date.
+# C: parseYyyyMmDd, true for an error
+func parseYyyyMmDd(z: ByteBuf, edits p: DateTime): bool {
+    let neg = textAt(z, 0) == 0x2d;
+    var i = if (neg) { 1 } else { 0 };
+    let a = getDigits(z, i, "40f-21a-21d");
+    if (a.len() != 3) { return true; }
+    i += 10;
+    while (isSpace(textAt(z, i)) || textAt(z, i) == 0x54) { i += 1; }   # "T"
+    if (!parseHhMmSs(z, i, edits: p)) {
+        # We got the time
+    } else if (textAt(z, i) == 0) {
+        p.validHMS = false;
+    } else {
+        return true;
+    }
+    p.validJD = false;
+    p.validYMD = true;
+    p.Y = if (neg) { -a[0] } else { a[0] };
+    p.M = a[1];
+    p.D = a[2];
+    computeFloor(edits: p);
+    if (p.tz != 0) { computeJD(edits: p); }
+    return false;
+}
+
+# Set the time to the current time reported by the VFS.
+#
+# Return the number of errors.
+# C: setDateTimeToCurrent, true for an error
+safe func setDateTimeToCurrent(context: Sqlite3Context, edits p: DateTime): bool {
+    p.iJD = stmtCurrentTime(context);
+    if (p.iJD <= 0) { return true; }
+    p.validJD = true;
+    p.isUtc = true;
+    p.isLocal = false;
+    clearYmdHmsTz(edits: p);
+    return false;
+}
+
+# Input "r" is a numeric quantity which might be a julian day number, or the number of seconds since 1970.  If the value
+# if r is within range of a julian day number, install it as such and set validJD. If the value is a valid unix
+# timestamp, put it in p->s and set p->rawS.
+# C: setRawDateNumber
+func setRawDateNumber(edits p: DateTime, r: float): void {
+    p.s = r;
+    p.rawS = true;
+    if (r >= 0.0 && r < 5373484.5) {
+        p.iJD = (r * 86400000.0 + 0.5) as int;
+        p.validJD = true;
+    }
+}
+
+# True if the text z, from i on, is zName, ignoring case.
+# C: sqlite3StrICmp(z, zName)==0
+func isName(z: ByteBuf, i: int, zName: string): bool {
+    return strICmp(z.d[i : z.len()], textBytes(zName)) == 0;
+}
+
+# C: sqlite3_strnicmp(&z[i], zName, strlen(zName))==0
+func startsWith(z: ByteBuf, i: int, zName: string): bool {
+    return strNICmp(z.d[i : z.len()], textBytes(zName), zName.len()) == 0;
+}
+
+# Attempt to parse the given string into a julian day number.  Return the number of errors.
+#
+# The following are acceptable forms for the input string:
+#
+#      YYYY-MM-DD HH:MM:SS.FFF  +/-HH:MM
+#      DDDD.DD
+#      now
+#
+# In the first form, the +/-HH:MM is always optional.  The fractional seconds extension (the ".FFF") is optional.  The
+# seconds portion (":SS.FFF") is option.  The year and date can be omitted as long as there is a time string.  The time
+# string can be omitted as long as there is a year and date.
+# C: parseDateOrTime, true for an error
+safe func parseDateOrTime(context: Sqlite3Context, z: ByteBuf, edits p: DateTime): bool {
+    if (!parseYyyyMmDd(z, edits: p)) { return false; }
+    if (!parseHhMmSs(z, 0, edits: p)) { return false; }
+    if (isName(z, 0, "now") && notPureFunc(context)) { return setDateTimeToCurrent(context, edits: p); }
+    let r = atoF(z, 0, z.len(), SQLITE_UTF8);
+    if (r.0 > 0) {
+        setRawDateNumber(edits: p, r.1);
+        return false;
+    }
+    if ((isName(z, 0, "subsec") || isName(z, 0, "subsecond")) && notPureFunc(context)) {
+        p.useSubsec = true;
+        return setDateTimeToCurrent(context, edits: p);
+    }
+    return true;
+}
+
+# The julian day number for 9999-12-31 23:59:59.999 is 5373484.4999999. Multiplying this by 86400000 gives
+# 464269060799999 as the maximum value for DateTime.iJD.
+# C: INT_464269060799999
+const MAX_JD: int = 464269060799999;
+
+# Return TRUE if the given julian day number is within range.
+#
+# The input is the JulianDay times 86400000.
+# C: validJulianDay
+func validJulianDay(iJD: int): bool {
+    return iJD >= 0 && iJD <= MAX_JD;
+}
+
+# Compute the Year, Month, and Day from the julian day number.
+# C: computeYMD
+func computeYMD(edits p: DateTime): void {
+    if (p.validYMD) { return; }
+    if (!p.validJD) {
+        p.Y = 2000;
+        p.M = 1;
+        p.D = 1;
+    } else if (!validJulianDay(p.iJD)) {
+        datetimeError(edits: p);
+        return;
+    } else {
+        let Z = (p.iJD + 43200000) / 86400000;
+        var A = (((Z as float) - 1867216.25) / 36524.25) as int;
+        A = Z + 1 + A - (A / 4);
+        let B = A + 1524;
+        let C = (((B as float) - 122.1) / 365.25) as int;
+        let D = (36525 * (C & 32767)) / 100;
+        let E = (((B - D) as float) / 30.6001) as int;
+        let X1 = (30.6001 * (E as float)) as int;
+        p.D = B - D - X1;
+        p.M = if (E < 14) { E - 1 } else { E - 13 };
+        p.Y = if (p.M > 2) { C - 4716 } else { C - 4715 };
+    }
+    p.validYMD = true;
+}
+
+# Compute the Hour, Minute, and Seconds from the julian day number.
+# C: computeHMS
+func computeHMS(edits p: DateTime): void {
+    if (p.validHMS) { return; }
+    computeJD(edits: p);
+    let day_ms = (p.iJD + 43200000) % 86400000;         # milliseconds into the day
+    p.s = ((day_ms % 60000) as float) / 1000.0;
+    let day_min = day_ms / 60000;                       # minutes into the day
+    p.m = day_min % 60;
+    p.h = day_min / 60;
+    p.rawS = false;
+    p.validHMS = true;
+}
+
+# Compute both YMD and HMS
+# C: computeYMD_HMS
+func computeYmdHms(edits p: DateTime): void {
+    computeYMD(edits: p);
+    computeHMS(edits: p);
+}
+
+# Clear the YMD and HMS and the TZ
+# C: clearYMD_HMS_TZ
+func clearYmdHmsTz(edits p: DateTime): void {
+    p.validYMD = false;
+    p.validHMS = false;
+    p.tz = 0;
+}
+
+# The local time at some moment, as localtime_r gives it.
+# C: struct tm
+pub class Tm {
+    pub var tm_sec: int = 0;
+    pub var tm_min: int = 0;
+    pub var tm_hour: int = 0;
+    pub var tm_mday: int = 1;             # Day of the month, from 1
+    pub var tm_mon: int = 0;              # Months since January
+    pub var tm_year: int = 0;             # Years since 1900
+
+    pub new() {}
+}
+
+func noLocaltime(t: int): Option[Tm] {
+    return None;
+}
+
+var gLocaltime: fn(int): Option[Tm] = noLocaltime;
+
+# Installs the platform's localtime_r: the local time t seconds after 1970-01-01 00:00:00 UTC, None if it is not known.
+# C: the call of localtime_r in osLocaltime, or SQLITE_TESTCTRL_LOCALTIME_FAULT's xAltLocaltime
+pub safe func setLocaltime(f: fn(int): Option[Tm]): void {
+    gLocaltime = f;
+}
+
+# Assuming the input DateTime is UTC, move it to its localtime equivalent. False, with the error in pCtx, if there is
+# none.
+# C: toLocaltime
+safe func toLocaltime(edits p: DateTime, pCtx: Sqlite3Context): bool {
+    var iYearDiff = 0;
+    var t = 0;
+    computeJD(edits: p);
+    if (p.iJD < 210866760000000       # 1970-01-01
+        || p.iJD > 213014145600000) { # 2038-01-18
+        # EVIDENCE-OF: R-55269-29598 The localtime_r() C function normally only works for years between 1970 and 2037.
+        # For dates outside this range, SQLite attempts to map the year into an equivalent year within this range, do
+        # the calculation, then map the year back.
+        let x = copyDate(p);
+        computeYmdHms(edits: x);
+        iYearDiff = (2000 + x.Y % 4) - x.Y;
+        x.Y += iYearDiff;
+        x.validJD = false;
+        computeJD(edits: x);
+        t = x.iJD / 1000 - 210866760000;
+    } else {
+        t = p.iJD / 1000 - 210866760000;
+    }
+    match (gLocaltime(t)) {
+        Some(sLocal) => {
+            p.Y = sLocal.tm_year + 1900 - iYearDiff;
+            p.M = sLocal.tm_mon + 1;
+            p.D = sLocal.tm_mday;
+            p.h = sLocal.tm_hour;
+            p.m = sLocal.tm_min;
+            p.s = (sLocal.tm_sec as float) + ((p.iJD % 1000) as float) * 0.001;
+            p.validYMD = true;
+            p.validHMS = true;
+            p.validJD = false;
+            p.rawS = false;
+            p.tz = 0;
+            p.isError = false;
+            return true;
+        }
+        None => {
+            resultErrorS(pCtx, "local time unavailable");
+            return false;
+        }
+    }
+}
+
+# The following table defines various date transformations of the form
+#
+#            'NNN days'
+#
+# Where NNN is an arbitrary floating-point number and "days" can be one of several units of time.
+# C: aXformType: the name of the transformation, the maximum NNN value for it, and the constant used for it. The two
+# numbers are of C's type float, so the limits are 4.6427e+14, 7.7379e+12 and 1.2897e+11 rounded to 24 bits.
+let XFORM_NAME: list[string] = ["second", "minute", "hour", "day", "month", "year"];
+let XFORM_LIMIT: list[float] = [464269992787968.0, 7737900007424.0, 128969998336.0, 5373485.0, 176546.0, 14713.0];
+let XFORM_FACTOR: list[float] = [1.0, 60.0, 3600.0, 86400.0, 2592000.0, 31536000.0];
+
+# If the DateTime p is raw number, try to figure out if it is a julian day number of a unix timestamp.  Set the p value
+# appropriately.
+# C: autoAdjustDate
+func autoAdjustDate(edits p: DateTime): void {
+    if (!p.rawS || p.validJD) {
+        p.rawS = false;
+    } else if (p.s >= -210866760000.0           # -4713-11-24 12:00:00
+               && p.s <= 253402300799.0) {      # 9999-12-31 23:59:59
+        setUnixTime(edits: p, p.s * 1000.0 + 210866760000000.0);
+    }
+}
+
+# The time is r milliseconds after the start of the julian days.
+func setUnixTime(edits p: DateTime, r: float): void {
+    clearYmdHmsTz(edits: p);
+    p.iJD = (r + 0.5) as int;
+    p.validJD = true;
+    p.rawS = false;
+}
+
+# Moves p.M, which is outside of 1 to 12, into the year that it falls in.
+func normalizeMonth(edits p: DateTime): void {
+    let x = if (p.M > 0) { (p.M - 1) / 12 } else { (p.M - 12) / 12 };
+    p.Y += x;
+    p.M -= x * 12;
+}
+
+# Process a modifier to a date-time stamp.  The modifiers are as follows:
+#
+#     NNN days
+#     NNN hours
+#     NNN minutes
+#     NNN.NNNN seconds
+#     NNN months
+#     NNN years
+#     +/-YYYY-MM-DD HH:MM:SS.SSS
+#     ceiling
+#     floor
+#     start of month
+#     start of year
+#     start of week
+#     start of day
+#     weekday N
+#     unixepoch
+#     auto
+#     localtime
+#     utc
+#     subsec
+#     subsecond
+#
+# Return 0 on success and 1 if there is any kind of error. If the error is in a system call (i.e. localtime()), then an
+# error message is written to context pCtx. If the error is an unrecognized modifier, no error is written to pCtx.
+#
+# z is the text of the modifier, and idx its parameter index.
+# C: parseModifier, true for an error
+safe func parseModifier(pCtx: Sqlite3Context, z: ByteBuf, edits p: DateTime, idx: int): bool {
+    let c = toLower(textAt(z, 0));
+    if (c == 0x61) {                                    # "a"
+        #    auto
+        #
+        # If rawS is available, then interpret as a julian day number, or a unix timestamp, depending on its magnitude.
+        if (!isName(z, 0, "auto")) { return true; }
+        if (idx > 1) { return true; }                   # IMP: R-33611-57934
+        autoAdjustDate(edits: p);
+        return false;
+    }
+    if (c == 0x63) {                                    # "c"
+        #    ceiling
+        #
+        # Resolve day-of-month overflow by rolling forward into the next month.  As this is the default action, this
+        # modifier is really a no-op that is only included for symmetry.  See "floor".
+        if (!isName(z, 0, "ceiling")) { return true; }
+        computeJD(edits: p);
+        clearYmdHmsTz(edits: p);
+        p.nFloor = 0;
+        return false;
+    }
+    if (c == 0x66) {                                    # "f"
+        #    floor
+        #
+        # Resolve day-of-month overflow by rolling back to the end of the previous month.
+        if (!isName(z, 0, "floor")) { return true; }
+        computeJD(edits: p);
+        p.iJD -= p.nFloor * 86400000;
+        clearYmdHmsTz(edits: p);
+        return false;
+    }
+    if (c == 0x6a) {                                    # "j"
+        #    julianday
+        #
+        # Always interpret the prior number as a julian-day value.  If this is not the first modifier, or if the prior
+        # argument is not a numeric value in the allowed range of julian day numbers understood by SQLite
+        # (0..5373484.5) then the result will be NULL.
+        if (!isName(z, 0, "julianday")) { return true; }
+        if (idx > 1) { return true; }                   # IMP: R-31176-64601
+        if (!p.validJD || !p.rawS) { return true; }
+        p.rawS = false;
+        return false;
+    }
+    if (c == 0x6c) {                                    # "l"
+        #    localtime
+        #
+        # Assuming the current time value is UTC (a.k.a. GMT), shift it to show local time.
+        if (!isName(z, 0, "localtime") || !notPureFunc(pCtx)) { return true; }
+        let bOk = p.isLocal || toLocaltime(edits: p, pCtx);
+        p.isUtc = false;
+        p.isLocal = true;
+        return !bOk;
+    }
+    if (c == 0x75) {                                    # "u"
+        #    unixepoch
+        #
+        # Treat the current value of p->s as the number of seconds since 1970.  Convert to a real julian day number.
+        if (isName(z, 0, "unixepoch") && p.rawS) {
+            if (idx > 1) { return true; }               # IMP: R-49255-55373
+            let r = p.s * 1000.0 + 210866760000000.0;
+            if (r >= 0.0 && r < 464269060800000.0) {
+                setUnixTime(edits: p, r);
+                return false;
+            }
+            return true;
+        }
+        if (!isName(z, 0, "utc") || !notPureFunc(pCtx)) { return true; }
+        return toUtc(edits: p, pCtx);
+    }
+    if (c == 0x77) { return !toWeekday(z, edits: p); }  # "w"
+    if (c == 0x73) { return !toStartOf(z, edits: p); }  # "s"
+    if (c == 0x2b || c == 0x2d || isDigit(c)) { return !addInterval(z, edits: p); }
+    return true;
+}
+
+#    utc
+#
+# Assuming the current time value is a local time, shift it to UTC.
+# C: part of parseModifier, true for an error
+safe func toUtc(edits p: DateTime, pCtx: Sqlite3Context): bool {
+    if (p.isUtc) { return false; }
+    computeJD(edits: p);
+    let iOrigJD = p.iJD;                                # Original localtime
+    var iGuess = p.iJD;                                 # Guess at the corresponding utc time
+    var iErr = 0;                                       # Guess is off by this much
+    var cnt = 0;                                        # Safety to prevent infinite loop
+    while (true) {
+        let x = DateTime();
+        iGuess -= iErr;
+        x.iJD = iGuess;
+        x.validJD = true;
+        if (!toLocaltime(edits: x, pCtx)) { return true; }
+        computeJD(edits: x);
+        iErr = x.iJD - iOrigJD;
+        if (iErr == 0 || cnt >= 3) { break; }
+        cnt += 1;
+    }
+    assignDate(edits: p, DateTime());
+    p.iJD = iGuess;
+    p.validJD = true;
+    p.isUtc = true;
+    return false;
+}
+
+#    weekday N
+#
+# Move the date to the same time on the next occurrence of weekday N where 0==Sunday, 1==Monday, and so forth.  If the
+# date is already on the appropriate weekday, this is a no-op.
+# C: part of parseModifier, false for an error
+func toWeekday(z: ByteBuf, edits p: DateTime): bool {
+    if (!startsWith(z, 0, "weekday ")) { return false; }
+    let f = atoF(z, 8, z.len() - 8, SQLITE_UTF8);
+    let r = f.1;
+    if (f.0 <= 0 || !(r >= 0.0 && r < 7.0)) { return false; }
+    let n = r as int;
+    if ((n as float) != r) { return false; }
+    computeYmdHms(edits: p);
+    p.tz = 0;
+    p.validJD = false;
+    computeJD(edits: p);
+    var Z = ((p.iJD + 129600000) / 86400000) % 7;
+    if (Z > n) { Z -= 7; }
+    p.iJD += (n - Z) * 86400000;
+    clearYmdHmsTz(edits: p);
+    return true;
+}
+
+#    start of TTTTT
+#
+# Move the date backwards to the beginning of the current day, or month or year.
+#
+#    subsecond
+#    subsec
+#
+# Show subsecond precision in the output of datetime() and unixepoch() and strftime('%s').
+# C: part of parseModifier, false for an error
+func toStartOf(z: ByteBuf, edits p: DateTime): bool {
+    if (!startsWith(z, 0, "start of ")) {
+        if (!isName(z, 0, "subsec") && !isName(z, 0, "subsecond")) { return false; }
+        p.useSubsec = true;
+        return true;
+    }
+    if (!p.validJD && !p.validYMD && !p.validHMS) { return false; }
+    computeYMD(edits: p);
+    p.validHMS = true;
+    p.h = 0;
+    p.m = 0;
+    p.s = 0.0;
+    p.rawS = false;
+    p.tz = 0;
+    p.validJD = false;
+    if (isName(z, 9, "month")) {
+        p.D = 1;
+        return true;
+    }
+    if (isName(z, 9, "year")) {
+        p.M = 1;
+        p.D = 1;
+        return true;
+    }
+    return isName(z, 9, "day");
+}
+
+# A modifier that starts with a sign or a digit: +/-YYYY-MM-DD, +/-HH:MM or NNN of a unit.
+# C: part of parseModifier, false for an error
+func addInterval(z: ByteBuf, edits p: DateTime): bool {
+    let z0 = textAt(z, 0);
+    var n = 1;
+    while (textAt(z, n) != 0) {
+        let c = textAt(z, n);
+        if (c == 0x3a || isSpace(c)) { break; }         # ":"
+        if (c == 0x2d) {                                # "-"
+            if (n == 5 && getDigits(z, 1, "40f").len() == 1) { break; }
+            if (n == 6 && getDigits(z, 1, "50f").len() == 1) { break; }
+        }
+        n += 1;
+    }
+    let f = atoF(z, 0, n, SQLITE_UTF8);
+    var r = f.1;
+    if (f.0 <= 0) { return false; }
+    var iTime = 0;                                      # C: z2, the start of an HH:MM
+    if (textAt(z, n) == 0x2d) {
+        # A modifier of the form (+|-)YYYY-MM-DD adds or subtracts the specified number of years, months, and days.  MM
+        # is limited to the range 0-11 and DD is limited to 0-30.
+        if (z0 != 0x2b && z0 != 0x2d) { return false; } # Must start with +/-
+        let a = getDigits(z, 1, if (n == 5) { "40f-20a-20d" } else { "50f-20a-20d" });
+        if (a.len() != 3) { return false; }
+        if (a[1] >= 12) { return false; }               # M range 0..11
+        if (a[2] >= 31) { return false; }               # D range 0..30
+        computeYmdHms(edits: p);
+        p.validJD = false;
+        var D = a[2];
+        if (z0 == 0x2d) {
+            p.Y -= a[0];
+            p.M -= a[1];
+            D = -D;
+        } else {
+            p.Y += a[0];
+            p.M += a[1];
+        }
+        normalizeMonth(edits: p);
+        computeFloor(edits: p);
+        computeJD(edits: p);
+        p.validHMS = false;
+        p.validYMD = false;
+        p.iJD += D * 86400000;
+        # The end of the DD: one further on after a year of five digits
+        let iEnd = if (n == 5) { 11 } else { 12 };
+        if (textAt(z, iEnd) == 0) { return true; }
+        if (!isSpace(textAt(z, iEnd)) || getDigits(z, iEnd + 1, "20c:20e").len() != 2) { return false; }
+        iTime = iEnd + 1;
+        n = iTime + 2;
+    }
+    if (textAt(z, n) == 0x3a) {
+        # A modifier of the form (+|-)HH:MM:SS.FFF adds (or subtracts) the specified number of hours, minutes, seconds,
+        # and fractional seconds to the time.  The ".FFF" may be omitted.  The ":SS.FFF" may be omitted.
+        if (!isDigit(textAt(z, iTime))) { iTime += 1; }
+        let tx = DateTime();
+        if (parseHhMmSs(z, iTime, edits: tx)) { return false; }
+        computeJD(edits: tx);
+        tx.iJD -= 43200000;
+        let day = tx.iJD / 86400000;
+        tx.iJD -= day * 86400000;
+        if (z0 == 0x2d) { tx.iJD = -tx.iJD; }
+        computeJD(edits: p);
+        clearYmdHmsTz(edits: p);
+        p.iJD += tx.iJD;
+        return true;
+    }
+
+    # If control reaches this point, it means the transformation is one of the forms like "+NNN days".
+    var i = n;
+    while (isSpace(textAt(z, i))) { i += 1; }
+    n = z.len() - i;
+    if (n < 3 || n > 10) { return false; }
+    if (toLower(textAt(z, i + n - 1)) == 0x73) { n -= 1; }      # "s"
+    computeJD(edits: p);
+    let rRounder = if (r < 0.0) { -0.5 } else { 0.5 };
+    p.nFloor = 0;
+    var bOk = false;
+    for (k in 0..XFORM_NAME.len()) {
+        if (XFORM_NAME[k].len() == n && startsWith(z, i, XFORM_NAME[k]) && r > -XFORM_LIMIT[k] && r < XFORM_LIMIT[k]) {
+            if (k == 4) {                               # Special processing to add months
+                computeYmdHms(edits: p);
+                p.M += r as int;
+                normalizeMonth(edits: p);
+                computeFloor(edits: p);
+                p.validJD = false;
+                r = r - ((r as int) as float);
+            } else if (k == 5) {                        # Special processing to add years
+                computeYmdHms(edits: p);
+                p.Y += r as int;
+                computeFloor(edits: p);
+                p.validJD = false;
+                r = r - ((r as int) as float);
+            }
+            computeJD(edits: p);
+            p.iJD += (r * 1000.0 * XFORM_FACTOR[k] + rRounder) as int;
+            bOk = true;
+            break;
+        }
+    }
+    clearYmdHmsTz(edits: p);
+    return bOk;
+}
+
+# Process time function arguments.  argv[iFirst] is a date-time stamp. Those that follow, up to argc, are modifiers.
+# Parse them all and write the resulting time into a DateTime structure.  None if there are any errors.
+#
+# If there are zero parameters (if even argv[iFirst] is undefined) then assume a default value of "now" for it.
+# C: isDate
+safe func isDate(context: Sqlite3Context, argc: int, argv: list[Mem], iFirst: int): Option[DateTime] {
+    let p = DateTime();
+    if (argc <= iFirst) {
+        if (!notPureFunc(context) || setDateTimeToCurrent(context, edits: p)) { return None; }
+        return Some(p);
+    }
+    let eType = valueType(argv[iFirst]);
+    if (eType == SQLITE_FLOAT || eType == SQLITE_INTEGER) {
+        setRawDateNumber(edits: p, valueDouble(argv[iFirst]));
+    } else {
+        if (!valueTextUtf8(edits: argv[iFirst])) { return None; }
+        if (parseDateOrTime(context, stringOf(argv[iFirst]), edits: p)) { return None; }
+    }
+    for (i in iFirst + 1..argc) {
+        if (!valueTextUtf8(edits: argv[i])) { return None; }
+        if (parseModifier(context, stringOf(argv[i]), edits: p, i - iFirst)) { return None; }
+    }
+    computeJD(edits: p);
+    if (p.isError || !validJulianDay(p.iJD)) { return None; }
+    if (argc == iFirst + 1 && p.validYMD && p.D > 28) {
+        # Make sure a YYYY-MM-DD is normalized. Example: 2023-02-31 -> 2023-03-03
+        p.validYMD = false;
+    }
+    return Some(p);
+}
+
+# The text of pVal up to its first zero byte, after valueTextUtf8.
+func stringOf(pVal: Mem): ByteBuf {
+    let z = bytesOf(pVal);
+    var n = 0;
+    while (textAt(z, n) != 0) { n += 1; }
+    return if (n == z.len()) { z } else { fromList(z.d[0 : n]) };
+}
+
+# The following routines implement the various date and time functions of SQLite.
+
+#    julianday( TIMESTRING, MOD, MOD, ...)
+#
+# Return the julian day number of the date specified in the arguments
+# C: juliandayFunc
+safe func juliandayFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (isDate(context, argc, argv, 0)) {
+        Some(x) => { resultDouble(context, (x.iJD as float) / 86400000.0); }
+        None => {}
+    }
+}
+
+#    unixepoch( TIMESTRING, MOD, MOD, ...)
+#
+# Return the number of seconds (including fractional seconds) since the unix epoch of 1970-01-01 00:00:00 GMT.
+# C: unixepochFunc
+safe func unixepochFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (isDate(context, argc, argv, 0)) {
+        Some(x) => {
+            if (x.useSubsec) {
+                resultDouble(context, ((x.iJD - 210866760000000) as float) / 1000.0);
+            } else {
+                resultInt64(context, x.iJD / 1000 - 210866760000);
+            }
+        }
+        None => {}
+    }
+}
+
+# Appends the n low decimal digits of v.
+func pushDigits(edits z: list[uint8], v: int, n: int): void {
+    var p = 1;
+    for (i in 1..n) { p *= 10; }
+    while (p > 0) {
+        z.push((0x30 + (v / p) % 10) as uint8);
+        p = p / 10;
+    }
+}
+
+# Appends the date of x as [-]YYYY-MM-DD.
+func pushDate(edits z: list[uint8], x: DateTime): void {
+    if (x.Y < 0) { z.push(0x2d as uint8); }
+    pushDigits(edits: z, if (x.Y < 0) { -x.Y } else { x.Y }, 4);
+    z.push(0x2d as uint8);
+    pushDigits(edits: z, x.M, 2);
+    z.push(0x2d as uint8);
+    pushDigits(edits: z, x.D, 2);
+}
+
+# Appends the time of x as HH:MM:SS, or HH:MM:SS.SSS if it shows subsecond precision.
+func pushTime(edits z: list[uint8], x: DateTime): void {
+    pushDigits(edits: z, x.h, 2);
+    z.push(0x3a as uint8);
+    pushDigits(edits: z, x.m, 2);
+    z.push(0x3a as uint8);
+    if (x.useSubsec) {
+        let s = (1000.0 * x.s + 0.5) as int;
+        pushDigits(edits: z, s / 1000, 2);
+        z.push(0x2e as uint8);
+        pushDigits(edits: z, s, 3);
+    } else {
+        pushDigits(edits: z, x.s as int, 2);
+    }
+}
+
+safe func resultBytes(context: Sqlite3Context, z: list[uint8]): void {
+    resultText(context, Some(fromList(z)), 0, z.len(), xdelTransient());
+}
+
+#    datetime( TIMESTRING, MOD, MOD, ...)
+#
+# Return YYYY-MM-DD HH:MM:SS
+# C: datetimeFunc
+safe func datetimeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (isDate(context, argc, argv, 0)) {
+        Some(x0) => {
+            let x = x0;
+            computeYmdHms(edits: x);
+            var z: list[uint8] = [];
+            pushDate(edits: z, x);
+            z.push(0x20 as uint8);
+            pushTime(edits: z, x);
+            resultBytes(context, z);
+        }
+        None => {}
+    }
+}
+
+#    time( TIMESTRING, MOD, MOD, ...)
+#
+# Return HH:MM:SS
+# C: timeFunc
+safe func timeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (isDate(context, argc, argv, 0)) {
+        Some(x0) => {
+            let x = x0;
+            computeHMS(edits: x);
+            var z: list[uint8] = [];
+            pushTime(edits: z, x);
+            resultBytes(context, z);
+        }
+        None => {}
+    }
+}
+
+#    date( TIMESTRING, MOD, MOD, ...)
+#
+# Return YYYY-MM-DD
+# C: dateFunc
+safe func dateFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (isDate(context, argc, argv, 0)) {
+        Some(x0) => {
+            let x = x0;
+            computeYMD(edits: x);
+            var z: list[uint8] = [];
+            pushDate(edits: z, x);
+            resultBytes(context, z);
+        }
+        None => {}
+    }
+}
+
+# Compute the number of days after the most recent January 1.
+#
+# In other words, compute the zero-based day number for the current year:
+#
+#   Jan01 = 0,  Jan02 = 1, ..., Jan31 = 30, Feb01 = 31, ...
+#   Dec31 = 364 or 365.
+# C: daysAfterJan01
+safe func daysAfterJan01(pDate: DateTime): int {
+    let jan01 = copyDate(pDate);
+    jan01.validJD = false;
+    jan01.M = 1;
+    jan01.D = 1;
+    computeJD(edits: jan01);
+    return (pDate.iJD - jan01.iJD + 43200000) / 86400000;
+}
+
+# Return the number of days after the most recent Monday.
+#
+# In other words, return the day of the week according to this code:
+#
+#   0=Monday, 1=Tuesday, 2=Wednesday, ..., 6=Sunday.
+# C: daysAfterMonday
+func daysAfterMonday(pDate: DateTime): int {
+    return ((pDate.iJD + 43200000) / 86400000) % 7;
+}
+
+# Return the number of days after the most recent Sunday.
+#
+# In other words, return the day of the week according to this code:
+#
+#   0=Sunday, 1=Monday, 2=Tues, ..., 6=Saturday
+# C: daysAfterSunday
+func daysAfterSunday(pDate: DateTime): int {
+    return ((pDate.iJD + 129600000) / 86400000) % 7;
+}
+
+# The Thursday in the same week as x, whose year is the ISO 8601 year of the week.
+safe func thursdayOf(x: DateTime): DateTime {
+    let y = copyDate(x);
+    y.iJD += (3 - daysAfterMonday(x)) * 86400000;
+    y.validYMD = false;
+    computeYMD(edits: y);
+    return y;
+}
+
+#    strftime( FORMAT, TIMESTRING, MOD, MOD, ...)
+#
+# Return a string described by FORMAT.  Conversions as follows:
+#
+#   %d  day of month  01-31
+#   %e  day of month  1-31
+#   %f  ** fractional seconds  SS.SSS
+#   %F  ISO date.  YYYY-MM-DD
+#   %G  ISO year corresponding to %V 0000-9999.
+#   %g  2-digit ISO year corresponding to %V 00-99
+#   %H  hour 00-24
+#   %k  hour  0-24  (leading zero converted to space)
+#   %I  hour 01-12
+#   %j  day of year 001-366
+#   %J  ** julian day number
+#   %l  hour  1-12  (leading zero converted to space)
+#   %m  month 01-12
+#   %M  minute 00-59
+#   %p  "am" or "pm"
+#   %P  "AM" or "PM"
+#   %R  time as HH:MM
+#   %s  seconds since 1970-01-01
+#   %S  seconds 00-59
+#   %T  time as HH:MM:SS
+#   %u  day of week 1-7  Monday==1, Sunday==7
+#   %w  day of week 0-6  Sunday==0, Monday==1
+#   %U  week of year 00-53  (First Sunday is start of week 01)
+#   %V  week of year 01-53  (First week containing Thursday is week 01)
+#   %W  week of year 00-53  (First Monday is start of week 01)
+#   %Y  year 0000-9999
+#   %%  %
+# C: strftimeFunc
+safe func strftimeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc == 0 || !valueTextUtf8(edits: argv[0])) { return; }
+    let zFmt = stringOf(argv[0]);
+    let pDate = isDate(context, argc, argv, 1);
+    if (pDate == None) { return; }
+    let x = pDate.unwrap();
+    let sRes = StrAccum(0, contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH]);
+    computeYmdHms(edits: x);
+    var i = 0;
+    var j = 0;                                          # The start of the text not yet copied
+    while (textAt(zFmt, i) != 0) {
+        if (textAt(zFmt, i) != 0x25) {                  # "%"
+            i += 1;
+            continue;
+        }
+        if (j < i) { sRes.append(zFmt.d, j, i - j); }
+        if (!strftimeOne(sRes, textAt(zFmt, i + 1), x)) {
+            sRes.reset();
+            return;
+        }
+        i += 2;
+        j = i;
+    }
+    if (j < i) { sRes.append(zFmt.d, j, i - j); }
+    resultStrAccum(context, sRes);
+}
+
+# Appends n in two places.
+safe func append02(sRes0: StrAccum, n: int): void {
+    let sRes = sRes0;
+    sRes.appendf("%02d", [PrintfArg.Int(n)]);
+}
+
+safe func append2(sRes0: StrAccum, n: int, bZero: bool): void {
+    let sRes = sRes0;
+    sRes.appendf(if (bZero) { "%02d" } else { "%2d" }, [PrintfArg.Int(n)]);
+}
+
+# Appends the conversion cf of x. False if there is no such conversion.
+# C: the switch of strftimeFunc
+safe func strftimeOne(sRes0: StrAccum, cf: int, x: DateTime): bool {
+    let sRes = sRes0;
+    if (cf == 0x64 || cf == 0x65) {                     # "d", "e"
+        append2(sRes, x.D, cf == 0x64);
+    } else if (cf == 0x66) {                            # "f": Fractional seconds.  (Non-standard)
+        sRes.appendf("%06.3f", [PrintfArg.Float(if (x.s > 59.999) { 59.999 } else { x.s })]);
+    } else if (cf == 0x46) {                            # "F"
+        sRes.appendf("%04d-%02d-%02d", [PrintfArg.Int(x.Y), PrintfArg.Int(x.M), PrintfArg.Int(x.D)]);
+    } else if (cf == 0x47) {                            # "G"
+        sRes.appendf("%04d", [PrintfArg.Int(thursdayOf(x).Y)]);
+    } else if (cf == 0x67) {                            # "g"
+        append02(sRes, thursdayOf(x).Y % 100);
+    } else if (cf == 0x48 || cf == 0x6b) {              # "H", "k"
+        append2(sRes, x.h, cf == 0x48);
+    } else if (cf == 0x49 || cf == 0x6c) {              # "I", "l"
+        var h = x.h;
+        if (h > 12) { h -= 12; }
+        if (h == 0) { h = 12; }
+        append2(sRes, h, cf == 0x49);
+    } else if (cf == 0x6a) {                            # "j": Day of year.  Jan01==1, Jan02==2, and so forth
+        sRes.appendf("%03d", [PrintfArg.Int(daysAfterJan01(x) + 1)]);
+    } else if (cf == 0x4a) {                            # "J": Julian day number.  (Non-standard)
+        sRes.appendf("%.16g", [PrintfArg.Float((x.iJD as float) / 86400000.0)]);
+    } else if (cf == 0x6d) {                            # "m"
+        append02(sRes, x.M);
+    } else if (cf == 0x4d) {                            # "M"
+        append02(sRes, x.m);
+    } else if (cf == 0x70 || cf == 0x50) {              # "p", "P"
+        let bPm = x.h >= 12;
+        let zUpper = if (bPm) { "PM" } else { "AM" };
+        let zLower = if (bPm) { "pm" } else { "am" };
+        sRes.append(textBytes(if (cf == 0x70) { zUpper } else { zLower }), 0, 2);
+    } else if (cf == 0x52) {                            # "R"
+        sRes.appendf("%02d:%02d", [PrintfArg.Int(x.h), PrintfArg.Int(x.m)]);
+    } else if (cf == 0x73) {                            # "s"
+        if (x.useSubsec) {
+            sRes.appendf("%.3f", [PrintfArg.Float(((x.iJD - 210866760000000) as float) / 1000.0)]);
+        } else {
+            sRes.appendf("%lld", [PrintfArg.Int(x.iJD / 1000 - 210866760000)]);
+        }
+    } else if (cf == 0x53) {                            # "S"
+        append02(sRes, x.s as int);
+    } else if (cf == 0x54) {                            # "T"
+        sRes.appendf("%02d:%02d:%02d", [PrintfArg.Int(x.h), PrintfArg.Int(x.m), PrintfArg.Int(x.s as int)]);
+    } else if (cf == 0x75 || cf == 0x77) {
+        # "u": Day of week.  1 to 7.  Monday==1, Sunday==7.  "w": Day of week.  0 to 6.  Sunday==0, Monday==1
+        let n = daysAfterSunday(x);
+        sRes.appendChar(1, 0x30 + (if (n == 0 && cf == 0x75) { 7 } else { n }));
+    } else if (cf == 0x55) {                            # "U": Week num. 00-53. First Sun of the year is week 01
+        append02(sRes, (daysAfterJan01(x) - daysAfterSunday(x) + 7) / 7);
+    } else if (cf == 0x56) {                            # "V": Week num. 01-53. First week with a Thur is week 01
+        append02(sRes, daysAfterJan01(thursdayOf(x)) / 7 + 1);
+    } else if (cf == 0x57) {                            # "W": Week num. 00-53. First Mon of the year is week 01
+        append02(sRes, (daysAfterJan01(x) - daysAfterMonday(x) + 7) / 7);
+    } else if (cf == 0x59) {                            # "Y"
+        sRes.appendf("%04d", [PrintfArg.Int(x.Y)]);
+    } else if (cf == 0x25) {                            # "%"
+        sRes.appendChar(1, 0x25);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+# current_time()
+#
+# This function returns the same value as time('now').
+# C: ctimeFunc
+safe func ctimeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    timeFunc(context, 0, []);
+}
+
+# current_date()
+#
+# This function returns the same value as date('now').
+# C: cdateFunc
+safe func cdateFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    dateFunc(context, 0, []);
+}
+
+# current_timestamp()
+#
+# This function returns the same value as datetime('now').
+# C: ctimestampFunc
+safe func ctimestampFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    datetimeFunc(context, 0, []);
+}
+
+# timediff(DATE1, DATE2)
+#
+# Return the amount of time that must be added to DATE2 in order to convert it into DATE2.  The time difference format
+# is:
+#
+#     +YYYY-MM-DD HH:MM:SS.SSS
+#
+# The initial "+" becomes "-" if DATE1 occurs before DATE2.  For date/time values A and B, the following invariant
+# should hold:
+#
+#     datetime(A) == (datetime(B, timediff(A,B))
+#
+# Both DATE arguments must be either a julian day number, or an ISO-8601 string.  The unix timestamps are not supported
+# by this routine.
+# C: timediffFunc
+safe func timediffFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let p1 = isDate(context, 1, argv, 0);
+    if (p1 == None) { return; }
+    let p2 = isDate(context, 2, argv, 1);
+    if (p2 == None) { return; }
+    let d1 = p1.unwrap();
+    let d2 = p2.unwrap();
+    computeYmdHms(edits: d1);
+    computeYmdHms(edits: d2);
+    let bAfter = d1.iJD >= d2.iJD;
+    var Y = if (bAfter) { d1.Y - d2.Y } else { d2.Y - d1.Y };
+    if (Y != 0) {
+        d2.Y = d1.Y;
+        d2.validJD = false;
+        computeJD(edits: d2);
+    }
+    var M = if (bAfter) { d1.M - d2.M } else { d2.M - d1.M };
+    if (M < 0) {
+        Y -= 1;
+        M += 12;
+    }
+    if (M != 0) {
+        d2.M = d1.M;
+        d2.validJD = false;
+        computeJD(edits: d2);
+    }
+    while (if (bAfter) { d1.iJD < d2.iJD } else { d1.iJD > d2.iJD }) {
+        M -= 1;
+        if (M < 0) {
+            M = 11;
+            Y -= 1;
+        }
+        if (bAfter) {
+            d2.M -= 1;
+            if (d2.M < 1) {
+                d2.M = 12;
+                d2.Y -= 1;
+            }
+        } else {
+            d2.M += 1;
+            if (d2.M > 12) {
+                d2.M = 1;
+                d2.Y += 1;
+            }
+        }
+        d2.validJD = false;
+        computeJD(edits: d2);
+    }
+    d1.iJD = (if (bAfter) { d1.iJD - d2.iJD } else { d2.iJD - d1.iJD }) + 148699540800000;
+    clearYmdHmsTz(edits: d1);
+    computeYmdHms(edits: d1);
+    let sRes = StrAccum(0, 100);
+    sRes.appendChar(1, if (bAfter) { 0x2b } else { 0x2d });
+    sRes.appendf("%04d-%02d-%02d %02d:%02d:%06.3f",
+                 [PrintfArg.Int(Y), PrintfArg.Int(M), PrintfArg.Int(d1.D - 1), PrintfArg.Int(d1.h),
+                  PrintfArg.Int(d1.m), PrintfArg.Float(d1.s)]);
+    resultStrAccum(context, sRes);
+}
+
+# Registers the date and time functions, and their implementations (this build has no SQLITE_DEBUG, so no
+# datedebug()).
 # C: sqlite3RegisterDateTimeFunctions
 pub safe func registerDateTimeFunctions(): void {
     var a: list[FuncDef] = [];
@@ -21,4 +1318,14 @@ pub safe func registerDateTimeFunctions(): void {
     a.push(DFUNCTION("current_timestamp", 0, 0, 0, "ctimestampFunc"));
     a.push(DFUNCTION("current_date", 0, 0, 0, "cdateFunc"));
     insertBuiltinFuncs(a);
+    registerStep("juliandayFunc", juliandayFunc);
+    registerStep("unixepochFunc", unixepochFunc);
+    registerStep("dateFunc", dateFunc);
+    registerStep("timeFunc", timeFunc);
+    registerStep("datetimeFunc", datetimeFunc);
+    registerStep("strftimeFunc", strftimeFunc);
+    registerStep("timediffFunc", timediffFunc);
+    registerStep("ctimeFunc", ctimeFunc);
+    registerStep("ctimestampFunc", ctimestampFunc);
+    registerStep("cdateFunc", cdateFunc);
 }

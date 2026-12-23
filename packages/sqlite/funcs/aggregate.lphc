@@ -1,0 +1,473 @@
+@mode(host.native)
+
+# Port of func.c (SQLite 3.46.0 amalgamation), the aggregate functions: sum(), total(), avg(), count(), min(), max(),
+# group_concat() and string_agg(), with the xValue and xInverse that window functions call.
+#
+# An aggregate's context is the zeroed bytes of sqlite3_aggregate_context, which count() uses as C does. Those of the
+# others are the objects of AggCtx (sqlite.vdbe.vdbemem) beside the bytes.
+
+from sqlite.consts import (SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_INTEGER, SQLITE_NULL, SQLITE_LIMIT_LENGTH);
+from sqlite.funcs.args import (bytesOf, resultErrorS, getFuncCollSeq);
+from sqlite.mem.malloc import (memCharge, memRecharge, memRelease);
+from sqlite.util.bytes import (fromList, getBE, putBE);
+from sqlite.util.util import (addInt64, subInt64, floatBits);
+from sqlite.vdbe.vdbemem import (Mem, AggCtx, SumCtx, GroupConcatCtx, MEM_SIZE, memInit, memCopy, memCompare,
+                                 memRelease as vdbeMemRelease, valueType, valueNumericType, xdelTransient);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueBytes, valueDouble, valueInt64, valueTextUtf8,
+                                 resultDouble, resultInt64, resultText, resultValue, resultErrorNomem,
+                                 resultErrorToobig, resultStrAccum, userData, contextDbHandle, aggregateContext);
+
+# C: sizeof(SumCtx), sizeof(GroupConcatCtx)
+const SIZEOF_SUMCTX: int = 40;
+const SIZEOF_GROUPCONCATCTX: int = 48;
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+const LARGEST_INT64: int = 9223372036854775807;
+# 2^52, from which on a double has no fraction
+const TWO_POW_52: int = 4503599627370496;
+
+# Registers the implementations below, under the names that the table of sqlite.funcs.core gives them.
+pub safe func registerAggregates(): void {
+    registerStep("countStep", countStep);
+    registerStep("countInverse", countInverse);
+    registerFinal("countFinalize", countFinalize);
+    registerStep("sumStep", sumStep);
+    registerStep("sumInverse", sumInverse);
+    registerFinal("sumFinalize", sumFinalize);
+    registerFinal("avgFinalize", avgFinalize);
+    registerFinal("totalFinalize", totalFinalize);
+    registerStep("minmaxStep", minmaxStep);
+    registerFinal("minMaxValue", minMaxValue);
+    registerFinal("minMaxFinalize", minMaxFinalize);
+    registerStep("groupConcatStep", groupConcatStep);
+    registerStep("groupConcatInverse", groupConcatInverse);
+    registerFinal("groupConcatFinalize", groupConcatFinalize);
+    registerFinal("groupConcatValue", groupConcatValue);
+}
+
+# Indicate that the accumulator load should be skipped on this iteration of the aggregate loop.
+# C: sqlite3SkipAccumulatorLoad
+safe func skipAccumulatorLoad(context0: Sqlite3Context): void {
+    let context = context0;
+    context.isError = -1;
+    context.skipFlag = 1;
+}
+
+# ---- sum(), total() and avg()
+
+# The context of sum(), made if bNew is set: None where C's sqlite3_aggregate_context gives NULL.
+safe func sumCtx(context: Sqlite3Context, bNew: bool): Option[SumCtx] {
+    if (aggregateContext(context, if (bNew) { SIZEOF_SUMCTX } else { 0 }) == None) { return None; }
+    let pMem = context.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Sum(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = SumCtx();
+    pMem.pAgg = Some(AggCtx.Sum(p));
+    return Some(p);
+}
+
+# True if x is infinite or not a number.
+# C: sqlite3IsOverflow
+func isOverflow(x: float): bool {
+    return (floatBits(x) >> 52) & 0x7ff == 0x7ff;
+}
+
+func fabs(x: float): float {
+    return if (x < 0.0) { -x } else { x };
+}
+
+# Do one step of the Kahan-Babushka-Neumaier summation.
+#
+# https://en.wikipedia.org/wiki/Kahan_summation_algorithm
+# C: kahanBabuskaNeumaierStep
+func kahanBabuskaNeumaierStep(edits pSum: SumCtx, r: float): void {
+    let s = pSum.rSum;
+    let t = s + r;
+    if (fabs(s) > fabs(r)) {
+        pSum.rErr += (s - t) + r;
+    } else {
+        pSum.rErr += (r - t) + s;
+    }
+    pSum.rSum = t;
+}
+
+# Add a (possibly large) integer to the running sum.
+# C: kahanBabuskaNeumaierStepInt64
+func kahanBabuskaNeumaierStepInt64(edits pSum: SumCtx, iVal: int): void {
+    if (iVal <= -TWO_POW_52 || iVal >= TWO_POW_52) {
+        let iSm = iVal % 16384;
+        let iBig = iVal - iSm;
+        kahanBabuskaNeumaierStep(edits: pSum, iBig as float);
+        kahanBabuskaNeumaierStep(edits: pSum, iSm as float);
+    } else {
+        kahanBabuskaNeumaierStep(edits: pSum, iVal as float);
+    }
+}
+
+# Initialize the Kahan-Babaska-Neumaier sum from a 64-bit integer
+# C: kahanBabuskaNeumaierInit
+func kahanBabuskaNeumaierInit(edits p: SumCtx, iVal: int): void {
+    if (iVal <= -TWO_POW_52 || iVal >= TWO_POW_52) {
+        let iSm = iVal % 16384;
+        p.rSum = (iVal - iSm) as float;
+        p.rErr = iSm as float;
+    } else {
+        p.rSum = iVal as float;
+        p.rErr = 0.0;
+    }
+}
+
+# Routines used to compute the sum, average, and total.
+#
+# The SUM() function follows the (broken) SQL standard which means that it returns NULL if it sums over no inputs. TOTAL
+# returns 0.0 in that case. In addition, TOTAL always returns a float where SUM might return an integer if it never
+# encounters a floating point value. TOTAL never fails, but SUM might through an exception if it overflows an integer.
+# C: sumStep
+safe func sumStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pCtx = sumCtx(context, true);
+    let pArg = argv[0];
+    let eType = valueNumericType(edits: pArg);
+    if (pCtx == None || eType == SQLITE_NULL) { return; }
+    let p = pCtx.unwrap();
+    p.cnt += 1;
+    if (!p.approx) {
+        if (eType != SQLITE_INTEGER) {
+            kahanBabuskaNeumaierInit(edits: p, p.iSum);
+            p.approx = true;
+            kahanBabuskaNeumaierStep(edits: p, valueDouble(pArg));
+        } else {
+            let r = addInt64(p.iSum, valueInt64(pArg));
+            if (r.0 == 0) {
+                p.iSum = r.1;
+            } else {
+                p.ovrfl = true;
+                kahanBabuskaNeumaierInit(edits: p, p.iSum);
+                p.approx = true;
+                kahanBabuskaNeumaierStepInt64(edits: p, valueInt64(pArg));
+            }
+        }
+    } else if (eType == SQLITE_INTEGER) {
+        kahanBabuskaNeumaierStepInt64(edits: p, valueInt64(pArg));
+    } else {
+        p.ovrfl = false;
+        kahanBabuskaNeumaierStep(edits: p, valueDouble(pArg));
+    }
+}
+
+# C: sumInverse
+safe func sumInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pCtx = sumCtx(context, true);
+    let pArg = argv[0];
+    let eType = valueNumericType(edits: pArg);
+    # p is always non-NULL because sumStep() will have been called first to initialize it
+    if (pCtx == None || eType == SQLITE_NULL) { return; }
+    let p = pCtx.unwrap();
+    p.cnt -= 1;
+    if (!p.approx) {
+        p.iSum = subInt64(p.iSum, valueInt64(pArg)).1;
+    } else if (eType == SQLITE_INTEGER) {
+        let iVal = valueInt64(pArg);
+        if (iVal != SMALLEST_INT64) {
+            kahanBabuskaNeumaierStepInt64(edits: p, -iVal);
+        } else {
+            kahanBabuskaNeumaierStepInt64(edits: p, LARGEST_INT64);
+            kahanBabuskaNeumaierStepInt64(edits: p, 1);
+        }
+    } else {
+        kahanBabuskaNeumaierStep(edits: p, -valueDouble(pArg));
+    }
+}
+
+# The sum so far as a double.
+func sumOf(p: SumCtx): float {
+    if (!p.approx) { return p.iSum as float; }
+    return if (isOverflow(p.rErr)) { p.rSum } else { p.rSum + p.rErr };
+}
+
+# C: sumFinalize
+safe func sumFinalize(context: Sqlite3Context): void {
+    match (sumCtx(context, false)) {
+        Some(p) => {
+            if (p.cnt > 0) {
+                if (p.approx) {
+                    if (p.ovrfl) {
+                        resultErrorS(context, "integer overflow");
+                    } else {
+                        resultDouble(context, sumOf(p));
+                    }
+                } else {
+                    resultInt64(context, p.iSum);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# C: avgFinalize
+safe func avgFinalize(context: Sqlite3Context): void {
+    match (sumCtx(context, false)) {
+        Some(p) => {
+            if (p.cnt > 0) { resultDouble(context, sumOf(p) / (p.cnt as float)); }
+        }
+        None => {}
+    }
+}
+
+# C: totalFinalize
+safe func totalFinalize(context: Sqlite3Context): void {
+    var r = 0.0;
+    match (sumCtx(context, false)) {
+        Some(p) => { r = sumOf(p); }
+        None => {}
+    }
+    resultDouble(context, r);
+}
+
+# ---- count()
+
+# C: struct CountCtx, which holds the count in its first 8 bytes
+const SIZEOF_COUNTCTX: int = 8;
+
+# Adds nAdd to the count of the context, for a row whose argument, if there is one, is not NULL.
+safe func countAdd(context: Sqlite3Context, argc: int, argv: list[Mem], nAdd: int): void {
+    match (aggregateContext(context, SIZEOF_COUNTCTX)) {
+        Some(p) => {
+            if (argc == 0 || valueType(argv[0]) != SQLITE_NULL) {
+                let iOff = context.pMem.unwrap().zOff;
+                putBE(edits: p, iOff, 8, (getBE(p, iOff, 8) as int + nAdd) as uint64);
+            }
+        }
+        None => {}
+    }
+}
+
+# Routines to implement the count() aggregate function.
+# C: countStep
+safe func countStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    countAdd(context, argc, argv, 1);
+}
+
+# C: countFinalize
+safe func countFinalize(context: Sqlite3Context): void {
+    match (aggregateContext(context, 0)) {
+        Some(p) => { resultInt64(context, getBE(p, context.pMem.unwrap().zOff, 8) as int); }
+        None => { resultInt64(context, 0); }
+    }
+}
+
+# C: countInverse
+safe func countInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    countAdd(context, argc, argv, -1);
+}
+
+# ---- min() and max()
+
+# The best value so far, made if bNew is set: None where C's sqlite3_aggregate_context gives NULL.
+safe func bestCtx(context: Sqlite3Context, bNew: bool): Option[Mem] {
+    if (aggregateContext(context, if (bNew) { MEM_SIZE } else { 0 }) == None) { return None; }
+    let pMem = context.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Best(p)) => { return Some(p); }
+        _ => {}
+    }
+    # C: a zeroed Mem, whose flags of 0 mean that there is no value yet
+    let p = memInit(None, 0);
+    pMem.pAgg = Some(AggCtx.Best(p));
+    return Some(p);
+}
+
+# Routines to implement min() and max() aggregate functions.
+# C: minmaxStep
+safe func minmaxStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pArg = argv[0];
+    let pCtx = bestCtx(context, true);
+    if (pCtx == None) { return; }
+    let pBest = pCtx.unwrap();
+    if (valueType(pArg) == SQLITE_NULL) {
+        if (pBest.flags != 0) { skipAccumulatorLoad(context); }
+    } else if (pBest.flags != 0) {
+        # This step function is used for both the min() and max() aggregates, the only difference between the two being
+        # that the sense of the comparison is inverted: the user data is 0 for min(), and 1 for max().
+        let max = userData(context) != 0;
+        let cmp = memCompare(pBest, pArg, getFuncCollSeq(context));
+        if ((max && cmp < 0) || (!max && cmp > 0)) {
+            memCopy(edits: pBest, pArg);
+        } else {
+            skipAccumulatorLoad(context);
+        }
+    } else {
+        pBest.db = Some(contextDbHandle(context));
+        memCopy(edits: pBest, pArg);
+    }
+}
+
+# C: minMaxValueFinalize
+safe func minMaxValueFinalize(context: Sqlite3Context, bValue: bool): void {
+    match (bestCtx(context, false)) {
+        Some(p) => {
+            let pRes = p;
+            if (pRes.flags != 0) { resultValue(context, pRes); }
+            if (!bValue) { vdbeMemRelease(edits: pRes); }
+        }
+        None => {}
+    }
+}
+
+# C: minMaxValue
+safe func minMaxValue(context: Sqlite3Context): void {
+    minMaxValueFinalize(context, true);
+}
+
+# C: minMaxFinalize
+safe func minMaxFinalize(context: Sqlite3Context): void {
+    minMaxValueFinalize(context, false);
+}
+
+# ---- group_concat(EXPR, ?SEPARATOR?) and string_agg(EXPR, SEPARATOR)
+#
+# The SEPARATOR goes before the EXPR string. This is tragic. The groupConcatInverse() implementation would have been
+# easier if the SEPARATOR were appended after EXPR. And the order is undocumented, so we could change it, in theory. But
+# the old behavior has been around for so long that we dare not, for fear of breaking something.
+
+# The context of group_concat(), made if bNew is set: None where C's sqlite3_aggregate_context gives NULL.
+safe func concatCtx(context: Sqlite3Context, bNew: bool): Option[GroupConcatCtx] {
+    if (aggregateContext(context, if (bNew) { SIZEOF_GROUPCONCATCTX } else { 0 }) == None) { return None; }
+    let pMem = context.pMem.unwrap();
+    match (pMem.pAgg) {
+        Some(AggCtx.Concat(p)) => { return Some(p); }
+        _ => {}
+    }
+    let p = GroupConcatCtx();
+    pMem.pAgg = Some(AggCtx.Concat(p));
+    return Some(p);
+}
+
+# C: sqlite3_free(p->pnSepLengths)
+safe func freeSepLengths(p0: GroupConcatCtx): void {
+    let p = p0;
+    memRelease(p.nSepCharge);
+    p.nSepCharge = 0;
+    p.aSepLengths = [];
+    p.hasSepLengths = false;
+}
+
+# Notes the length of a separator, once it is not that of all those before it.
+safe func noteSepLength(p0: GroupConcatCtx, nSep: int): void {
+    let p = p0;
+    if (!p.hasSepLengths) {
+        # First separator length variation seen, start tracking them.
+        p.nSepCharge = memCharge((p.nAccum + 1) * 4);
+        if (p.nSepCharge != 0) {
+            p.hasSepLengths = true;
+            for (i in 0..p.nAccum - 1) { p.aSepLengths.push(p.nFirstSepLength); }
+        }
+    } else {
+        match (memRecharge(p.nSepCharge, p.nAccum * 4)) {
+            Some(sz) => { p.nSepCharge = sz; }
+            None => {
+                p.str.setError(SQLITE_NOMEM);
+                return;
+            }
+        }
+    }
+    if (p.hasSepLengths) {
+        p.aSepLengths.push(nSep);
+    } else {
+        p.str.setError(SQLITE_NOMEM);
+    }
+}
+
+# C: groupConcatStep
+safe func groupConcatStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    if (valueType(pVal) == SQLITE_NULL) { return; }
+    let pCtx = concatCtx(context, true);
+    if (pCtx == None) { return; }
+    let pGCC = pCtx.unwrap();
+    let firstTerm = pGCC.str.mxAlloc == 0;
+    pGCC.str.mxAlloc = contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH];
+    if (argc == 1) {
+        if (!firstTerm) {
+            pGCC.str.appendChar(1, 0x2c);
+        } else {
+            pGCC.nFirstSepLength = 1;
+        }
+    } else if (!firstTerm) {
+        let pSep = argv[1];
+        var nSep = 0;
+        if (valueTextUtf8(edits: pSep)) {
+            nSep = pSep.n;
+            pGCC.str.append(bytesOf(pSep).d, 0, nSep);
+        }
+        if (nSep != pGCC.nFirstSepLength || pGCC.hasSepLengths) { noteSepLength(pGCC, nSep); }
+    } else {
+        pGCC.nFirstSepLength = valueBytes(edits: argv[1]);
+    }
+    pGCC.nAccum += 1;
+    if (valueTextUtf8(edits: pVal)) { pGCC.str.append(bytesOf(pVal).d, 0, pVal.n); }
+}
+
+# C: groupConcatInverse
+safe func groupConcatInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    if (valueType(pVal) == SQLITE_NULL) { return; }
+    # pGCC is always non-NULL since groupConcatStep() will have always run first to initialize it
+    let pCtx = concatCtx(context, true);
+    if (pCtx == None) { return; }
+    let pGCC = pCtx.unwrap();
+    # Must call sqlite3_value_text() to convert the argument into text prior to invoking sqlite3_value_bytes(), in case
+    # the text encoding is UTF16
+    valueTextUtf8(edits: pVal);
+    var nVS = valueBytes(edits: pVal);
+    pGCC.nAccum -= 1;
+    if (pGCC.hasSepLengths) {
+        if (pGCC.nAccum > 0) {
+            nVS += pGCC.aSepLengths[0];
+            pGCC.aSepLengths = pGCC.aSepLengths[1 : pGCC.aSepLengths.len()];
+        }
+    } else {
+        # If removing single accumulated string, harmlessly over-do.
+        nVS += pGCC.nFirstSepLength;
+    }
+    let nChar = pGCC.str.length();
+    pGCC.str.dropFirst(if (nVS >= nChar) { nChar } else { nVS });
+    if (pGCC.str.length() == 0) {
+        pGCC.str.mxAlloc = 0;
+        freeSepLengths(pGCC);
+    }
+}
+
+# C: groupConcatFinalize
+safe func groupConcatFinalize(context: Sqlite3Context): void {
+    match (concatCtx(context, false)) {
+        Some(pGCC) => {
+            resultStrAccum(context, pGCC.str);
+            freeSepLengths(pGCC);
+        }
+        None => {}
+    }
+}
+
+# C: groupConcatValue
+safe func groupConcatValue(context: Sqlite3Context): void {
+    match (concatCtx(context, false)) {
+        Some(pGCC) => {
+            let pAccum = pGCC.str;
+            if (pAccum.accError == SQLITE_TOOBIG) {
+                resultErrorToobig(context);
+            } else if (pAccum.accError == SQLITE_NOMEM) {
+                resultErrorNomem(context);
+            } else {
+                match (pAccum.value()) {
+                    Some(z) => { resultText(context, Some(fromList(z)), 0, z.len(), xdelTransient()); }
+                    None => { resultText(context, None, 0, 0, xdelTransient()); }
+                }
+            }
+        }
+        None => {}
+    }
+}

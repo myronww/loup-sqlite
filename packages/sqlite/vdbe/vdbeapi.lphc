@@ -23,18 +23,22 @@
 #
 # Left out, each with its first user: the rest of vdbeapi.c, the other forms of sqlite3_bind_* and the statement's other
 # calls (E24); sqlite3_value_pointer and sqlite3_result_pointer (JSON, E20); the UTF-16 forms of the calls (E24);
-# sqlite3_value_nochange and sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind, sqlite3_value_dup and
-# sqlite3_value_free (E24).
+# sqlite3_value_nochange and sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind (E24).
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16,
                            SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH, SQLITE_RANGE, SQLITE_MISUSE);
 from sqlite.db import (Sqlite3);
 from sqlite.api.main import (errStr, apiExit, dbError);
-from sqlite.compile.objects import (FuncDef);
+from sqlite.compile.objects import (FuncDef, NC_IsCheck, NC_GenCol);
 from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, oomClear);
-from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList);
+from sqlite.os.os import (IntOut, osCurrentTimeInt64, vfsFind);
+from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList, resize);
 from sqlite.util.hash import (Hash);
-from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Str, MEM_Blob, MEM_Agg, MEM_Subtype, XDEL_STATIC,
+from sqlite.util.printf import (PrintfArg, StrAccum, mprintf);
+from sqlite.vdbe.opcodes import (OP_PureFunc);
+from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Str, MEM_Blob, MEM_Agg, MEM_Subtype, MEM_Term, MEM_Dyn,
+                                 MEM_Static, MEM_Ephem, XDEL_STATIC, copyCell, memMakeWriteable, valueNew, valueFree,
+                                 xdelDynamic,
                                  XDEL_TRANSIENT, memInit, memSetNull, memRelease, memMove, memSetStr, memSetInt64,
                                  memSetDouble, memSetZeroBlob, memCopy, memClearAndResize, memTooBig,
                                  memZeroTerminateIfAble, changeEncoding, expandBlob, intValue, realValue, valueText,
@@ -145,6 +149,7 @@ pub safe func memFinalize(pMem0: Mem, pFunc: FuncDef): int {
     if (pMem.szMalloc > 0) {
         dbFree(pMem.db, pMem.szMalloc);
     }
+    pMem.pAgg = None;
     # memcpy(pMem, &t, sizeof(t)): pMem's own memory is gone, so it gives nothing back first.
     pMem.flags = MEM_Null;
     pMem.szMalloc = 0;
@@ -218,6 +223,32 @@ pub safe func valueSubtype(pMem: Mem): int {
 # C: sqlite3_value_text
 pub safe func valueTextUtf8(edits pVal: Mem): bool {
     return valueText(edits: pVal, SQLITE_UTF8);
+}
+
+# Makes a copy of an sqlite3_value: one with no connection, which valueFree frees. None if memory runs out, or for
+# C's NULL argument.
+# C: sqlite3_value_dup
+pub safe func valueDup(pOrig: Mem): Option[Mem] {
+    match (valueNew(None)) {
+        Some(pNew0) => {
+            let pNew = pNew0;
+            copyCell(edits: pNew, pOrig);
+            pNew.flags = pNew.flags & bnot MEM_Dyn;
+            if ((pNew.flags & (MEM_Str | MEM_Blob)) != 0) {
+                pNew.flags = pNew.flags & bnot (MEM_Static | MEM_Dyn);
+                pNew.flags = pNew.flags | MEM_Ephem;
+                if (memMakeWriteable(edits: pNew) != SQLITE_OK) {
+                    valueFree(edits: pNew);
+                    return None;
+                }
+            } else if ((pNew.flags & MEM_Null) != 0) {
+                # Do not duplicate pointer values
+                pNew.flags = pNew.flags & bnot (MEM_Term | MEM_Subtype);
+            }
+            return Some(pNew);
+        }
+        None => { return None; }
+    }
 }
 
 # ---- vdbeapi.c: the result
@@ -363,6 +394,37 @@ pub safe func resultErrorCode(pCtx0: Sqlite3Context, errCode: int): void {
     }
 }
 
+# Finish off a string by making sure it is zero-terminated, and make it the result of the function, or its error.
+# C: sqlite3ResultStrAccum (printf.c)
+pub safe func resultStrAccum(pCtx: Sqlite3Context, p0: StrAccum): void {
+    let p = p0;
+    if (p.accError != 0) {
+        resultErrorCode(pCtx, p.accError);
+        p.reset();
+    } else if (p.isMalloced()) {
+        let nChar = p.length();
+        resultAccumText(pCtx, p, nChar);
+    } else {
+        resultText(pCtx, Some(cString("")), 0, 0, xdelStatic());
+        p.reset();
+    }
+}
+
+# Makes the finished text of p the result, or NULL if there is none. The result takes the buffer and its charge.
+# C: sqlite3_result_text(pCtx, sqlite3StrAccumFinish(p), nChar, SQLITE_DYNAMIC)
+pub safe func resultAccumText(pCtx: Sqlite3Context, p0: StrAccum, nChar: int): void {
+    let p = p0;
+    let r = p.finishKeepCharge();
+    match (r.0) {
+        Some(z0) => {
+            let z = fromList(z0);
+            resize(edits: z, if (r.1 > nChar + 1) { r.1 } else { nChar + 1 });
+            resultText(pCtx, Some(z), 0, nChar, xdelDynamic(r.1));
+        }
+        None => { resultText(pCtx, None, 0, nChar, xdelStatic()); }
+    }
+}
+
 # Force an SQLITE_TOOBIG error.
 # C: sqlite3_result_error_toobig
 pub safe func resultErrorToobig(pCtx0: Sqlite3Context): void {
@@ -399,6 +461,60 @@ pub safe func contextDbHandle(p: Sqlite3Context): Sqlite3 {
     return p.pOut.unwrap().db.unwrap();
 }
 
+# Return the current time for a statement. If the current time is requested more than once within the same run of a
+# single prepared statement, the exact same time is returned for each invocation regardless of the amount of time that
+# elapses between invocations. In other words, the time returned is always the time of the first call.
+# C: sqlite3StmtCurrentTime
+pub safe func stmtCurrentTime(p: Sqlite3Context): int {
+    var iTime = 0;
+    match (p.pVdbe) {
+        Some(v) => { iTime = v.iCurrentTime; }
+        None => {}
+    }
+    if (iTime == 0) {
+        let r = IntOut();
+        let rc = osCurrentTimeInt64(vfsFind(contextDbHandle(p).zVfs).unwrap(), r);
+        iTime = if (rc != 0) { 0 } else { r.v };
+        match (p.pVdbe) {
+            Some(v0) => {
+                let v = v0;
+                v.iCurrentTime = iTime;
+            }
+            None => {}
+        }
+    }
+    return iTime;
+}
+
+# Cause a function to throw an error if it was call from OP_PureFunc rather than OP_Function: then it returns false.
+#
+# OP_PureFunc means that the function must be deterministic, and should throw an error if it is given inputs that would
+# make it non-deterministic. This routine is invoked by date/time functions that use non-deterministic features such as
+# 'now'.
+# C: sqlite3NotPureFunc (vdbeaux.c)
+pub safe func notPureFunc(pCtx: Sqlite3Context): bool {
+    let p = match (pCtx.pVdbe) {
+        Some(v) => v,
+        # A constant that STAT4 evaluates
+        None => { return true; }
+    };
+    let pOp = p.aOp[pCtx.iOp];
+    if (pOp.opcode != OP_PureFunc) { return true; }
+    let zContext = if ((pOp.p5 & NC_IsCheck) != 0) {
+        "a CHECK constraint"
+    } else if ((pOp.p5 & NC_GenCol) != 0) {
+        "a generated column"
+    } else {
+        "an index"
+    };
+    match (mprintf("non-deterministic use of %s() in %s",
+                   [PrintfArg.Text(pCtx.pFunc.unwrap().zName), PrintfArg.Text(textBytes(zContext))])) {
+        Some(z) => { resultError(pCtx, Some(fromList(z)), 0, z.len()); }
+        None => { resultError(pCtx, None, 0, -1); }
+    }
+    return false;
+}
+
 # Create a new aggregate context for p and return a pointer to its pMem->z element.
 # C: createAggContext
 safe func createAggContext(p: Sqlite3Context, nByte: int): Option[ByteBuf] {
@@ -408,6 +524,7 @@ safe func createAggContext(p: Sqlite3Context, nByte: int): Option[ByteBuf] {
         return None;
     }
     memClearAndResize(edits: pMem, nByte);
+    pMem.pAgg = None;
     pMem.flags = MEM_Agg;
     pMem.pDef = p.pFunc;
     if (pMem.szMalloc == 0) {

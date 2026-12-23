@@ -6538,7 +6538,9 @@ static int kvFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *
 }
 static int kvRandomness(sqlite3_vfs *pVfs, int nByte, char *zOut){ memset(zOut, 0, nByte); return nByte; }
 static int kvSleep(sqlite3_vfs *pVfs, int microseconds){ return 0; }
-static int kvCurrentTime(sqlite3_vfs *pVfs, double *pOut){ *pOut = 0.0; return 0; }
+static double kvNow = 0.0;      /* the clock: a julian day number, which the @time command sets */
+static double kvTick = 0.0;     /* how far it goes on each time it is read */
+static int kvCurrentTime(sqlite3_vfs *pVfs, double *pOut){ *pOut = kvNow; kvNow += kvTick; return *pOut<0.0; }
 static int kvGetLastError(sqlite3_vfs *pVfs, int n, char *z){ return 0; }
 static sqlite3_vfs kvVfs = {
   1, sizeof(KvHandle), 64, 0, "kv", 0,
@@ -8306,10 +8308,16 @@ static void katAttach(void){
 **   @schema         prints the schemas in memory     @files: prints the files and a hash of each
 **   @put FILE OFF HEX  changes bytes of a file     @ext 0|1  extended result codes
 **   @fault OP N RC  makes the N-th call OP of the VFS from here on fail with RC
+**   @time MS TICK   sets the clock of the VFS to julian day MS/86400000 (it starts at 0); it fails if MS is negative, and
+**                   goes on by TICK ms each time it is read
+**   @tz 0|1|2       what localtime_r gives: nothing (as at the start), or the time in a made-up zone (ksLocaltime)
+**   @enc 1|2|3      the text encoding of a database that is not there yet: UTF-8, UTF-16le or UTF-16be
+**   @win F N SQL    the aggregate F over a window of N rows that moves over the rows of SQL (ksWindow)
 **   @reset_db       forgets every file */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
-static int ksCur = 0, ksAuthOn = 0, ksDenyOp = 0;
+static int ksCur = 0, ksAuthOn = 0, ksDenyOp = 0, ksZone = 0;
+static int ksLocaltime(const void*, void*);
 static char ksDenyName[64];
 static void ksText(const unsigned char *z, int n){
   int i;
@@ -8328,34 +8336,89 @@ static void ksErr(sqlite3 *db, int rc){
   ksText((const unsigned char*)sqlite3_errmsg(db), (int)strlen(sqlite3_errmsg(db)));
   printf(" at %d\n", sqlite3_error_offset(db));
 }
-static void ksRow(sqlite3_stmt *st){
-  int k, i, n, nc = sqlite3_column_count(st);
-  printf("row");
-  for(k=0; k<nc; k++){
-    switch( sqlite3_column_type(st, k) ){
-      case SQLITE_NULL: printf(" n"); break;
-      case SQLITE_INTEGER: printf(" i:%lld", sqlite3_column_int64(st, k)); break;
-      case SQLITE_FLOAT: {
-        double r = sqlite3_column_double(st, k);
-        sqlite3_uint64 u;
-        memcpy(&u, &r, 8);
-        printf(" r:%016llx", u);
-        break;
-      }
-      case SQLITE_TEXT:
-        printf(" t:\"");
-        ksText(sqlite3_column_text(st, k), sqlite3_column_bytes(st, k));
-        putchar('"');
-        break;
-      default: {
-        const unsigned char *z = sqlite3_column_blob(st, k);
-        n = sqlite3_column_bytes(st, k);
-        printf(" b:");
-        for(i=0; i<n; i++) printf("%02x", z[i]);
-      }
+static void ksValue(sqlite3_value *p){
+  int i, n;
+  switch( sqlite3_value_type(p) ){
+    case SQLITE_NULL: printf(" n"); break;
+    case SQLITE_INTEGER: printf(" i:%lld", sqlite3_value_int64(p)); break;
+    case SQLITE_FLOAT: {
+      double r = sqlite3_value_double(p);
+      sqlite3_uint64 u;
+      memcpy(&u, &r, 8);
+      printf(" r:%016llx", u);
+      break;
+    }
+    case SQLITE_TEXT: {
+      const unsigned char *z = sqlite3_value_text(p);
+      printf(" t:\"");
+      ksText(z, sqlite3_value_bytes(p));
+      putchar('"');
+      break;
+    }
+    default: {
+      const unsigned char *z = sqlite3_value_blob(p);
+      n = sqlite3_value_bytes(p);
+      printf(" b:");
+      for(i=0; i<n; i++) printf("%02x", z[i]);
     }
   }
+}
+static void ksRow(sqlite3_stmt *st){
+  int k, nc = sqlite3_column_count(st);
+  printf("row");
+  for(k=0; k<nc; k++) ksValue(sqlite3_column_value(st, k));
   putchar('\n');
+}
+/* The aggregate zFunc over a window of nWin rows that moves over the rows of zSql, which are its arguments: xStep of
+** each row, xInverse of the one that leaves the window, and xValue; at the end xFinalize. Window functions call them so,
+** and the port has none yet (E17). */
+static void ksWindow(sqlite3 *db, const char *zFunc, int nWin, const char *zSql){
+  sqlite3_stmt *st, *stColl;
+  int iColl = 0;
+  sqlite3_value *aArg[100][4];
+  Mem acc, res;
+  FuncDef *pFunc;
+  int i, k = 0, rc, nArg;
+  if( sqlite3_prepare_v2(db, zSql, -1, &st, 0) ){ ksErr(db, 1); return; }
+  nArg = sqlite3_column_count(st);
+  pFunc = sqlite3FindFunction(db, zFunc, nArg, ENC(db), 0);
+  /* min() and max() take their collation from the instruction before their own: here that of another statement */
+  sqlite3_prepare_v2(db, "SELECT max(1,2)", -1, &stColl, 0);
+  while( ((Vdbe*)stColl)->aOp[iColl].opcode!=OP_CollSeq ) iColl++;
+  sqlite3VdbeMemInit(&acc, db, MEM_Null);
+  sqlite3VdbeMemInit(&res, db, MEM_Null);
+  while( sqlite3_step(st)==SQLITE_ROW && k<100 ){
+    int bInv;
+    for(i=0; i<nArg; i++) aArg[k][i] = sqlite3_value_dup(sqlite3_column_value(st, i));
+    for(bInv=0; bInv<=(k>=nWin); bInv++){
+      sqlite3_context ctx;
+      Mem out;
+      memset(&ctx, 0, sizeof(ctx));
+      sqlite3VdbeMemInit(&out, db, MEM_Null);
+      ctx.pOut = &out;
+      ctx.pFunc = pFunc;
+      ctx.pMem = &acc;
+      ctx.enc = ENC(db);
+      ctx.pVdbe = (Vdbe*)stColl;
+      ctx.iOp = iColl+1;
+      if( bInv ) pFunc->xInverse(&ctx, nArg, aArg[k-nWin]); else pFunc->xSFunc(&ctx, nArg, aArg[k]);
+      sqlite3VdbeMemRelease(&out);
+    }
+    rc = sqlite3VdbeMemAggValue(&acc, &res, pFunc);
+    printf("value %d", rc);
+    ksValue(&res);
+    putchar('\n');
+    k++;
+  }
+  rc = sqlite3VdbeMemFinalize(&acc, pFunc);
+  printf("final %d", rc);
+  ksValue(&acc);
+  putchar('\n');
+  sqlite3VdbeMemRelease(&acc);
+  sqlite3VdbeMemRelease(&res);
+  while( k-->0 ) for(i=0; i<nArg; i++) sqlite3_value_free(aArg[k][i]);
+  sqlite3_finalize(stColl);
+  sqlite3_finalize(st);
 }
 static void ksDone(sqlite3 *db){
   printf("ok %lld %lld %lld\n", sqlite3_changes64(db), sqlite3_total_changes64(db), sqlite3_last_insert_rowid(db));
@@ -8447,6 +8510,9 @@ static void ksCommand(char *zLine){
     if( ksDb[i]==0 ){ printf("no connection %d\n", rc); return; }
     ksCur = i;
     if( rc ) ksErr(ksDb[i], rc); else printf("open\n");
+    /* The port has no lookaside (decision 0005). It shows where a value is longer than SQLITE_LIMIT_LENGTH: OP_Column
+    ** does not look at the limit if the register has room, and a slot has more than was asked for. */
+    if( sqlite3_db_config(ksDb[i], SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0) ){ printf("lookaside is in use\n"); exit(2); }
   }else if( strcmp(a[0], "@use")==0 ){ if( ksDb[i] ) ksCur = i;
   }else if( strcmp(a[0], "@close")==0 ){
     int rc = sqlite3_close(ksDb[i]);
@@ -8494,10 +8560,14 @@ static void ksCommand(char *zLine){
     int rc = sqlite3_exec(db, a[1], ksExecRow, 0, &zErr);
     printf("exec %d %s\n", rc, zErr ? zErr : "-");
     sqlite3_free(zErr);
+  }else if( strcmp(a[0], "@win")==0 ){ ksWindow(db, a[1], atoi(a[2]), a[3]);
   }else if( strcmp(a[0], "@flag")==0 ){
     u64 m = (u64)strtoull(a[1], 0, 16);
     if( atoi(a[2]) ) db->flags |= m; else db->flags &= ~m;
   }else if( strcmp(a[0], "@opt")==0 ){ db->dbOptFlags = (u32)strtoull(a[1], 0, 16);
+  }else if( strcmp(a[0], "@enc")==0 ){
+    /* As PRAGMA encoding does, where it has an effect: before the database is read or written */
+    if( (db->mDbFlags & DBFLAG_EncodingFixed)==0 ){ SCHEMA_ENC(db) = (u8)i; sqlite3SetTextEncoding(db, (u8)i); }
   }else if( strcmp(a[0], "@ext")==0 ){ sqlite3_extended_result_codes(db, i);
   }else if( strcmp(a[0], "@auth")==0 ){ ksAuthOn = i; ksDenyOp = 0; sqlite3_set_authorizer(db, i ? ksAuth : 0, 0);
   }else if( strcmp(a[0], "@deny")==0 ){
@@ -8518,10 +8588,29 @@ static void ksCommand(char *zLine){
     kvFailN = atoi(a[2]);
     kvFailRc = atoi(a[3]);
     kvFailPersist = 0;
+  }else if( strcmp(a[0], "@time")==0 ){ 
+    kvNow = strtoll(a[1], 0, 10)/86400000.0;
+    kvTick = atoi(a[2])/86400000.0;
+  }else if( strcmp(a[0], "@tz")==0 ){
+    ksZone = i;
+    sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, i ? 2 : 1, ksLocaltime);
   }else if( strcmp(a[0], "@reset_db")==0 ){
     kvReset();
     kvLogDigest = 1;
   }else{ fprintf(stderr, "kat: unknown command %s\n", a[0]); exit(2); }
+}
+/* A made-up local time: UTC+1, or +2 from April to September; or, for zone 2, UTC-5:30 and -4:30. It is not known at
+** t=1000000000. */
+static int ksLocaltime(const void *pT, void *pTm){
+  time_t t = *(const time_t*)pT;
+  struct tm x;
+  int bSummer;
+  if( t==1000000000 ) return 1;
+  gmtime_r(&t, &x);
+  bSummer = x.tm_mon>=3 && x.tm_mon<=8;
+  t += (ksZone==1 ? 3600 : -19800) + (bSummer ? 3600 : 0);
+  gmtime_r(&t, (struct tm*)pTm);
+  return 0;
 }
 static void katSql(const char *zFile){
   FILE *f = fopen(zFile, "rb");
@@ -8531,7 +8620,8 @@ static void katSql(const char *zFile){
   sqlite3_vfs_register(&kvVfs, 1);
   kvLogDigest = 1;
   sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
-  printf("# SQL text run from end to end (oracle/kat): see katSql in kat.c. The scripts are sql.cases.\n");
+  sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, 1);
+  printf("# SQL text run from end to end (oracle/kat): see katSql in kat.c. The scripts are *.cases.\n");
   while( 1 ){
     char *z = fgets(zLine, sizeof(zLine), f);
     if( z && z[0]=='#' ) continue;

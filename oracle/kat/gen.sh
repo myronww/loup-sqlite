@@ -34,8 +34,10 @@ echo "wrote tests/data/btree.kat ($(wc -l < "$OUT/btree.kat") lines)"
 "$BIN" btree "$DIR/vbtree.cases" > "$OUT/vbtree.kat"
 echo "wrote tests/data/vbtree.kat ($(wc -l < "$OUT/vbtree.kat") lines)"
 # SQL text run from end to end, from scripts.
-"$BIN" sql "$DIR/sql.cases" > "$OUT/sql.kat"
-echo "wrote tests/data/sql.kat ($(wc -l < "$OUT/sql.kat") lines)"
+for f in sql funcs; do
+    "$BIN" sql "$DIR/$f.cases" > "$OUT/$f.kat"
+    echo "wrote tests/data/$f.kat ($(wc -l < "$OUT/$f.kat") lines)"
+done
 # The AST oracle (decision 0006): its own amalgamation, patched so that the grammar's actions call the hooks of
 # ast-hooks.h in place of the code generators, built with SQLITE_DEBUG for sqlite3TreeView.
 AST_SRC="$ORACLE/build/sqlite3-ast.c"

@@ -4,10 +4,10 @@
 # the table of built-in functions: sqlite3RegisterBuiltinFunctions, which builds the hash table that
 # sqlite3FindFunction searches, from this file's table and those of alter.c, window.c, date.c and json.c.
 #
-# After the table are the implementations that the statements SQLite runs for itself call: length(), substr(), printf()
-# (format()), count(), and LIKE and GLOB, for ALTER TABLE and for reading sqlite_stat4. The others come with E19
-# (func.c, date.c) and E20 (json.c). Until then a definition names its implementation (FuncDef in
-# sqlite.compile.objects), which is all the compiler reads, and calling it stops the program.
+# A definition names its implementation (FuncDef in sqlite.compile.objects), and registerBuiltinFunctions registers it
+# under that name (decision 0007). After the table are those of the scalar functions. The others are in
+# sqlite.funcs.aggregate, sqlite.funcs.math and sqlite.funcs.date; json.c's come with E20 and window.c's with E17, and
+# until then calling one stops the program.
 # The table is that of this build (oracle/compile-options.txt): SQLITE_SOUNDEX, SQLITE_ENABLE_MATH_FUNCTIONS
 # and SQLITE_OMIT_LOAD_EXTENSION, without SQLITE_DEBUG (no fpdecode()).
 
@@ -18,22 +18,35 @@ from sqlite.compile.objects import (FuncDef, FUNCTION, VFUNCTION, DFUNCTION, FUN
                                     INLINEFUNC_iif, INLINEFUNC_unlikely, SQLITE_FUNC_UNLIKELY, SQLITE_FUNC_MINMAX,
                                     SQLITE_FUNC_ANYORDER, SQLITE_FUNC_TYPEOF, SQLITE_FUNC_LENGTH, SQLITE_FUNC_BYTELEN,
                                     SQLITE_FUNC_COUNT, SQLITE_FUNC_LIKE, SQLITE_FUNC_CASE);
-from sqlite.consts import (SQLITE_BLOB, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_NULL, SQLITE_UTF8,
-                           SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH);
+from sqlite.consts import (SQLITE_OK, SQLITE_BLOB, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_NULL,
+                           SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH, SQLITE_LIMIT_LIKE_PATTERN_LENGTH);
 from sqlite.compile.callback import (insertBuiltinFuncs);
-from sqlite.util.bytes import (ByteBuf, fromList, getByte, getBE, putBE, textBytes);
-from sqlite.util.ctype import (toUpper, toLower);
-from sqlite.util.printf import (PrintfArg, StrAccum, SQLITE_PRINTF_SQLFUNC);
-from sqlite.util.utf import (utf8Read);
-from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+from sqlite.ctime import (compileoptionUsed, compileoptionGet);
+from sqlite.funcs.args import (bytesOf, textAt, skipUtf8, readAt, resultErrorS, resultTextS, getFuncCollSeq,
+                               contextMalloc, mallocOrNomem, resultTextOf, resultBlobOf);
+from sqlite.funcs.aggregate import (registerAggregates);
+from sqlite.funcs.math import (registerMathFunctions);
+from sqlite.mem.malloc import (memRelease, memRecharge);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.ctype import (toUpper, toLower, isAlpha, isXdigit, hexToInt);
+from sqlite.util.printf import (PrintfArg, StrAccum, SQLITE_PRINTF_SQLFUNC, mprintf);
+from sqlite.util.random import (randomness);
+from sqlite.util.utf import (writeUtf8);
+from sqlite.util.util import (atoF, strlen30);
+from sqlite.version import (SQLITE_VERSION, SQLITE_SOURCE_ID);
+from sqlite.vdbe.vdbemem import (Mem, valueType, valueBytesIn, valueFree, memCompare, xdelTransient);
 from sqlite.vdbe.vdbeint import (Sqlite3Context);
-from sqlite.vdbe.vdbeapi import (registerStep, registerFinal, valueBlob, valueBytes, valueDouble, valueInt, valueInt64,
-                                 valueTextUtf8, resultBlob, resultError, resultInt, resultInt64, resultNull, resultText,
-                                 resultText64, userData, contextDbHandle, aggregateContext);
+from sqlite.vdbe.vdbeapi import (registerStep, valueBlob, valueBytes, valueDouble, valueInt, valueInt64, valueSubtype,
+                                 valueTextUtf8, valueDup, resultBlob, resultDouble, resultErrorCode, resultErrorNomem,
+                                 resultErrorToobig, resultInt, resultInt64, resultNull, resultText, resultText64,
+                                 resultValue, resultZeroblob64, resultAccumText, userData, contextDbHandle);
 from sqlite.compile.alter import (alterFunctions);
 from sqlite.compile.window import (windowFunctions);
 from sqlite.funcs.date import (registerDateTimeFunctions);
 from sqlite.funcs.json import (registerJsonFunctions);
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+const LARGEST_INT64: int = 9223372036854775807;
 
 # True once the built-in functions are registered.
 var gRegistered: bool = false;
@@ -62,10 +75,12 @@ safe func builtinFuncs(): list[FuncDef] {
     a.push(FUNCTION("trim", 2, 3, 0, "trimFunc"));
     a.push(FUNCTION("min", -1, 0, 1, "minmaxFunc"));
     a.push(FUNCTION("min", 0, 0, 1, ""));
-    a.push(WAGGREGATE("min", 1, 0, 1, "minmaxStep", "minMaxFinalize", "minMaxValue", "", SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+    a.push(WAGGREGATE("min", 1, 0, 1, "minmaxStep", "minMaxFinalize", "minMaxValue", "",
+                      SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
     a.push(FUNCTION("max", -1, 1, 1, "minmaxFunc"));
     a.push(FUNCTION("max", 0, 1, 1, ""));
-    a.push(WAGGREGATE("max", 1, 1, 1, "minmaxStep", "minMaxFinalize", "minMaxValue", "", SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+    a.push(WAGGREGATE("max", 1, 1, 1, "minmaxStep", "minMaxFinalize", "minMaxValue", "",
+                      SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
     a.push(FUNCTION2("typeof", 1, 0, 0, "typeofFunc", SQLITE_FUNC_TYPEOF));
     a.push(FUNCTION2("subtype", 1, 0, 0, "subtypeFunc", SQLITE_FUNC_TYPEOF));
     a.push(FUNCTION2("length", 1, 0, 0, "lengthFunc", SQLITE_FUNC_LENGTH));
@@ -108,11 +123,16 @@ safe func builtinFuncs(): list[FuncDef] {
     a.push(WAGGREGATE("sum", 1, 0, 0, "sumStep", "sumFinalize", "sumFinalize", "sumInverse", 0));
     a.push(WAGGREGATE("total", 1, 0, 0, "sumStep", "totalFinalize", "totalFinalize", "sumInverse", 0));
     a.push(WAGGREGATE("avg", 1, 0, 0, "sumStep", "avgFinalize", "avgFinalize", "sumInverse", 0));
-    a.push(WAGGREGATE("count", 0, 0, 0, "countStep", "countFinalize", "countFinalize", "countInverse", SQLITE_FUNC_COUNT | SQLITE_FUNC_ANYORDER));
-    a.push(WAGGREGATE("count", 1, 0, 0, "countStep", "countFinalize", "countFinalize", "countInverse", SQLITE_FUNC_ANYORDER));
-    a.push(WAGGREGATE("group_concat", 1, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue", "groupConcatInverse", 0));
-    a.push(WAGGREGATE("group_concat", 2, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue", "groupConcatInverse", 0));
-    a.push(WAGGREGATE("string_agg", 2, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue", "groupConcatInverse", 0));
+    a.push(WAGGREGATE("count", 0, 0, 0, "countStep", "countFinalize", "countFinalize", "countInverse",
+                      SQLITE_FUNC_COUNT | SQLITE_FUNC_ANYORDER));
+    a.push(WAGGREGATE("count", 1, 0, 0, "countStep", "countFinalize", "countFinalize", "countInverse",
+                      SQLITE_FUNC_ANYORDER));
+    a.push(WAGGREGATE("group_concat", 1, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue",
+                      "groupConcatInverse", 0));
+    a.push(WAGGREGATE("group_concat", 2, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue",
+                      "groupConcatInverse", 0));
+    a.push(WAGGREGATE("string_agg", 2, 0, 0, "groupConcatStep", "groupConcatFinalize", "groupConcatValue",
+                      "groupConcatInverse", 0));
     a.push(LIKEFUNC("glob", 2, USERDATA_GLOBINFO, SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE));
     a.push(LIKEFUNC("like", 2, USERDATA_LIKEINFONORM, SQLITE_FUNC_LIKE));
     a.push(LIKEFUNC("like", 3, USERDATA_LIKEINFONORM, SQLITE_FUNC_LIKE));
@@ -164,35 +184,77 @@ pub safe func registerBuiltinFunctions(): void {
     registerDateTimeFunctions();
     registerJsonFunctions();
     insertBuiltinFuncs(builtinFuncs());
+    registerAggregates();
+    registerMathFunctions();
+    registerStep("minmaxFunc", minmaxFunc);
+    registerStep("typeofFunc", typeofFunc);
+    registerStep("subtypeFunc", subtypeFunc);
     registerStep("lengthFunc", lengthFunc);
-    registerStep("substrFunc", substrFunc);
+    registerStep("bytelengthFunc", bytelengthFunc);
+    registerStep("absFunc", absFunc);
+    registerStep("instrFunc", instrFunc);
     registerStep("printfFunc", printfFunc);
+    registerStep("substrFunc", substrFunc);
+    registerStep("roundFunc", roundFunc);
+    registerStep("upperFunc", upperFunc);
+    registerStep("lowerFunc", lowerFunc);
+    registerStep("randomFunc", randomFunc);
+    registerStep("randomBlob", randomBlob);
+    registerStep("last_insert_rowid", lastInsertRowidFunc);
+    registerStep("changes", changesFunc);
+    registerStep("total_changes", totalChangesFunc);
     registerStep("likeFunc", likeFunc);
-    registerStep("countStep", countStep);
-    registerStep("countInverse", countInverse);
-    registerFinal("countFinalize", countFinalize);
+    registerStep("nullifFunc", nullifFunc);
+    registerStep("versionFunc", versionFunc);
+    registerStep("sourceidFunc", sourceidFunc);
+    registerStep("errlogFunc", errlogFunc);
+    registerStep("compileoptionusedFunc", compileoptionusedFunc);
+    registerStep("compileoptiongetFunc", compileoptiongetFunc);
+    registerStep("quoteFunc", quoteFunc);
+    registerStep("unicodeFunc", unicodeFunc);
+    registerStep("charFunc", charFunc);
+    registerStep("hexFunc", hexFunc);
+    registerStep("unhexFunc", unhexFunc);
+    registerStep("zeroblobFunc", zeroblobFunc);
+    registerStep("replaceFunc", replaceFunc);
+    registerStep("trimFunc", trimFunc);
+    registerStep("concatFunc", concatFunc);
+    registerStep("concatwsFunc", concatwsFunc);
+    registerStep("soundexFunc", soundexFunc);
 }
 
-# The bytes of pVal's text, after valueTextUtf8 or valueBlob. A text goes on to its terminator, so that what follows a
-# zero byte in it is not looked at: textAt gives 0 there, and at the end.
-func bytesOf(pVal: Mem): ByteBuf {
-    return fromList(pVal.z.d[pVal.zOff : pVal.zOff + pVal.n]);
-}
-
-# Byte i of the text z, 0 from its end on.
-func textAt(z: ByteBuf, i: int): int {
-    if (i >= z.len()) { return 0; }
-    return getByte(z, i);
-}
-
-# The index of the character of z after the one at i0 (not its end).
-# C: SQLITE_SKIP_UTF8
-func skipUtf8(z: ByteBuf, i0: int): int {
-    var i = i0 + 1;
-    if (textAt(z, i0) >= 0xc0) {
-        while ((textAt(z, i) & 0xc0) == 0x80) { i += 1; }
+# Implementation of the non-aggregate min() and max() functions
+# C: minmaxFunc
+safe func minmaxFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let bMax = userData(context) != 0;
+    let pColl = getFuncCollSeq(context);
+    var iBest = 0;
+    if (valueType(argv[0]) == SQLITE_NULL) { return; }
+    for (i in 1..argc) {
+        if (valueType(argv[i]) == SQLITE_NULL) { return; }
+        # C: (cmp ^ mask) >= 0, where mask is -1 for max(): cmp < 0 there
+        let cmp = memCompare(argv[iBest], argv[i], pColl);
+        if (if (bMax) { cmp < 0 } else { cmp >= 0 }) { iBest = i; }
     }
-    return i;
+    resultValue(context, argv[iBest]);
+}
+
+# Return the type of the argument.
+# C: typeofFunc
+safe func typeofFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let azType = ["integer", "real", "text", "blob", "null"];
+    # EVIDENCE-OF: R-01470-60482 The sqlite3_value_type(V) interface returns the datatype code for the initial datatype
+    # of the sqlite3_value object V. The returned value is one of SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT,
+    # SQLITE_BLOB, or SQLITE_NULL.
+    resultTextS(context, azType[valueType(argv[0]) - 1]);
+}
+
+# subtype(X)
+#
+# Return the subtype of X
+# C: subtypeFunc
+safe func subtypeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    resultInt(context, valueSubtype(argv[0]));
 }
 
 # Implementation of the length() function
@@ -300,6 +362,155 @@ safe func substrFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void 
     resultText64(context, Some(z), iFrom, iTo - iFrom, xdelTransient(), SQLITE_UTF8);
 }
 
+# Implementation of the octet_length() function
+# C: bytelengthFunc
+safe func bytelengthFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    let eType = valueType(pVal);
+    if (eType == SQLITE_BLOB) {
+        resultInt(context, valueBytes(edits: pVal));
+    } else if (eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) {
+        let m = if (contextDbHandle(context).enc <= SQLITE_UTF8) { 1 } else { 2 };
+        resultInt64(context, valueBytes(edits: pVal) * m);
+    } else if (eType == SQLITE_TEXT) {
+        # C: sqlite3_value_bytes16 converts a text in the other UTF-16 to the native one, of the same length
+        let enc = if (pVal.enc <= SQLITE_UTF8) { SQLITE_UTF8 } else { SQLITE_UTF16LE };
+        resultInt(context, valueBytesIn(edits: pVal, enc));
+    } else {
+        resultNull(context);
+    }
+}
+
+# Implementation of the abs() function.
+#
+# IMP: R-23979-26855 The abs(X) function returns the absolute value of the numeric argument X.
+# C: absFunc
+safe func absFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let eType = valueType(argv[0]);
+    if (eType == SQLITE_INTEGER) {
+        var iVal = valueInt64(argv[0]);
+        if (iVal < 0) {
+            if (iVal == SMALLEST_INT64) {
+                # IMP: R-31676-45509 If X is the integer -9223372036854775808 then abs(X) throws an integer overflow
+                # error since there is no equivalent positive 64-bit two complement value.
+                resultErrorS(context, "integer overflow");
+                return;
+            }
+            iVal = -iVal;
+        }
+        resultInt64(context, iVal);
+    } else if (eType == SQLITE_NULL) {
+        # IMP: R-37434-19929 Abs(X) returns NULL if X is NULL.
+        resultNull(context);
+    } else {
+        # Because sqlite3_value_double() returns 0.0 if the argument is not something that can be converted into a
+        # number, we have:
+        # IMP: R-01992-00519 Abs(X) returns 0.0 if X is a string or blob that cannot be converted to a numeric value.
+        var rVal = valueDouble(argv[0]);
+        if (rVal < 0.0) { rVal = -rVal; }
+        resultDouble(context, rVal);
+    }
+}
+
+# True if the nNeedle bytes of zNeedle are those of z from i on.
+# C: memcmp(&z[i], zNeedle, nNeedle)==0
+func isAt(z: ByteBuf, i: int, zNeedle: ByteBuf, nNeedle: int): bool {
+    var k = 0;
+    while (k < nNeedle) {
+        if (z.d[i + k] != zNeedle.d[k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+# Implementation of the instr() function.
+#
+# instr(haystack,needle) finds the first occurrence of needle in haystack and returns the number of previous characters
+# plus 1, or 0 if needle does not occur within haystack.
+#
+# If both haystack and needle are BLOBs, then the result is one more than the number of bytes in haystack prior to the
+# first occurrence of needle, or 0 if needle never occurs in haystack.
+# C: instrFunc
+safe func instrFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let typeHaystack = valueType(argv[0]);
+    let typeNeedle = valueType(argv[1]);
+    if (typeHaystack == SQLITE_NULL || typeNeedle == SQLITE_NULL) { return; }
+    var pC1: Option[Mem] = None;
+    var pC2: Option[Mem] = None;
+    let nHaystack = valueBytes(edits: argv[0]);
+    let nNeedle = valueBytes(edits: argv[1]);
+    var N = 1;
+    if (nNeedle > 0) {
+        var isText = true;
+        var bOk = true;
+        if (typeHaystack == SQLITE_BLOB && typeNeedle == SQLITE_BLOB) {
+            isText = false;
+            bOk = (valueBlob(edits: argv[0]) || nHaystack == 0) && valueBlob(edits: argv[1]);
+        } else if (typeHaystack != SQLITE_BLOB && typeNeedle != SQLITE_BLOB) {
+            bOk = valueTextUtf8(edits: argv[0]) || nHaystack == 0;
+            bOk = valueTextUtf8(edits: argv[1]) && bOk;
+        } else {
+            pC1 = valueDup(argv[0]);
+            bOk = dupText(pC1);
+            if (bOk) {
+                pC2 = valueDup(argv[1]);
+                bOk = dupText(pC2);
+            }
+        }
+        if (bOk) {
+            let zHaystack = bytesOf(if (pC1 == None) { argv[0] } else { pC1.unwrap() });
+            let zNeedle = bytesOf(if (pC2 == None) { argv[1] } else { pC2.unwrap() });
+            N = instrOf(zHaystack, zNeedle, isText);
+        } else {
+            resultErrorNomem(context);
+        }
+        if (!bOk) { N = -1; }
+    }
+    if (N >= 0) { resultInt(context, N); }
+    freeDup(pC1);
+    freeDup(pC2);
+}
+
+# C: sqlite3_value_text of an sqlite3_value_dup, not NULL
+safe func dupText(p: Option[Mem]): bool {
+    match (p) {
+        Some(x0) => {
+            let x = x0;
+            return valueTextUtf8(edits: x);
+        }
+        None => { return false; }
+    }
+}
+
+# C: sqlite3_value_free
+safe func freeDup(p: Option[Mem]): void {
+    match (p) {
+        Some(x0) => {
+            let x = x0;
+            valueFree(edits: x);
+        }
+        None => {}
+    }
+}
+
+# The search of instr(): the number of characters (or bytes) before zNeedle in zHaystack plus 1, or 0.
+func instrOf(zHaystack: ByteBuf, zNeedle: ByteBuf, isText: bool): int {
+    let nHaystack = zHaystack.len();
+    # This is 0 for a blob with no whole character in a UTF-16 database. Its first byte is then the terminator, which is
+    # found in the haystack like any other: C compares the first bytes, whatever the length.
+    let nNeedle = zNeedle.len();
+    let firstChar = textAt(zNeedle, 0);
+    var N = 1;
+    var i = 0;
+    while (nNeedle <= nHaystack - i
+           && (textAt(zHaystack, i) != firstChar || !isAt(zHaystack, i, zNeedle, nNeedle))) {
+        N += 1;
+        i += 1;
+        while (isText && (textAt(zHaystack, i) & 0xc0) == 0x80) { i += 1; }
+    }
+    return if (nNeedle > nHaystack - i) { 0 } else { N };
+}
+
 # Implementation of the printf() function.
 # C: printfFunc
 safe func printfFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
@@ -332,39 +543,113 @@ safe func printfArgOf(edits pVal: Mem): PrintfArg {
     return PrintfArg.Text(bytesOf(pVal).d);
 }
 
-# C: struct CountCtx, which holds the count in its first 8 bytes
-const SIZEOF_COUNTCTX: int = 8;
-
-# Adds nAdd to the count of the context, for a row whose argument, if there is one, is not NULL.
-safe func countAdd(context: Sqlite3Context, argc: int, argv: list[Mem], nAdd: int): void {
-    match (aggregateContext(context, SIZEOF_COUNTCTX)) {
-        Some(p) => {
-            if (argc == 0 || valueType(argv[0]) != SQLITE_NULL) {
-                let iOff = context.pMem.unwrap().zOff;
-                putBE(edits: p, iOff, 8, (getBE(p, iOff, 8) as int + nAdd) as uint64);
+# Implementation of the round() function
+# C: roundFunc
+safe func roundFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    var n = 0;
+    if (argc == 2) {
+        if (valueType(argv[1]) == SQLITE_NULL) { return; }
+        n = valueInt(argv[1]);
+        if (n > 30) { n = 30; }
+        if (n < 0) { n = 0; }
+    }
+    if (valueType(argv[0]) == SQLITE_NULL) { return; }
+    var r = valueDouble(argv[0]);
+    # If Y==0 and X will fit in a 64-bit int, handle the rounding directly, otherwise use printf.
+    if (r < -4503599627370496.0 || r > 4503599627370496.0) {
+        # The value has no fractional part so there is nothing to round
+    } else if (n == 0) {
+        r = ((r + (if (r < 0.0) { -0.5 } else { 0.5 })) as int) as float;
+    } else {
+        match (mprintf("%!.*f", [PrintfArg.Int(n), PrintfArg.Float(r)])) {
+            Some(zBuf) => { r = atoF(fromList(zBuf), 0, zBuf.len(), SQLITE_UTF8).1; }
+            None => {
+                resultErrorNomem(context);
+                return;
             }
         }
-        None => {}
     }
+    resultDouble(context, r);
 }
 
-# Routines to implement the count() aggregate function.
-# C: countStep
-safe func countStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
-    countAdd(context, argc, argv, 1);
+# Implementation of the upper() and lower() SQL functions.
+# C: upperFunc
+safe func upperFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    changeCase(context, argv[0], true);
 }
 
-# C: countFinalize
-safe func countFinalize(context: Sqlite3Context): void {
-    match (aggregateContext(context, 0)) {
-        Some(p) => { resultInt64(context, getBE(p, context.pMem.unwrap().zOff, 8) as int); }
-        None => { resultInt64(context, 0); }
+# C: lowerFunc
+safe func lowerFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    changeCase(context, argv[0], false);
+}
+
+safe func changeCase(context: Sqlite3Context, pVal0: Mem, bUpper: bool): void {
+    let pVal = pVal0;
+    if (!valueTextUtf8(edits: pVal)) { return; }
+    let z2 = bytesOf(pVal);
+    let n = z2.len();
+    let charge = contextMalloc(context, n + 1);
+    if (charge == 0) { return; }
+    var z1: list[uint8] = [];
+    for (c in z2.d) { z1.push((if (bUpper) { toUpper(c as int) } else { toLower(c as int) }) as uint8); }
+    resultTextOf(context, z1, charge);
+}
+
+# Some functions like COALESCE() and IFNULL() and UNLIKELY() are implemented as VDBE code so that unused argument values
+# do not have to be computed. However, we still need some kind of function implementation for this routines in the
+# function table. The table names none for them (C: noopFunc, the "version()" function), since it is never called.
+
+# Implementation of random(). Return a random integer.
+# C: randomFunc
+safe func randomFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let a = randomness(8);
+    # The bytes are those of the integer in memory, on a little-endian machine.
+    var u: wrapping int64 = 0;
+    for (i in 0..8) { u = (u << 8) | ((a[7 - i] as int) as wrapping int64); }
+    var r = u as int;
+    if (r < 0) {
+        # We need to prevent a random number of 0x8000000000000000 (or -9223372036854775808) since when you do abs() of
+        # that number of you get the same value back again. To do this in a way that is testable, mask the sign bit off
+        # of negative values, resulting in a positive value. Then take the 2s complement of that positive value. The end
+        # result can therefore be no less than -9223372036854775807.
+        r = -(r & LARGEST_INT64);
     }
+    resultInt64(context, r);
 }
 
-# C: countInverse
-safe func countInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
-    countAdd(context, argc, argv, -1);
+# Implementation of randomblob(N). Return a random blob that is N bytes long.
+# C: randomBlob
+safe func randomBlob(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    var n = valueInt64(argv[0]);
+    if (n < 1) { n = 1; }
+    let charge = contextMalloc(context, n);
+    if (charge != 0) { resultBlobOf(context, randomness(n), charge); }
+}
+
+# Implementation of the last_insert_rowid() SQL function. The return value is the same as the
+# sqlite3_last_insert_rowid() API function.
+# C: last_insert_rowid
+safe func lastInsertRowidFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-51513-12026 The last_insert_rowid() SQL function is a wrapper around the sqlite3_last_insert_rowid() C/C++
+    # interface function.
+    resultInt64(context, contextDbHandle(context).lastRowid);
+}
+
+# Implementation of the changes() SQL function.
+#
+# IMP: R-32760-32347 The changes() SQL function is a wrapper around the sqlite3_changes64() C/C++ function and hence
+# follows the same rules for counting changes.
+# C: changes
+safe func changesFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    resultInt64(context, contextDbHandle(context).nChange);
+}
+
+# Implementation of the total_changes() SQL function. The return value is the same as the sqlite3_total_changes64() API
+# function.
+# C: total_changes
+safe func totalChangesFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-11217-42568 This function is a wrapper around the sqlite3_total_changes64() C/C++ interface.
+    resultInt64(context, contextDbHandle(context).nTotalChange);
 }
 
 # A structure defining how to do GLOB-style comparisons.
@@ -387,14 +672,6 @@ class CompareInfo {
 const SQLITE_MATCH: int = 0;
 const SQLITE_NOMATCH: int = 1;
 const SQLITE_NOWILDCARDMATCH: int = 2;
-
-# Reads the character of z at i: (the character, 0 at the end; the index after it).
-# C: Utf8Read, sqlite3Utf8Read
-func readAt(z: ByteBuf, i: int): (int, int) {
-    if (i >= z.len()) { return (0, i + 1); }
-    let r = utf8Read(z, i, z.len() - i);
-    return (r.0, i + r.1);
-}
 
 # Compare two UTF-8 strings for equality where the first string is a GLOB or LIKE expression. Return values:
 #
@@ -629,8 +906,458 @@ safe func likeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
     }
 }
 
-# C: sqlite3_result_error(context, z, -1)
-safe func resultErrorS(context: Sqlite3Context, z: string): void {
-    let b = textBytes(z);
-    resultError(context, Some(fromList(b)), 0, b.len());
+# Implementation of the NULLIF(x,y) function. The result is the first argument if the arguments are different. The
+# result is NULL if the arguments are equal to each other.
+# C: nullifFunc
+safe func nullifFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (memCompare(argv[0], argv[1], getFuncCollSeq(context)) != 0) { resultValue(context, argv[0]); }
+}
+
+# Implementation of the sqlite_version() function. The result is the version of the SQLite library that is running.
+# C: versionFunc
+safe func versionFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-48699-48617 This function is an SQL wrapper around the sqlite3_libversion() C-interface.
+    resultTextS(context, SQLITE_VERSION);
+}
+
+# Implementation of the sqlite_source_id() function. The result is a string that identifies the particular version of
+# the source code used to build SQLite.
+# C: sourceidFunc
+safe func sourceidFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-24470-31136 This function is an SQL wrapper around the sqlite3_sourceid() C interface.
+    resultTextS(context, SQLITE_SOURCE_ID);
+}
+
+# Implementation of the sqlite_log() function. This is a wrapper around sqlite3_log(). The return value is NULL. The
+# function exists purely for its side-effects.
+#
+# There is no log yet (sqlite3_log and SQLITE_CONFIG_LOG are the API's, E24), and C with none configured does nothing
+# with the message, once it has converted it.
+# C: errlogFunc
+safe func errlogFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    valueTextUtf8(edits: argv[1]);
+}
+
+# Implementation of the sqlite_compileoption_used() function. The result is an integer that identifies if the compiler
+# option was used to build SQLite.
+# C: compileoptionusedFunc
+safe func compileoptionusedFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-39564-36305 The sqlite_compileoption_used() SQL function is a wrapper around the
+    # sqlite3_compileoption_used() C/C++ function.
+    let pVal = argv[0];
+    if (!valueTextUtf8(edits: pVal)) { return; }
+    let z = bytesOf(pVal).d;
+    resultInt(context, if (compileoptionUsed(z[0 : strlen30(z)])) { 1 } else { 0 });
+}
+
+# Implementation of the sqlite_compileoption_get() function. The result is a string that identifies the compiler options
+# used to build SQLite.
+# C: compileoptiongetFunc
+safe func compileoptiongetFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    # IMP: R-04922-24076 The sqlite_compileoption_get() SQL function is a wrapper around the
+    # sqlite3_compileoption_get() C/C++ function.
+    match (compileoptionGet(valueInt(argv[0]))) {
+        Some(z) => { resultTextS(context, z); }
+        None => { resultNull(context); }
+    }
+}
+
+# The ASCII hex digit of a half-byte (nybble).
+# C: hexdigits
+func hexDigit(x: int): uint8 {
+    let c = x & 0xf;
+    return (if (c < 10) { 0x30 + c } else { 0x37 + c }) as uint8;
+}
+
+# Append to pStr text that is the SQL literal representation of the value contained in pValue.
+#
+# As currently implemented, the string must be initially empty. we might relax this requirement in the future, but that
+# will require enhancements to the implementation.
+# C: sqlite3QuoteValue
+pub safe func quoteValue(pStr0: StrAccum, edits pValue: Mem): void {
+    let pStr = pStr0;
+    let eType = valueType(pValue);
+    if (eType == SQLITE_FLOAT) {
+        let r1 = valueDouble(pValue);
+        pStr.appendf("%!0.15g", [PrintfArg.Float(r1)]);
+        match (pStr.value()) {
+            Some(zVal) => {
+                let r2 = atoF(fromList(zVal), 0, zVal.len(), SQLITE_UTF8).1;
+                if (r1 != r2) {
+                    pStr.reset();
+                    pStr.appendf("%!0.20e", [PrintfArg.Float(r1)]);
+                }
+            }
+            None => {}
+        }
+    } else if (eType == SQLITE_INTEGER) {
+        pStr.appendf("%lld", [PrintfArg.Int(valueInt64(pValue))]);
+    } else if (eType == SQLITE_BLOB) {
+        valueBlob(edits: pValue);
+        let nBlob = valueBytes(edits: pValue);
+        pStr.enlarge(nBlob * 2 + 4);
+        if (pStr.accError == 0) {
+            pStr.appendAll(textBytes("X'"));
+            for (c in bytesOf(pValue).d) {
+                pStr.appendChar(1, hexDigit((c as int) >> 4) as int);
+                pStr.appendChar(1, hexDigit(c as int) as int);
+            }
+            pStr.appendChar(1, 0x27);
+        }
+    } else if (eType == SQLITE_TEXT) {
+        let bText = valueTextUtf8(edits: pValue);
+        pStr.appendf("%Q", [if (bText) { PrintfArg.Text(bytesOf(pValue).d) } else { PrintfArg.Null }]);
+    } else {
+        pStr.append(textBytes("NULL"), 0, 4);
+    }
+}
+
+# Implementation of the QUOTE() function.
+#
+# The quote(X) function returns the text of an SQL literal which is the value of its argument suitable for inclusion
+# into an SQL statement. Strings are surrounded by single-quotes with escapes on interior quotes as needed. BLOBs are
+# encoded as hexadecimal literals. Strings with embedded NUL characters cannot be represented as string literals in SQL
+# and hence the returned string literal is truncated prior to the first NUL.
+# C: quoteFunc
+safe func quoteFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let str = StrAccum(0, contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH]);
+    quoteValue(str, edits: argv[0]);
+    resultAccumText(context, str, str.length());
+    if (str.accError != SQLITE_OK) {
+        resultNull(context);
+        resultErrorCode(context, str.accError);
+    }
+}
+
+# The unicode() function. Return the integer unicode code-point value for the first character of the input string.
+# C: unicodeFunc
+safe func unicodeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    if (!valueTextUtf8(edits: pVal)) { return; }
+    let z = bytesOf(pVal);
+    if (textAt(z, 0) != 0) { resultInt(context, readAt(z, 0).0); }
+}
+
+# The char() function takes zero or more arguments, each of which is an integer. It constructs a string where each
+# character of the string is the unicode character for the corresponding integer argument.
+# C: charFunc
+safe func charFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let charge = mallocOrNomem(context, argc * 4 + 1);
+    if (charge == 0) { return; }
+    var z: list[uint8] = [];
+    for (i in 0..argc) {
+        var x = valueInt64(argv[i]);
+        if (x < 0 || x > 0x10ffff) { x = 0xfffd; }
+        writeUtf8(edits: z, x);
+    }
+    resultTextOf(context, z, charge);
+}
+
+# The hex() function. Interpret the argument as a blob. Return a hexadecimal rendering as text.
+# C: hexFunc
+safe func hexFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pVal = argv[0];
+    let bBlob = valueBlob(edits: pVal);
+    let n = valueBytes(edits: pVal);
+    let charge = contextMalloc(context, n * 2 + 1);
+    if (charge == 0) { return; }
+    var z: list[uint8] = [];
+    if (bBlob && n > 0) {
+        for (c in bytesOf(pVal).d) {
+            z.push(hexDigit((c as int) >> 4));
+            z.push(hexDigit(c as int));
+        }
+    }
+    resultTextOf(context, z, charge);
+}
+
+# Buffer zStr contains nStr bytes of utf-8 encoded text. Return 1 if zStr contains character ch, or 0 if it does not.
+# C: strContainsChar
+func strContainsChar(zStr: ByteBuf, ch: int): bool {
+    var i = 0;
+    while (i < zStr.len()) {
+        let r = readAt(zStr, i);
+        if (r.0 == ch) { return true; }
+        i = r.1;
+    }
+    return false;
+}
+
+# The unhex() function. This function may be invoked with either one or two arguments. In both cases the first argument
+# is interpreted as text a text value containing a set of pairs of hexadecimal digits which are decoded and returned as
+# a blob.
+#
+# If there is only a single argument, then it must consist only of an even number of hexadecimal digits. Otherwise,
+# return NULL.
+#
+# Or, if there is a second argument, then any character that appears in the second argument is also allowed to appear
+# between pairs of hexadecimal digits in the first argument. If any other character appears in the first argument, or if
+# one of the allowed characters appears between two hexadecimal digits that make up a single byte, NULL is returned.
+#
+# The following expressions are all true:
+#
+#     unhex('ABCD')       IS x'ABCD'
+#     unhex('AB CD')      IS NULL
+#     unhex('AB CD', ' ') IS x'ABCD'
+#     unhex('A BCD', ' ') IS NULL
+# C: unhexFunc
+safe func unhexFunc(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let bHex = valueTextUtf8(edits: argv[0]);
+    let bPass = argc < 2 || valueTextUtf8(edits: argv[1]);
+    if (!bHex || !bPass) { return; }
+    let zHex = bytesOf(argv[0]);
+    let zPass = if (argc == 2) { bytesOf(argv[1]) } else { fromList([]) };
+    let charge = contextMalloc(pCtx, zHex.len() // 2 + 1);
+    if (charge == 0) { return; }
+    match (unhexOf(zHex, zPass)) {
+        Some(z) => { resultBlobOf(pCtx, z, charge); }
+        None => { memRelease(charge); }
+    }
+}
+
+# The bytes that zHex writes, or None where unhex() gives NULL.
+func unhexOf(zHex: ByteBuf, zPass: ByteBuf): Option[list[uint8]] {
+    var out: list[uint8] = [];
+    var i = 0;
+    while (true) {
+        var c = textAt(zHex, i);                # Most significant digit of next byte
+        while (c != 0 && !isXdigit(c)) {
+            let r = readAt(zHex, i);
+            if (!strContainsChar(zPass, r.0)) { return None; }
+            i = r.1;
+            c = textAt(zHex, i);
+        }
+        if (c == 0) { break; }
+        let d = textAt(zHex, i + 1);            # Least significant digit of next byte
+        if (!isXdigit(d)) { return None; }
+        out.push(((hexToInt(c) << 4) | hexToInt(d)) as uint8);
+        i += 2;
+    }
+    return Some(out);
+}
+
+# The zeroblob(N) function returns a zero-filled blob of size N bytes.
+# C: zeroblobFunc
+safe func zeroblobFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    var n = valueInt64(argv[0]);
+    if (n < 0) { n = 0; }
+    let rc = resultZeroblob64(context, n);      # IMP: R-00293-64994
+    if (rc != SQLITE_OK) { resultErrorCode(context, rc); }
+}
+
+# The replace() function. Three arguments are all strings: call them A, B, and C. The result is also a string which is
+# derived from A by replacing every occurrence of B with C. The match must be exact. Collating sequences are not used.
+# C: replaceFunc
+safe func replaceFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let mxLength = contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH];
+    if (!valueTextUtf8(edits: argv[0])) { return; }
+    let zStr = bytesOf(argv[0]);                # The input string A
+    let nStr = zStr.len();
+    if (!valueTextUtf8(edits: argv[1])) { return; }
+    let zPattern = bytesOf(argv[1]);            # The pattern string B
+    if (textAt(zPattern, 0) == 0) {
+        resultText(context, Some(zStr), 0, nStr, xdelTransient());
+        return;
+    }
+    let nPattern = zPattern.len();
+    if (!valueTextUtf8(edits: argv[2])) { return; }
+    let zRep = bytesOf(argv[2]);                # The replacement string C
+    let nRep = zRep.len();
+    var nOut = nStr + 1;                        # Maximum size of the output
+    var charge = contextMalloc(context, nOut);
+    if (charge == 0) { return; }
+    var zOut: list[uint8] = [];                 # The output
+    let loopLimit = nStr - nPattern;            # Last zStr[] that might match zPattern[]
+    var cntExpand = 0;                          # Number zOut expansions
+    var i = 0;
+    while (i <= loopLimit) {
+        if (!isAt(zStr, i, zPattern, nPattern)) {
+            zOut.push(zStr.d[i]);
+            i += 1;
+            continue;
+        }
+        if (nRep > nPattern) {
+            nOut += nRep - nPattern;
+            if (nOut - 1 > mxLength) {
+                resultErrorToobig(context);
+                memRelease(charge);
+                return;
+            }
+            cntExpand += 1;
+            if ((cntExpand & (cntExpand - 1)) == 0) {
+                # Grow the size of the output buffer only on substitutions whose index is a power of two: 1, 2, 4, 8,
+                # 16, 32, ...
+                match (memRecharge(charge, nOut + (nOut - nStr - 1))) {
+                    Some(sz) => { charge = sz; }
+                    None => {
+                        resultErrorNomem(context);
+                        memRelease(charge);
+                        return;
+                    }
+                }
+            }
+        }
+        for (c in zRep.d) { zOut.push(c); }
+        i += nPattern;
+    }
+    while (i < nStr) {
+        zOut.push(zStr.d[i]);
+        i += 1;
+    }
+    resultTextOf(context, zOut, charge);
+}
+
+# Implementation of the TRIM(), LTRIM(), and RTRIM() functions. The userdata is 0x1 for left trim, 0x2 for right trim,
+# 0x3 for both.
+# C: trimFunc
+safe func trimFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (valueType(argv[0]) == SQLITE_NULL) { return; }
+    if (!valueTextUtf8(edits: argv[0])) { return; }
+    let zIn = bytesOf(argv[0]);                 # Input string
+    var azChar: list[ByteBuf] = [];             # Individual characters in the set to trim
+    var charge = 0;
+    if (argc == 1) {
+        azChar.push(fromList([0x20 as uint8]));
+    } else {
+        if (!valueTextUtf8(edits: argv[1])) { return; }
+        let z = bytesOf(argv[1]);
+        var nChar = 0;                          # Number of characters in the set
+        var i = 0;
+        while (textAt(z, i) != 0) {
+            i = skipUtf8(z, i);
+            nChar += 1;
+        }
+        if (nChar > 0) {
+            # C: sizeof(char*)+sizeof(unsigned)
+            charge = contextMalloc(context, nChar * 12);
+            if (charge == 0) { return; }
+            i = 0;
+            while (textAt(z, i) != 0) {
+                let j = skipUtf8(z, i);
+                azChar.push(fromList(z.d[i : j]));
+                i = j;
+            }
+        }
+    }
+    var iFrom = 0;
+    var iTo = zIn.len();
+    let flags = userData(context);              # 1: trimleft  2: trimright  3: trim
+    if ((flags & 1) != 0) {
+        while (iFrom < iTo) {
+            var len = 0;
+            for (zChar in azChar) {
+                if (zChar.len() <= iTo - iFrom && isAt(zIn, iFrom, zChar, zChar.len())) {
+                    len = zChar.len();
+                    break;
+                }
+            }
+            if (len == 0) { break; }
+            iFrom += len;
+        }
+    }
+    if ((flags & 2) != 0) {
+        while (iFrom < iTo) {
+            var len = 0;
+            for (zChar in azChar) {
+                if (zChar.len() <= iTo - iFrom && isAt(zIn, iTo - zChar.len(), zChar, zChar.len())) {
+                    len = zChar.len();
+                    break;
+                }
+            }
+            if (len == 0) { break; }
+            iTo -= len;
+        }
+    }
+    memRelease(charge);
+    resultText(context, Some(zIn), iFrom, iTo - iFrom, xdelTransient());
+}
+
+# The core implementation of the CONCAT(...) and CONCAT_WS(SEP,...) functions.
+#
+# Return a string value that is the concatenation of all non-null entries in argv[], from argv[iFirst] on. Use zSep
+# (nSep bytes) as the separator.
+# C: concatFuncCore
+safe func concatFuncCore(context: Sqlite3Context, argc: int, argv: list[Mem], iFirst: int, nSep: int,
+                         zSep: ByteBuf): void {
+    var n = 0;
+    for (i in iFirst..argc) { n += valueBytes(edits: argv[i]); }
+    n += (argc - iFirst - 1) * nSep;
+    let charge = mallocOrNomem(context, n + 1);
+    if (charge == 0) { return; }
+    var z: list[uint8] = [];
+    for (i in iFirst..argc) {
+        let k = valueBytes(edits: argv[i]);
+        if (k > 0 && valueTextUtf8(edits: argv[i])) {
+            if (z.len() > 0) { appendBytes(edits: z, zSep, nSep); }
+            appendBytes(edits: z, bytesOf(argv[i]), k);
+        }
+    }
+    resultTextOf(context, z, charge);
+}
+
+# Appends n bytes of the text v to z.
+#
+# n is what sqlite3_value_bytes gave before sqlite3_value_text made the text. The two agree but for a blob in a UTF-16
+# database, which is then taken as UTF-16 and converted: C copies the first n bytes all the same. After the end of the
+# text those are its terminator and what happens to be in the buffer; here they are zeros.
+func appendBytes(edits z: list[uint8], v: ByteBuf, n: int): void {
+    for (i in 0..n) { z.push(textAt(v, i) as uint8); }
+}
+
+# The CONCAT(...) function. Generate a string result that is the concatentation of all non-null arguments.
+# C: concatFunc
+safe func concatFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    concatFuncCore(context, argc, argv, 0, 0, fromList([]));
+}
+
+# The CONCAT_WS(separator, ...) function.
+#
+# Generate a string that is the concatenation of 2nd through the Nth argument. Use the first argument (which must be
+# non-NULL) as the separator.
+# C: concatwsFunc
+safe func concatwsFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let nSep = valueBytes(edits: argv[0]);
+    if (!valueTextUtf8(edits: argv[0])) { return; }
+    concatFuncCore(context, argc, argv, 1, nSep, bytesOf(argv[0]));
+}
+
+# C: iCode (soundexFunc): the code of each letter, from "A" (and "a") on
+let SOUNDEX_CODE: list[int] = [0, 1, 2, 3, 0, 1, 2, 0, 0, 2, 2, 4, 5, 5, 0, 1, 2, 6, 2, 3, 0, 1, 0, 2, 0, 2];
+
+# C: iCode[c&0x7f]
+func soundexCode(c: int): int {
+    let i = toUpper(c & 0x7f) - 0x41;
+    return if (i >= 0 && i < 26) { SOUNDEX_CODE[i] } else { 0 };
+}
+
+# Compute the soundex encoding of a word.
+#
+# IMP: R-59782-00072 The soundex(X) function returns a string that is the soundex encoding of the string X.
+# C: soundexFunc
+safe func soundexFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let zIn = if (valueTextUtf8(edits: argv[0])) { bytesOf(argv[0]) } else { fromList([]) };
+    var i = 0;
+    while (textAt(zIn, i) != 0 && !isAlpha(textAt(zIn, i))) { i += 1; }
+    if (textAt(zIn, i) == 0) {
+        # IMP: R-64894-50321 The string "?000" is returned if the argument is NULL or contains no ASCII alphabetic
+        # characters.
+        resultTextS(context, "?000");
+        return;
+    }
+    var prevcode = soundexCode(textAt(zIn, i));
+    var zResult: list[uint8] = [toUpper(textAt(zIn, i)) as uint8];
+    while (zResult.len() < 4 && textAt(zIn, i) != 0) {
+        let code = soundexCode(textAt(zIn, i));
+        if (code > 0) {
+            if (code != prevcode) {
+                prevcode = code;
+                zResult.push((code + 0x30) as uint8);
+            }
+        } else {
+            prevcode = 0;
+        }
+        i += 1;
+    }
+    while (zResult.len() < 4) { zResult.push(0x30 as uint8); }
+    resultText(context, Some(fromList(zResult)), 0, 4, xdelTransient());
 }
