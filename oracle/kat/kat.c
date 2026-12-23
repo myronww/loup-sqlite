@@ -8315,7 +8315,9 @@ static void katAttach(void){
 **   @enc 1|2|3      the text encoding of a database that is not there yet: UTF-8, UTF-16le or UTF-16be
 **   @win F N SQL    the aggregate F over a window of N rows that moves over the rows of SQL (ksWindow)
 **   @heap N         no more than N bytes over what is in use now may be allocated; 0 removes the limit
-**   @reset_db       forgets every file */
+**   @vtab           gives the connection the modules of testvtab.h
+**   @vfail M N RC   makes the N-th call of the method M of these modules from here on fail with RC
+**   @reset_db       forgets every file, and the rows of the tables of these modules */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
 static int ksCur = 0, ksAuthOn = 0, ksDenyOp = 0, ksZone = 0;
@@ -8323,6 +8325,8 @@ static int ksLocaltime(const void*, void*);
 static char ksDenyName[64];
 static void ksText(const unsigned char *z, int n){
   int i;
+  /* The address of a sqlite3_vtab, which EXPLAIN gives: the port has none */
+  if( n>5 && memcmp(z, "vtab:", 5)==0 ){ printf("vtab:0"); return; }
   for(i=0; i<n; i++){
     if( z[i]<0x20 || z[i]>=0x7f || z[i]=='\\' || z[i]=='"' ) printf("\\x%02x", z[i]);
     else putchar(z[i]);
@@ -8365,6 +8369,7 @@ static void ksValue(sqlite3_value *p){
     }
   }
 }
+#include "testvtab.h"
 static void ksRow(sqlite3_stmt *st){
   int k, nc = sqlite3_column_count(st);
   printf("row");
@@ -8590,7 +8595,12 @@ static void ksCommand(char *zLine){
     kvFailN = atoi(a[2]);
     kvFailRc = atoi(a[3]);
     kvFailPersist = 0;
-  }else if( strcmp(a[0], "@time")==0 ){ 
+  }else if( strcmp(a[0], "@vtab")==0 ){ tvRegister(db);
+  }else if( strcmp(a[0], "@vfail")==0 ){
+    snprintf(tvFailOp, sizeof(tvFailOp), "%s", a[1]);
+    tvFailN = atoi(a[2]);
+    tvFailRc = atoi(a[3]);
+  }else if( strcmp(a[0], "@time")==0 ){
     kvNow = strtoll(a[1], 0, 10)/86400000.0;
     kvTick = atoi(a[2])/86400000.0;
   }else if( strcmp(a[0], "@tz")==0 ){
@@ -8601,6 +8611,8 @@ static void ksCommand(char *zLine){
   }else if( strcmp(a[0], "@reset_db")==0 ){
     kvReset();
     kvLogDigest = 1;
+    tvFailN = 0;
+    while( tvStores ) tvStore(tvStores->zKey, 0, 1);
   }else{ fprintf(stderr, "kat: unknown command %s\n", a[0]); exit(2); }
 }
 /* A made-up local time: UTC+1, or +2 from April to September; or, for zone 2, UTC-5:30 and -4:30. It is not known at

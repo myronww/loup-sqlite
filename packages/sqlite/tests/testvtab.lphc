@@ -1,0 +1,842 @@
+@mode(host.native)
+
+# sqlite.tests.testvtab: the virtual tables that the scripts of the end-to-end tests use after the command @vtab:
+# modules that keep their rows in memory, tell of each call of a method, and give the core whatever answers the
+# arguments of the table ask for. oracle/kat/testvtab.h is the same in C, and describes the modules and the arguments:
+# the lines must be the same.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_CONSTRAINT, SQLITE_CORRUPT_VTAB, SQLITE_NULL,
+                           SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_TEXT, SQLITE_BLOB, SQLITE_REPLACE,
+                           SQLITE_INDEX_SCAN_UNIQUE, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_GT,
+                           SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_GE,
+                           SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_NE, SQLITE_INDEX_CONSTRAINT_ISNOT,
+                           SQLITE_INDEX_CONSTRAINT_ISNOTNULL, SQLITE_INDEX_CONSTRAINT_ISNULL,
+                           SQLITE_INDEX_CONSTRAINT_IS, SQLITE_INDEX_CONSTRAINT_LIMIT, SQLITE_INDEX_CONSTRAINT_OFFSET,
+                           SQLITE_INDEX_CONSTRAINT_FUNCTION);
+from sqlite.api.createfunc import (overloadFunction);
+from sqlite.compile.objects import (Sqlite3Vtab, Sqlite3Module);
+from sqlite.compile.prepare import (exec, errMsg);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.compile.where import (vtabCollation, vtabIn, vtabRhsValue, vtabDistinct);
+from sqlite.db import (Sqlite3);
+from sqlite.funcs.args import (resultErrorS);
+from sqlite.os.os import (IntOut);
+from sqlite.tests.kvfs import (hexOf, textOf);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbeapi import (registerStep, resultInt, resultInt64, resultDouble, resultText, resultBlob, userData,
+                                 valueInt64, valueDouble, valueTextBytes, valueBlob, valueNochange, vtabNochange,
+                                 vtabInFirst, vtabInNext);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabModule, VtabCursorMethods, VtabOut,
+                                 VtabCursorOut, VtabFuncOut, IndexInfo, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+from sqlite.vtab.vtab import (vtabOnConflict);
+
+# C: struct TvVal
+class TvVal {
+    pub var t: int = SQLITE_NULL;
+    pub var i: int = 0;
+    pub var r: float = 0.0;
+    pub var z: list[uint8] = [];
+    pub new() {}
+}
+
+# C: struct TvRow
+class TvRow {
+    pub var rowid: int = 0;
+    pub var a: list[TvVal] = [];
+    pub new() {}
+}
+
+# C: struct TvStore
+class TvStore {
+    pub var zKey: string;
+    pub var aRow: list[TvRow] = [];
+    pub new(zKey: string) { this.zKey = zKey; }
+}
+
+var gStores: list[TvStore] = [];
+var gFailOp: string = "";
+var gFailN: int = 0;
+var gFailRc: int = 0;
+var gPut: fn(string): void = noPut;
+var gValue: fn(Mem): string = noValue;
+
+func noPut(z: string): void {}
+func noValue(v: Mem): string { return ""; }
+
+# The next lines go to xPut; xValue writes a value.
+pub func setOutput(xPut: fn(string): void, xValue: fn(Mem): string): void {
+    gPut = xPut;
+    gValue = xValue;
+}
+
+# @vfail: the n-th call of the method zOp from here on fails with rc
+pub func setVtabFail(zOp: string, n: int, rc: int): void {
+    gFailOp = zOp;
+    gFailN = n;
+    gFailRc = rc;
+}
+
+pub func forgetStores(): void {
+    gStores = [];
+    gFailN = 0;
+}
+
+safe func say(z: string): void {
+    let f = gPut;
+    f(z);
+}
+
+# C: ksValue
+safe func valueLine(v: Mem): string {
+    let f = gValue;
+    return f(v);
+}
+
+# C: tvFail
+safe func fail(pVtab: Option[Sqlite3Vtab], zOp: string): int {
+    if (gFailN > 0 && zOp == gFailOp) {
+        gFailN -= 1;
+        if (gFailN == 0) {
+            if (gFailRc == SQLITE_ERROR) {
+                match (pVtab) {
+                    Some(p0) => {
+                        let p = p0;
+                        p.zErrMsg = Some(textBytes("tv: " + zOp + " fails"));
+                    }
+                    None => {}
+                }
+            }
+            say("vt " + zOp + " fails " + str(gFailRc));
+            return gFailRc;
+        }
+    }
+    return 0;
+}
+
+# C: tvSet
+safe func valOf(v0: Mem): TvVal {
+    let v = v0;
+    let p = TvVal();
+    p.t = valueType(v);
+    if (p.t == SQLITE_INTEGER) {
+        p.i = valueInt64(v);
+        p.r = p.i as float;
+    } else if (p.t == SQLITE_FLOAT) {
+        p.r = valueDouble(v);
+    } else if (p.t == SQLITE_TEXT) {
+        p.z = valueTextBytes(v).unwrap();
+    } else if (p.t == SQLITE_BLOB) {
+        valueBlob(edits: v);
+        p.z = v.z.d[v.zOff : v.zOff + v.n];
+    }
+    return p;
+}
+
+func kind(t: int): int {
+    return if (t == SQLITE_NULL) { 0 } else if (t <= SQLITE_FLOAT) { 1 } else { t };
+}
+
+# C: tvCmp
+func cmpVal(a: TvVal, b: TvVal): int {
+    let ka = kind(a.t);
+    let kb = kind(b.t);
+    if (ka != kb) { return if (ka < kb) { -1 } else { 1 }; }
+    if (ka == 0) { return 0; }
+    if (ka == 1) { return if (a.r < b.r) { -1 } else if (a.r > b.r) { 1 } else { 0 }; }
+    var i = 0;
+    while (i < a.z.len() && i < b.z.len()) {
+        if (a.z[i] != b.z[i]) { return if (a.z[i] < b.z[i]) { -1 } else { 1 }; }
+        i += 1;
+    }
+    return if (a.z.len() < b.z.len()) { -1 } else if (a.z.len() > b.z.len()) { 1 } else { 0 };
+}
+
+# C: tvStore
+func storeOf(zKey: string, bForget: bool): Option[TvStore] {
+    for (i in 0..gStores.len()) {
+        if (gStores[i].zKey == zKey) {
+            let p = gStores[i];
+            if (bForget) {
+                var a: list[TvStore] = [];
+                for (j in 0..gStores.len()) {
+                    if (j != i) { a.push(gStores[j]); }
+                }
+                gStores = a;
+                return None;
+            }
+            return Some(p);
+        }
+    }
+    return None;
+}
+
+safe func newStore(zKey: string): TvStore {
+    let p = TvStore(zKey);
+    gStores.push(p);
+    return p;
+}
+
+func intOf(z: string): int {
+    var v = 0;
+    let bNeg = z.startsWith("-");
+    for (i in (if (bNeg) { 1 } else { 0 })..z.len()) {
+        let d = "0123456789".indexOf(z[i : i + 1]);
+        if (d < 0) { break; }
+        v = v * 10 + d;
+    }
+    return if (bNeg) { -v } else { v };
+}
+
+# The name z in double quotes (C: "%w")
+func quoted(z: string): string {
+    return "\"" + z.replace("\"", "\"\"") + "\"";
+}
+
+# C: sqlite3_exec with no callback
+safe func run(db: Sqlite3, z: string): (int, Option[list[uint8]]) {
+    return exec(db, textBytes(z), func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; },
+                false);
+}
+
+# What the arguments of a table ask for.
+# C: part of struct TvTab
+class TvOpts {
+    pub var bQuiet: bool = false;
+    pub var bOmit: bool = false;
+    pub var bOrder: bool = false;
+    pub var bIn: bool = false;
+    pub var bRhs: bool = false;
+    pub var iNeed: int = -1;
+    pub var bUnique: bool = false;
+    pub var bWoRowid: bool = false;
+    pub var bShadow: bool = false;
+    pub var rCost: float = -1.0;
+    pub var nRows: int = -1;
+    pub var zUse: string = "";
+    pub var zFunc: string = "";
+    pub new() {}
+}
+
+# C: tvCreate and tvConnect, tvShadowName
+class TvModule implements VtabModule {
+    pub new() {}
+
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.start(db, azArg, pOut, "xCreate");
+    }
+
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.start(db, azArg, pOut, "xConnect");
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int {
+        return if (strICmp(zName, textBytes("data")) == 0) { 1 } else { 0 };
+    }
+
+    # C: tvInit
+    safe modifier func start(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut, zOp: string): int {
+        let pOut = pOut0;
+        var rc = fail(None, zOp);
+        if (rc != SQLITE_OK) {
+            if (rc == SQLITE_ERROR) { pOut.zErr = Some(textBytes("tv: " + zOp + " fails")); }
+            return rc;
+        }
+        let o = TvOpts();
+        var aCfg: list[int] = [];
+        var zCols = "";
+        var zMore = "";
+        var zDecl = "";
+        for (i in 0..azArg.len()) {
+            let z = textOf(azArg[i]);
+            if (i != 0) { zMore = zMore + "|"; }
+            zMore = zMore + z;
+            if (i < 3) { continue; }
+            let zArg = if (z.contains(" ")) { z[z.indexOf(" ") + 1 : z.len()] } else { "" };
+            if (!z.startsWith("o_")) {
+                zCols = zCols + (if (zCols != "") { "," } else { "" }) + z;
+            } else if (z == "o_quiet") {
+                o.bQuiet = true;
+            } else if (z.startsWith("o_use ")) {
+                o.zUse = " " + zArg + " ";
+            } else if (z == "o_omit") {
+                o.bOmit = true;
+            } else if (z == "o_order") {
+                o.bOrder = true;
+            } else if (z == "o_in") {
+                o.bIn = true;
+            } else if (z == "o_rhs") {
+                o.bRhs = true;
+            } else if (z.startsWith("o_need ")) {
+                o.iNeed = intOf(zArg);
+            } else if (z == "o_unique") {
+                o.bUnique = true;
+            } else if (z.startsWith("o_cost ")) {
+                o.rCost = intOf(zArg) as float;
+            } else if (z.startsWith("o_rows ")) {
+                o.nRows = intOf(zArg);
+            } else if (z.startsWith("o_func ")) {
+                o.zFunc = zArg;
+            } else if (z.startsWith("o_config ")) {
+                aCfg.push(intOf(zArg));
+            } else if (z == "o_worowid") {
+                o.bWoRowid = true;
+            } else if (z == "o_shadow") {
+                o.bShadow = true;
+            } else if (z.startsWith("o_decl ")) {
+                zDecl = zArg;
+            } else {
+                pOut.zErr = Some(textBytes("tv: unknown option " + z));
+                return SQLITE_ERROR;
+            }
+        }
+        if (zCols == "") { zCols = "a,b,c HIDDEN"; }
+        let zDb = textOf(azArg[1]);
+        let zName = textOf(azArg[2]);
+        if (!o.bQuiet) { say("vt " + zOp + " " + zName + " " + zMore); }
+        for (op in aCfg) {
+            rc = vtabConfig(db, op, 1);
+            if (!o.bQuiet) { say("vt config " + str(op) + " " + str(rc)); }
+        }
+        if (zDecl == "") {
+            zDecl = "CREATE TABLE x(" + zCols + (if (o.bWoRowid) { ") WITHOUT ROWID" } else { ")" });
+        }
+        rc = declareVtab(db, textBytes(zDecl));
+        if (rc != SQLITE_OK) {
+            pOut.zErr = Some(errMsg(db));
+            return rc;
+        }
+        let zMod = textOf(azArg[0]);
+        let zKey = zMod + "." + zDb + "." + zName;
+        if (zOp == "xCreate") {
+            storeOf(zKey, true);
+            if (o.bShadow) {
+                let r = run(db, "CREATE TABLE " + quoted(zDb) + "." + quoted(zName + "_data") + "(k, v)");
+                newStore(zKey);
+                if (r.0 != SQLITE_OK) {
+                    pOut.zErr = r.1;
+                    return r.0;
+                }
+            }
+        }
+        let pStore = match (storeOf(zKey, false)) { Some(p) => p, None => newStore(zKey) };
+        pOut.pVtab = Some(newVtab(TvTab(db, zMod, zDb, zName, o, pStore)));
+        return SQLITE_OK;
+    }
+}
+
+# C: struct TvTab
+class TvTab : VtabBase {
+    pub var db: Sqlite3;
+    pub var zMod: string;
+    pub var zDb: string;
+    pub var zName: string;
+    pub var o: TvOpts;
+    pub var pStore: TvStore;
+
+    pub new(db: Sqlite3, zMod: string, zDb: string, zName: string, o: TvOpts, pStore: TvStore) {
+        super();
+        this.db = db;
+        this.zMod = zMod;
+        this.zDb = zDb;
+        this.zName = zName;
+        this.o = o;
+        this.pStore = pStore;
+    }
+
+    # C: tvLog
+    pub safe modifier func tell(zOp: string, zMore: string): void {
+        if (!this.o.bQuiet) { say("vt " + zOp + " " + this.zName + (if (zMore != "") { " " } else { "" }) + zMore); }
+    }
+
+    # C: tvBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pInfo0: IndexInfo): int {
+        let pInfo = pInfo0;
+        let o = this.o;
+        var rc = fail(Some(pVtab), "xBestIndex");
+        if (rc != SQLITE_OK) { return rc; }
+        var z = "vt xBestIndex " + this.zName;
+        var zPlan = "";
+        var nUsed = 0;
+        var bRow = false;
+        for (i in 0..pInfo.aConstraint.len()) {
+            let c = pInfo.aConstraint[i];
+            var bIn = vtabIn(pInfo, i, -1);
+            if (!o.bQuiet) {
+                z = z + " [" + str(c.iColumn) + " " + str(c.op) + " " + (if (c.usable) { "1" } else { "0" }) + " "
+                    + textOf(vtabCollation(pInfo, i).unwrap()) + (if (bIn) { " in" } else { "" });
+                if (o.bRhs) {
+                    let r = vtabRhsValue(pInfo, i);
+                    z = z + (if (r.0 != SQLITE_OK) { " rhs " + str(r.0) } else { valueLine(r.1.unwrap()) });
+                }
+                z = z + "]";
+            }
+            if (!c.usable) {
+                if (c.iColumn == o.iNeed) { rc = SQLITE_CONSTRAINT; }
+                continue;
+            }
+            if (!o.zUse.contains(" " + str(c.op) + " ")) { continue; }
+            nUsed += 1;
+            let u = pInfo.aConstraintUsage[i];
+            u.argvIndex = nUsed;
+            u.omit = o.bOmit;
+            if (bIn && o.bIn) { vtabIn(pInfo, i, 1); } else { bIn = false; }
+            zPlan = zPlan + str(c.iColumn) + ":" + str(c.op) + ":" + (if (bIn) { "1" } else { "0" }) + ";";
+            if (c.op == SQLITE_INDEX_CONSTRAINT_EQ && c.iColumn <= 0 && !bIn) { bRow = true; }
+        }
+        zPlan = zPlan + "|";
+        for (i in 0..pInfo.aOrderBy.len()) {
+            let iCol = str(pInfo.aOrderBy[i].iColumn);
+            let zDesc = if (pInfo.aOrderBy[i].desc) { "1" } else { "0" };
+            z = z + " (" + iCol + " " + zDesc + ")";
+            if (o.bOrder) { zPlan = zPlan + iCol + ":" + zDesc + ";"; }
+        }
+        if (o.bOrder && pInfo.aOrderBy.len() > 0) { pInfo.orderByConsumed = true; }
+        if (!o.bQuiet) {
+            say(z + " distinct " + str(vtabDistinct(pInfo)) + " used " + hex64(pInfo.colUsed) + " cost "
+                + (if (pInfo.estimatedCost > 1.0e90) { "1" } else { "0" }) + " rows " + str(pInfo.estimatedRows)
+                + " -> " + zPlan);
+        }
+        pInfo.idxNum = nUsed;
+        pInfo.idxStr = Some(textBytes(zPlan));
+        pInfo.estimatedCost = if (o.rCost >= 0.0) { o.rCost } else { 1000.0 / ((1 + 10 * nUsed) as float) };
+        if (o.nRows >= 0) { pInfo.estimatedRows = o.nRows; }
+        if (o.bUnique && bRow) { pInfo.idxFlags = SQLITE_INDEX_SCAN_UNIQUE; }
+        return rc;
+    }
+
+    # C: tvDisconnect
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        this.tell("xDisconnect", "");
+        return SQLITE_OK;
+    }
+
+    # C: tvDestroy
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int {
+        if (this.zMod == "tvc") { return this.disconnect(pVtab); }
+        this.tell("xDestroy", "");
+        var rc = fail(Some(pVtab), "xDestroy");
+        if (rc != SQLITE_OK) { return rc; }
+        if (this.o.bShadow) {
+            rc = run(this.db, "DROP TABLE " + quoted(this.zDb) + "." + quoted(this.zName + "_data")).0;
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        storeOf(this.pStore.zKey, true);
+        return SQLITE_OK;
+    }
+
+    # C: tvOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        let rc = fail(Some(pVtab), "xOpen");
+        if (rc != SQLITE_OK) { return rc; }
+        this.tell("xOpen", "");
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, TvCur(this)));
+        return SQLITE_OK;
+    }
+
+    # C: tvUpdate
+    pub override safe modifier func update(pVtab0: Sqlite3Vtab, nArg: int, argv: list[Mem], pRowid0: IntOut): int {
+        let pVtab = pVtab0;
+        let pRowid = pRowid0;
+        let o = this.o;
+        let eMode = vtabOnConflict(this.db);
+        let rc = fail(Some(pVtab), "xUpdate");
+        if (rc != SQLITE_OK) { return rc; }
+        if (!o.bQuiet) {
+            var z = "vt xUpdate " + this.zName + " " + ["", "rollback", "ignore", "fail", "abort", "replace"][eMode];
+            for (i in 0..nArg) { z = z + (if (valueNochange(argv[i])) { " same" } else { valueLine(argv[i]) }); }
+            say(z);
+        }
+        let pStore = this.pStore;
+        var iOld = -1;
+        if (valueType(argv[0]) != SQLITE_NULL) {
+            let k = valOf(argv[0]);
+            for (i in 0..pStore.aRow.len()) {
+                let r = pStore.aRow[i];
+                if (if (o.bWoRowid) { cmpVal(r.a[0], k) == 0 } else { r.rowid == k.i }) {
+                    iOld = i;
+                    break;
+                }
+            }
+            if (iOld < 0) { return SQLITE_CORRUPT_VTAB; }
+        }
+        if (nArg == 1) {
+            # (iOld is -1 for a WITHOUT ROWID table's key that is NULL)
+            this.take(iOld);
+            return SQLITE_OK;
+        }
+        var iNew = 1;
+        if (!o.bWoRowid && valueType(argv[1]) != SQLITE_NULL) {
+            iNew = valueInt64(argv[1]);
+        } else if (o.bWoRowid && iOld >= 0) {
+            iNew = pStore.aRow[iOld].rowid;
+        } else if (pStore.aRow.len() > 0) {
+            iNew = pStore.aRow[pStore.aRow.len() - 1].rowid + 1;
+        }
+        let pNew = TvRow();
+        pNew.rowid = iNew;
+        for (i in 0..8) {
+            if (i + 2 >= nArg) {
+                pNew.a.push(TvVal());
+            } else if (iOld >= 0 && valueNochange(argv[i + 2])) {
+                pNew.a.push(pStore.aRow[iOld].a[i]);
+            } else {
+                pNew.a.push(valOf(argv[i + 2]));
+            }
+        }
+        # The key: the rowid, or column 0
+        for (i in 0..pStore.aRow.len()) {
+            if (i == iOld) { continue; }
+            let r = pStore.aRow[i];
+            if (if (o.bWoRowid) { cmpVal(r.a[0], pNew.a[0]) == 0 } else { r.rowid == iNew }) {
+                if (eMode == SQLITE_REPLACE) {
+                    this.take(i);
+                    if (i < iOld) { iOld -= 1; }
+                    break;
+                }
+                pVtab.zErrMsg = Some(textBytes("tv: conflict in " + this.zName));
+                return SQLITE_CONSTRAINT;
+            }
+        }
+        if (iOld >= 0) { this.take(iOld); }
+        var a: list[TvRow] = [];
+        var bDone = false;
+        for (i in 0..pStore.aRow.len()) {
+            if (!bDone && pStore.aRow[i].rowid >= iNew) {
+                a.push(pNew);
+                bDone = true;
+            }
+            a.push(pStore.aRow[i]);
+        }
+        if (!bDone) { a.push(pNew); }
+        pStore.aRow = a;
+        pRowid.v = iNew;
+        return SQLITE_OK;
+    }
+
+    # Takes row i out.
+    safe modifier func take(i: int): void {
+        let pStore = this.pStore;
+        var a: list[TvRow] = [];
+        for (j in 0..pStore.aRow.len()) {
+            if (j != i) { a.push(pStore.aRow[j]); }
+        }
+        pStore.aRow = a;
+    }
+
+    safe modifier func told(p: Sqlite3Vtab, zOp: string, zMore: string): int {
+        this.tell(zOp, zMore);
+        return fail(Some(p), zOp);
+    }
+
+    pub override safe modifier func begin(p: Sqlite3Vtab): int { return this.told(p, "xBegin", ""); }
+    pub override safe modifier func sync(p: Sqlite3Vtab): int { return this.told(p, "xSync", ""); }
+    pub override safe modifier func commit(p: Sqlite3Vtab): int { return this.told(p, "xCommit", ""); }
+    pub override safe modifier func rollback(p: Sqlite3Vtab): int { return this.told(p, "xRollback", ""); }
+    pub override safe modifier func savepoint(p: Sqlite3Vtab, n: int): int {
+        return this.told(p, "xSavepoint", str(n));
+    }
+    pub override safe modifier func release(p: Sqlite3Vtab, n: int): int { return this.told(p, "xRelease", str(n)); }
+    pub override safe modifier func rollbackTo(p: Sqlite3Vtab, n: int): int {
+        return this.told(p, "xRollbackTo", str(n));
+    }
+
+    # C: tvFindFunction
+    pub override safe modifier func findFunction(pVtab: Sqlite3Vtab, nArg: int, zName: list[uint8],
+                                                 pOut0: VtabFuncOut): int {
+        let pOut = pOut0;
+        if (this.o.zFunc == "" || strICmp(zName, textBytes(this.o.zFunc)) != 0) { return 0; }
+        this.tell("xFindFunction", str(nArg) + " " + textOf(zName));
+        pOut.xFunc = "tvFunc";
+        pOut.pArg = 6;
+        return if (this.o.zFunc == "tvop") { SQLITE_INDEX_CONSTRAINT_FUNCTION } else { 1 };
+    }
+
+    # C: tvRename
+    pub override safe modifier func rename(pVtab: Sqlite3Vtab, zNew: list[uint8]): int {
+        let z = textOf(zNew);
+        this.tell("xRename", z);
+        var rc = fail(Some(pVtab), "xRename");
+        if (rc != SQLITE_OK) { return rc; }
+        if (this.o.bShadow) {
+            rc = run(this.db, "ALTER TABLE " + quoted(this.zDb) + "." + quoted(this.zName + "_data") + " RENAME TO "
+                              + quoted(z + "_data")).0;
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        let pStore = this.pStore;
+        pStore.zKey = this.zMod + "." + this.zDb + "." + z;
+        this.zName = z;
+        return SQLITE_OK;
+    }
+
+    # C: tvIntegrity
+    pub override safe modifier func integrity(pVtab: Sqlite3Vtab, zSchema: list[uint8], zTabName: list[uint8],
+                                              mFlags: int, pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let rc = fail(Some(pVtab), "xIntegrity");
+        this.tell("xIntegrity", textOf(zSchema) + " " + textOf(zTabName) + " " + str(mFlags));
+        if (rc != SQLITE_OK) { return rc; }
+        for (r in this.pStore.aRow) {
+            if (r.a[0].t == SQLITE_TEXT && r.a[0].z == textBytes("corrupt")) {
+                pOut.zErr = mprintf("tv: row %lld of %s.%s is corrupt",
+                                    [PrintfArg.Int(r.rowid), PrintfArg.Text(zSchema), PrintfArg.Text(zTabName)]);
+                return SQLITE_OK;
+            }
+        }
+        return SQLITE_OK;
+    }
+}
+
+func hex64(v: int): string {
+    var z = "";
+    for (i in 0..16) {
+        let d = (v >> (60 - 4 * i)) & 15;
+        if (d != 0 || z != "" || i == 15) { z = z + hexOf(d); }
+    }
+    return z;
+}
+
+# C: tvColOf
+safe func colOf(r: TvRow, iCol: int): TvVal {
+    if (iCol >= 0) { return r.a[iCol]; }
+    let v = TvVal();
+    v.t = SQLITE_INTEGER;
+    v.i = r.rowid;
+    v.r = r.rowid as float;
+    return v;
+}
+
+# C: tvMeets
+func meets(op: int, a: TvVal, b: TvVal): bool {
+    let bNull = a.t == SQLITE_NULL || b.t == SQLITE_NULL;
+    if (op == SQLITE_INDEX_CONSTRAINT_ISNULL) { return a.t == SQLITE_NULL; }
+    if (op == SQLITE_INDEX_CONSTRAINT_ISNOTNULL) { return a.t != SQLITE_NULL; }
+    let c = cmpVal(a, b);
+    if (op == SQLITE_INDEX_CONSTRAINT_IS) { return c == 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_ISNOT) { return c != 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_MATCH
+        || op == SQLITE_INDEX_CONSTRAINT_FUNCTION) {
+        return !bNull && c == 0;
+    }
+    if (op == SQLITE_INDEX_CONSTRAINT_GT) { return !bNull && c > 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_LE) { return !bNull && c <= 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_LT) { return !bNull && c < 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_GE) { return !bNull && c >= 0; }
+    if (op == SQLITE_INDEX_CONSTRAINT_NE) { return !bNull && c != 0; }
+    return true;
+}
+
+# C: struct TvCur
+class TvCur implements VtabCursorMethods {
+    pub var pTab: TvTab;
+    pub var ap: list[TvRow] = [];
+    pub var n: int = 0;
+    pub var i: int = 0;
+
+    pub new(pTab: TvTab) { this.pTab = pTab; }
+
+    # C: tvClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.pTab.tell("xClose", "");
+        return SQLITE_OK;
+    }
+
+    # C: tvFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        let rc = fail(Some(pCur.pVtab), "xFilter");
+        if (rc != SQLITE_OK) { return rc; }
+        let bQuiet = this.pTab.o.bQuiet;
+        let zPlan = textOf(idxStr.unwrap());
+        if (!bQuiet) {
+            var z = str(idxNum) + " " + zPlan;
+            for (i in 0..argc) { z = z + valueLine(argv[i]); }
+            this.pTab.tell("xFilter", z);
+        }
+        var ap: list[TvRow] = [];
+        for (r in this.pTab.pStore.aRow) { ap.push(r); }
+        var nLimit = -1;
+        var nOffset = 0;
+        let azPart = zPlan.split("|");
+        let azCons = azPart[0].split(";");
+        for (i in 0..argc) {
+            let f = azCons[i].split(":");
+            let iCol = intOf(f[0]);
+            let op = intOf(f[1]);
+            var aVal: list[TvVal] = [];
+            if (f[2] == "1") {
+                var z = "vt in";
+                var rcIn = SQLITE_OK;
+                var bNext = false;
+                while (rcIn == SQLITE_OK && aVal.len() < 50) {
+                    let r = if (bNext) { vtabInNext(argv[i]) } else { vtabInFirst(argv[i]) };
+                    rcIn = r.0;
+                    bNext = true;
+                    match (r.1) {
+                        Some(v) => {
+                            z = z + valueLine(v);
+                            aVal.push(valOf(v));
+                        }
+                        None => {}
+                    }
+                }
+                if (!bQuiet) { say(z + " " + str(rcIn)); }
+            } else {
+                # An argument that is not the values of an IN
+                let r = vtabInFirst(argv[i]);
+                if (!bQuiet && r.0 != SQLITE_ERROR) { say("vt in " + str(r.0)); }
+                aVal.push(valOf(argv[i]));
+            }
+            if (op == SQLITE_INDEX_CONSTRAINT_LIMIT) {
+                nLimit = valueInt64(argv[i]);
+            } else if (op == SQLITE_INDEX_CONSTRAINT_OFFSET) {
+                nOffset = valueInt64(argv[i]);
+            } else {
+                var a: list[TvRow] = [];
+                for (x in ap) {
+                    let v = colOf(x, iCol);
+                    var k = 0;
+                    while (k < aVal.len() && !meets(op, v, aVal[k])) { k += 1; }
+                    if (k < aVal.len()) { a.push(x); }
+                }
+                ap = a;
+            }
+        }
+        # Insertion sort: it leaves rows with equal terms in the order of their rowids
+        let azTerm = azPart[1].split(";");
+        if (azPart[1] != "") {
+            for (i in 1..ap.len()) {
+                var j = i;
+                while (j > 0) {
+                    var c = 0;
+                    var k = 0;
+                    while (k < azTerm.len() && azTerm[k] != "" && c == 0) {
+                        let f = azTerm[k].split(":");
+                        c = cmpVal(colOf(ap[j - 1], intOf(f[0])), colOf(ap[j], intOf(f[0])));
+                        if (f[1] == "1") { c = -c; }
+                        k += 1;
+                    }
+                    if (c <= 0) { break; }
+                    let x = ap[j];
+                    ap[j] = ap[j - 1];
+                    ap[j - 1] = x;
+                    j -= 1;
+                }
+            }
+        }
+        this.ap = ap;
+        this.n = ap.len();
+        this.i = 0;
+        if (nOffset > 0) { this.i = if (nOffset < this.n) { nOffset } else { this.n }; }
+        if (nLimit >= 0 && this.i + nLimit < this.n) { this.n = this.i + nLimit; }
+        return SQLITE_OK;
+    }
+
+    # C: tvNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        let rc = fail(Some(pCur.pVtab), "xNext");
+        this.i += 1;
+        return rc;
+    }
+
+    # C: tvEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int {
+        return if (this.i >= this.n) { 1 } else { 0 };
+    }
+
+    # C: tvColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        let rc = fail(Some(pCur.pVtab), "xColumn");
+        if (rc != SQLITE_OK) { return rc; }
+        if (vtabNochange(ctx)) {
+            this.pTab.tell("nochange", str(i));
+            # As the documentation has it, no result; but for column 0
+            if (i > 0) { return SQLITE_OK; }
+        }
+        let v = this.ap[this.i].a[i];
+        if (v.t == SQLITE_INTEGER) {
+            resultInt64(ctx, v.i);
+        } else if (v.t == SQLITE_FLOAT) {
+            resultDouble(ctx, v.r);
+        } else if (v.t == SQLITE_TEXT) {
+            if (v.z == textBytes("bad")) {
+                resultErrorS(ctx, "tv: a bad column");
+            } else {
+                resultText(ctx, Some(fromList(v.z)), 0, v.z.len(), xdelTransient());
+            }
+        } else if (v.t == SQLITE_BLOB) {
+            resultBlob(ctx, Some(fromList(v.z)), 0, v.z.len(), xdelTransient());
+        }
+        return SQLITE_OK;
+    }
+
+    # C: tvRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        let rc = fail(Some(pCur.pVtab), "xRowid");
+        pRowid.v = this.ap[this.i].rowid;
+        return rc;
+    }
+}
+
+# C: tvFunc
+safe func tvFunc(ctx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let bSame = cmpVal(valOf(argv[0]), valOf(argv[argc - 1])) == 0;
+    resultInt(ctx, if (bSame) { 1 + userData(ctx) } else { 0 });
+}
+
+# A module with all methods.
+# C: tvModule
+safe func fullModule(): Sqlite3Module {
+    let m = newVtabModule(TvModule());
+    m.iVersion = 4;
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    m.hasUpdate = true;
+    m.hasBegin = true;
+    m.hasSync = true;
+    m.hasCommit = true;
+    m.hasRollback = true;
+    m.hasFindFunction = true;
+    m.hasRename = true;
+    m.hasSavepoint = true;
+    m.hasRelease = true;
+    m.hasRollbackTo = true;
+    m.hasShadowName = true;
+    m.hasIntegrity = true;
+    return m;
+}
+
+safe func gone(z: string): void {
+    say("vt module " + z + " gone");
+}
+
+# @vtab: gives db the modules
+# C: tvRegister
+pub safe func registerTestVtabs(db: Sqlite3): void {
+    registerStep("tvFunc", tvFunc);
+    let mC = fullModule();
+    mC.createIsConnect = true;
+    let mE = fullModule();
+    mE.hasCreate = false;
+    mE.hasDestroy = false;
+    let mR = newVtabModule(TvModule());
+    mR.iVersion = 1;
+    mR.hasCreate = true;
+    mR.hasDestroy = true;
+    var rc = createModule(db, textBytes("tv"), Some(fullModule()), func(): void { safe { gone("tv"); } }, true);
+    if (rc == SQLITE_OK) {
+        rc = createModule(db, textBytes("tvc"), Some(mC), func(): void { safe { gone("tvc"); } }, true);
+    }
+    if (rc == SQLITE_OK) {
+        rc = createModule(db, textBytes("tve"), Some(mE), func(): void { safe { gone("tve"); } }, true);
+    }
+    if (rc == SQLITE_OK) { rc = createModule(db, textBytes("tvr"), Some(mR), func(): void {}, false); }
+    # The function that xFindFunction overloads needs one to overload
+    if (rc == SQLITE_OK) { rc = overloadFunction(db, textBytes("tvop"), 2); }
+    if (rc == SQLITE_OK) { rc = overloadFunction(db, textBytes("tvfn"), 2); }
+    say("vtab " + str(rc));
+}

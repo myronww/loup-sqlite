@@ -23,27 +23,31 @@
 #
 # Left out, each with its first user: the rest of vdbeapi.c, the other forms of sqlite3_bind_* and the statement's other
 # calls (E24); sqlite3_value_pointer and sqlite3_result_pointer (E24); the UTF-16 forms of the calls (E24);
-# sqlite3_value_nochange and sqlite3_vtab_* (virtual tables, E23); sqlite3_value_frombind (E24).
+# sqlite3_value_frombind (E24). The sqlite3_vtab_* calls of xBestIndex are in sqlite.compile.where, the others here and
+# in sqlite.vtab.vtab.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16,
-                           SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH, SQLITE_RANGE, SQLITE_MISUSE);
+                           SQLITE_UTF16LE, SQLITE_LIMIT_LENGTH, SQLITE_RANGE, SQLITE_MISUSE, SQLITE_DONE);
 from sqlite.db import (Sqlite3);
 from sqlite.api.main import (errStr, apiExit, dbError);
 from sqlite.compile.objects import (FuncDef, NC_IsCheck, NC_GenCol);
 from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, oomClear);
 from sqlite.os.os import (IntOut, osCurrentTimeInt64, vfsFind);
-from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList, resize);
+from sqlite.util.bytes import (ByteBuf, fill, textBytes, fromList, resize, getVarint32);
 from sqlite.util.hash import (Hash);
 from sqlite.util.printf import (PrintfArg, StrAccum, mprintf);
 from sqlite.vdbe.opcodes import (OP_PureFunc);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Str, MEM_Blob, MEM_Agg, MEM_Subtype, MEM_Term, MEM_Dyn,
                                  MEM_Static, MEM_Ephem, XDEL_STATIC, copyCell, memMakeWriteable, valueNew, valueFree,
-                                 xdelDynamic,
-                                 XDEL_TRANSIENT, memInit, memSetNull, memRelease, memMove, memSetStr, memSetInt64,
-                                 memSetDouble, memSetZeroBlob, memCopy, memClearAndResize, memTooBig,
+                                 xdelDynamic, XDEL_TRANSIENT, memInit, memSetNull, memRelease, memMove, memSetStr,
+                                 memSetInt64, memSetDouble, memSetZeroBlob, memCopy, memClearAndResize, memTooBig,
                                  memZeroTerminateIfAble, changeEncoding, expandBlob, intValue, realValue, valueText,
-                                 valueBytesIn, xdelStatic, xdelTransient, installMemFinalize, valueType);
-from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, AuxData, AuxPtr, SIZEOF_AUXDATA, VDBE_READY_STATE);
+                                 valueBytesIn, xdelStatic, xdelTransient, installMemFinalize, valueType, MEM_Zero);
+from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, AuxData, AuxPtr, SIZEOF_AUXDATA, VDBE_READY_STATE, ValueList,
+                                 valueListOf);
+from sqlite.btree.btree import (btreeNext, btreeFirst, btreeEof, btreePayloadSize);
+from sqlite.vdbe.record import (serialGet);
+from sqlite.vdbe.vdbeaux import (memFromBtreeZeroOffset);
 
 # ---- the registry of implementations (decision 0007)
 
@@ -223,6 +227,83 @@ pub safe func valueSubtype(pMem: Mem): int {
 # C: sqlite3_value_text
 pub safe func valueTextUtf8(edits pVal: Mem): bool {
     return valueText(edits: pVal, SQLITE_UTF8);
+}
+
+# The bytes of pVal as UTF-8 text, up to its end or its first zero byte: what C's callers of sqlite3_value_text read.
+# None for its NULL pointer.
+pub safe func valueTextBytes(pVal0: Mem): Option[list[uint8]] {
+    let pVal = pVal0;
+    if (!valueTextUtf8(edits: pVal)) { return None; }
+    var n = 0;
+    while (n < pVal.n && pVal.z.d[pVal.zOff + n] != 0) { n += 1; }
+    return Some(pVal.z.d[pVal.zOff : pVal.zOff + n]);
+}
+
+# Return true if a parameter to xUpdate represents an unchanged column
+# C: sqlite3_value_nochange
+pub func valueNochange(pVal: Mem): bool {
+    return (pVal.flags & (MEM_Null | MEM_Zero)) == (MEM_Null | MEM_Zero);
+}
+
+# Implementation of sqlite3_vtab_in_first() (if not bNext) and sqlite3_vtab_in_next() (if bNext): the result code, and
+# the next value from the list that pVal points to.
+# C: valueFromValueList
+safe func valueFromValueList(pVal: Mem, bNext: bool): (int, Option[Mem]) {
+    # C also checks that the pointer is a ValueList: OP_VInitIn alone sets Mem.pPtr in this port.
+    var pRhsOpt: Option[ValueList] = None;
+    match (pVal.pPtr) {
+        Some(p) => { pRhsOpt = Some(valueListOf(p)); }
+        None => { return (SQLITE_ERROR, None); }
+    }
+    let pRhs = pRhsOpt.unwrap();
+    var rc = SQLITE_OK;
+    if (bNext) {
+        rc = btreeNext(pRhs.pCsr, 0);
+    } else {
+        rc = btreeFirst(pRhs.pCsr, IntOut());
+        if (btreeEof(pRhs.pCsr)) { rc = SQLITE_DONE; }
+    }
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let sz = btreePayloadSize(pRhs.pCsr);          # Size of current row in bytes
+    let sMem = Mem();                              # Raw content of current row
+    let pOut = pRhs.pOut;
+    rc = memFromBtreeZeroOffset(pRhs.pCsr, sz, edits: sMem);
+    if (rc == SQLITE_OK) {
+        let (nSerial, iSerial) = getVarint32(sMem.z, sMem.zOff + 1);
+        serialGet(sMem.z, sMem.zOff + 1 + nSerial, iSerial, edits: pOut);
+        pOut.enc = pOut.db.unwrap().enc;
+        if ((pOut.flags & MEM_Ephem) != 0 && memMakeWriteable(edits: pOut) != SQLITE_OK) {
+            rc = SQLITE_NOMEM;
+        }
+    }
+    memRelease(edits: sMem);
+    if (rc != SQLITE_OK) { return (rc, None); }
+    return (rc, Some(pOut));
+}
+
+# Set the iterator value pVal to point to the first value in the set, and return this value too.
+# C: sqlite3_vtab_in_first
+pub safe func vtabInFirst(pVal: Mem): (int, Option[Mem]) {
+    return valueFromValueList(pVal, false);
+}
+
+# Set the iterator value pVal to point to the next value in the set, and return this value too.
+# C: sqlite3_vtab_in_next
+pub safe func vtabInNext(pVal: Mem): (int, Option[Mem]) {
+    return valueFromValueList(pVal, true);
+}
+
+# If this routine is invoked from within an xColumn method of a virtual table, then it returns true if and only if the
+# the call is during an UPDATE operation and the value of the column will not be modified by the UPDATE.
+#
+# If this routine is called from any context other than within the xColumn method of a virtual table, then the return
+# value is meaningless and arbitrary.
+#
+# Virtual table implements might use this routine to optimize their performance by substituting a NULL result, or some
+# other light-weight value, as a signal to the xUpdate routine that the column is unchanged.
+# C: sqlite3_vtab_nochange
+pub func vtabNochange(p: Sqlite3Context): bool {
+    return valueNochange(p.pOut.unwrap());
 }
 
 # Makes a copy of an sqlite3_value: one with no connection, which valueFree frees. None if memory runs out, or for
@@ -781,6 +862,18 @@ safe func columnMallocFailure(p0: Vdbe): void {
     # NOMEM.
     let p = p0;
     p.rc = apiExit(p.db, p.rc);
+}
+
+# The value of column i of the current row. (C marks a static value as one that may not last: a result that takes it
+# copies it.)
+# C: sqlite3_column_value
+pub safe func columnValue(pStmt: Vdbe, i: int): Mem {
+    let pOut = columnMem(pStmt, i);
+    if ((pOut.flags & MEM_Static) != 0) {
+        pOut.flags = (pOut.flags & (bnot MEM_Static)) | MEM_Ephem;
+    }
+    columnMallocFailure(pStmt);
+    return pOut;
 }
 
 # The bytes of column i of the current row, None for C's NULL pointer: a NULL, or an empty blob.

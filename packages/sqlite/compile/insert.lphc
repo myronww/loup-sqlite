@@ -4,7 +4,7 @@
 # the INSERT's code generator, with its AUTOINCREMENT counters and the transfer optimization (E14 s1). The
 # constraint checks and the coding of the row that INSERT and UPDATE share are in sqlite.compile.dml. INSERT is
 # coded while setInsertCode is on (the codegen oracle's mode 32768); otherwise the parser's call is recorded
-# (decision 0006). Virtual tables (E23) are not ported yet: a statement that needs them panics.
+# (decision 0006).
 #
 # sqlite3MultiValues codes the rows of a VALUES clause in a co-routine when it can, and sqlite3MultiValuesEnd
 # ends it. The co-routine is coded only while the coder of a SELECT is on (setSelectCode, the codegen oracle's
@@ -31,10 +31,12 @@ from sqlite.vdbe.opcodes import (OP_InitCoroutine, OP_Yield, OP_MemMax, OP_Le, O
                                  OP_NewRowid, OP_MakeRecord, OP_Insert, OP_Close, OP_OpenRead, OP_Null, OP_Rewind,
                                  OP_Goto, OP_Rowid, OP_NotExists, OP_SeekEnd, OP_RowData, OP_RowCell, OP_Next,
                                  OP_IdxInsert, OP_Halt, OP_OpenEphemeral, OP_Integer, OP_Copy, OP_SoftNull,
-                                 OP_Column, OP_SCopy, OP_IsNull, OP_MustBeInt, OP_AddImm);
+                                 OP_Column, OP_SCopy, OP_IsNull, OP_MustBeInt, OP_AddImm, OP_VOpen, OP_VUpdate);
 from sqlite.vdbe.vdbeaux import (currentAddr, addOp1, addOp3, jumpHere, endCoroutine, addOpList, getOp, addOp0,
                                  addOp2, changeP4Table, changeP5, countChanges, vdbeExplain, makeLabel,
-                                 hasSubProgram, resolveLabel, vdbeGoto);
+                                 hasSubProgram, resolveLabel, vdbeGoto, mayAbort, addOp4Vtab);
+from sqlite.compile.vtab import (vtabMakeWritable);
+from sqlite.vtab.vtab import (getVTable);
 from sqlite.compile.expr import (exprAffinity, exprIsConstant, exprCodeExprList, getVdbe, parseToplevel, getTempReg,
                                  releaseTempReg, getTempRange, releaseTempRange, exprCompare,
                                  exprListCompare, codeVerifySchema, isRowid,
@@ -332,13 +334,11 @@ pub safe func autoincrementEnd(pParse: Parse): void {
 
 # Whether the program coded so far opens table pTab or one of its indexes for reading, in database iDb: then
 # the INSERT ... SELECT reads the table it writes, and its rows go into a temporary table first.
-# C: readsTable (a virtual table's OP_VOpen comes with E23)
+# C: readsTable
 safe func readsTable(p: Parse, iDb: int, pTab: Table): bool {
     let v = p.pVdbe.unwrap();
     let iEnd = currentAddr(v);
-    if (isVirtual(pTab)) {
-        panic("insert: INSERT into a virtual table comes with E23");
-    }
+    let bVirtual = isVirtual(pTab);
     var i = 1;
     while (i < iEnd) {
         let pOp = getOp(v, i);
@@ -356,6 +356,7 @@ safe func readsTable(p: Parse, iDb: int, pTab: Table): bool {
                 pIndex = x.pNext;
             }
         }
+        if (bVirtual && pOp.opcode == OP_VOpen && pOp.pVtab == getVTable(pTab)) { return true; }
         i += 1;
     }
     return false;
@@ -861,7 +862,6 @@ pub safe func insertCode(pParse: Parse, pTabList: SrcList, pSelect0: Option[Sele
 #         end loop
 #      D: cleanup
 #
-# Virtual tables (E23) are not here yet.
 # C: sqlite3Insert
 safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Option[Select],
                      pList: Option[ExprList], pColumn: Option[IdList], onError: int, pUpsert: Option[Upsert]): void {
@@ -1381,21 +1381,25 @@ safe func insertInto(pParse0: Parse, pTabList: SrcList, pTab: Table, pSelect: Op
 
         # Generate code to check constraints and generate index keys and do the insertion.
         if (isVirtual(pTab)) {
-            panic("insert: INSERT into a virtual table comes with E23");
-        }
-        let isReplace = generateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur, regIns, 0,
-                                                 ipkColumn >= 0, onError, endOfLoop, None, pUpsert);
-        if ((db.flags & SQLITE_ForeignKeys) != 0) {
-            fkCheck(pParse, pTab, 0, regIns, None, false);
-        }
+            vtabMakeWritable(pParse, pTab);
+            addOp4Vtab(v, OP_VUpdate, 1, pTab.nCol() + 2, regIns, getVTable(pTab));
+            changeP5(v, if (onError == OE_Default) { OE_Abort } else { onError });
+            mayAbort(pParse);
+        } else {
+            let isReplace = generateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur, regIns, 0,
+                                                     ipkColumn >= 0, onError, endOfLoop, None, pUpsert);
+            if ((db.flags & SQLITE_ForeignKeys) != 0) {
+                fkCheck(pParse, pTab, 0, regIns, None, false);
+            }
 
-        # Set the OPFLAG_USESEEKRESULT flag if either (a) there are no REPLACE constraints or (b) there are no
-        # triggers and this table is not a parent table in a foreign key constraint. It is safe to set the flag in
-        # the second case as if any REPLACE constraint is hit, an OP_Delete or OP_IdxDelete instruction will be
-        # executed on each cursor that is disturbed. And these instructions both clear the VdbeCursor.seekResult
-        # variable, disabling the OPFLAG_USESEEKRESULT functionality.
-        let bUseSeek = !isReplace || !hasSubProgram(v);
-        completeInsertion(pParse, pTab, iDataCur, iIdxCur, regIns, aRegIdx, 0, appendFlag, bUseSeek);
+            # Set the OPFLAG_USESEEKRESULT flag if either (a) there are no REPLACE constraints or (b) there are no
+            # triggers and this table is not a parent table in a foreign key constraint. It is safe to set the flag in
+            # the second case as if any REPLACE constraint is hit, an OP_Delete or OP_IdxDelete instruction will be
+            # executed on each cursor that is disturbed. And these instructions both clear the VdbeCursor.seekResult
+            # variable, disabling the OPFLAG_USESEEKRESULT functionality.
+            let bUseSeek = !isReplace || !hasSubProgram(v);
+            completeInsertion(pParse, pTab, iDataCur, iIdxCur, regIns, aRegIdx, 0, appendFlag, bUseSeek);
+        }
     }
 
     # Update the count of rows that are inserted

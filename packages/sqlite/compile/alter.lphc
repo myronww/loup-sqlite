@@ -8,8 +8,7 @@
 # (decision 0006).
 #
 # ADD COLUMN with a CHECK constraint, a NOT NULL generated column or a STRICT table verifies the rows of the table
-# through the table-valued function pragma_quick_check, which needs virtual tables (E23): until then it stops the
-# program. The xRename method of a virtual table comes with E23.
+# through the table-valued function pragma_quick_check.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_UTF8, SQLITE_ALTER_TABLE);
 from sqlite.db import (schemaToIndex, SQLITE_ForeignKeys);
@@ -23,7 +22,7 @@ from sqlite.compile.objects import (SrcList, FuncDef, INTERNAL_FUNCTION, Table, 
                                     OPFLAG_SAVEPOSITION);
 from sqlite.compile.auth import (authCheck);
 from sqlite.compile.build import (recordsDdl, ddlPrintf, nestedParse, changeCookie, findTable, findIndex, locateTableItem,
-                                  checkObjectName, viewGetColumnNames, readOnlyShadowTables);
+                                  checkObjectName, viewGetColumnNames, readOnlyShadowTables, isShadowTableOf);
 from sqlite.compile.callback import (insertBuiltinFuncs);
 from sqlite.compile.cursor import (openTable);
 from sqlite.compile.expr import (getVdbe, getTempReg, releaseTempReg, nameFromToken, exprListDup,
@@ -31,9 +30,10 @@ from sqlite.compile.expr import (getVdbe, getTempReg, releaseTempReg, nameFromTo
 from sqlite.compile.select import (columnIndex);
 from sqlite.btree.btreeint import (BTREE_FILE_FORMAT);
 from sqlite.vdbe.opcodes import (OP_ReadCookie, OP_AddImm, OP_IfPos, OP_SetCookie, OP_OpenWrite, OP_Rewind, OP_Rowid,
-                                 OP_Column, OP_Null, OP_MakeRecord, OP_IdxInsert, OP_Insert, OP_Next);
+                                 OP_Column, OP_Null, OP_MakeRecord, OP_IdxInsert, OP_Insert, OP_Next, OP_VRename);
 from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3, addOp4Int, addParseSchemaOp, changeP5, currentAddr, jumpHere,
-                                 mayAbort, usesBtree);
+                                 mayAbort, usesBtree, loadString, addOp4Vtab);
+from sqlite.vtab.vtab import (getVTable);
 from sqlite.vdbe.vdbemem import (valueFromExpr, valueFree);
 from sqlite.util.bytes import (fromList, textBytes);
 from sqlite.util.ctype import (isQuote, isSpace);
@@ -120,7 +120,8 @@ safe func renameReloadSchema(pParse: Parse, iDb: int, p5: int): void {
 
 # Generate code to implement the "ALTER TABLE xxx RENAME TO yyy" command.
 # C: sqlite3AlterRenameTable
-pub safe func alterRenameTable(pParse: Parse, pSrc: Option[SrcList], pName: Token): void {
+pub safe func alterRenameTable(pParse0: Parse, pSrc: Option[SrcList], pName: Token): void {
+    let pParse = pParse0;
     let db = pParse.db;
     if (recordsDdl(db)) {
         recCall("sqlite3AlterRenameTable");
@@ -140,8 +141,8 @@ pub safe func alterRenameTable(pParse: Parse, pSrc: Option[SrcList], pName: Toke
     let zName = zNameOpt.unwrap();
 
     # Check that a table or index named 'zName' does not already exist in database iDb. If so, this is an error.
-    # (C: or a shadow table of pTab, sqlite3IsShadowTableOf, if it is a virtual table, E23)
-    if (findTable(db, zName, Some(zDb)) != None || findIndex(db, zName, Some(zDb)) != None) {
+    if (findTable(db, zName, Some(zDb)) != None || findIndex(db, zName, Some(zDb)) != None
+        || isShadowTableOf(db, pTab, zName)) {
         errorMsg(pParse, "there is already another table or index with this name: %s", [PrintfArg.Text(zName)]);
         return;
     }
@@ -159,6 +160,8 @@ pub safe func alterRenameTable(pParse: Parse, pSrc: Option[SrcList], pName: Toke
     if (authCheck(pParse, SQLITE_ALTER_TABLE, Some(zDb), Some(pTab.zName), None) != 0) { return; }
 
     if (viewGetColumnNames(pParse, pTab) != 0) { return; }
+    # Whether this is a virtual table with an xRename()
+    let bRename = isVirtual(pTab) && getVTable(pTab).unwrap().pMod.pModule.hasRename;
 
     # Begin a transaction for database iDb. Then modify the schema cookie (since the ALTER TABLE modifies the schema).
     # Call mayAbort(), as the scalar functions (e.g. sqlite_rename_table()) invoked by the nested SQL may raise an
@@ -203,7 +206,16 @@ pub safe func alterRenameTable(pParse: Parse, pSrc: Option[SrcList], pName: Toke
                     [aDb, aTab, aName, aTab, aDb, aName]);
     }
 
-    # If this is a virtual table, C invokes the xRename() function here, if one is defined (OP_VRename, E23).
+    # If this is a virtual table, invoke the xRename() function if one is defined. The xRename() callback will modify
+    # the names of any resources used by the v-table implementation (including other SQLite tables) that are identified
+    # by the name of the virtual table.
+    if (bRename) {
+        let v = pParse.pVdbe.unwrap();
+        pParse.nMem += 1;
+        let i = pParse.nMem;
+        loadString(v, i, zName);
+        addOp4Vtab(v, OP_VRename, i, 0, 0, getVTable(pTab));
+    }
 
     renameReloadSchema(pParse, iDb, INITFLAG_AlterRename);
     renameTestSchema(pParse, zDb, iDb == 1, "after rename", false);
@@ -307,8 +319,17 @@ pub safe func alterFinishAddColumn(pParse: Parse, pColDef: Token): void {
             # Verify that constraints are still satisfied
             if (pNew.pCheck != None || (pCol.notNull != 0 && (pCol.colFlags & COLFLAG_GENERATED) != 0)
                 || (pTab.tabFlags & TF_Strict) != 0) {
-                panic("sqlite.compile.alter: ADD COLUMN that must check the table's rows needs pragma_quick_check "
-                      + "(E23)");
+                nestedParse(pParse, "SELECT CASE WHEN quick_check GLOB 'CHECK*'"
+                                    + " THEN raise(ABORT,'CHECK constraint failed')"
+                                    + " WHEN quick_check GLOB 'non-* value in*'"
+                                    + " THEN raise(ABORT,'type mismatch on DEFAULT')"
+                                    + " ELSE raise(ABORT,'NOT NULL constraint failed')"
+                                    + " END"
+                                    + "  FROM pragma_quick_check(%Q,%Q)"
+                                    + " WHERE quick_check GLOB 'CHECK*'"
+                                    + " OR quick_check GLOB 'NULL*'"
+                                    + " OR quick_check GLOB 'non-* value in*'",
+                            [PrintfArg.Text(zTab), PrintfArg.Text(zDb)]);
             }
         }
         None => {}

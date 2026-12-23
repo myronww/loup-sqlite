@@ -9,7 +9,7 @@ ORACLE="$DIR/.."
 mapfile -t OPTS < <(grep -E '^-D' "$ORACLE/compile-options.txt")
 mkdir -p "$ORACLE/build"
 BIN="$ORACLE/build/kat"
-if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$DIR/parse_corpus.h" -nt "$BIN" || "$ORACLE/vendor/sqlite3.c" -nt "$BIN" ]]; then
+if [[ ! -x "$BIN" || "$DIR/kat.c" -nt "$BIN" || "$DIR/parse_corpus.h" -nt "$BIN" || "$DIR/testvtab.h" -nt "$BIN" || "$ORACLE/vendor/sqlite3.c" -nt "$BIN" ]]; then
     "${CC:-gcc}" -O1 -w -I"$ORACLE/vendor" "${OPTS[@]}" -o "$BIN" "$DIR/kat.c" -lm -lpthread
 fi
 OUT="$ORACLE/../packages/sqlite/tests/data"
@@ -34,7 +34,7 @@ echo "wrote tests/data/btree.kat ($(wc -l < "$OUT/btree.kat") lines)"
 "$BIN" btree "$DIR/vbtree.cases" > "$OUT/vbtree.kat"
 echo "wrote tests/data/vbtree.kat ($(wc -l < "$OUT/vbtree.kat") lines)"
 # SQL text run from end to end, from scripts.
-for f in sql funcs window frames pragma pragmafile pragmaschema pragmacheck pragmaopt json jsontext jsonedit jsonb jsonbad jsonenv jsonlimit; do
+for f in sql funcs window frames pragma pragmafile pragmaschema pragmacheck pragmaopt json jsontext jsonedit jsonb jsonbad jsonenv jsonlimit vtab vtabtxn vtabopt vtabschema vtabpragma vtabrandom jsoneach; do
     "$BIN" sql "$DIR/$f.cases" > "$OUT/$f.kat"
     echo "wrote tests/data/$f.kat ($(wc -l < "$OUT/$f.kat") lines)"
 done

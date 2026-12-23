@@ -1,0 +1,288 @@
+@mode(host.native)
+
+# sqlite.vtab.pragmavtab: the eponymous virtual tables that run a pragma, of pragma.c (SQLite 3.46.0):
+# pragma_table_info, pragma_index_list and so on, one for each pragma that returns rows. sqlite3LocateTable registers a
+# pragma's module when a statement first names it (sqlite.compile.hooks).
+#
+# The texts of the arguments are charged (decision 0005), the objects are not.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_NOMEM, SQLITE_CONSTRAINT, SQLITE_INDEX_CONSTRAINT_EQ,
+                           SQLITE_LIMIT_SQL_LENGTH);
+from sqlite.db import (Sqlite3);
+from sqlite.compile.hooks import (installPragmaVtabHook);
+from sqlite.compile.objects import (ModuleDef, Sqlite3Vtab);
+from sqlite.compile.pragma import (pragmaLocate, pragmaName, pragmaFlags, pragmaColumns, PragFlg_Result0,
+                                   PragFlg_Result1, PragFlg_SchemaOpt, PragFlg_SchemaReq);
+from sqlite.compile.prepare import (PrepareOut, prepareV2, errMsg);
+from sqlite.compile.vtab import (vtabCreateModule, declareVtab);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, StrAccum);
+from sqlite.vdbe.vdbe import (step, finalize);
+from sqlite.vdbe.vdbeapi import (columnValue, resultValue, resultText, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabModule, VtabCursorMethods,
+                                 VtabOut, VtabCursorOut, IndexInfo, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, xdelTransient);
+
+# The virtual table of a pragma.
+# C: struct PragmaVtab
+class PragmaVtab : VtabBase {
+    pub var db: Sqlite3;                  # The database connection to which it belongs
+    pub var iName: int;                   # Name of the pragma (C: pName), as pragmaLocate gives it
+    pub var nHidden: int;                 # Number of hidden columns
+    pub var iHidden: int;                 # Index of the first hidden column
+
+    pub new(db: Sqlite3, iName: int, nHidden: int, iHidden: int) {
+        super();
+        this.db = db;
+        this.iName = iName;
+        this.nHidden = nHidden;
+        this.iHidden = iHidden;
+    }
+
+    # Figure out the best index to use to search a pragma virtual table.
+    #
+    # There are not really any index choices. But we want to encourage the query planner to give == constraints on as
+    # many hidden parameters as possible, and especially on the first hidden parameter. So return a high cost if hidden
+    # parameters are unconstrained.
+    # C: pragmaVtabBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        pIdxInfo.estimatedCost = 1.0;
+        if (this.nHidden == 0) { return SQLITE_OK; }
+        var seen: list[int] = [0, 0];
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let pConstraint = pIdxInfo.aConstraint[i];
+            if (pConstraint.iColumn < this.iHidden) { continue; }
+            if (pConstraint.op != SQLITE_INDEX_CONSTRAINT_EQ) { continue; }
+            if (!pConstraint.usable) { return SQLITE_CONSTRAINT; }
+            seen[pConstraint.iColumn - this.iHidden] = i + 1;
+        }
+        if (seen[0] == 0) {
+            pIdxInfo.estimatedCost = 2147483647.0;
+            pIdxInfo.estimatedRows = 2147483647;
+            return SQLITE_OK;
+        }
+        let u0 = pIdxInfo.aConstraintUsage[seen[0] - 1];
+        u0.argvIndex = 1;
+        u0.omit = true;
+        pIdxInfo.estimatedCost = 20.0;
+        pIdxInfo.estimatedRows = 20;
+        if (seen[1] != 0) {
+            let u1 = pIdxInfo.aConstraintUsage[seen[1] - 1];
+            u1.argvIndex = 2;
+            u1.omit = true;
+        }
+        return SQLITE_OK;
+    }
+
+    # Create a new cursor for the pragma virtual table
+    # C: pragmaVtabOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, PragmaVtabCursor(this)));
+        return SQLITE_OK;
+    }
+}
+
+# A cursor on the virtual table of a pragma.
+# C: struct PragmaVtabCursor
+class PragmaVtabCursor implements VtabCursorMethods {
+    pub var pTab: PragmaVtab;
+    pub var pPragma: Option[Vdbe] = None;        # The pragma statement to run
+    pub var iRowid: int = 0;                     # Current rowid
+    # Value of the argument and schema, and what is charged for them
+    pub var azArg: list[Option[list[uint8]]] = [None, None];
+    pub var aCharge: list[int] = [0, 0];
+
+    pub new(pTab: PragmaVtab) {
+        this.pTab = pTab;
+    }
+
+    # Clear all content from pragma virtual table cursor.
+    # C: pragmaVtabCursorClear
+    pub safe modifier func clear(): void {
+        let pStmt = this.pPragma;
+        this.pPragma = None;
+        finalize(pStmt);
+        this.iRowid = 0;
+        for (i in 0..2) {
+            memRelease(this.aCharge[i]);
+            this.aCharge[i] = 0;
+            this.azArg[i] = None;
+        }
+    }
+
+    # Close a pragma virtual table cursor
+    # C: pragmaVtabClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.clear();
+        return SQLITE_OK;
+    }
+
+    # Advance the pragma virtual table cursor to the next row
+    # C: pragmaVtabNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        var rc = SQLITE_OK;
+
+        # Increment the xRowid value
+        this.iRowid += 1;
+        if (step(this.pPragma.unwrap()) != SQLITE_ROW) {
+            let pStmt = this.pPragma;
+            this.pPragma = None;
+            rc = finalize(pStmt);
+            this.clear();
+        }
+        return rc;
+    }
+
+    # Pragma virtual table module xFilter method.
+    # C: pragmaVtabFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        let db = this.pTab.db;
+        let iName = this.pTab.iName;
+        this.clear();
+        var j = if ((pragmaFlags(iName) & PragFlg_Result1) != 0) { 0 } else { 1 };
+        for (i in 0..argc) {
+            match (valueTextBytes(argv[i])) {
+                Some(zText) => {
+                    let n = memCharge(zText.len() + 1);
+                    if (n == 0) { return SQLITE_NOMEM; }
+                    this.aCharge[j] = n;
+                    this.azArg[j] = Some(zText);
+                }
+                None => {}
+            }
+            j += 1;
+        }
+        let acc = StrAccum(0, db.aLimit[SQLITE_LIMIT_SQL_LENGTH]);
+        acc.appendAll(textBytes("PRAGMA "));
+        match (this.azArg[1]) {
+            Some(z) => { acc.appendf("%Q.", [PrintfArg.Text(z)]); }
+            None => {}
+        }
+        acc.appendAll(textBytes(pragmaName(iName)));
+        match (this.azArg[0]) {
+            Some(z) => { acc.appendf("=%Q", [PrintfArg.Text(z)]); }
+            None => {}
+        }
+        let zSql = acc.finish();
+        if (zSql == None) { return SQLITE_NOMEM; }
+        let pOut = PrepareOut();
+        let rc = prepareV2(db, fromList(zSql.unwrap()), 0, -1, pOut);
+        if (rc != SQLITE_OK) {
+            let pVtab = pCur.pVtab;
+            pVtab.zErrMsg = Some(errMsg(db));
+            return rc;
+        }
+        match (pOut.pStmt) {
+            Some(v) => { this.pPragma = Some(v); }
+            None => {}
+        }
+        return this.next(pCur);
+    }
+
+    # Pragma virtual table module xEof method.
+    # C: pragmaVtabEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int {
+        return if (this.pPragma == None) { 1 } else { 0 };
+    }
+
+    # The xColumn method simply returns the corresponding column from the PRAGMA.
+    # C: pragmaVtabColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        if (i < this.pTab.iHidden) {
+            resultValue(ctx, columnValue(this.pPragma.unwrap(), i));
+        } else {
+            match (this.azArg[i - this.pTab.iHidden]) {
+                Some(z) => { resultText(ctx, Some(fromList(z)), 0, z.len(), xdelTransient()); }
+                None => { resultText(ctx, None, 0, -1, xdelTransient()); }
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # Pragma virtual table module xRowid method.
+    # C: pragmaVtabRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+}
+
+# The pragma virtual table object
+# C: pragmaVtabModule, with the pragma that C passes as pAux
+class PragmaVtabModule implements VtabModule {
+    pub var iName: int;
+
+    pub new(iName: int) { this.iName = iName; }
+
+    # Pragma virtual table module xConnect method.
+    # C: pragmaVtabConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let mPragFlg = pragmaFlags(this.iName);
+        let acc = StrAccum(0, 1000);
+        acc.appendAll(textBytes("CREATE TABLE x"));
+        let azCol = pragmaColumns(this.iName);
+        var i = 0;
+        while (i < azCol.len()) {
+            acc.appendAll(textBytes(if (i == 0) { "(\"" } else { ",\"" }));
+            acc.appendAll(textBytes(azCol[i]));
+            acc.appendAll(textBytes("\""));
+            i += 1;
+        }
+        if (i == 0) {
+            acc.appendf("(\"%s\"", [PrintfArg.Text(textBytes(pragmaName(this.iName)))]);
+            i += 1;
+        }
+        var j = 0;
+        if ((mPragFlg & PragFlg_Result1) != 0) {
+            acc.appendAll(textBytes(",arg HIDDEN"));
+            j += 1;
+        }
+        if ((mPragFlg & (PragFlg_SchemaOpt | PragFlg_SchemaReq)) != 0) {
+            acc.appendAll(textBytes(",schema HIDDEN"));
+            j += 1;
+        }
+        acc.appendAll(textBytes(")"));
+        let zDecl = acc.text;
+        acc.reset();
+        let rc = declareVtab(db, zDecl);
+        if (rc != SQLITE_OK) {
+            pOut.zErr = Some(errMsg(db));
+            return rc;
+        }
+        pOut.pVtab = Some(newVtab(PragmaVtab(db, this.iName, j, i)));
+        return rc;
+    }
+
+    # The module has no xCreate: CREATE VIRTUAL TABLE refuses it.
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        panic("sqlite.vtab.pragmavtab: xCreate");
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# Check to see if zName is really the name of a pragma, after "pragma_". If it is, then register an eponymous virtual
+# table for that pragma and return the Module object for the new virtual table.
+# C: sqlite3PragmaVtabRegister
+safe func pragmaVtabRegister(db: Sqlite3, zName: list[uint8]): Option[ModuleDef] {
+    let iName = pragmaLocate(zName[7 : zName.len()]);
+    if (iName < 0) { return None; }
+    if ((pragmaFlags(iName) & (PragFlg_Result0 | PragFlg_Result1)) == 0) { return None; }
+    let pModule = newVtabModule(PragmaVtabModule(iName));
+    return vtabCreateModule(db, zName, Some(pModule), noDestroy, false);
+}
+
+safe func noDestroy(): void {
+}
+
+# Makes the names pragma_... those of tables (sqlite.api.open's initialize).
+pub safe func installPragmaVtabs(): void {
+    installPragmaVtabHook(pragmaVtabRegister);
+}

@@ -4,8 +4,7 @@
 # codes the UPDATE of an ON CONFLICT DO UPDATE (sqlite3UpsertDoUpdate, in sqlite.compile.dml, calls it through
 # sqlite.compile.hooks). UPDATE is coded while setUpdateCode is on (the codegen oracle's mode 32768); otherwise the
 # parser's call is recorded (decision 0006). sqlite3ColumnDefault is in sqlite.compile.expr. SQLite is built without
-# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT. Virtual tables
-# (updateVirtualTable) wait for E23.
+# SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so the parser gives no ORDER BY or LIMIT.
 #
 # The build has SQLITE_ENABLE_PREUPDATE_HOOK, so every updated row goes through an OP_Delete, which only calls the
 # hook unless the row's key changes.
@@ -13,16 +12,16 @@
 from sqlite.consts import (SQLITE_DENY, SQLITE_IGNORE, SQLITE_UPDATE);
 from sqlite.parse.tokens import (TK_UPDATE, TK_ROW);
 from sqlite.parse.context import (Parse, errorMsg);
-from sqlite.compile.objects import (Expr, ExprList, SrcList, Table, Index, Upsert, hasRowid, isView,
+from sqlite.compile.objects import (Expr, ExprList, SrcList, Table, Index, Upsert, hasRowid, isView, isVirtual,
                                     primaryKeyIndex, tableColumnToStorage, columnExpr, exprHasProperty, selectDestInit,
                                     EP_Subquery, NC_UUpsert, OE_Default, OE_Replace, XN_EXPR, SF_UFSrcCheck,
                                     SF_IncludeHidden, SF_UpdateFrom, SF_OrderByReqd, SRT_Upfrom, SRT_Table,
-                                    TF_HasGenerated,
+                                    TF_HasGenerated, OE_Abort, OPFLAG_NOCHNG,
                                     COLFLAG_PRIMKEY, COLFLAG_GENERATED, COLFLAG_VIRTUAL, SQLITE_JUMPIFNULL,
                                     TRIGGER_BEFORE, TRIGGER_AFTER, OPFLAG_ISUPDATE, OPFLAG_ISNOOP,
                                     OPFLAG_SAVEPOSITION);
 from sqlite.compile.walker import (NameContext);
-from sqlite.compile.resolve import (resolveExprNames);
+from sqlite.compile.resolve import (resolveExprNames, ALLBITS);
 from sqlite.compile.auth import (authCheck, AuthContext, authContextPush, authContextPop);
 from sqlite.compile.expr import (getVdbe, pExpr, exprDup, exprListAppend, srcListDup, exprCode, exprIfFalse,
                                  exprCodeGetColumnOfTable, isRowid);
@@ -48,10 +47,12 @@ from sqlite.vdbe.vdbeint import (P4_TABLE);
 from sqlite.vdbe.opcodes import (OP_Integer, OP_Null, OP_OpenEphemeral, OP_FinishSeek, OP_AddImm, OP_MakeRecord,
                                  OP_IdxInsert, OP_Insert, OP_Once, OP_NotFound, OP_NotExists, OP_Rewind, OP_RowData,
                                  OP_Rowid, OP_Next, OP_OpenWrite, OP_IsNull, OP_Column, OP_MustBeInt, OP_Copy,
-                                 OP_Delete);
+                                 OP_Delete, OP_VColumn, OP_VUpdate, OP_SCopy, OP_Close, OP_NewRowid);
 from sqlite.vdbe.vdbeaux import (addOp0, addOp1, addOp2, addOp3, addOp4, addOp4Int, countChanges, changeToNoop,
                                  changeP5, appendP4KeyInfo, appendP4Table, currentAddr, jumpHereOrPopInst,
-                                 makeLabel, resolveLabel);
+                                 makeLabel, resolveLabel, jumpHere, mayAbort, addOp4Vtab);
+from sqlite.compile.vtab import (vtabMakeWritable);
+from sqlite.vtab.vtab import (getVTable);
 from sqlite.util.treeview import (coding, recCall, recInt, recSrcList, recExpr, recExprList, recUpsert, recWith);
 
 # Whether the parser's call of sqlite3Update codes the statement (setUpdateCode): the codegen oracle's mode 32768
@@ -147,7 +148,9 @@ safe func exprRowColumn(pParse: Parse, iCol: int): Option[Expr] {
 # table.
 #
 # Otherwise <other-columns> is the table's rowid, which is used as the integer key in iEph, and the remaining fields
-# make up the table record. (Virtual tables come with E23.)
+# make up the table record.
+#
+# For a virtual table, both of the last forms write the records of a table, as for a view.
 # C: updateFromSelect
 safe func updateFromSelect(pParse: Parse, iEph: int, pPk: Option[Index], pChanges: ExprList, pTabList: SrcList,
                            pWhere: Option[Expr]): void {
@@ -156,7 +159,7 @@ safe func updateFromSelect(pParse: Parse, iEph: int, pPk: Option[Index], pChange
     let pWhere2 = exprDup(db, pWhere, 0);
 
     let pTab = pTabList.a[0].pTab.unwrap();
-    var eDest = SRT_Upfrom;
+    var eDest = if (isVirtual(pTab)) { SRT_Table } else { SRT_Upfrom };
 
     # C gives back the copy's reference to the table here, which the port's srcListDup does not take
     let pItem0 = pSrcOpt.unwrap().a[0];
@@ -409,9 +412,12 @@ safe func updateRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pChanges: E
         }
     }
 
-    # The SET expressions are not actually used inside the WHERE loop. So reset the colUsed mask. (C sets it to all
-    # columns for a virtual table: E23.)
-    pTabList.a[0].colUsed = 0;
+    # The SET expressions are not actually used inside the WHERE loop. So reset the colUsed mask. Unless this is
+    # a virtual table. In that case, set all bits of the colUsed mask (to ensure that the virtual table implementation
+    # makes all columns available).
+    var colUsed: uint64 = 0;
+    if (isVirtual(pTab)) { colUsed = ALLBITS; }
+    pTabList.a[0].colUsed = colUsed;
 
     let hasFK = fkRequired(pParse, pTab, Some(aXRef), chngKey);
 
@@ -465,21 +471,27 @@ safe func updateRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pChanges: E
     # Allocate required registers. For now, regRowSet and aRegIdx[nAllIdx] share the same register. If regRowSet
     # turns out to be needed, then aRegIdx[nAllIdx] will be reallocated. aRegIdx[nAllIdx] is the register in which
     # the main table record is written. regRowSet holds the RowSet for the two-pass update algorithm.
-    let regRowSet = aRegIdx[nAllIdx];
-    pParse.nMem += 1;
-    let regOldRowid = pParse.nMem;
-    var regNewRowid = regOldRowid;
+    var regRowSet = 0;
+    var regOldRowid = 0;
+    var regNewRowid = 0;
     var regOld = 0;
-    if (chngPk || bTrigger || hasFK != 0) {
-        regOld = pParse.nMem + 1;
+    var regNew = 0;
+    if (!isVirtual(pTab)) {
+        regRowSet = aRegIdx[nAllIdx];
+        pParse.nMem += 1;
+        regOldRowid = pParse.nMem;
+        regNewRowid = regOldRowid;
+        if (chngPk || bTrigger || hasFK != 0) {
+            regOld = pParse.nMem + 1;
+            pParse.nMem += nCol;
+        }
+        if (chngKey || bTrigger || hasFK != 0) {
+            pParse.nMem += 1;
+            regNewRowid = pParse.nMem;
+        }
+        regNew = pParse.nMem + 1;
         pParse.nMem += nCol;
     }
-    if (chngKey || bTrigger || hasFK != 0) {
-        pParse.nMem += 1;
-        regNewRowid = pParse.nMem;
-    }
-    let regNew = pParse.nMem + 1;
-    pParse.nMem += nCol;
 
     # Start the view context.
     if (bView) {
@@ -491,9 +503,15 @@ safe func updateRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pChanges: E
         materializeView(pParse, pTab, pWhere, iDataCur);
     }
 
-    # Resolve the column names in all the expressions in the WHERE clause. (A virtual table is updated separately,
-    # by updateVirtualTable: E23. isReadOnly refuses it until then.)
+    # Resolve the column names in all the expressions in the WHERE clause.
     if (nChangeFrom == 0 && resolveExprNames(sNC, pWhere) != 0) {
+        return;
+    }
+
+    # Virtual tables must be handled separately
+    if (isVirtual(pTab)) {
+        let pRowidExpr = if (iRowidExpr >= 0) { pChanges.a[iRowidExpr].pExpr } else { None };
+        updateVirtualTable(pParse, pTabList, pTab, pChanges, pRowidExpr, aXRef, pWhere, onError);
         return;
     }
 
@@ -931,5 +949,155 @@ safe func updateRows(pParse0: Parse, pTabList: SrcList, pTab: Table, pChanges: E
     # Return the number of rows that were changed, if we are tracking that information.
     if (regRowCount != 0) {
         codeChangeCount(v, regRowCount, "rows updated");
+    }
+}
+
+# Generate code for an UPDATE of a virtual table.
+#
+# There are two possible strategies - the default and the special "onepass" strategy. Onepass is only used if the
+# virtual table implementation indicates that pWhere may match at most one row.
+#
+# The default strategy is to create an ephemeral table that contains for each row to be changed:
+#
+#   (A)  The original rowid of that row.
+#   (B)  The revised rowid for the row.
+#   (C)  The content of every column in the row.
+#
+# Then loop through the contents of this ephemeral table executing a VUpdate for each row. When finished, drop the
+# ephemeral table.
+#
+# The "onepass" strategy does not use an ephemeral table. Instead, it stores the same values (A, B and C above) in a
+# register array and makes a single invocation of VUpdate.
+#
+# pSrc is the virtual table pTab to be modified, and the FROM clause; pRowid the expression used to recompute the rowid;
+# aXRef maps the columns of pTab to entries in pChanges; onError is the ON CONFLICT strategy.
+# C: updateVirtualTable
+safe func updateVirtualTable(pParse0: Parse, pSrc: SrcList, pTab: Table, pChanges: ExprList, pRowid: Option[Expr],
+                             aXRef: list[int], pWhere: Option[Expr], onError: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let v = pParse.pVdbe.unwrap();
+    let nCol = pTab.nCol();
+    let nArg = 2 + nCol;                    # Number of arguments to VUpdate
+    let iCsr = pSrc.a[0].iCursor;           # Cursor used for virtual table scan
+    var pWInfoOpt: Option[WhereInfo] = None;
+    var eOnePass = ONEPASS_OFF;             # True to use onepass strategy
+
+    # Allocate nArg registers in which to gather the arguments for VUpdate. Then create and open the ephemeral table in
+    # which the records created from these arguments will be temporarily stored.
+    let ephemTab = pParse.nTab;
+    pParse.nTab += 1;
+    var addr = addOp2(v, OP_OpenEphemeral, ephemTab, nArg);
+    let regArg = pParse.nMem + 1;           # First register in VUpdate arg array
+    pParse.nMem += nArg;
+    # The PRIMARY KEY column of a WITHOUT ROWID table, whose key has only one
+    let pPk = if (hasRowid(pTab)) { None } else { primaryKeyIndex(pTab) };
+    let iPk = match (pPk) { Some(pk) => pk.aiColumn[0], None => -1 };
+    if (pSrc.a.len() > 1) {
+        var pRow: Option[Expr] = None;
+        if (hasRowid(pTab)) {
+            if (pRowid != None) {
+                pRow = exprDup(db, pRowid, 0);
+            } else {
+                pRow = pExpr(pParse, TK_ROW, None, None);
+            }
+        } else if (aXRef[iPk] >= 0) {
+            pRow = exprDup(db, pChanges.a[aXRef[iPk]].pExpr, 0);
+        } else {
+            pRow = exprRowColumn(pParse, iPk);
+        }
+        var pList = exprListAppend(pParse, None, pRow);
+        for (i in 0..nCol) {
+            if (aXRef[i] >= 0) {
+                pList = exprListAppend(pParse, pList, exprDup(db, pChanges.a[aXRef[i]].pExpr, 0));
+            } else {
+                let pRowExpr = exprRowColumn(pParse, i);
+                match (pRowExpr) {
+                    Some(e0) => {
+                        let e = e0;
+                        e.op2 = OPFLAG_NOCHNG;
+                    }
+                    None => {}
+                }
+                pList = exprListAppend(pParse, pList, pRowExpr);
+            }
+        }
+        match (pList) {
+            Some(l) => { updateFromSelect(pParse, ephemTab, pPk, l, pSrc, pWhere); }
+            None => {}
+        }
+    } else {
+        pParse.nMem += 1;
+        let regRec = pParse.nMem;           # Register in which to assemble record
+        pParse.nMem += 1;
+        let regRowid = pParse.nMem;         # Register for ephemeral table rowid
+
+        # Start scanning the virtual table
+        pWInfoOpt = whereBegin(pParse, pSrc, pWhere, None, None, None, WHERE_ONEPASS_DESIRED, 0);
+        if (pWInfoOpt == None) { return; }
+
+        # Populate the argument registers.
+        for (i in 0..nCol) {
+            if (aXRef[i] >= 0) {
+                exprCode(pParse, pChanges.a[aXRef[i]].pExpr, regArg + 2 + i);
+            } else {
+                addOp3(v, OP_VColumn, iCsr, i, regArg + 2 + i);
+                changeP5(v, OPFLAG_NOCHNG);        # For sqlite3_vtab_nochange()
+            }
+        }
+        if (hasRowid(pTab)) {
+            addOp2(v, OP_Rowid, iCsr, regArg);
+            if (pRowid != None) {
+                exprCode(pParse, pRowid, regArg + 1);
+            } else {
+                addOp2(v, OP_Rowid, iCsr, regArg + 1);
+            }
+        } else {
+            addOp3(v, OP_VColumn, iCsr, iPk, regArg);
+            addOp2(v, OP_SCopy, regArg + 2 + iPk, regArg + 1);
+        }
+
+        # There is no ONEPASS_MULTI on virtual tables
+        eOnePass = whereOkOnePass(pWInfoOpt.unwrap()).0;
+        if (eOnePass != ONEPASS_OFF) {
+            # If using the onepass strategy, no-op out the OP_OpenEphemeral coded above.
+            changeToNoop(v, addr);
+            addOp1(v, OP_Close, iCsr);
+        } else {
+            # Create a record from the argument register contents and insert it into the ephemeral table.
+            multiWrite(pParse);
+            addOp3(v, OP_MakeRecord, regArg, nArg, regRec);
+            addOp2(v, OP_NewRowid, ephemTab, regRowid);
+            addOp3(v, OP_Insert, ephemTab, regRec, regRowid);
+        }
+    }
+
+    if (eOnePass == ONEPASS_OFF) {
+        # End the virtual table scan
+        match (pWInfoOpt) {
+            Some(pWInfo) => { whereEnd(pWInfo); }
+            None => {}
+        }
+
+        # Begin scanning through the ephemeral table.
+        addr = addOp1(v, OP_Rewind, ephemTab);
+
+        # Extract arguments from the current row of the ephemeral table and invoke the VUpdate method.
+        for (i in 0..nArg) {
+            addOp3(v, OP_Column, ephemTab, i, regArg + i);
+        }
+    }
+    vtabMakeWritable(pParse, pTab);
+    addOp4Vtab(v, OP_VUpdate, 0, nArg, regArg, getVTable(pTab));
+    changeP5(v, if (onError == OE_Default) { OE_Abort } else { onError });
+    mayAbort(pParse);
+
+    # End of the ephemeral table scan. Or, if using the onepass strategy, jump to here if the scan visited zero rows.
+    if (eOnePass == ONEPASS_OFF) {
+        addOp2(v, OP_Next, ephemTab, addr + 1);
+        jumpHere(v, addr);
+        addOp2(v, OP_Close, ephemTab, 0);
+    } else {
+        whereEnd(pWInfoOpt.unwrap());
     }
 }

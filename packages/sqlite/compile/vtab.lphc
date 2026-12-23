@@ -1,37 +1,650 @@
 @mode(host.native)
 
-# sqlite.compile.vtab: the parser's entry points of vtab.c (SQLite 3.46.0), CREATE VIRTUAL TABLE. Virtual
-# tables come with E22: until then these are stubs that record their calls (decision 0006).
+# sqlite.compile.vtab: vtab.c (SQLite 3.46.0), the part that needs the parser and the schema: CREATE VIRTUAL TABLE, the
+# registration of modules, connecting a table to its module, sqlite3_declare_vtab, and eponymous virtual tables. The
+# part that the VM and the connection use is in sqlite.vtab.vtab, and sqlite3VtabOverloadFunction in
+# sqlite.compile.expr, which calls it. Decision 0012 says how modules, tables and cursors are represented.
+#
+# The parser's entry points record their calls unless setDdlCode is on or the schema is read (decision 0006).
 
-from sqlite.parse.token import (Token);
-from sqlite.parse.context import (Parse);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_LOCKED, SQLITE_MISUSE, SQLITE_LIMIT_COLUMN,
+                           SQLITE_CREATE_VTABLE);
+from sqlite.db import (Sqlite3, schemaToIndex);
+from sqlite.api.main import (dbError, errorWithMsg, apiExit);
+from sqlite.compile.auth import (authCheck);
+from sqlite.compile.build import (startTable, findTable, nestedParse, changeCookie, deleteTable, recordsDdl, ddlPrintf,
+                                  shadowNameOf);
+from sqlite.compile.expr import (nameFromToken, getVdbe, parseToplevel);
+from sqlite.compile.hooks import (hookRunParser, hookGetToken);
+from sqlite.compile.objects import (Table, ModuleDef, Sqlite3Module, VTable, VtabCtx, SQLITE_VTABRISK_Normal,
+                                    TABTYP_VTAB, TF_Shadow, TF_WithoutRowid, TF_NoVisibleRowid, TF_HasHidden,
+                                    TF_OOOHidden, TF_Eponymous, TF_Ephemeral, COLFLAG_HIDDEN, isOrdinaryTable,
+                                    hasRowid, primaryKeyIndex, columnType);
+from sqlite.mem.malloc import (oomFault);
+from sqlite.parse.context import (Parse, errorMsg, parseObjectInit, parseObjectReset, PARSE_MODE_NORMAL,
+                                  PARSE_MODE_DECLARE_VTAB);
+from sqlite.parse.token import (Token, tokenText);
+from sqlite.parse.tokens import (TK_CREATE, TK_TABLE, TK_SPACE);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, dbMPrintf);
 from sqlite.util.treeview import (recCall, recInt, recTok);
+from sqlite.util.util import (strNICmp);
+from sqlite.vdbe.opcodes import (OP_Expire, OP_VCreate);
+from sqlite.vdbe.vdbeaux import (addOp0, addOp2, addParseSchemaOp, loadString, mayAbort, vdbeFinalize);
+from sqlite.vdbe.vdbeint import (VtabOut, vtabMethods, vtabModule);
+from sqlite.vtab.vtab import (vtabModuleUnref, vtabUnlock, vtabClear, getVTable, addToVTrans, vtabConfigSet);
 
-# C: sqlite3VtabBeginParse (E22)
-pub safe func vtabBeginParse(pParse: Parse, pName1: Token, pName2: Token, pModuleName: Token, ifNotExists: int): void {
-    if (pParse.db.initBusy != 0) {
-        panic("a virtual table in the schema (sqlite3VtabBeginParse while it is read) comes with E23");
+# Construct and install a Module object for a virtual table module. When this routine is called, it is guaranteed that
+# all appropriate locks are held and the module is not already part of the connection.
+#
+# If there already exists a module with zName, replace it with the new one. If pModule is None, then delete the module
+# zName if it exists. xDestroy is called when the module is no longer used, if hasDestroy.
+# C: sqlite3VtabCreateModule
+pub safe func vtabCreateModule(db: Sqlite3, zName: list[uint8], pModule: Option[Sqlite3Module],
+                               xDestroy: fn(): void, hasDestroy: bool): Option[ModuleDef] {
+    var pMod: Option[ModuleDef] = None;
+    match (pModule) {
+        Some(m) => {
+            let p = ModuleDef(m, zName);
+            p.xDestroy = xDestroy;
+            p.hasDestroy = hasDestroy;
+            pMod = Some(p);
+        }
+        None => {}
     }
-    recCall("sqlite3VtabBeginParse");
-    recTok("pName1", Some(pName1));
-    recTok("pName2", Some(pName2));
-    recTok("pModuleName", Some(pModuleName));
-    recInt("ifNotExists", ifNotExists);
+    match (db.aModule.insert(zName, pMod)) {
+        Some(pDel) => {
+            vtabEponymousTableClear(pDel);
+            vtabModuleUnref(pDel);
+        }
+        None => {}
+    }
+    match (pMod) {
+        Some(p) => { return Some(p); }
+        None => { return None; }
+    }
 }
 
-# C: sqlite3VtabFinishParse (E22)
-pub safe func vtabFinishParse(pParse: Parse, pEnd: Option[Token]): void {
-    recCall("sqlite3VtabFinishParse");
-    recTok("pEnd", pEnd);
+safe func noDestroy(): void {
 }
 
-# C: sqlite3VtabArgInit (E22)
-pub safe func vtabArgInit(pParse: Parse): void {
-    recCall("sqlite3VtabArgInit");
+# Register a new virtual-table module, or replace the one of that name. (C's pAux is what the object that has the
+# module's methods holds, and xDestroy's argument what the closure does.)
+# C: sqlite3_create_module_v2, createModule
+pub safe func createModule(db: Sqlite3, zName: list[uint8], pModule: Option[Sqlite3Module], xDestroy: fn(): void,
+                           hasDestroy: bool): int {
+    vtabCreateModule(db, zName, pModule, xDestroy, hasDestroy);
+    let rc = apiExit(db, SQLITE_OK);
+    if (rc != SQLITE_OK && hasDestroy) { xDestroy(); }
+    return rc;
 }
 
-# C: sqlite3VtabArgExtend (E22)
-pub safe func vtabArgExtend(pParse: Parse, p: Token): void {
-    recCall("sqlite3VtabArgExtend");
-    recTok("p", Some(p));
+# External API to drop all virtual-table modules, except those named on the azNames list.
+# C: sqlite3_drop_modules
+pub safe func dropModules(db: Sqlite3, azNames: list[list[uint8]]): int {
+    var p = db.aModule.firstElem();
+    while (p >= 0) {
+        let pMod = db.aModule.elemData(p);
+        p = db.aModule.nextElem(p);
+        var bKeep = false;
+        for (i in 0..azNames.len()) {
+            if (azNames[i] == pMod.zName) { bKeep = true; }
+        }
+        if (!bKeep) { createModule(db, pMod.zName, None, noDestroy, false); }
+    }
+    return SQLITE_OK;
+}
+
+# Add a new module argument to pTable.azArg[]. The string is not copied - the pointer is stored.
+# C: addModuleArgument
+safe func addModuleArgument(pParse: Parse, pTable0: Table, zArg: Option[list[uint8]]): void {
+    let pTable = pTable0;
+    if (pTable.azArg.len() + 3 >= pParse.db.aLimit[SQLITE_LIMIT_COLUMN]) {
+        errorMsg(pParse, "too many columns on %s", [PrintfArg.Text(pTable.zName)]);
+    }
+    pTable.azArg.push(zArg);
+}
+
+# The parser calls this routine when it first sees a CREATE VIRTUAL TABLE statement. The module name has been parsed,
+# but the optional list of parameters that follow the module name are still pending.
+# C: sqlite3VtabBeginParse
+pub safe func vtabBeginParse(pParse0: Parse, pName1: Token, pName2: Token, pModuleName: Token, ifNotExists: int): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (recordsDdl(db)) {
+        recCall("sqlite3VtabBeginParse");
+        recTok("pName1", Some(pName1));
+        recTok("pName2", Some(pName2));
+        recTok("pModuleName", Some(pModuleName));
+        recInt("ifNotExists", ifNotExists);
+        return;
+    }
+    startTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists);
+    if (pParse.pNewTable == None) { return; }
+    let pTable = pParse.pNewTable.unwrap();
+    pTable.eTabType = TABTYP_VTAB;
+
+    addModuleArgument(pParse, pTable, nameFromToken(pModuleName));
+    addModuleArgument(pParse, pTable, None);
+    addModuleArgument(pParse, pTable, Some(pTable.zName));
+    pParse.sNameToken = Token(pParse.sNameToken.z, pParse.sNameToken.off,
+                              pModuleName.off + pModuleName.n - pParse.sNameToken.off);
+
+    # Creating a virtual table invokes the authorization callback twice. The first invocation, to obtain permission to
+    # INSERT a row into the sqlite_schema table, has already been made by sqlite3StartTable(). The second call, to
+    # obtain permission to create the table, is made now.
+    let iDb = schemaToIndex(db, pTable.pSchema);
+    authCheck(pParse, SQLITE_CREATE_VTABLE, Some(pTable.zName), pTable.azArg[0], Some(db.aDb[iDb].zDbSName));
+}
+
+# This routine takes the module argument that has been accumulating in pParse.sArg and appends it to the list of
+# arguments on the virtual table currently under construction in pParse.pNewTable.
+# C: addArgumentToVtab
+safe func addArgumentToVtab(pParse: Parse): void {
+    match (pParse.sArg) {
+        Some(sArg) => {
+            match (pParse.pNewTable) {
+                Some(pTab) => { addModuleArgument(pParse, pTab, Some(tokenText(sArg))); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# The parser calls this routine after the CREATE VIRTUAL TABLE statement has been completely parsed.
+# C: sqlite3VtabFinishParse
+pub safe func vtabFinishParse(pParse0: Parse, pEnd: Option[Token]): void {
+    let pParse = pParse0;
+    let db = pParse.db;                 # The database connection
+    if (recordsDdl(db)) {
+        recCall("sqlite3VtabFinishParse");
+        recTok("pEnd", pEnd);
+        return;
+    }
+    if (pParse.pNewTable == None) { return; }
+    let pTab = pParse.pNewTable.unwrap();   # The table being constructed
+    addArgumentToVtab(pParse);
+    pParse.sArg = None;
+    if (pTab.azArg.len() < 1) { return; }
+
+    # If the CREATE VIRTUAL TABLE statement is being entered for the first time (in other words if the virtual table is
+    # actually being created now instead of just being read out of sqlite_schema) then do additional initialization work
+    # and store the statement text in the sqlite_schema table.
+    if (db.initBusy == 0) {
+        mayAbort(pParse);
+
+        # Compute the complete text of the CREATE VIRTUAL TABLE statement
+        match (pEnd) {
+            Some(e) => {
+                pParse.sNameToken = Token(pParse.sNameToken.z, pParse.sNameToken.off,
+                                          e.off - pParse.sNameToken.off + e.n);
+            }
+            None => {}
+        }
+        let zStmt = ddlPrintf(pParse, "CREATE VIRTUAL TABLE %T", [PrintfArg.Text(tokenText(pParse.sNameToken))]);
+        let zSql = match (zStmt) { Some(z) => { PrintfArg.Text(z) } None => { PrintfArg.Null } };
+
+        # A slot for the record has already been allocated in the schema table. We just need to update that slot with
+        # all the information we've collected.
+        #
+        # The VM register number pParse->regRowid holds the rowid of an entry in the sqlite_schema table that was
+        # created for this vtab by sqlite3StartTable().
+        let iDb = schemaToIndex(db, pTab.pSchema);
+        nestedParse(pParse, "UPDATE %Q.sqlite_master SET type='table', name=%Q, tbl_name=%Q, rootpage=0, sql=%Q "
+                            + "WHERE rowid=#%d",
+                    [PrintfArg.Text(db.aDb[iDb].zDbSName), PrintfArg.Text(pTab.zName), PrintfArg.Text(pTab.zName),
+                     zSql, PrintfArg.Int(pParse.regRowid)]);
+        let v = getVdbe(pParse).unwrap();
+        changeCookie(pParse, iDb);
+
+        addOp0(v, OP_Expire);
+        let zWhere = ddlPrintf(pParse, "name=%Q AND sql=%Q", [PrintfArg.Text(pTab.zName), zSql]);
+        addParseSchemaOp(pParse, v, iDb, zWhere, 0);
+
+        pParse.nMem += 1;
+        let iReg = pParse.nMem;
+        loadString(v, iReg, pTab.zName);
+        addOp2(v, OP_VCreate, iDb, iReg);
+    } else {
+        # If we are rereading the sqlite_schema table create the in-memory record of the table.
+        markAllShadowTablesOf(db, pTab);
+        pTab.pSchema.unwrap().tblHash.insert(pTab.zName, Some(pTab));
+        pParse.pNewTable = None;
+    }
+}
+
+# The parser calls this routine when it sees the first token of an argument to the module name in a CREATE VIRTUAL TABLE
+# statement.
+# C: sqlite3VtabArgInit
+pub safe func vtabArgInit(pParse0: Parse): void {
+    let pParse = pParse0;
+    if (recordsDdl(pParse.db)) {
+        recCall("sqlite3VtabArgInit");
+        return;
+    }
+    addArgumentToVtab(pParse);
+    pParse.sArg = None;
+}
+
+# The parser calls this routine for each token after the first token in an argument to the module name in a CREATE
+# VIRTUAL TABLE statement.
+# C: sqlite3VtabArgExtend
+pub safe func vtabArgExtend(pParse0: Parse, p: Token): void {
+    let pParse = pParse0;
+    if (recordsDdl(pParse.db)) {
+        recCall("sqlite3VtabArgExtend");
+        recTok("p", Some(p));
+        return;
+    }
+    match (pParse.sArg) {
+        None => { pParse.sArg = Some(p); }
+        Some(a) => { pParse.sArg = Some(Token(a.z, a.off, p.off + p.n - a.off)); }
+    }
+}
+
+# Table pTab is a virtual table. If it the virtual table implementation exists and has an xShadowName method, then loop
+# over all other ordinary tables within the same schema looking for shadow tables of pTab, and mark any shadow tables
+# seen using the TF_Shadow flag.
+# C: sqlite3MarkAllShadowTablesOf (build.c)
+safe func markAllShadowTablesOf(db: Sqlite3, pTab: Table): void {
+    match (db.aModule.find(pTab.azArg[0].unwrap())) {
+        Some(pMod) => {
+            if (pMod.pModule.iVersion < 3 || !pMod.pModule.hasShadowName) { return; }
+        }
+        None => { return; }
+    }
+    let pSchema = pTab.pSchema.unwrap();
+    var k = pSchema.tblHash.firstElem();
+    while (k >= 0) {
+        let pOther = pSchema.tblHash.elemData(k);
+        k = pSchema.tblHash.nextElem(k);
+        if (!isOrdinaryTable(pOther)) { continue; }
+        if ((pOther.tabFlags & TF_Shadow) != 0) { continue; }
+        if (shadowNameOf(db, pTab, pOther.zName)) {
+            pOther.tabFlags = pOther.tabFlags | TF_Shadow;
+        }
+    }
+}
+
+# What vtabCallConstructor gives back beside the result code: the error message (C: pzErr).
+class CtorErr {
+    pub var z: Option[list[uint8]] = None;
+
+    pub new() {}
+}
+
+# Invoke a virtual table constructor: xCreate, or xConnect without bCreate.
+# C: vtabCallConstructor
+safe func vtabCallConstructor(db0: Sqlite3, pTab0: Table, pMod0: ModuleDef, bCreate: bool, pzErr0: CtorErr): int {
+    let db = db0;
+    let pTab = pTab0;
+    let pMod = pMod0;
+    let pzErr = pzErr0;
+
+    # Check that the virtual-table is not already being initialized
+    var pCtx = db.pVtabCtx;
+    while (pCtx != None) {
+        let c = pCtx.unwrap();
+        if (c.pTab == pTab) {
+            pzErr.z = dbMPrintf(db, "vtable constructor called recursively: %s", [PrintfArg.Text(pTab.zName)]);
+            return SQLITE_LOCKED;
+        }
+        pCtx = c.pPrior;
+    }
+
+    let zModuleName = pTab.zName;
+    let pVTable = VTable(pMod, db.disconnect);
+    pVTable.eVtabRisk = SQLITE_VTABRISK_Normal;
+
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    pTab.azArg[1] = Some(db.aDb[iDb].zDbSName);
+
+    # Invoke the virtual table constructor
+    let sCtx = VtabCtx(pVTable, pTab);
+    let pPrior = db.pVtabCtx;
+    sCtx.pPrior = pPrior;
+    db.pVtabCtx = Some(sCtx);
+    pTab.nTabRef += 1;
+    var azArg: list[list[uint8]] = [];
+    for (i in 0..pTab.azArg.len()) {
+        azArg.push(match (pTab.azArg[i]) { Some(z) => { z } None => { [] } });
+    }
+    let pOut = VtabOut();
+    let m = vtabModule(pMod.pModule);
+    var rc = SQLITE_OK;
+    if (bCreate && !pMod.pModule.createIsConnect) {
+        rc = m.create(db, azArg, pOut);
+    } else {
+        rc = m.connect(db, azArg, pOut);
+    }
+    deleteTable(Some(pTab));
+    db.pVtabCtx = pPrior;
+    if (rc == SQLITE_NOMEM) { oomFault(db); }
+
+    if (rc != SQLITE_OK) {
+        match (pOut.zErr) {
+            Some(z) => { pzErr.z = dbMPrintf(db, "%s", [PrintfArg.Text(z)]); }
+            None => {
+                pzErr.z = dbMPrintf(db, "vtable constructor failed: %s", [PrintfArg.Text(zModuleName)]);
+            }
+        }
+    } else {
+        # A correct vtab constructor must allocate the sqlite3_vtab object if successful.
+        let pVtab = pOut.pVtab.unwrap();
+        pVtab.nRef = 0;
+        pVtab.zErrMsg = None;
+        pVtab.pModule = Some(pMod.pModule);
+        pVTable.pVtab = Some(pVtab);
+        pMod.nRefModule += 1;
+        pVTable.nRef = 1;
+        if (!sCtx.bDeclared) {
+            pzErr.z = dbMPrintf(db, "vtable constructor did not declare schema: %s", [PrintfArg.Text(zModuleName)]);
+            vtabUnlock(pVTable);
+            rc = SQLITE_ERROR;
+        } else {
+            # If everything went according to plan, link the new VTable structure to pTab. Then loop through the
+            # columns of the table to see if any of them contain the token "hidden". If so, set the Column
+            # COLFLAG_HIDDEN flag and remove the token from the type string.
+            pTab.pVTable = Some(pVTable);
+            hideColumns(pTab);
+        }
+    }
+    return rc;
+}
+
+# Marks the columns of the virtual table pTab whose type contains the token "hidden", and removes it from their types.
+# C: vtabCallConstructor, its loop over the columns
+safe func hideColumns(pTab0: Table): void {
+    let pTab = pTab0;
+    var oooHidden = 0;
+    for (iCol in 0..pTab.aCol.len()) {
+        let pCol = pTab.aCol[iCol];
+        let zType = columnType(pCol, []);
+        let nType = zType.len();
+        var i = 0;
+        while (i < nType) {
+            if (i + 6 <= nType && strNICmp(textBytes("hidden"), zType[i : i + 6], 6) == 0
+                && (i == 0 || zType[i - 1] == 0x20) && (i + 6 == nType || zType[i + 6] == 0x20)) {
+                break;
+            }
+            i += 1;
+        }
+        if (i < nType) {
+            let nDel = if (i + 6 < nType) { 7 } else { 6 };
+            var z = zType[0 : i] + zType[i + nDel : nType];
+            if (z.len() == i && i > 0) {
+                z = zType[0 : i - 1];
+            }
+            pCol.zCnType = z;
+            pCol.colFlags = pCol.colFlags | COLFLAG_HIDDEN;
+            pTab.tabFlags = pTab.tabFlags | TF_HasHidden;
+            oooHidden = TF_OOOHidden;
+        } else {
+            pTab.tabFlags = pTab.tabFlags | oooHidden;
+        }
+    }
+}
+
+# The error message of a constructor that failed, left in pParse.
+# C: sqlite3ErrorMsg(pParse, "%s", zErr)
+safe func ctorError(pParse: Parse, pErr: CtorErr): void {
+    match (pErr.z) {
+        Some(z) => { errorMsg(pParse, "%s", [PrintfArg.Text(z)]); }
+        None => { errorMsg(pParse, "%s", [PrintfArg.Null]); }
+    }
+}
+
+# This function is invoked by the parser to call the xConnect() method of the virtual table pTab. If an error occurs, an
+# error code is returned and an error left in pParse.
+#
+# This call is a no-op if table pTab is not a virtual table.
+# C: sqlite3VtabCallConnect
+pub safe func vtabCallConnect(pParse0: Parse, pTab: Table): int {
+    let pParse = pParse0;
+    let db = pParse.db;
+    if (getVTable(pTab) != None) {
+        return SQLITE_OK;
+    }
+
+    # Locate the required virtual table module
+    let zMod = pTab.azArg[0].unwrap();
+    match (db.aModule.find(zMod)) {
+        None => {
+            errorMsg(pParse, "no such module: %s", [PrintfArg.Text(zMod)]);
+            return SQLITE_ERROR;
+        }
+        Some(pMod) => {
+            let pErr = CtorErr();
+            let rc = vtabCallConstructor(db, pTab, pMod, false, pErr);
+            if (rc != SQLITE_OK) {
+                ctorError(pParse, pErr);
+                pParse.rc = rc;
+            }
+            return rc;
+        }
+    }
+}
+
+# This function is invoked by the vdbe to call the xCreate method of the virtual table named zTab in database iDb.
+#
+# Returns the result code and, if an error occurs, an English language description of the error.
+# C: sqlite3VtabCallCreate
+pub safe func vtabCallCreate(db: Sqlite3, iDb: int, zTab: list[uint8]): (int, Option[list[uint8]]) {
+    let pTab = findTable(db, zTab, Some(db.aDb[iDb].zDbSName)).unwrap();
+
+    # Locate the required virtual table module
+    let zMod = pTab.azArg[0].unwrap();
+    let pModOpt = db.aModule.find(zMod);
+
+    # If the module has been registered and includes a Create method, invoke it now. If the module has not been
+    # registered, return an error. Otherwise, do nothing.
+    var bNone = true;
+    match (pModOpt) {
+        Some(pMod) => { bNone = !pMod.pModule.hasCreate || !pMod.pModule.hasDestroy; }
+        None => {}
+    }
+    if (bNone) {
+        return (SQLITE_ERROR, dbMPrintf(db, "no such module: %s", [PrintfArg.Text(zMod)]));
+    }
+    let pErr = CtorErr();
+    let rc = vtabCallConstructor(db, pTab, pModOpt.unwrap(), true, pErr);
+    if (rc == SQLITE_OK) {
+        addToVTrans(db, getVTable(pTab).unwrap());
+    }
+    return (rc, pErr.z);
+}
+
+# This function is used to set the schema of a virtual table. It is only valid to call this function from within the
+# xCreate() or xConnect() of a virtual table module.
+# C: sqlite3_declare_vtab
+pub safe func declareVtab(db0: Sqlite3, zCreateTable: list[uint8]): int {
+    let db = db0;
+    var rc = SQLITE_OK;
+
+    # Verify that the first two keywords in the CREATE TABLE statement really are "CREATE" and "TABLE". If this is not
+    # the case, then sqlite3_declare_vtab() is being misused.
+    let z = fromList(zCreateTable);
+    var off = 0;
+    let aKeyword: list[int] = [TK_CREATE, TK_TABLE];
+    for (i in 0..2) {
+        var tokenType = TK_SPACE;
+        while (tokenType == TK_SPACE) {
+            let r = hookGetToken(z, off);
+            off += r.0;
+            tokenType = r.1;
+        }
+        if (tokenType != aKeyword[i]) {
+            errorWithMsg(db, SQLITE_ERROR, Some(textBytes("syntax error")));
+            return SQLITE_ERROR;
+        }
+    }
+
+    var bMisuse = true;
+    match (db.pVtabCtx) {
+        Some(c) => { bMisuse = c.bDeclared; }
+        None => {}
+    }
+    if (bMisuse) {
+        dbError(db, SQLITE_MISUSE);
+        return SQLITE_MISUSE;
+    }
+    let pCtx = db.pVtabCtx.unwrap();
+    let pTab = pCtx.pTab;
+
+    let sParse = Parse(db);
+    parseObjectInit(sParse);
+    sParse.eParseMode = PARSE_MODE_DECLARE_VTAB;
+    sParse.disableTriggers = 1;
+    # We should never be able to reach this point while loading the schema. Nevertheless, defend against that (turn off
+    # db->init.busy) in case a bug arises.
+    let initBusy = db.initBusy;
+    db.initBusy = 0;
+    sParse.nQueryLoop = 1;
+    if (hookRunParser(sParse, z, 0) == SQLITE_OK) {
+        if (pTab.aCol.len() == 0) {
+            let pNew = sParse.pNewTable.unwrap();
+            pTab.aCol = pNew.aCol;
+            pTab.nNVCol = pTab.nCol();
+            pTab.tabFlags = pTab.tabFlags | (pNew.tabFlags & (TF_WithoutRowid | TF_NoVisibleRowid));
+            pNew.aCol = [];
+            if (!hasRowid(pNew) && pCtx.pVTable.pMod.pModule.hasUpdate
+                && primaryKeyIndex(pNew).unwrap().nKeyCol != 1) {
+                # WITHOUT ROWID virtual tables must either be read-only (xUpdate==0) or else must have a single-column
+                # PRIMARY KEY
+                rc = SQLITE_ERROR;
+            }
+            match (pNew.pIndex) {
+                Some(pIdx) => {
+                    pTab.pIndex = Some(pIdx);
+                    pNew.pIndex = None;
+                    pIdx.pTable = Some(pTab);
+                }
+                None => {}
+            }
+        }
+        pCtx.bDeclared = true;
+    } else {
+        errorWithMsg(db, SQLITE_ERROR, sParse.zErrMsg);
+        rc = SQLITE_ERROR;
+    }
+    sParse.eParseMode = PARSE_MODE_NORMAL;
+
+    match (sParse.pVdbe) {
+        Some(v) => { vdbeFinalize(v); }
+        None => {}
+    }
+    deleteTable(sParse.pNewTable);
+    sParse.pNewTable = None;
+    parseObjectReset();
+    db.initBusy = initBusy;
+
+    rc = apiExit(db, rc);
+    return rc;
+}
+
+# This function is invoked by the vdbe to call the xDestroy method of the virtual table named zTab in database iDb. This
+# occurs when a DROP TABLE is mentioned.
+#
+# This call is a no-op if zTab is not a virtual table.
+# C: sqlite3VtabCallDestroy
+pub safe func vtabCallDestroy(db: Sqlite3, iDb: int, zTab: list[uint8]): int {
+    var rc = SQLITE_OK;
+    let pTab = findTable(db, zTab, Some(db.aDb[iDb].zDbSName)).unwrap();
+    match (getVTable(pTab)) {
+        Some(p) => {
+            let pVtab = p.pVtab.unwrap();
+            if (pVtab.nRef > 0) {
+                return SQLITE_LOCKED;
+            }
+            pTab.nTabRef += 1;
+            if (p.pMod.pModule.hasDestroy) {
+                rc = vtabMethods(pVtab).destroy(pVtab);
+            } else {
+                rc = vtabMethods(pVtab).disconnect(pVtab);
+            }
+            # Remove the sqlite3_vtab* from the aVTrans[] array, if applicable
+            if (rc == SQLITE_OK) {
+                p.pVtab = None;
+                pTab.pVTable = None;
+                vtabUnlock(p);
+            }
+            deleteTable(Some(pTab));
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Make sure virtual table pTab is contained in the pParse->apVirtualLock[] array so that an OP_VBegin will get generated
+# for it. Add pTab to the array if it is missing. If pTab is already in the array, this routine is a no-op.
+# C: sqlite3VtabMakeWritable
+pub safe func vtabMakeWritable(pParse: Parse, pTab: Table): void {
+    let pToplevel = parseToplevel(pParse);
+    for (i in 0..pToplevel.apVtabLock.len()) {
+        if (pTab == pToplevel.apVtabLock[i]) { return; }
+    }
+    pToplevel.apVtabLock.push(pTab);
+}
+
+# Check to see if virtual table module pMod can be have an eponymous virtual table instance. If it can, create one if
+# one does not already exist. Return true if either the eponymous virtual table instance exists when this routine
+# returns or if an attempt to create it failed and an error message was left in pParse.
+#
+# An eponymous virtual table instance is one that is named after its module, and more importantly, does not require a
+# CREATE VIRTUAL TABLE statement in order to come into existence. Eponymous virtual table instances always exist. They
+# cannot be DROP-ed.
+#
+# Any virtual table module for which xConnect and xCreate are the same method can have an eponymous virtual table
+# instance.
+# C: sqlite3VtabEponymousTableInit
+pub safe func vtabEponymousTableInit(pParse: Parse, pMod0: ModuleDef): bool {
+    let pMod = pMod0;
+    let pModule = pMod.pModule;
+    let db = pParse.db;
+    if (pMod.pEpoTab != None) { return true; }
+    if (pModule.hasCreate && !pModule.createIsConnect) { return false; }
+    let pTab = Table();
+    pTab.zName = pMod.zName;
+    pMod.pEpoTab = Some(pTab);
+    pTab.nTabRef = 1;
+    pTab.eTabType = TABTYP_VTAB;
+    pTab.pSchema = Some(db.aDb[0].pSchema);
+    pTab.iPKey = -1;
+    pTab.tabFlags = pTab.tabFlags | TF_Eponymous;
+    addModuleArgument(pParse, pTab, Some(pTab.zName));
+    addModuleArgument(pParse, pTab, None);
+    addModuleArgument(pParse, pTab, Some(pTab.zName));
+    let pErr = CtorErr();
+    let rc = vtabCallConstructor(db, pTab, pMod, false, pErr);
+    if (rc != SQLITE_OK) {
+        ctorError(pParse, pErr);
+        vtabEponymousTableClear(pMod);
+    }
+    return true;
+}
+
+# Erase the eponymous virtual table instance associated with virtual table module pMod, if it exists.
+# C: sqlite3VtabEponymousTableClear
+pub safe func vtabEponymousTableClear(pMod0: ModuleDef): void {
+    let pMod = pMod0;
+    match (pMod.pEpoTab) {
+        Some(pTab) => {
+            # Mark the table as Ephemeral prior to deleting it, so that the sqlite3DeleteTable() routine will know that
+            # it is not stored in the schema.
+            pTab.tabFlags = pTab.tabFlags | TF_Ephemeral;
+            deleteTable(Some(pTab));
+            pMod.pEpoTab = None;
+        }
+        None => {}
+    }
+}
+
+# Call from within the xCreate() or xConnect() methods to provide the SQLite core with additional information about the
+# behavior of the virtual table being implemented: x is the argument of SQLITE_VTAB_CONSTRAINT_SUPPORT.
+# C: sqlite3_vtab_config
+pub safe func vtabConfig(db: Sqlite3, op: int, x: int): int {
+    let rc = vtabConfigSet(db, op, x);
+    if (rc != SQLITE_OK) { dbError(db, rc); }
+    return rc;
 }

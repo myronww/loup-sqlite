@@ -6,11 +6,11 @@
 # last two through sqlite.compile.hooks.
 #
 # The statements are coded while sqlite.compile.build's setDdlCode is on; otherwise the parser's calls are recorded
-# (decision 0006). Virtual tables wait for E23.
+# (decision 0006).
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DELETE, SQLITE_DROP_TABLE, SQLITE_DROP_TEMP_TABLE,
                            SQLITE_DROP_VIEW, SQLITE_DROP_TEMP_VIEW, SQLITE_DROP_INDEX, SQLITE_DROP_TEMP_INDEX,
-                           SQLITE_REINDEX);
+                           SQLITE_REINDEX, SQLITE_DROP_VTABLE);
 from sqlite.db import (schemaToIndex, schemaTableName);
 from sqlite.parse.token import (Token);
 from sqlite.parse.context import (Parse, errorMsg, inSpecialParse);
@@ -21,7 +21,8 @@ from sqlite.compile.objects import (SrcList, Table, Index, Select, TF_Autoincrem
 from sqlite.compile.auth import (authCheck);
 from sqlite.compile.build import (recordsDdl, nestedParse, changeCookie, forceNotReadOnly, codeVerifyNamedSchema,
                                   readSchema, findTable, findIndex, locateTableItem, twoPartName, beginWriteOperation,
-                                  multiWrite, uniqueConstraint, readOnlyShadowTables, viewResetAll, deleteTable);
+                                  multiWrite, uniqueConstraint, readOnlyShadowTables, viewResetAll, deleteTable,
+                                  viewGetColumnNames);
 from sqlite.compile.callback import (findCollSeq);
 from sqlite.compile.cursor import (tableLock, keyInfoOfIndex, openTable);
 from sqlite.compile.dml import (tableAffinity);
@@ -34,14 +35,15 @@ from sqlite.compile.wherecode import (srcItemLabel);
 from sqlite.vdbe.opcodes import (OP_Destroy, OP_DropTable, OP_DropIndex, OP_SorterOpen, OP_OpenRead, OP_OpenWrite,
                                  OP_Rewind, OP_SorterInsert, OP_Next, OP_Clear, OP_SorterSort, OP_SorterCompare,
                                  OP_SorterData, OP_SeekEnd, OP_IdxInsert, OP_SorterNext, OP_Close, OP_InitCoroutine,
-                                 OP_Yield, OP_MakeRecord, OP_NewRowid, OP_Insert);
+                                 OP_Yield, OP_MakeRecord, OP_NewRowid, OP_Insert, OP_VBegin, OP_VDestroy);
 from sqlite.vdbe.record import (keyInfoRef);
 from sqlite.vdbe.vdbeaux import (addOp1, addOp2, addOp3, addOp4, addOp4Int, addOp4KeyInfo, changeP5, currentAddr,
-                                 jumpHere, vdbeGoto, mayAbort, endCoroutine);
+                                 jumpHere, vdbeGoto, mayAbort, endCoroutine, addOp0);
 from sqlite.util.bytes import (textBytes);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.util.treeview import (recCall, recInt, recTok, recSrcList);
 from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vtab.vtab import (getVTable);
 
 # ---- CREATE TABLE ... AS SELECT ----
 
@@ -181,12 +183,16 @@ safe func clearStatTables(pParse: Parse, iDb: int, zType: string, zName: list[ui
 }
 
 # Generate code to drop a table.
-# C: sqlite3CodeDropTable (the OP_VBegin and OP_VDestroy of a virtual table come with E23)
+# C: sqlite3CodeDropTable
 pub safe func codeDropTable(pParse: Parse, pTab: Table, iDb: int, isAView: bool): void {
     let db = pParse.db;
     let pDb = db.aDb[iDb];
     let v = getVdbe(pParse).unwrap();
     beginWriteOperation(pParse, 1, iDb);
+
+    if (isVirtual(pTab)) {
+        addOp0(v, OP_VBegin);
+    }
 
     # Drop all triggers associated with the table being dropped. Code is generated to remove entries from sqlite_schema
     # and/or sqlite_temp_schema if required.
@@ -214,6 +220,10 @@ pub safe func codeDropTable(pParse: Parse, pTab: Table, iDb: int, isAView: bool)
     }
 
     # Remove the table entry from SQLite's internal schema and modify the schema cookie.
+    if (isVirtual(pTab)) {
+        addOp4(v, OP_VDestroy, iDb, 0, 0, Some(pTab.zName), 0);
+        mayAbort(pParse);
+    }
     addOp4(v, OP_DropTable, iDb, 0, 0, Some(pTab.zName), 0);
     changeCookie(pParse, iDb);
     viewResetAll(db, iDb);
@@ -240,7 +250,7 @@ func tableMayNotBeDropped(pParse: Parse, pTab: Table): bool {
 
 # This routine is called to do the work of a DROP TABLE statement, or with bView (C: LOCATE_VIEW) of a DROP VIEW. pName
 # is the name of the table to be dropped.
-# C: sqlite3DropTable (a virtual table comes with E23)
+# C: sqlite3DropTable
 pub safe func dropTable(pParse: Parse, pNameOpt: Option[SrcList], bView: int, noErr: int): void {
     let db0 = pParse.db;
     let db = db0;
@@ -275,20 +285,25 @@ pub safe func dropTable(pParse: Parse, pNameOpt: Option[SrcList], bView: int, no
     }
     let pTab = pTabOpt.unwrap();
     let iDb = schemaToIndex(db, pTab.pSchema);
-    if (isVirtual(pTab)) {
-        panic("sqlite.compile.ddl: dropping a virtual table comes with E23");
+    # If pTab is a virtual table, call ViewGetColumnNames() to ensure it is initialized.
+    if (isVirtual(pTab) && viewGetColumnNames(pParse, pTab) != 0) {
+        return;
     }
     let zDb = db.aDb[iDb].zDbSName;
     if (authCheck(pParse, SQLITE_DELETE, Some(schemaTableName(iDb)), None, Some(zDb)) != 0) {
         return;
     }
     var code = 0;
+    var zArg2: Option[list[uint8]] = None;
     if (bView != 0) {
         code = if (iDb == 1) { SQLITE_DROP_TEMP_VIEW } else { SQLITE_DROP_VIEW };
+    } else if (isVirtual(pTab)) {
+        code = SQLITE_DROP_VTABLE;
+        zArg2 = Some(getVTable(pTab).unwrap().pMod.zName);
     } else {
         code = if (iDb == 1) { SQLITE_DROP_TEMP_TABLE } else { SQLITE_DROP_TABLE };
     }
-    if (authCheck(pParse, code, Some(pTab.zName), None, Some(zDb)) != 0) {
+    if (authCheck(pParse, code, Some(pTab.zName), zArg2, Some(zDb)) != 0) {
         return;
     }
     if (authCheck(pParse, SQLITE_DELETE, Some(pTab.zName), None, Some(zDb)) != 0) {
