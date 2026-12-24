@@ -153,9 +153,9 @@ outside `os/` and `mutex/` never imports `io.*`, `system.*` or `sync.*`. That ke
 one mutex implementation (decision 0001).
 
 Threads (decision 0016): a function that C guards with `sqlite3_mutex_enter(db->mutex)` starts with
-`mutexEnter(db.mutex); defer mutexLeave(db.mutex);`. A module variable that is written after `initialize()` needs a mutex around its reads as
-well, even where C would need none, if it holds an object, list or string: keep state in the connection or the parse.
-An object behind an interface gets its class back with `as` (`p as MemPage`).
+`mutexEnter(db.mutex); defer mutexLeave(db.mutex);`. A module variable that is written after `initialize()` needs a
+mutex around its reads as well, even where C would need none, if it holds an object, list or string: keep state in the
+connection or the parse. An object behind an interface gets its class back with `as` (`p as MemPage`).
 
 The VFS is two interfaces of `sqlite.os.os` (decision 0008): `VfsMethods`, the methods of an `Sqlite3Vfs`, and
 `OsFile`, what an open file can do, held by the caller's `Sqlite3File` (`pMethods` is `None` while it is not open).

@@ -40,8 +40,8 @@ byte lists and reference counting.
 
 Left out, as they have no use here: `sqlite3_free_table`, `sqlite3_free_filename`, `sqlite3_malloc` and its kind,
 `sqlite3_database_file_object`, the memory alarm, `sqlite3_thread_cleanup`, `sqlite3_global_recover`;
-`sqlite3_unlock_notify` (`SQLITE_ENABLE_UNLOCK_NOTIFY` is off); `sqlite3_load_extension` (`SQLITE_OMIT_LOAD_EXTENSION`); and
-the UTF-16 forms of printf.
+`sqlite3_unlock_notify` (`SQLITE_ENABLE_UNLOCK_NOTIFY` is off); `sqlite3_load_extension`
+(`SQLITE_OMIT_LOAD_EXTENSION`); and the UTF-16 forms of printf.
 
 ## Consequences
 
