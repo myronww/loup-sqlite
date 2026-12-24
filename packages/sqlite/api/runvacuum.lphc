@@ -1,0 +1,299 @@
+@mode(host.native)
+
+# sqlite.api.runvacuum: what the opcode OP_Vacuum does, of vacuum.c (SQLite 3.46.0; E22 s1): execSql, execSqlF and
+# sqlite3RunVacuum. The interpreter calls it through a hook that sqlite.api.open's initialize installs, because it
+# prepares and runs statements. sqlite.compile.vacuum codes the statement.
+#
+# An error message is returned with the result code (C: *pzErrMsg). Left out: the trace callbacks (sqlite3_trace_v2,
+# E24), which C turns off (db->mTrace).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_MISUSE, SQLITE_ROW, SQLITE_DONE, SQLITE_TEXT,
+                           SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE);
+from sqlite.db import (Sqlite3, SQLITE_WriteSchema, SQLITE_IgnoreChecks, SQLITE_ForeignKeys, SQLITE_ReverseOrder,
+                       SQLITE_Defensive, SQLITE_CountRows, DBFLAG_PreferBuiltin, DBFLAG_Vacuum, DBFLAG_VacuumInto);
+from sqlite.api.backup import (btreeCopyFile);
+from sqlite.btree.btreeint import (Btree, dbBtree, BTREE_SCHEMA_VERSION, BTREE_DEFAULT_CACHE_SIZE, BTREE_TEXT_ENCODING,
+                                   BTREE_USER_VERSION, BTREE_APPLICATION_ID);
+from sqlite.btree.btree import (btreePager, btreeGetRequestedReserve, btreeSetCacheSize, btreeSetSpillSize,
+                                btreeSetPagerFlags, btreeBeginTransaction, btreeSetPageSize, btreeGetPageSize,
+                                btreeSetAutoVacuum, btreeGetAutoVacuum, btreeGetMeta, btreeUpdateMeta, btreeCommit,
+                                btreeClose);
+from sqlite.compile.build import (resetAllSchemasOfConnection);
+from sqlite.compile.prepare import (PrepareOut, prepareV2, errMsg);
+from sqlite.os.os import (IntOut, osFileSize);
+from sqlite.pager.pager import (PAGER_SYNCHRONOUS_OFF, PAGER_FLAGS_MASK, PAGER_CACHESPILL, PAGER_JOURNALMODE_WAL,
+                                pagerIsMemdb, pagerFile, pagerGetJournalMode);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, dbMPrintf);
+from sqlite.vdbe.vdbe import (step, finalize, installVacuumHook);
+from sqlite.vdbe.vdbeapi import (columnText, valueTextBytes);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+# The error message that sqlite3RunVacuum gives back (C: *pzErrMsg)
+class ErrOut {
+    pub var z: Option[list[uint8]] = None;
+    pub new() {}
+}
+
+# True if z begins with zPrefix, which has 3 characters.
+func begins(z: list[uint8], zPrefix: string): bool {
+    return z.len() >= 3 && z[0 : 3] == textBytes(zPrefix);
+}
+
+# Execute zSql on database db.
+#
+# If zSql returns rows, then each row will have exactly one column.  (This will only happen if zSql begins with
+# "SELECT".) Take each row of result and call execSql() again recursively.
+#
+# The execSqlF() routine does the same thing, except it accepts a format string as its third argument
+# C: execSql
+safe func execSql(db: Sqlite3, pzErrMsg0: ErrOut, zSql: list[uint8]): int {
+    let pzErrMsg = pzErrMsg0;
+    let pOut = PrepareOut();
+    var rc = prepareV2(db, fromList(zSql), 0, -1, pOut);
+    if (rc != SQLITE_OK) { return rc; }
+    match (pOut.pStmt) {
+        Some(pStmt) => {
+            rc = step(pStmt);
+            while (rc == SQLITE_ROW) {
+                # The secondary SQL must be one of CREATE TABLE, CREATE INDEX, or INSERT.  Historically there have been
+                # attacks that first corrupt the sqlite_schema.sql field with other kinds of statements then run VACUUM
+                # to get those statements to execute at inappropriate times.
+                match (columnText(pStmt, 0)) {
+                    Some(zSubSql) => {
+                        if (begins(zSubSql, "CRE") || begins(zSubSql, "INS")) {
+                            rc = execSql(db, pzErrMsg, zSubSql);
+                            if (rc != SQLITE_OK) { break; }
+                        }
+                    }
+                    None => {}
+                }
+                rc = step(pStmt);
+            }
+            if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+            if (rc != SQLITE_OK) {
+                pzErrMsg.z = Some(errMsg(db));
+            }
+            finalize(Some(pStmt));
+        }
+        None => {
+            # A comment or white space, which no caller gives. C: sqlite3_step(0) is SQLITE_MISUSE
+            rc = SQLITE_MISUSE;
+            pzErrMsg.z = Some(errMsg(db));
+        }
+    }
+    return rc;
+}
+
+# C: execSqlF
+safe func execSqlF(db: Sqlite3, pzErrMsg: ErrOut, zFormat: string, arg: PrintfArg): int {
+    match (dbMPrintf(db, zFormat, [arg])) {
+        Some(z) => { return execSql(db, pzErrMsg, z); }
+        None => {}
+    }
+    return SQLITE_NOMEM;
+}
+
+# This routine implements the OP_Vacuum opcode of the VDBE: it vacuums database iDb. If pOut is not None, it holds the
+# name of the file to write the results to (VACUUM INTO). The result code, and the error message if there is one.
+# C: sqlite3RunVacuum
+pub safe func runVacuum(db0: Sqlite3, iDb: int, pOut: Option[Mem]): (int, Option[list[uint8]]) {
+    let db = db0;
+    if (!db.autoCommit) {
+        # IMP: R-12218-18073
+        return (SQLITE_ERROR, Some(textBytes("cannot VACUUM from within a transaction")));
+    }
+    if (db.nVdbeActive > 1) {
+        # IMP: R-15610-35227
+        return (SQLITE_ERROR, Some(textBytes("cannot VACUUM - SQL statements in progress")));
+    }
+    let saved_openFlags = db.openFlags;
+    var zOut = PrintfArg.Text([]);          # Name of output file
+    match (pOut) {
+        Some(m) => {
+            if (valueType(m) != SQLITE_TEXT) {
+                return (SQLITE_ERROR, Some(textBytes("non-text filename")));
+            }
+            match (valueTextBytes(m)) {
+                Some(z) => { zOut = PrintfArg.Text(z); }
+                None => { zOut = PrintfArg.Null; }
+            }
+            db.openFlags = (db.openFlags & (bnot SQLITE_OPEN_READONLY)) | SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE;
+        }
+        None => {}
+    }
+
+    # Save the current value of the database flags so that it can be restored before returning. Then set the
+    # writable-schema flag, and disable CHECK and foreign key constraints.
+    let saved_flags = db.flags;
+    let saved_mDbFlags = db.mDbFlags;
+    let saved_nChange = db.nChange;
+    let saved_nTotalChange = db.nTotalChange;
+    db.flags = db.flags | SQLITE_WriteSchema | SQLITE_IgnoreChecks;
+    db.mDbFlags = db.mDbFlags | DBFLAG_PreferBuiltin | DBFLAG_Vacuum;
+    db.flags = db.flags & (bnot (SQLITE_ForeignKeys | SQLITE_ReverseOrder | SQLITE_Defensive | SQLITE_CountRows));
+
+    let pMain = dbBtree(db.aDb[iDb]);       # The database being vacuumed
+    let nDb = db.aDb.len();                 # Number of attached databases
+    let zErrMsg = ErrOut();
+    let rc = vacuumInto(db, zErrMsg, iDb, pMain, nDb, pOut != None, zOut, saved_openFlags);
+
+    # Restore the original value of db->flags
+    db.initIDb = 0;
+    db.mDbFlags = saved_mDbFlags;
+    db.flags = saved_flags;
+    db.nChange = saved_nChange;
+    db.nTotalChange = saved_nTotalChange;
+    btreeSetPageSize(pMain, -1, 0, 1);
+
+    # Currently there is an SQL level transaction open on the vacuum database. No locks are held on any other files
+    # (since the main file was committed at the btree level). So it safe to end the transaction by manually setting the
+    # autoCommit flag to true and detaching the vacuum database. The vacuum_db journal file is deleted when the pager is
+    # closed by the DETACH.
+    db.autoCommit = true;
+
+    if (db.aDb.len() > nDb) {
+        let pDb = db.aDb[nDb];              # Database to detach at end of vacuum
+        btreeClose(dbBtree(pDb));
+        pDb.pBt = None;
+        pDb.hasBt = false;
+    }
+
+    # This both clears the schemas and reduces the size of the db->aDb[] array.
+    resetAllSchemasOfConnection(db);
+
+    return (rc, zErrMsg.z);
+}
+
+# Attaches the database that the vacuumed content goes to, zOut, as database nDb, vacuums into it, and unless bInto (a
+# VACUUM INTO) copies it back to pMain.
+# C: a part of sqlite3RunVacuum, up to end_of_vacuum
+safe func vacuumInto(db0: Sqlite3, pzErrMsg0: ErrOut, iDb: int, pMain: Btree, nDb: int, bInto: bool, zOut: PrintfArg,
+                     saved_openFlags: int): int {
+    let db = db0;
+    let pzErrMsg = pzErrMsg0;
+    let zDbMain = PrintfArg.Text(db.aDb[iDb].zDbSName);     # Schema name of database to vacuum
+    let isMemDb = pagerIsMemdb(btreePager(pMain));          # True if vacuuming a :memory: database
+
+    # Attach the temporary database as 'vacuum_db'. The synchronous pragma can be set to 'off' for this file, as it is
+    # not recovered if a crash occurs anyway. The integrity of the database is maintained by a (possibly synchronous)
+    # transaction opened on the main database before sqlite3BtreeCopyFile() is called.
+    #
+    # An optimization would be to use a non-journaled pager. (Later:) I tried setting "PRAGMA
+    # vacuum_db.journal_mode=OFF" but that actually made the VACUUM run slower.  Very little journalling actually occurs
+    # when doing a vacuum since the vacuum_db is initially empty.  Only the journal header is written.  Apparently it
+    # takes more time to parse and run the PRAGMA to turn journalling off than it does to write the journal header file.
+    var rc = execSqlF(db, pzErrMsg, "ATTACH %Q AS vacuum_db", zOut);
+    db.openFlags = saved_openFlags;
+    if (rc != SQLITE_OK) { return rc; }
+    let pTemp = dbBtree(db.aDb[nDb]);                       # The temporary database we vacuum into
+    var pgflags = PAGER_SYNCHRONOUS_OFF;                    # sync flags for output db
+    if (bInto) {
+        let id = pagerFile(btreePager(pTemp));
+        let sz = IntOut();
+        if (id.pMethods != None && (osFileSize(id, sz) != SQLITE_OK || sz.v > 0)) {
+            pzErrMsg.z = Some(textBytes("output file already exists"));
+            return SQLITE_ERROR;
+        }
+        db.mDbFlags = db.mDbFlags | DBFLAG_VacuumInto;
+
+        # For a VACUUM INTO, the pager-flags are set to the same values as they are for the database being vacuumed,
+        # except that PAGER_CACHESPILL is always set.
+        pgflags = db.aDb[iDb].safety_level | (db.flags & PAGER_FLAGS_MASK);
+    }
+    var nRes = btreeGetRequestedReserve(pMain);     # Bytes of reserved space at the end of each page
+
+    btreeSetCacheSize(pTemp, db.aDb[iDb].pSchema.cache_size);
+    btreeSetSpillSize(pTemp, btreeSetSpillSize(pMain, 0));
+    btreeSetPagerFlags(pTemp, pgflags | PAGER_CACHESPILL);
+
+    # Begin a transaction and take an exclusive lock on the main database file. This is done before the
+    # sqlite3BtreeGetPageSize(pMain) call below, to ensure that we do not try to change the page-size on a WAL database.
+    rc = execSql(db, pzErrMsg, textBytes("BEGIN"));
+    if (rc != SQLITE_OK) { return rc; }
+    rc = btreeBeginTransaction(pMain, if (bInto) { 0 } else { 2 }, None);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Do not attempt to change the page size for a WAL database
+    if (pagerGetJournalMode(btreePager(pMain)) == PAGER_JOURNALMODE_WAL && !bInto) {
+        db.nextPagesize = 0;
+    }
+
+    if (btreeSetPageSize(pTemp, btreeGetPageSize(pMain), nRes, 0) != SQLITE_OK
+        || (!isMemDb && btreeSetPageSize(pTemp, db.nextPagesize, nRes, 0) != SQLITE_OK) || db.mallocFailed) {
+        return SQLITE_NOMEM;
+    }
+
+    btreeSetAutoVacuum(pTemp, if (db.nextAutovac >= 0) { db.nextAutovac } else { btreeGetAutoVacuum(pMain) });
+
+    # Query the schema of the main database. Create a mirror schema in the temporary database.
+    db.initIDb = nDb;                       # force new CREATE statements into vacuum_db
+    rc = execSqlF(db, pzErrMsg, "SELECT sql FROM \"%w\".sqlite_schema"
+                                + " WHERE type='table'AND name<>'sqlite_sequence'"
+                                + " AND coalesce(rootpage,1)>0", zDbMain);
+    if (rc != SQLITE_OK) { return rc; }
+    rc = execSqlF(db, pzErrMsg, "SELECT sql FROM \"%w\".sqlite_schema"
+                                + " WHERE type='index'", zDbMain);
+    if (rc != SQLITE_OK) { return rc; }
+    db.initIDb = 0;
+
+    # Loop through the tables in the main database. For each, do an "INSERT INTO vacuum_db.xxx SELECT * FROM main.xxx;"
+    # to copy the contents to the temporary database.
+    rc = execSqlF(db, pzErrMsg, "SELECT'INSERT INTO vacuum_db.'||quote(name)"
+                                + "||' SELECT*FROM\"%w\".'||quote(name)"
+                                + "FROM vacuum_db.sqlite_schema "
+                                + "WHERE type='table'AND coalesce(rootpage,1)>0", zDbMain);
+    db.mDbFlags = db.mDbFlags & (bnot DBFLAG_Vacuum);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Copy the triggers, views, and virtual tables from the main database over to the temporary database.  None of these
+    # objects has any associated storage, so all we have to do is copy their entries from the schema table.
+    rc = execSqlF(db, pzErrMsg, "INSERT INTO vacuum_db.sqlite_schema"
+                                + " SELECT*FROM \"%w\".sqlite_schema"
+                                + " WHERE type IN('view','trigger')"
+                                + " OR(type='table'AND rootpage=0)", zDbMain);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # At this point, there is a write transaction open on both the vacuum database and the main database. Assuming no
+    # error occurs, both transactions are closed by this block - the main database transaction by sqlite3BtreeCopyFile()
+    # and the other by an explicit call to sqlite3BtreeCommit().
+
+    # This array determines which meta meta values are preserved in the vacuum.  Even entries are the meta value number
+    # and odd entries are an increment to apply to the meta value after the vacuum. The increment is used to increase
+    # the schema cookie so that other connections to the same database will know to reread the schema.
+    let aCopy = [
+        BTREE_SCHEMA_VERSION, 1,            # Add one to the old schema cookie
+        BTREE_DEFAULT_CACHE_SIZE, 0,        # Preserve the default page cache size
+        BTREE_TEXT_ENCODING, 0,             # Preserve the text encoding
+        BTREE_USER_VERSION, 0,              # Preserve the user version
+        BTREE_APPLICATION_ID, 0             # Preserve the application id
+    ];
+
+    # Copy Btree meta values
+    let meta = IntOut();
+    for (i in 0..aCopy.len() // 2) {
+        # GetMeta() and UpdateMeta() cannot fail in this context because we already have page 1 loaded into cache and
+        # marked dirty.
+        btreeGetMeta(pMain, aCopy[2 * i], meta);
+        rc = btreeUpdateMeta(pTemp, aCopy[2 * i], (meta.v + aCopy[2 * i + 1]) & 0xffffffff);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+
+    if (!bInto) {
+        rc = btreeCopyFile(pMain, pTemp);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    rc = btreeCommit(pTemp);
+    if (rc != SQLITE_OK) { return rc; }
+    if (!bInto) {
+        btreeSetAutoVacuum(pMain, btreeGetAutoVacuum(pTemp));
+        nRes = btreeGetRequestedReserve(pTemp);
+        rc = btreeSetPageSize(pMain, btreeGetPageSize(pTemp), nRes, 1);
+    }
+    return rc;
+}
+
+# Installs OP_Vacuum's work in the interpreter (sqlite.api.open.initialize).
+pub safe func installVacuum(): void {
+    installVacuumHook(runVacuum);
+}

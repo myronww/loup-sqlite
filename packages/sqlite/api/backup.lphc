@@ -1,0 +1,620 @@
+@mode(host.native)
+
+# sqlite.api.backup: backup.c (SQLite 3.46.0; E22 s1): the sqlite3_backup_XXX() API functions, which copy a database
+# into another one while both are open, and sqlite3BtreeCopyFile, with which VACUUM copies its result back.
+#
+# Differences from C:
+# - The end of sqlite3_backup_step, which commits the copy, is a function of its own (backupCommit).
+# - The list of the backups of a source pager starts in the pager, which holds each as the interface PagerBackup
+#   (decision 0009): pagerBackupHead() gives the Backup back, as btreeOfDb does for a Btree (decision 0010).
+# Left out: the mutexes, and the connections that sqlite3_close_v2 leaves for sqlite3_backup_finish to close
+# (sqlite3LeaveMutexAndCloseZombie; E24).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY,
+                           SQLITE_NOTFOUND, SQLITE_DONE, SQLITE_IOERR_NOMEM, SQLITE_TXN_NONE, SQLITE_FCNTL_OVERWRITE);
+from sqlite.db import (Sqlite3, findDbName);
+from sqlite.api.main import (dbError, errorWithMsg);
+from sqlite.btree.btreeint import (Btree, btreeOfDb, TRANS_WRITE, BTS_PAGESIZE_FIXED);
+from sqlite.btree.btree import (btreePager, btreeGetPageSize, btreeSetPageSize, btreeTxnState, btreeLastPage,
+                                btreeBeginTransaction, btreeCommitPhaseOne, btreeCommitPhaseTwo, btreeNewDb,
+                                btreeUpdateMeta, btreeSetVersion, btreeRollback, PENDING_BYTE_PAGE);
+from sqlite.compile.build import (resetAllSchemasOfConnection);
+from sqlite.compile.expr import (openTempDatabase);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.os.os import (Sqlite3File, IntOut, FcntlArg, osFileSize, osTruncate, osWrite, osFileControl);
+from sqlite.pager.pager import (Pager, PagerBackup, DbPageOut, PAGER_GET_READONLY, PAGER_JOURNALMODE_WAL, pendingByte,
+                                pagerGet, pagerWrite, pagerUnref, pagerGetData, pagerGetExtra, pagerIsMemdb,
+                                pagerGetJournalMode, pagerFile, pagerPagecount, pagerCommitPhaseOne, pagerSync,
+                                pagerTruncateImage, pagerBackup, pagerSetBackup, pagerClearCache);
+from sqlite.parse.context import (Parse, parseObjectInit, parseObjectReset);
+from sqlite.util.bytes import (ByteBuf, copy, put4);
+from sqlite.util.printf import (PrintfArg, dbMPrintf);
+
+# C: sizeof(sqlite3_backup) on the oracle build
+const SIZEOF_BACKUP: int = 72;
+
+# Structure allocated for each backup operation.
+# C: struct sqlite3_backup
+pub class Backup implements PagerBackup {
+    pub var pDestDb: Option[Sqlite3] = None;   # Destination database handle
+    pub var pDest: Btree;                # Destination b-tree file
+    pub var iDestSchema: int = 0;        # Original schema cookie in destination
+    pub var bDestLocked: bool = false;   # True once a write-transaction is open on pDest
+
+    pub var iNext: int = 1;              # Page number of the next source page to copy
+    pub var pSrcDb: Sqlite3;             # Source database handle
+    pub var pSrc: Btree;                 # Source b-tree file
+
+    pub var rc: int = SQLITE_OK;         # Backup process error code
+
+    # These two variables are set by every call to backup_step(). They are read by calls to backup_remaining() and
+    # backup_pagecount().
+    pub var nRemaining: int = 0;         # Number of pages left to copy
+    pub var nPagecount: int = 0;         # Total number of pages to copy
+
+    pub var isAttached: bool = false;    # True once backup has been registered with pager
+    pub var pNext: Option[Backup] = None;   # Next backup associated with source pager
+    pub var charge: int = 0;             # What the object is charged (decision 0005)
+
+    pub new(pSrcDb: Sqlite3, pSrc: Btree, pDest: Btree) {
+        this.pSrcDb = pSrcDb;
+        this.pSrc = pSrc;
+        this.pDest = pDest;
+    }
+
+    # C: sqlite3BackupUpdate
+    pub modifier func update(iPage: int, aData: ByteBuf): void {
+        safe { backupUpdate(this, iPage, aData); }
+    }
+
+    # C: sqlite3BackupRestart
+    pub modifier func restart(): void {
+        safe { backupRestart(this); }
+    }
+
+    # Hands the Backup to pagerBackupHead. Not in C.
+    pub func reveal(): void {
+        safe { gRevealedBackup = Some(this); }
+    }
+}
+
+# Not in C: see Backup.reveal.
+var gRevealedBackup: Option[Backup] = None;
+
+# The first backup of the list of a source pager.
+# C: *sqlite3PagerBackupPtr(pPager)
+safe func pagerBackupHead(pPager: Pager): Option[Backup] {
+    gRevealedBackup = None;
+    match (pagerBackup(pPager)) {
+        Some(x) => { x.reveal(); }
+        None => {}
+    }
+    let r = gRevealedBackup;
+    gRevealedBackup = None;
+    return r;
+}
+
+# Makes p the first backup of the list of a source pager.
+# C: *sqlite3PagerBackupPtr(pPager) = p
+safe func setPagerBackupHead(pPager: Pager, p: Option[Backup]): void {
+    match (p) {
+        Some(x) => {
+            let o: Option[PagerBackup] = Some(x);
+            pagerSetBackup(pPager, o);
+        }
+        None => { pagerSetBackup(pPager, None); }
+    }
+}
+
+# Return the b-tree of database zDb (i.e. "main", "temp") in connection handle pDb. If such a database cannot be found,
+# return None and write an error message to pErrorDb.
+#
+# If the "temp" database is requested, it may need to be opened by this function. If an error occurs while doing so,
+# return None and write an error message to pErrorDb.
+# C: findBtree
+safe func findBtree(pErrorDb: Sqlite3, pDb: Sqlite3, zDb: Option[list[uint8]]): Option[Btree] {
+    let i = findDbName(pDb, zDb);
+
+    if (i == 1) {
+        let sParse = Parse(pDb);
+        parseObjectInit(sParse);
+        let bFail = openTempDatabase(sParse) != 0;
+        if (bFail) {
+            errorWithMsg(pErrorDb, sParse.rc, sParse.zErrMsg);
+        }
+        parseObjectReset();
+        if (bFail) {
+            return None;
+        }
+    }
+
+    if (i < 0) {
+        let zArg = match (zDb) { Some(z) => PrintfArg.Text(z), None => PrintfArg.Null };
+        errorWithMsg(pErrorDb, SQLITE_ERROR, dbMPrintf(pErrorDb, "unknown database %s", [zArg]));
+        return None;
+    }
+
+    return btreeOfDb(pDb.aDb[i]);
+}
+
+# Attempt to set the page size of the destination to match the page size of the source.
+# C: setDestPgsz
+safe func setDestPgsz(p: Backup): int {
+    return btreeSetPageSize(p.pDest, btreeGetPageSize(p.pSrc), 0, 0);
+}
+
+# Check that there is no open read-transaction on the b-tree passed as the second argument. If there is not, return
+# SQLITE_OK. Otherwise, if there is an open read-transaction, return SQLITE_ERROR and leave an error message in database
+# handle db.
+# C: checkReadTransaction
+safe func checkReadTransaction(db: Sqlite3, p: Btree): int {
+    if (btreeTxnState(Some(p)) != SQLITE_TXN_NONE) {
+        errorWithMsg(db, SQLITE_ERROR, dbMPrintf(db, "destination database is in use", []));
+        return SQLITE_ERROR;
+    }
+    return SQLITE_OK;
+}
+
+# Create an sqlite3_backup process to copy the contents of zSrcDb from connection handle pSrcDb to zDestDb in pDestDb.
+# If successful, return the new Backup.
+#
+# If an error occurs, None is returned and an error code and error message stored in database handle pDestDb.
+# C: sqlite3_backup_init
+pub safe func backupInit(pDestDb: Sqlite3, zDestDb: Option[list[uint8]], pSrcDb: Sqlite3,
+                         zSrcDb: Option[list[uint8]]): Option[Backup] {
+    # The user is required to ensure that no other thread accesses the destination handle for the duration of the backup
+    # operation. Any attempt to use the destination database connection while a backup is in progress may cause a
+    # malfunction.
+    if (pSrcDb == pDestDb) {
+        errorWithMsg(pDestDb, SQLITE_ERROR, dbMPrintf(pDestDb, "source and destination must be distinct", []));
+        return None;
+    }
+
+    # Allocate space for a new sqlite3_backup object...
+    # EVIDENCE-OF: R-64852-21591 The sqlite3_backup object is created by a call to sqlite3_backup_init() and is
+    # destroyed by a call to sqlite3_backup_finish().
+    let charge = memCharge(SIZEOF_BACKUP);
+    if (charge == 0) {
+        dbError(pDestDb, SQLITE_NOMEM);
+        return None;
+    }
+
+    # If the allocation succeeded, populate the new object.
+    let pSrc = findBtree(pDestDb, pSrcDb, zSrcDb);
+    let pDest = findBtree(pDestDb, pDestDb, zDestDb);
+    match (pSrc) {
+        Some(s0) => {
+            let s = s0;
+            match (pDest) {
+                Some(d) => {
+                    if (checkReadTransaction(pDestDb, d) == SQLITE_OK) {
+                        let p = Backup(pSrcDb, s, d);
+                        p.pDestDb = Some(pDestDb);
+                        p.charge = charge;
+                        s.nBackup += 1;
+                        return Some(p);
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    # One (or both) of the named databases did not exist or an OOM error was hit. Or there is a transaction open on the
+    # destination database. The error has already been written into the pDestDb handle. All that is left to do here is
+    # free the sqlite3_backup structure.
+    memRelease(charge);
+    return None;
+}
+
+# Argument rc is an SQLite error code. Return true if this error is considered fatal if encountered during a backup
+# operation. All errors are considered fatal except for SQLITE_BUSY and SQLITE_LOCKED.
+# C: isFatalError
+func isFatalError(rc: int): bool {
+    return rc != SQLITE_OK && rc != SQLITE_BUSY && rc != SQLITE_LOCKED;
+}
+
+# Parameter zSrcData points to a buffer containing the data for page iSrcPg from the source database. Copy this data
+# into the destination database. bUpdate is true for an update, false otherwise.
+# C: backupOnePage
+safe func backupOnePage(p: Backup, iSrcPg: int, zSrcData: ByteBuf, bUpdate: bool): int {
+    let pDestPager = btreePager(p.pDest);
+    let nSrcPgsz = btreeGetPageSize(p.pSrc);
+    let nDestPgsz = btreeGetPageSize(p.pDest);
+    let nCopy = if (nSrcPgsz < nDestPgsz) { nSrcPgsz } else { nDestPgsz };
+    let iEnd = iSrcPg * nSrcPgsz;
+    let iPending = PENDING_BYTE_PAGE(p.pDest.pBt.unwrap());
+    var rc = SQLITE_OK;
+
+    # This loop runs once for each destination page spanned by the source page. For each iteration, variable iOff is set
+    # to the byte offset of the destination page.
+    var iOff = iEnd - nSrcPgsz;
+    while (rc == SQLITE_OK && iOff < iEnd) {
+        let iDest = iOff / nDestPgsz + 1;
+        if (iDest != iPending) {
+            let pOut = DbPageOut();
+            rc = pagerGet(pDestPager, iDest, pOut, 0);
+            if (rc == SQLITE_OK) {
+                let pDestPg = pOut.p.unwrap();
+                rc = pagerWrite(pDestPg);
+                if (rc == SQLITE_OK) {
+                    let zDestData = pagerGetData(pDestPg);
+                    let oOut = iOff % nDestPgsz;
+
+                    # Copy the data from the source page into the destination page. Then clear the Btree layer
+                    # MemPage.isInit flag. Both this module and the pager code use this trick to invalidate the Btree
+                    # layers cached parse of the page.
+                    copy(edits: zDestData, oOut, zSrcData, iOff % nSrcPgsz, nCopy);
+                    match (pagerGetExtra(pDestPg)) {
+                        Some(x) => { x.clearInit(); }
+                        None => {}
+                    }
+                    if (iOff == 0 && !bUpdate) {
+                        put4(edits: zDestData, oOut + 28, btreeLastPage(p.pSrc));
+                    }
+                }
+            }
+            pagerUnref(pOut.p);
+        }
+        iOff += nDestPgsz;
+    }
+
+    return rc;
+}
+
+# If pFile is currently larger than iSize bytes, then truncate it to exactly iSize bytes. If pFile is not larger than
+# iSize bytes, then this function is a no-op.
+#
+# Return SQLITE_OK if everything is successful, or an SQLite error code if an error occurs.
+# C: backupTruncateFile
+safe func backupTruncateFile(pFile: Sqlite3File, iSize: int): int {
+    let iCurrent = IntOut();
+    var rc = osFileSize(pFile, iCurrent);
+    if (rc == SQLITE_OK && iCurrent.v > iSize) {
+        rc = osTruncate(pFile, iSize);
+    }
+    return rc;
+}
+
+# Register this backup object with the associated source pager for callbacks when pages are changed or the cache
+# invalidated.
+# C: attachBackupObject
+safe func attachBackupObject(p0: Backup): void {
+    let p = p0;
+    let pPager = btreePager(p.pSrc);
+    p.pNext = pagerBackupHead(pPager);
+    setPagerBackupHead(pPager, Some(p));
+    p.isAttached = true;
+}
+
+# Finishes the copy of the nSrcPage pages of the source into the destination, whose journal mode is destMode, and
+# commits it: SQLITE_DONE if all is well.
+# C: a part of sqlite3_backup_step, where rc is SQLITE_DONE after the last page
+safe func backupCommit(p: Backup, nSrcPage0: int, destMode: int, pgszSrc: int, pgszDest: int): int {
+    let pSrcPager = btreePager(p.pSrc);
+    let pDestPager = btreePager(p.pDest);
+    var nSrcPage = nSrcPage0;
+    var rc = SQLITE_OK;
+
+    # Update the schema version field in the destination database. This is to make sure that the schema-version really
+    # does change in the case where the source and destination databases have the same schema version.
+    if (nSrcPage == 0) {
+        rc = btreeNewDb(p.pDest);
+        nSrcPage = 1;
+    }
+    if (rc == SQLITE_OK) {
+        rc = btreeUpdateMeta(p.pDest, 1, (p.iDestSchema + 1) & 0xffffffff);
+    }
+    if (rc == SQLITE_OK) {
+        match (p.pDestDb) {
+            Some(d) => { resetAllSchemasOfConnection(d); }
+            None => {}
+        }
+        if (destMode == PAGER_JOURNALMODE_WAL) {
+            rc = btreeSetVersion(p.pDest, 2);
+        }
+    }
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Set nDestTruncate to the final number of pages in the destination database. The complication here is that the
+    # destination page size may be different to the source page size.
+    #
+    # If the source page size is smaller than the destination page size, round up. In this case the call to
+    # sqlite3OsTruncate() below will fix the size of the file. However it is important to call
+    # sqlite3PagerTruncateImage() here so that any pages in the destination file that lie beyond the nDestTruncate page
+    # mark are journalled by PagerCommitPhaseOne() before they are destroyed by the file truncation.
+    if (pgszSrc < pgszDest) {
+        let ratio = pgszDest / pgszSrc;
+        let iPending = PENDING_BYTE_PAGE(p.pDest.pBt.unwrap());
+        var nDestTruncate = (nSrcPage + ratio - 1) / ratio;
+        if (nDestTruncate == iPending) {
+            nDestTruncate -= 1;
+        }
+
+        # If the source page-size is smaller than the destination page-size, two extra things may need to happen:
+        #
+        #   * The destination may need to be truncated, and
+        #
+        #   * Data stored on the pages immediately following the pending-byte page in the source database may need to be
+        #     copied into the destination database.
+        let iSize = pgszSrc * nSrcPage;
+        let pFile = pagerFile(pDestPager);
+
+        # This block ensures that all data required to recreate the original database has been stored in the journal for
+        # pDestPager and the journal synced to disk. So at this point we may safely modify the database file in any way,
+        # knowing that if a power failure occurs, the original database will be reconstructed from the journal file.
+        let nDstPage = pagerPagecount(pDestPager);
+        var iPg = nDestTruncate;
+        while (rc == SQLITE_OK && iPg <= nDstPage) {
+            if (iPg != iPending) {
+                let pOut = DbPageOut();
+                rc = pagerGet(pDestPager, iPg, pOut, 0);
+                if (rc == SQLITE_OK) {
+                    rc = pagerWrite(pOut.p.unwrap());
+                    pagerUnref(pOut.p);
+                }
+            }
+            iPg += 1;
+        }
+        if (rc == SQLITE_OK) {
+            rc = pagerCommitPhaseOne(pDestPager, None, true);
+        }
+
+        # Write the extra pages and truncate the database file as required
+        let iEnd = if (pendingByte() + pgszDest < iSize) { pendingByte() + pgszDest } else { iSize };
+        var iOff = pendingByte() + pgszSrc;
+        while (rc == SQLITE_OK && iOff < iEnd) {
+            let pOut = DbPageOut();
+            rc = pagerGet(pSrcPager, iOff / pgszSrc + 1, pOut, 0);
+            if (rc == SQLITE_OK) {
+                rc = osWrite(pFile, pagerGetData(pOut.p.unwrap()), 0, pgszSrc, iOff);
+            }
+            pagerUnref(pOut.p);
+            iOff += pgszSrc;
+        }
+        if (rc == SQLITE_OK) {
+            rc = backupTruncateFile(pFile, iSize);
+        }
+
+        # Sync the database file to disk.
+        if (rc == SQLITE_OK) {
+            rc = pagerSync(pDestPager, None);
+        }
+    } else {
+        pagerTruncateImage(pDestPager, nSrcPage * (pgszSrc / pgszDest));
+        rc = pagerCommitPhaseOne(pDestPager, None, false);
+    }
+
+    # Finish committing the transaction to the destination database.
+    if (rc == SQLITE_OK) {
+        rc = btreeCommitPhaseTwo(p.pDest, 0);
+        if (rc == SQLITE_OK) { rc = SQLITE_DONE; }
+    }
+    return rc;
+}
+
+# Copy nPage pages from the source b-tree to the destination.
+# C: sqlite3_backup_step
+pub safe func backupStep(p0: Backup, nPage: int): int {
+    let p = p0;
+    var rc = p.rc;
+    if (isFatalError(rc)) { return rc; }
+    let pSrcPager = btreePager(p.pSrc);     # Source pager
+    let pDestPager = btreePager(p.pDest);   # Dest pager
+    var bCloseTrans = false;                # True if src db requires unlocking
+
+    # If the source pager is currently in a write-transaction, return SQLITE_BUSY immediately.
+    if (p.pDestDb != None && p.pSrc.pBt.unwrap().inTransaction == TRANS_WRITE) {
+        rc = SQLITE_BUSY;
+    } else {
+        rc = SQLITE_OK;
+    }
+
+    # If there is no open read-transaction on the source database, open one now. If a transaction is opened here, then
+    # it will be closed before this function exits.
+    if (rc == SQLITE_OK && btreeTxnState(Some(p.pSrc)) == SQLITE_TXN_NONE) {
+        rc = btreeBeginTransaction(p.pSrc, 0, None);
+        bCloseTrans = true;
+    }
+
+    # If the destination database has not yet been locked (i.e. if this is the first call to backup_step() for the
+    # current backup operation), try to set its page size to the same as the source database. This is especially
+    # important on ZipVFS systems, as in that case it is not possible to create a database file that uses one page size
+    # by writing to it with another.
+    if (!p.bDestLocked && rc == SQLITE_OK && setDestPgsz(p) == SQLITE_NOMEM) {
+        rc = SQLITE_NOMEM;
+    }
+
+    # Lock the destination database, if it is not locked already.
+    if (rc == SQLITE_OK && !p.bDestLocked) {
+        let iSchema = IntOut();
+        rc = btreeBeginTransaction(p.pDest, 2, Some(iSchema));
+        p.iDestSchema = iSchema.v & 0xffffffff;
+        if (rc == SQLITE_OK) { p.bDestLocked = true; }
+    }
+
+    # Do not allow backup if the destination database is in WAL mode and the page sizes are different between source and
+    # destination
+    let pgszSrc = btreeGetPageSize(p.pSrc);
+    let pgszDest = btreeGetPageSize(p.pDest);
+    let destMode = pagerGetJournalMode(pDestPager);
+    if (rc == SQLITE_OK && (destMode == PAGER_JOURNALMODE_WAL || pagerIsMemdb(pDestPager)) && pgszSrc != pgszDest) {
+        rc = SQLITE_READONLY;
+    }
+
+    # Now that there is a read-lock on the source database, query the source pager for the number of pages in the
+    # database.
+    let nSrcPage = btreeLastPage(p.pSrc);
+    let iPending = PENDING_BYTE_PAGE(p.pSrc.pBt.unwrap());
+    var ii = 0;
+    while ((nPage < 0 || ii < nPage) && p.iNext <= nSrcPage && rc == SQLITE_OK) {
+        let iSrcPg = p.iNext;                   # Source page number
+        if (iSrcPg != iPending) {
+            let pOut = DbPageOut();             # Source page object
+            rc = pagerGet(pSrcPager, iSrcPg, pOut, PAGER_GET_READONLY);
+            if (rc == SQLITE_OK) {
+                rc = backupOnePage(p, iSrcPg, pagerGetData(pOut.p.unwrap()), false);
+                pagerUnref(pOut.p);
+            }
+        }
+        p.iNext += 1;
+        ii += 1;
+    }
+    if (rc == SQLITE_OK) {
+        p.nPagecount = nSrcPage;
+        p.nRemaining = nSrcPage + 1 - p.iNext;
+        if (p.iNext > nSrcPage) {
+            rc = backupCommit(p, nSrcPage, destMode, pgszSrc, pgszDest);
+        } else if (!p.isAttached) {
+            attachBackupObject(p);
+        }
+    }
+
+    # If bCloseTrans is true, then this function opened a read transaction on the source database. Close the read
+    # transaction here. There is no need to check the return values of the btree methods here, as "committing" a
+    # read-only transaction cannot fail.
+    if (bCloseTrans) {
+        btreeCommitPhaseOne(p.pSrc, None);
+        btreeCommitPhaseTwo(p.pSrc, 0);
+    }
+
+    if (rc == SQLITE_IOERR_NOMEM) {
+        rc = SQLITE_NOMEM;
+    }
+    p.rc = rc;
+    return rc;
+}
+
+# Release all resources associated with an sqlite3_backup* handle.
+# C: sqlite3_backup_finish
+pub safe func backupFinish(pBackup: Option[Backup]): int {
+    match (pBackup) {
+        Some(p) => { return finishOne(p); }
+        None => {}
+    }
+    return SQLITE_OK;
+}
+
+# C: sqlite3_backup_finish, for a backup that is not NULL
+safe func finishOne(p0: Backup): int {
+    let p = p0;
+    let pSrc = p.pSrc;
+
+    # Detach this backup from the source pager.
+    if (p.pDestDb != None) {
+        pSrc.nBackup -= 1;
+    }
+    if (p.isAttached) {
+        let pPager = btreePager(pSrc);
+        var pPrev: Option[Backup] = None;
+        var pAt = pagerBackupHead(pPager);
+        while (pAt != Some(p)) {
+            pPrev = pAt;
+            pAt = pAt.unwrap().pNext;
+        }
+        match (pPrev) {
+            Some(q0) => {
+                let q = q0;
+                q.pNext = p.pNext;
+            }
+            None => { setPagerBackupHead(pPager, p.pNext); }
+        }
+        p.pNext = None;
+        p.isAttached = false;
+    }
+
+    # If a transaction is still open on the Btree, roll it back.
+    btreeRollback(p.pDest, SQLITE_OK, 0);
+
+    # Set the error code of the destination database handle.
+    let rc = if (p.rc == SQLITE_DONE) { SQLITE_OK } else { p.rc };
+    match (p.pDestDb) {
+        Some(d) => { dbError(d, rc); }
+        None => {}
+    }
+    # EVIDENCE-OF: R-64852-21591 The sqlite3_backup object is created by a call to sqlite3_backup_init() and is
+    # destroyed by a call to sqlite3_backup_finish().
+    memRelease(p.charge);
+    p.charge = 0;
+    return rc;
+}
+
+# Return the number of pages still to be backed up as of the most recent call to sqlite3_backup_step().
+# C: sqlite3_backup_remaining
+pub func backupRemaining(p: Backup): int {
+    return p.nRemaining;
+}
+
+# Return the total number of pages in the source database as of the most recent call to sqlite3_backup_step().
+# C: sqlite3_backup_pagecount
+pub func backupPagecount(p: Backup): int {
+    return p.nPagecount;
+}
+
+# This function is called after the contents of page iPage of the source database have been modified. If page iPage has
+# already been copied into the destination database, then the data written to the destination is now invalidated. The
+# destination copy of iPage needs to be updated with the new data before the backup operation is complete.
+# C: backupUpdate
+safe func backupUpdate(pBackup: Backup, iPage: int, aData: ByteBuf): void {
+    var at: Option[Backup] = Some(pBackup);
+    while (at != None) {
+        let p = at.unwrap();
+        if (!isFatalError(p.rc) && iPage < p.iNext) {
+            # The backup process p has already copied page iPage. But now it has been modified by a transaction on the
+            # source pager. Copy the new data into the backup.
+            let rc = backupOnePage(p, iPage, aData, true);
+            if (rc != SQLITE_OK) {
+                p.rc = rc;
+            }
+        }
+        at = p.pNext;
+    }
+}
+
+# Restart the backup process. This is called when the pager layer detects that the database has been modified by an
+# external database connection. In this case there is no way of knowing which of the pages that have been copied into
+# the destination database are still valid and which are not, so the entire process needs to be restarted.
+# C: sqlite3BackupRestart
+safe func backupRestart(pBackup: Backup): void {
+    var at: Option[Backup] = Some(pBackup);
+    while (at != None) {
+        let p = at.unwrap();
+        p.iNext = 1;
+        at = p.pNext;
+    }
+}
+
+# Copy the complete content of pBtFrom into pBtTo.  A transaction must be active for both files.
+#
+# The size of file pTo may be reduced by this operation. If anything goes wrong, the transaction on pTo is rolled back.
+# If successful, the transaction is committed before returning.
+# C: sqlite3BtreeCopyFile
+pub safe func btreeCopyFile(pTo: Btree, pFrom: Btree): int {
+    let pFd = pagerFile(btreePager(pTo));       # File descriptor for database pTo
+    if (pFd.pMethods != None) {
+        let nByte = FcntlArg();
+        nByte.i = btreeGetPageSize(pFrom) * btreeLastPage(pFrom);
+        let rc = osFileControl(pFd, SQLITE_FCNTL_OVERWRITE, nByte);
+        if (rc != SQLITE_OK && rc != SQLITE_NOTFOUND) { return rc; }
+    }
+
+    # Set up an sqlite3_backup object. sqlite3_backup.pDestDb must be set to None. This is used by the implementations
+    # of sqlite3_backup_step() and sqlite3_backup_finish() to detect that they are being called from this function, not
+    # directly by the user.
+    let b = Backup(pFrom.db, pFrom, pTo);
+
+    # 0x7FFFFFFF is the hard limit for the number of pages in a database file. By passing this as the number of pages to
+    # copy to sqlite3_backup_step(), we can guarantee that the copy finishes within a single call (unless an error
+    # occurs).
+    backupStep(b, 0x7FFFFFFF);
+
+    let rc = finishOne(b);
+    if (rc == SQLITE_OK) {
+        let pBt = pTo.pBt.unwrap();
+        pBt.btsFlags = pBt.btsFlags & (bnot BTS_PAGESIZE_FIXED);
+    } else {
+        pagerClearCache(btreePager(pTo));
+    }
+    return rc;
+}

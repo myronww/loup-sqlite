@@ -30,8 +30,9 @@ the mapping instead of a buffer of its own.
 3. **Callbacks are closures:** the busy handler is `fn(): int` (C's function and its argument), the page
    reinitializer `fn(PgHdr): void`, the cache's stress callback `fn(PgHdr): int` capturing the pager. `xGet`
    (the routine that fetches a page) is a number naming the routine.
-4. **The backup** is the interface `PagerBackup` (`update`, `restart`), which backup.c's port implements;
-   `sqlite3PagerBackupPtr` becomes a getter and a setter.
+4. **The backup** is the interface `PagerBackup` (`update`, `restart`), which backup.c's port
+   (`sqlite.api.backup`) implements; `sqlite3PagerBackupPtr` becomes a getter and a setter. Its `reveal` gives
+   that module its own class back, as decision 0010 does for the b-tree.
 5. **The WAL:** the pager's WAL code is ported now, against `sqlite.pager.wal`. Until wal.c is ported (E07)
    that module only declares the functions and stops the program if one runs. No WAL is opened before then
    without an explicit `journal_mode=WAL`, which `sqlite3PagerOpenWal` only allows on a VFS with shared memory
@@ -52,8 +53,8 @@ the mapping instead of a buffer of its own.
    b-tree never makes) and under AddressSanitizer. Some cases are sweeps: a scenario run once for every call it
    makes to the VFS, with that call failing, and once for each of a series of heap limits. A command that may
    not follow a failure (writing a page that could not be fetched, committing outside a transaction) is skipped
-   by a rule that the oracle and the test share. The pages a pager hands to a backup are compared when backup.c
-   is ported; the oracle only shows when a backup is restarted. The VFS can also make one file control fail,
+   by a rule that the oracle and the test share. The pages a pager hands to a backup are compared by
+   `backup.cases` (E22); this oracle only shows when a backup is restarted. The VFS can also make one file control fail,
    answer that a file was moved, treat a name as a symbolic link and let a file vanish when it is looked for,
    each on command.
 

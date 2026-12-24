@@ -41,7 +41,7 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `compile/` | resolve.c, walker.c, expr.c, callback.c, auth.c, build.c, prepare.c, alter.c, attach.c, insert.c, update.c, delete.c, upsert.c, select.c, window.c, where*.c, trigger.c, fkey.c, analyze.c, vacuum.c, pragma.c | E12 to E22 |
 | `funcs/` | func.c (as `core`), date.c, json.c (`func` is a Loup keyword, so it can name neither a directory nor a module) | E19, E20 |
 | `vtab/` | vtab.c, dbstat.c, dbpage.c, vdbevtab.c | E22, E23 |
-| `api/` | main.c, legacy.c, table.c, backup.c, and the idiomatic Loup API | E24 |
+| `api/` | main.c, legacy.c, table.c, backup.c, the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
 | `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST

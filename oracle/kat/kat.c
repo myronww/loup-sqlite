@@ -8298,6 +8298,7 @@ static void katAttach(void){
 ** sqlite3_close) on the VFS "kv". The script's lines are printed after "> "; a line that begins with "@" is a command,
 ** and the lines between two commands are SQL, whose results follow it, up to a line ".":
 **   @open N FILE    opens connection N (0 to 9) and makes it the current one
+**   @openv N F FILE the same with sqlite3_open_v2 and the flags F
 **   @use N          makes connection N the current one, if it is there
 **   @close N        closes it
 **   @prep K SQL     prepares statement K (0 to 9)      @step K   steps it once     @reset K, @fin K
@@ -8314,6 +8315,10 @@ static void katAttach(void){
 **   @tz 0|1|2       what localtime_r gives: nothing (as at the start), or the time in a made-up zone (ksLocaltime)
 **   @enc 1|2|3      the text encoding of a database that is not there yet: UTF-8, UTF-16le or UTF-16be
 **   @win F N SQL    the aggregate F over a window of N rows that moves over the rows of SQL (ksWindow)
+**   @backup I D:NAME S:NAME  starts backup I, to database NAME of connection D from database NAME of connection S;
+**   @bstep I N      copies N pages of it, or all if N is -1 (the result, and the pages remaining and in all);
+**   @bfin I         ends it
+**   @pending N      puts the pending byte of every file at N; 0 puts it back at 0x40000000
 **   @heap N         no more than N bytes over what is in use now may be allocated; 0 removes the limit
 **   @vtab           gives the connection the modules of testvtab.h
 **   @vfail M N RC   makes the N-th call of the method M of these modules from here on fail with RC
@@ -8499,6 +8504,7 @@ static void ksSchema(sqlite3 *db){
     }
   }
 }
+static sqlite3_backup *ksBackup[4];
 static void ksCommand(char *zLine){
   char *a[4];
   int n = 0, i;
@@ -8520,6 +8526,12 @@ static void ksCommand(char *zLine){
     /* The port has no lookaside (decision 0005). It shows where a value is longer than SQLITE_LIMIT_LENGTH: OP_Column
     ** does not look at the limit if the register has room, and a slot has more than was asked for. */
     if( sqlite3_db_config(ksDb[i], SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0) ){ printf("lookaside is in use\n"); exit(2); }
+  }else if( strcmp(a[0], "@openv")==0 ){
+    int rc = sqlite3_open_v2(a[3], &ksDb[i], atoi(a[2]), 0);
+    if( ksDb[i]==0 ){ printf("no connection %d\n", rc); return; }
+    ksCur = i;
+    if( rc ) ksErr(ksDb[i], rc); else printf("open\n");
+    sqlite3_db_config(ksDb[i], SQLITE_DBCONFIG_LOOKASIDE, (void*)0, 0, 0);
   }else if( strcmp(a[0], "@use")==0 ){ if( ksDb[i] ) ksCur = i;
   }else if( strcmp(a[0], "@close")==0 ){
     int rc = sqlite3_close(ksDb[i]);
@@ -8606,6 +8618,20 @@ static void ksCommand(char *zLine){
   }else if( strcmp(a[0], "@tz")==0 ){
     ksZone = i;
     sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, i ? 2 : 1, ksLocaltime);
+  }else if( strcmp(a[0], "@backup")==0 ){
+    /* @backup I D:NAME S:NAME: backup I, to database NAME of connection D from database NAME of connection S */
+    sqlite3 *pD = ksDb[a[2][0]-'0'], *pS = ksDb[a[3][0]-'0'];
+    ksBackup[i] = sqlite3_backup_init(pD, &a[2][2], pS, &a[3][2]);
+    if( ksBackup[i] ) printf("backup\n"); else ksErr(pD, sqlite3_errcode(pD));
+  }else if( strcmp(a[0], "@bstep")==0 ){
+    int rc = sqlite3_backup_step(ksBackup[i], atoi(a[2]));
+    printf("bstep %d %d %d\n", rc, sqlite3_backup_remaining(ksBackup[i]), sqlite3_backup_pagecount(ksBackup[i]));
+  }else if( strcmp(a[0], "@bfin")==0 ){
+    sqlite3 *pD = ksBackup[i]->pDestDb;
+    ksErr(pD, sqlite3_backup_finish(ksBackup[i]));
+    ksBackup[i] = 0;
+  }else if( strcmp(a[0], "@pending")==0 ){
+    sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE, atoi(a[1])>0 ? atoi(a[1]) : 0x40000000);
   }else if( strcmp(a[0], "@heap")==0 ){
     sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
   }else if( strcmp(a[0], "@reset_db")==0 ){
