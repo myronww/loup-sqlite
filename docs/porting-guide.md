@@ -33,7 +33,7 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `util/` | util.c, utf.c, printf.c, hash.c, random.c, bitvec.c, rowset.c, complete.c, and the byte-buffer module `bytes` | E01 |
 | `mem/` | malloc.c, status.c, fault.c | E02 |
 | `os/` | os.c, os_unix.c, memdb.c, memjournal.c, and the Helios VFS | E03 |
-| `mutex/` | mutex.c, mutex_unix.c, mutex_noop.c, threads.c, notify.c | E04 |
+| `mutex/` | mutex.c, mutex_unix.c, mutex_noop.c, threads.c | E04 |
 | `pager/` | pcache.c, pcache1.c, pager.c, wal.c | E05, E06, E07 |
 | `btree/` | btree.c, btmutex.c | E08 |
 | `vdbe/` | vdbemem.c, vdbeaux.c, vdbe.c, vdbeapi.c, vdbesort.c, vdbetrace.c | E09, E10 |
@@ -152,6 +152,11 @@ The core calls the platform only through three interfaces: **VFS**, **mutex** an
 outside `os/` and `mutex/` never imports `io.*`, `system.*` or `sync.*`. That keeps the Helios port to one VFS and
 one mutex implementation (decision 0001).
 
+Threads (decision 0016): a function that C guards with `sqlite3_mutex_enter(db->mutex)` starts with
+`mutexEnter(db.mutex); defer mutexLeave(db.mutex);`. A module variable that is written after `initialize()` needs a mutex around its reads as
+well, even where C would need none, if it holds an object, list or string: keep state in the connection or the parse.
+An object behind an interface gets its class back with `as` (`p as MemPage`).
+
 The VFS is two interfaces of `sqlite.os.os` (decision 0008): `VfsMethods`, the methods of an `Sqlite3Vfs`, and
 `OsFile`, what an open file can do, held by the caller's `Sqlite3File` (`pMethods` is `None` while it is not open).
 Code above the VFS calls only the `os*` wrappers (`osRead`, `osLock`, `osFileControl`, ...), and gets results
@@ -186,6 +191,7 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
   Add a corpus script when a feature lands, and record its golden with the reference build.
 - **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same
   files natively and runs them. So a test file must also be valid `host.dual`: declarations only at module scope.
+  The tests in `tests/native/` and `tests/threads/` run natively only, the latter with `--runtime libos`.
 - **Every gate runs through `scripts/test.sh`**, which CI also runs.
 
 ## 9. Before a module is done

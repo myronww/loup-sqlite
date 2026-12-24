@@ -26,10 +26,10 @@ value is never NULL, so nothing in it says that a method is not there.
 4. **The data is below, the methods above.** `Sqlite3Vtab`, `Sqlite3Module`, `ModuleDef` (C's `Module`, a name that Loup
    keeps for itself) and `VTable` are in `sqlite.compile.objects`, and hold their methods as a `VtabRef`. `newVtab(m)`
    and `newVtabModule(m)` make one from an object with the methods; `vtabMethods(p)` and `vtabModule(p)` give it back,
-   by the double dispatch of decision 0010.
+   by a cast, as in decision 0010.
 5. **`IndexInfo` has the fields of `HiddenIndexInfo`** that the module's questions read (`sqlite3_vtab_distinct`,
-   `sqlite3_vtab_in`). The WHERE clause and the parse are behind `hidden`, a `VtabRef` that only `sqlite.compile.where`
-   reveals.
+   `sqlite3_vtab_in`). The WHERE clause and the parse are behind `hidden`, a `VtabRef` whose class only
+   `sqlite.compile.where` knows.
 6. **A table has at most one `VTable`.** C has a list of them, one for each connection that shares the schema; the build
    has no shared cache.
 7. **`xFindFunction` gives the name of an implementation** (decision 0007) and an integer as its user data.

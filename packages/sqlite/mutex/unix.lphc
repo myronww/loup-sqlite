@@ -1,0 +1,179 @@
+@mode(host.native)
+
+# Port of mutex_unix.c (SQLite 3.46.0 amalgamation): the mutexes of Linux on x86-64, and the threads of threads.c.
+# C's are pthread_mutex_t. Here a mutex is 64 bytes of mapped memory, whose address is the sqlite3_mutex* (decision
+# 0016): a futex lock (sqlite.mutex.futex), and the owner and the count of entrances of C's build with
+# SQLITE_HOMEGROWN_RECURSIVE_MUTEX, which this follows. sqlite.os.unix's osInit installs them. The interpreter does not
+# run them.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_NOMEM, SQLITE_MUTEX_RECURSIVE);
+from sqlite.util.rawmem import (load8, store8);
+from sqlite.mutex.futex import (listsCanBeShared, threadSelf, mapMemory, lockWord, tryLockWord, unlockWord);
+from sqlite.mutex.mutex import (MutexMethods, NOOP_MUTEX, installDefaultMutex);
+from sqlite.mutex.threads import (installThreadStart);
+
+# The fields of a mutex
+const M_LOCK: int = 0;     # The lock (C: mutex)
+const M_OWNER: int = 8;    # Thread that is within this mutex, 0 for none
+const M_NREF: int = 16;    # Number of entrances
+const M_ID: int = 24;      # Mutex type
+const M_NEXT: int = 32;    # The next free one, while it is free
+
+# A mutex has a cache line of its own, so that threads that use different ones do not slow each other down.
+const MUTEX_SIZE: int = 64;
+
+# Mutexes are made of slabs of memory, which stay mapped. The first line of the first slab has the lock of the list of
+# free mutexes and that list's head; the static mutexes follow (C: staticMutexes[]).
+const SLAB_SIZE: int = 0x10000;
+const N_STATIC: int = 12;
+const POOL_FREE: int = 8;
+
+var gPool: int = 0;
+
+# Puts the mutexes from address p up to pEnd into the list of free ones. The caller has the pool's lock.
+safe func addFree(p0: int, pEnd: int): void {
+    var p = p0;
+    while (p + MUTEX_SIZE <= pEnd) {
+        store8(p + M_NEXT, load8(gPool + POOL_FREE));
+        store8(gPool + POOL_FREE, p);
+        p += MUTEX_SIZE;
+    }
+}
+
+# Initialize and deinitialize the mutex subsystem. The first call must not run in two threads at a time (osInit sees to
+# that).
+# C: pthreadMutexInit
+safe func unixMutexInit(): int {
+    if (gPool != 0) { return SQLITE_OK; }
+    let p = mapMemory(SLAB_SIZE);
+    if (p == 0) { return SQLITE_NOMEM; }
+    gPool = p;
+    addFree(p + (1 + N_STATIC) * MUTEX_SIZE, p + SLAB_SIZE);
+    return SQLITE_OK;
+}
+
+# C: pthreadMutexEnd
+func unixMutexEnd(): int { return SQLITE_OK; }
+
+# This routine allocates a new mutex and returns it, or finds a static one. If it returns 0 that means that a mutex
+# could not be allocated.
+# C: pthreadMutexAlloc
+safe func unixMutexAlloc(id: int): int {
+    if (id > SQLITE_MUTEX_RECURSIVE) {
+        return if (id - 2 < N_STATIC) { gPool + (id - 1) * MUTEX_SIZE } else { 0 };
+    }
+    lockWord(gPool);
+    if (load8(gPool + POOL_FREE) == 0) {
+        let pSlab = mapMemory(SLAB_SIZE);
+        if (pSlab != 0) { addFree(pSlab, pSlab + SLAB_SIZE); }
+    }
+    let p = load8(gPool + POOL_FREE);
+    if (p != 0) { store8(gPool + POOL_FREE, load8(p + M_NEXT)); }
+    unlockWord(gPool);
+    if (p != 0) {
+        store8(p + M_LOCK, 0);
+        store8(p + M_OWNER, 0);
+        store8(p + M_NREF, 0);
+        store8(p + M_ID, id);
+    }
+    return p;
+}
+
+# This routine deallocates a previously allocated mutex.
+# C: pthreadMutexFree
+safe func unixMutexFree(p: int): void {
+    if (p == NOOP_MUTEX) { return; }
+    lockWord(gPool);
+    addFree(p, p + MUTEX_SIZE);
+    unlockWord(gPool);
+}
+
+# Whether this thread is within the recursive mutex p. Only this thread writes its own number into M_OWNER, so the
+# answer is right whatever the others do at the time.
+safe func reentered(p: int, me: int): bool {
+    return load8(p + M_OWNER) == me && load8(p + M_ID) == SQLITE_MUTEX_RECURSIVE;
+}
+
+# The unixMutexEnter() and unixMutexTry() routines attempt to enter a mutex. If another thread is already within the
+# mutex, unixMutexEnter() will block and unixMutexTry() will return SQLITE_BUSY. The unixMutexTry() interface returns
+# SQLITE_OK upon successful entry. Mutexes created using SQLITE_MUTEX_RECURSIVE can be entered multiple times by the
+# same thread. In such cases the mutex must be exited an equal number of times before another thread can enter. A thread
+# that tries to enter any other kind of mutex more than once waits for ever.
+# C: pthreadMutexEnter
+safe func unixMutexEnter(p: int): void {
+    if (p == NOOP_MUTEX) { return; }
+    let me = threadSelf();
+    if (reentered(p, me)) {
+        store8(p + M_NREF, load8(p + M_NREF) + 1);
+        return;
+    }
+    lockWord(p + M_LOCK);
+    store8(p + M_OWNER, me);
+    store8(p + M_NREF, 1);
+}
+
+# C: pthreadMutexTry
+safe func unixMutexTry(p: int): int {
+    if (p == NOOP_MUTEX) { return SQLITE_OK; }
+    let me = threadSelf();
+    if (reentered(p, me)) {
+        store8(p + M_NREF, load8(p + M_NREF) + 1);
+        return SQLITE_OK;
+    }
+    if (!tryLockWord(p + M_LOCK)) { return SQLITE_BUSY; }
+    store8(p + M_OWNER, me);
+    store8(p + M_NREF, 1);
+    return SQLITE_OK;
+}
+
+# The unixMutexLeave() routine exits a mutex that was previously entered by the same thread.
+# C: pthreadMutexLeave
+safe func unixMutexLeave(p: int): void {
+    if (p == NOOP_MUTEX) { return; }
+    let nRef = load8(p + M_NREF) - 1;
+    store8(p + M_NREF, nRef);
+    if (nRef == 0) {
+        store8(p + M_OWNER, 0);
+        unlockWord(p + M_LOCK);
+    }
+}
+
+# C: pthreadMutexHeld
+safe func unixMutexHeld(p: int): bool {
+    return p == NOOP_MUTEX || load8(p + M_OWNER) == threadSelf();
+}
+
+# C: pthreadMutexNotheld
+safe func unixMutexNotheld(p: int): bool {
+    return p == NOOP_MUTEX || load8(p + M_OWNER) != threadSelf();
+}
+
+# Runs f in a thread of its own. What it returns waits for the thread's end and gives f's result.
+# C: pthread_create, pthread_join
+safe func unixThreadStart(f0: fn(): int): fn(): int {
+    let f = f0;
+    let h = Thread.spawnWith(func() => f());
+    return func() => h.join();
+}
+
+# Installs these mutexes and threads as the platform's, if the runtime lets threads share lists: otherwise the ones that
+# do nothing stay, as in a C build without threads (SQLITE_THREADSAFE=0), and the sorter's tasks run one after the
+# other. SQLITE_NOMEM if there is no memory for the static mutexes.
+# C: sqlite3DefaultMutex
+pub safe func installUnixMutex(): int {
+    if (!listsCanBeShared()) { return SQLITE_OK; }
+    if (unixMutexInit() != SQLITE_OK) { return SQLITE_NOMEM; }
+    let m = MutexMethods();
+    m.xMutexInit = unixMutexInit;
+    m.xMutexEnd = unixMutexEnd;
+    m.xMutexAlloc = unixMutexAlloc;
+    m.xMutexFree = unixMutexFree;
+    m.xMutexEnter = unixMutexEnter;
+    m.xMutexTry = unixMutexTry;
+    m.xMutexLeave = unixMutexLeave;
+    m.xMutexHeld = unixMutexHeld;
+    m.xMutexNotheld = unixMutexNotheld;
+    installDefaultMutex(m);
+    installThreadStart(unixThreadStart);
+    return SQLITE_OK;
+}

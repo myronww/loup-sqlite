@@ -15,8 +15,9 @@
 # Memory (decision 0005) is charged as C allocates it, with C's sizes on our oracle build (x86-64): a PCache1
 # with its PGroup, the hash table (8 bytes a slot), the bulk allocation and each page line (page, extra space and
 # PgHdr1), so that heap limits act as in C. SQLITE_CONFIG_PAGECACHE's buffer is not real memory here: its slots
-# are counted, uncharged, as C's are. The mutexes come with E04; sqlite3PcacheReleaseMemory needs
-# SQLITE_ENABLE_MEMORY_MANAGEMENT, which the oracle build lacks.
+# are counted, uncharged, as C's are. A PGroup needs no mutex, as in C's build: with mutexes each cache has its own,
+# which only the thread uses that has the connection. sqlite3PcacheReleaseMemory needs SQLITE_ENABLE_MEMORY_MANAGEMENT,
+# which the oracle build lacks.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_STATUS_PAGECACHE_USED, SQLITE_STATUS_PAGECACHE_OVERFLOW,
                            SQLITE_STATUS_PAGECACHE_SIZE);
@@ -24,6 +25,8 @@ from sqlite.util.bytes import (ByteBuf, fromList);
 from sqlite.mem.malloc import (memCharge, memRelease, heapNearlyFull);
 from sqlite.mem.status import (statusUp, statusDown, statusHighwater);
 from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
+from sqlite.consts import (SQLITE_MUTEX_STATIC_PMEM);
+from sqlite.mutex.mutex import (coreMutex, staticMutex, mutexEnter, mutexLeave);
 from sqlite.pager.pcache import (PcachePage, PcacheInstance, PcacheModule);
 
 # The size of a PgHdr1 on the oracle build, part of every page line. C: ROUND8(sizeof(PgHdr1))
@@ -117,11 +120,10 @@ var gNFreeSlot: int = 0;              # Number of unused pcache slots
 var gUnderPressure: bool = false;     # True if low on PAGECACHE memory
 
 # The configuration pcache1 reads. C: sqlite3GlobalConfig.pPage (whether a buffer was given), szPage, nPage,
-# bCoreMutex (SQLITE_DEFAULT_PCACHE_INITSZ is 20; the core mutexes are on unless SQLITE_CONFIG_SINGLETHREAD)
+# (SQLITE_DEFAULT_PCACHE_INITSZ is 20)
 var gCfgBuffer: bool = false;
 var gCfgSzPage: int = 0;
 var gCfgNPage: int = 20;
-var gCfgCoreMutex: bool = true;
 
 # SQLITE_CONFIG_PAGECACHE: n page lines of sz bytes in a buffer the application gives (hasBuffer), or with no
 # buffer a bulk allocation of n pages per cache (of -1024*n bytes if n is negative). Takes effect at the next
@@ -130,12 +132,6 @@ pub safe func configPagecache(hasBuffer: bool, sz: int, n: int): void {
     gCfgBuffer = hasBuffer;
     gCfgSzPage = sz;
     gCfgNPage = n;
-}
-
-# Whether the core mutexes are on: SQLITE_CONFIG_SINGLETHREAD turns them off, SQLITE_CONFIG_MULTITHREAD and
-# _SERIALIZED on. Takes effect at the next initialization.
-pub safe func configCoreMutex(on: bool): void {
-    gCfgCoreMutex = on;
 }
 
 # Drops a SQLITE_CONFIG_PAGECACHE buffer that cannot be used: none given, lines under 512 bytes, or no lines.
@@ -168,22 +164,35 @@ pub safe func pcacheBufferSetup(): void {
     }
 }
 
+# Mutex for accessing the slots' counts and the PAGECACHE status counters.
+# C: pcache1.mutex, sqlite3Pcache1Mutex
+safe func pcache1Mutex(): int {
+    return staticMutex(SQLITE_MUTEX_STATIC_PMEM);
+}
+
 # Memory for a page line of nByte bytes: from a SQLITE_CONFIG_PAGECACHE slot if one is free and large enough
 # (SLOT), else charged (the size charged). 0 if out of memory.
 # C: pcache1Alloc
 safe func pcache1Alloc(nByte: int): int {
-    if (nByte <= gSzSlot && gNFreeSlot > 0) {
-        gNFreeSlot -= 1;
-        gUnderPressure = gNFreeSlot < gNReserve;
-        statusHighwater(SQLITE_STATUS_PAGECACHE_SIZE, nByte);
-        statusUp(SQLITE_STATUS_PAGECACHE_USED, 1);
-        return SLOT;
+    if (nByte <= gSzSlot) {
+        mutexEnter(pcache1Mutex());
+        let bSlot = gNFreeSlot > 0;
+        if (bSlot) {
+            gNFreeSlot -= 1;
+            gUnderPressure = gNFreeSlot < gNReserve;
+            statusHighwater(SQLITE_STATUS_PAGECACHE_SIZE, nByte);
+            statusUp(SQLITE_STATUS_PAGECACHE_USED, 1);
+        }
+        mutexLeave(pcache1Mutex());
+        if (bSlot) { return SLOT; }
     }
     # Not available in the SQLITE_CONFIG_PAGECACHE pool: from sqlite3Malloc instead.
     let sz = memCharge(nByte);
     if (sz != 0) {
+        mutexEnter(pcache1Mutex());
         statusHighwater(SQLITE_STATUS_PAGECACHE_SIZE, nByte);
         statusUp(SQLITE_STATUS_PAGECACHE_OVERFLOW, sz);
+        mutexLeave(pcache1Mutex());
     }
     return sz;
 }
@@ -193,11 +202,15 @@ safe func pcache1Alloc(nByte: int): int {
 safe func pcache1Free(a: int): void {
     if (a == 0) { return; }
     if (a == SLOT) {
+        mutexEnter(pcache1Mutex());
         statusDown(SQLITE_STATUS_PAGECACHE_USED, 1);
         gNFreeSlot += 1;
         gUnderPressure = gNFreeSlot < gNReserve;
+        mutexLeave(pcache1Mutex());
     } else {
+        mutexEnter(pcache1Mutex());
         statusDown(SQLITE_STATUS_PAGECACHE_OVERFLOW, a);
+        mutexLeave(pcache1Mutex());
         memRelease(a);
     }
 }
@@ -269,7 +282,7 @@ safe func pcache1Init(): void {
     resetGlobals();
     # The caches share one PGroup (mode 2) only in a single-threaded program with a SQLITE_CONFIG_PAGECACHE
     # buffer; otherwise each cache has its own (mode 1).
-    gSeparateCache = !gCfgBuffer || gCfgCoreMutex;
+    gSeparateCache = !gCfgBuffer || coreMutex();
     if (gSeparateCache && gCfgNPage != 0 && !gCfgBuffer) {
         gInitPage = gCfgNPage;
     } else {

@@ -7,14 +7,16 @@
 # 0013). They need no C library, and work on both of Loup's native runtimes. The interpreter cannot run them.
 #
 # As in C, a call that fails returns -1 and leaves the reason in errno(). Data cross through a block of mapped memory,
-# as the kernel cannot reach into a list. A call transfers at most IO_MAX bytes: callers loop, as they must after any
-# short read or write. A name ends at its first zero byte.
+# as the kernel cannot reach into a list. Each thread has a block of its own, which also holds its errno. A call
+# transfers at most IO_MAX bytes: callers loop, as they must after any short read or write. A name ends at its first
+# zero byte.
 #
 # Another processor or another kernel needs its own version of this module and of sqlite.util.rawmem: the numbers of
 # the calls, the values of the flags and the layouts of struct stat and struct flock are those of Linux on x86-64.
 #
 # setSysFault makes a call fail, for tests: C's tests replace system calls through xSetSystemCall.
 
+from sqlite.mutex.futex import (threadSelf, mapMemory, lockWord, unlockWord);
 from sqlite.util.bytes import (ByteBuf, textBytes);
 from sqlite.util.rawmem import (load1, load4, load8, store1, store4, store8, loadBytes, storeBytes);
 
@@ -94,14 +96,25 @@ const SYS_UTIMES: int = 235;
 # The most bytes one call reads or writes.
 pub const IO_MAX: int = 0x20000;
 
-# The block of memory: IO_MAX bytes of data, a name, and a struct.
+# A thread's block of memory: IO_MAX bytes of data, a name, a struct, and errno.
 const OFF_NAME: int = 0x20000;
 const NAME_MAX: int = 0x2000;
 const OFF_STRUCT: int = 0x22000;
+const OFF_ERRNO: int = 0x22800;
 const BLOCK_SIZE: int = 0x23000;
 
-var gBlock: int = 0;
-var gErrno: int = 0;
+# The blocks of the threads: a hash table of entries of 16 bytes, a thread's number (threadSelf) and the address of its
+# block. The entry of a thread is in one of the PROBES places after its hash; if they are taken, it is in the next
+# table, whose address the last 8 bytes of the memory hold. An entry is never removed: a new thread mostly gets the
+# number, and so the block, of one that has ended. So a thread can look for its entry while others add theirs.
+# gTableLock is for adding one.
+const TABLE_SLOTS: int = 4096;
+const PROBES: int = 32;
+const OFF_NEXT: int = 0x10200;       # 16 * (TABLE_SLOTS + PROBES)
+const OFF_LOCK: int = 0x10208;       # The first table's: the lock for adding an entry
+const TABLE_SIZE: int = 0x11000;
+
+var gTable: int = 0;
 
 # The system call nr. A result from -4095 to -1 is an error.
 @unsafe("asm: a Linux system call, whose pointers are into memory this module maps")
@@ -117,37 +130,75 @@ func syscall(nr: int, a: int, b: int, c: int, d: int, e: int, f: int): int {
     return r;
 }
 
-# The error of the last call that failed.
+# The error of this thread's last call that failed.
 # C: errno
 pub safe func errno(): int {
-    return gErrno;
+    return load4(block() + OFF_ERRNO);
 }
 
 pub safe func setErrno(e: int): void {
-    gErrno = e;
+    store4(block() + OFF_ERRNO, e);
 }
 
 # The result r of a system call as C's library gives it.
 safe func ret(r: int): int {
     if (r < 0 && r > -4096) {
-        gErrno = -r;
+        setErrno(-r);
         return -1;
     }
     return r;
 }
 
-# The address of the block, or 0 if there is no memory for it.
+# The address of this thread's block.
 safe func block(): int {
-    if (gBlock == 0) {
-        let p = syscall(SYS_MMAP, 0, BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
-        if (p > 0) { gBlock = p; }
+    let me = threadSelf();
+    let h = ((me >> 6) ^ (me >> 12) ^ (me >> 23)) & (TABLE_SLOTS - 1);
+    var t = gTable;
+    while (t != 0) {
+        for (i in 0..PROBES) {
+            let e = t + 16 * (h + i);
+            let k = load8(e);
+            if (k == me) { return load8(e + 8); }
+            if (k == 0) { break; }
+        }
+        t = load8(t + OFF_NEXT);
     }
-    return gBlock;
+    let p = addBlock(me, h);
+    if (p == 0) { panic("sqlite.os.unixsys: out of memory"); }
+    return p;
 }
 
-# Maps the block, without which no other call may be made. False if there is no memory for it.
+# Gives thread me, whose hash is h, a block. Returns 0 if there is no memory.
+safe func addBlock(me: int, h: int): int {
+    let p = mapMemory(BLOCK_SIZE);
+    if (p == 0 || gTable == 0) { return 0; }
+    lockWord(gTable + OFF_LOCK);
+    defer unlockWord(gTable + OFF_LOCK);
+    var t = gTable;
+    while (true) {
+        for (i in 0..PROBES) {
+            let e = t + 16 * (h + i);
+            if (load8(e) == 0) {
+                store8(e + 8, p);
+                store8(e, me);
+                return p;
+            }
+        }
+        if (load8(t + OFF_NEXT) == 0) {
+            let pNext = mapMemory(TABLE_SIZE);
+            if (pNext == 0) { return 0; }
+            store8(t + OFF_NEXT, pNext);
+        }
+        t = load8(t + OFF_NEXT);
+    }
+    return 0;
+}
+
+# Maps the table of the blocks, without which no other call may be made. False if there is no memory for it. One thread
+# may call it at a time.
 pub safe func sysInit(): bool {
-    return block() != 0;
+    if (gTable == 0) { gTable = mapMemory(TABLE_SIZE); }
+    return gTable != 0;
 }
 
 # ---- Faults, for tests
@@ -182,7 +233,7 @@ safe func faulty(zName: string): bool {
     if (gFaultAt == 0 || zName != gFaultName) { return false; }
     gFaultSeen += 1;
     if (gFaultSeen >= gFaultAt && gFaultSeen < gFaultAt + gFaultCount) {
-        gErrno = gFaultErrno;
+        setErrno(gFaultErrno);
         return true;
     }
     return false;
@@ -230,7 +281,7 @@ pub safe func sysGetcwd(): Option[list[uint8]] {
     if (n < 0) { return None; }
     # Linux gives a directory that cannot be reached from the root a name that does not begin with '/'.
     if (load1(p) != 0x2f) {
-        gErrno = ENOENT;
+        setErrno(ENOENT);
         return None;
     }
     return Some(textAtAddr(p, n));

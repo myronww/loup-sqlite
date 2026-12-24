@@ -3,7 +3,10 @@
 # sqlite.api.open: opening and closing a connection, of main.c (SQLite 3.46.0): sqlite3_initialize, openDatabase with
 # sqlite3_open and its variants, and sqlite3Close with sqlite3_close and sqlite3_close_v2.
 #
-# Not here: mutexes (E04); the magic names of the kvvfs; the extensions of E25 to E28; lookaside memory (decision 0005)
+# sqlite3_config is here for the threading modes, and sqlite3_mutex_alloc with the functions around it, which initialize
+# SQLite. The names of the modules below, sqlite.mutex.mutex above all, are for the core.
+#
+# Not here: the magic names of the kvvfs; the extensions of E25 to E28; lookaside memory (decision 0005)
 # and the charge of the sqlite3 object, which sqlite.db's newConnection makes. initialize() registers no VFS for files,
 # as this module also runs where the unix VFS does not (decision 0013): a program calls sqlite.os.unix's osInit() first.
 # Databases in memory need none.
@@ -14,7 +17,9 @@ from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_IOERR_NOMEM, SQLITE_B
                            SQLITE_OPEN_MAIN_DB, SQLITE_OPEN_TEMP_DB, SQLITE_OPEN_TRANSIENT_DB, SQLITE_OPEN_MAIN_JOURNAL,
                            SQLITE_OPEN_TEMP_JOURNAL, SQLITE_OPEN_SUBJOURNAL, SQLITE_OPEN_SUPER_JOURNAL,
                            SQLITE_OPEN_NOMUTEX, SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_WAL, SQLITE_OPEN_PRIVATECACHE,
-                           SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_EXRESCODE);
+                           SQLITE_OPEN_SHAREDCACHE, SQLITE_OPEN_EXRESCODE, SQLITE_ERROR,
+                           SQLITE_CONFIG_SINGLETHREAD, SQLITE_CONFIG_MULTITHREAD, SQLITE_CONFIG_SERIALIZED,
+                           SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN);
 from sqlite.db import (Sqlite3, DbBtree, SQLITE_STATE_SICK, SQLITE_STATE_CLOSED, SQLITE_STATE_ERROR,
                        SQLITE_STATE_ZOMBIE, newConnection, dbHasProperty);
 from sqlite.api.main import (dbError, dbErrCode, errorWithMsg, closeSavepoints, rollbackAll, walAutocheckpoint,
@@ -31,12 +36,16 @@ from sqlite.compile.objects import (DB_SchemaLoaded, FuncDef);
 from sqlite.compile.prepare import (installCompiler);
 from sqlite.funcs.core import (registerBuiltinFunctions);
 from sqlite.funcs.jsoneach import (jsonTableFunctions);
-from sqlite.mem.malloc import (dbFree, memRelease, oomFault);
+from sqlite.mem.malloc import (dbFree, memRelease, oomFault, mallocInit);
+from sqlite.mutex.alloc import (mutexAlloc, newMutex, mutexFree);
+from sqlite.mutex.mutex import (configThreading, coreMutex, fullMutex, staticMutex, mutexMake, mutexUnmake, mutexInit,
+                                mutexEnd, mutexEnter, mutexLeave);
 from sqlite.os.memdb import (memdbInit);
 from sqlite.pager.pager import (PAGER_SYNCHRONOUS_OFF, SQLITE_DEFAULT_SYNCHRONOUS);
 from sqlite.pager.setup import (pcacheInitialize, pcacheShutdown);
 from sqlite.util.bytes import (ByteBuf, textBytes);
 from sqlite.vdbe.vdbemem import (valueNew, valueFree, memSetStr, changeEncoding, xdelStatic);
+from sqlite.vdbe.vdbeapi import (freezeImpls);
 from sqlite.vtab.vtab import (vtabRollback, vtabUnlockList, disconnectAllVtab, vtabModuleUnref);
 from sqlite.compile.vtab import (vtabEponymousTableClear);
 from sqlite.vtab.pragmavtab import (installPragmaVtabs);
@@ -44,30 +53,120 @@ from sqlite.vtab.pragmavtab import (installPragmaVtabs);
 # C: SQLITE_DEFAULT_WAL_AUTOCHECKPOINT
 const SQLITE_DEFAULT_WAL_AUTOCHECKPOINT: int = 1000;
 
-var gInitialized: bool = false;
+# C: sqlite3GlobalConfig.isInit, inProgress, isMallocInit, pInitMutex, nRefInitMutex
+var gInitialized: bool = false;       # True after initialization has finished
+var gInProgress: bool = false;        # True while initialization in progress
+var gPInitMutex: int = 0;             # Mutex used by initialize()
+var gNRefInitMutex: int = 0;          # Number of users of gPInitMutex
 
 # Initialize SQLite. This routine must be called to initialize the memory allocation, VFS, and mutex subsystems prior to
 # doing any serious work with SQLite; openV2 calls it.
 # C: sqlite3_initialize
 pub safe func initialize(): int {
+    # If SQLite is already completely initialized, then this call to sqlite3_initialize() should be a no-op.  But the
+    # initialization must be complete.  So isInit must not be set until the very end of this routine.
     if (gInitialized) { return SQLITE_OK; }
-    var rc = pcacheInitialize();
+
+    # Make sure the mutex subsystem is initialized.  If unable to initialize the mutex subsystem, return early with the
+    # error. If the system is so sick that we are unable to allocate a mutex, there is not much SQLite is going to be
+    # able to do.
+    #
+    # The mutex subsystem must take care of serializing its own initialization. (sqlite.os.unix's osInit has done it.)
+    var rc = mutexInit();
     if (rc != SQLITE_OK) { return rc; }
+
+    # Initialize the malloc() system and the recursive pInitMutex mutex. This operation is protected by the STATIC_MAIN
+    # mutex.  Note that MutexAlloc() is called for a static mutex prior to initializing the malloc subsystem - this
+    # implies that the allocation of a static mutex must not require support from the malloc subsystem.
+    let pMainMtx = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(pMainMtx);
+    mallocInit();
+    if (gPInitMutex == 0) {
+        gPInitMutex = mutexAlloc(SQLITE_MUTEX_RECURSIVE);
+        if (coreMutex() && gPInitMutex == 0) { rc = SQLITE_NOMEM; }
+    }
+    if (rc == SQLITE_OK) { gNRefInitMutex += 1; }
+    mutexLeave(pMainMtx);
+
+    # If rc is not SQLITE_OK at this point, then either the malloc subsystem could not be initialized or the system
+    # failed to allocate the pInitMutex mutex. Return an error in either case.
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Do the rest of the initialization under the recursive mutex so that we will be able to handle recursive calls into
+    # sqlite3_initialize().  The recursive calls normally come through sqlite3_os_init() when it invokes
+    # sqlite3_vfs_register(), but other recursive calls might also be possible.
+    mutexEnter(gPInitMutex);
+    if (!gInitialized && !gInProgress) {
+        gInProgress = true;
+        rc = initializeParts();
+        if (rc == SQLITE_OK) { gInitialized = true; }
+        gInProgress = false;
+    }
+    mutexLeave(gPInitMutex);
+
+    # Go back under the static mutex and clean up the recursive mutex to prevent a resource leak.
+    mutexEnter(pMainMtx);
+    gNRefInitMutex -= 1;
+    if (gNRefInitMutex <= 0) {
+        mutexFree(gPInitMutex);
+        gPInitMutex = 0;
+    }
+    mutexLeave(pMainMtx);
+    return rc;
+}
+
+# C: sqlite3_initialize, what it does under pInitMutex
+safe func initializeParts(): int {
     registerBuiltinFunctions();
     installCompiler();
     registerAttachFunctions();
     installPragmaVtabs();
     installVacuum();
     installCloseZombie(leaveMutexAndCloseZombie);
-    rc = memdbInit();
-    gInitialized = rc == SQLITE_OK;
-    return rc;
+    freezeImpls();
+    let rc = pcacheInitialize();
+    if (rc != SQLITE_OK) { return rc; }
+    return memdbInit();
+}
+
+# Chooses how threads may use SQLite: with SQLITE_CONFIG_SINGLETHREAD one thread may use it; with
+# SQLITE_CONFIG_MULTITHREAD threads may, but a connection only one at a time; with SQLITE_CONFIG_SERIALIZED, the
+# default, they may use one connection at the same time, too. SQLITE_MISUSE is returned once SQLite is initialized.
+#
+# (The other options that the port has are functions of the modules that they are about: decision 0014.)
+# C: sqlite3_config
+pub safe func config(op: int): int {
+    # sqlite3_config() shall return SQLITE_MISUSE if it is invoked while the SQLite library is in use.
+    if (gInitialized) { return SQLITE_MISUSE; }
+    if (op == SQLITE_CONFIG_SINGLETHREAD) {
+        configThreading(false, false);   # Disable mutex on core and on connections
+    } else if (op == SQLITE_CONFIG_MULTITHREAD) {
+        configThreading(true, false);    # Enable mutex on core, disable mutex on connections
+    } else if (op == SQLITE_CONFIG_SERIALIZED) {
+        configThreading(true, true);     # Enable mutex on core and connections
+    } else {
+        return SQLITE_ERROR;
+    }
+    return SQLITE_OK;
+}
+
+# Retrieve a pointer to a static mutex or allocate a new dynamic one: 0 if there is none. For applications; mutexFree,
+# mutexEnter, mutexTry and mutexLeave of sqlite.mutex.alloc and sqlite.mutex.mutex go with it.
+# C: sqlite3_mutex_alloc
+pub safe func apiMutexAlloc(id: int): int {
+    if (id <= SQLITE_MUTEX_RECURSIVE && initialize() != SQLITE_OK) { return 0; }
+    if (id > SQLITE_MUTEX_RECURSIVE && mutexInit() != SQLITE_OK) { return 0; }
+    return if (id <= SQLITE_MUTEX_RECURSIVE) { newMutex(id) } else { mutexMake(id) };
 }
 
 # Forgets that SQLite is initialized: the next initialize() does its work again.
-# C: sqlite3_shutdown (which also releases the memory, VFS and mutex subsystems)
+# It is not thread-safe: no other thread may use SQLite at the time.
+# C: sqlite3_shutdown (which also ends the VFS subsystem)
 pub safe func shutdown(): void {
-    if (gInitialized) { pcacheShutdown(); }
+    if (gInitialized) {
+        pcacheShutdown();
+        mutexEnd();
+    }
     gInitialized = false;
 }
 
@@ -79,6 +178,17 @@ pub safe func openV2(zFilename: list[uint8], flags0: int, zVfs: Option[list[uint
     var flags = flags0;
     var rc = initialize();
     if (rc != SQLITE_OK) { return (rc, None); }
+
+    # True for threadsafe connections
+    var isThreadsafe = fullMutex();
+    if (!coreMutex()) {
+        isThreadsafe = false;
+    } else if ((flags & SQLITE_OPEN_NOMUTEX) != 0) {
+        isThreadsafe = false;
+    } else if ((flags & SQLITE_OPEN_FULLMUTEX) != 0) {
+        isThreadsafe = true;
+    }
+
     if ((flags & SQLITE_OPEN_PRIVATECACHE) != 0) {
         flags = flags & (bnot SQLITE_OPEN_SHAREDCACHE);
     }
@@ -94,11 +204,18 @@ pub safe func openV2(zFilename: list[uint8], flags0: int, zVfs: Option[list[uint
                            | SQLITE_OPEN_SUBJOURNAL | SQLITE_OPEN_SUPER_JOURNAL | SQLITE_OPEN_NOMUTEX
                            | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_WAL));
 
-    # Allocate the sqlite data structure
+    # Allocate the sqlite data structure, with its mutex, which is not charged as the object is not (decision 0005)
     let db = newConnection();
+    if (isThreadsafe) {
+        db.mutex = mutexMake(SQLITE_MUTEX_RECURSIVE);
+        if (db.mutex == 0) { return (SQLITE_NOMEM, None); }
+    }
+    mutexEnter(db.mutex);
     db.errMask = if ((flags & SQLITE_OPEN_EXRESCODE) != 0) { 0xffffffff } else { 0xff };
     db.openFlags = flags;
     openMain(db, zFilename, flags, zVfs);
+    # C: opendb_out
+    mutexLeave(db.mutex);
     rc = dbErrCode(db);
     if ((rc & 0xff) == SQLITE_NOMEM) {
         close(db);
@@ -235,6 +352,7 @@ safe func connectionIsBusy(db: Sqlite3): bool {
 safe func closeConnection(db0: Sqlite3, forceZombie: bool): int {
     let db = db0;
     if (!safetyCheckSickOrOk(db)) { return SQLITE_MISUSE; }
+    mutexEnter(db.mutex);
     if ((db.mTrace & SQLITE_TRACE_CLOSE) != 0) { db.xTraceV2(SQLITE_TRACE_CLOSE, None, [], 0); }
 
     # Force xDisconnect calls on all virtual tables
@@ -251,6 +369,7 @@ safe func closeConnection(db0: Sqlite3, forceZombie: bool): int {
     if (!forceZombie && connectionIsBusy(db)) {
         let zMsg = "unable to close due to unfinalized statements or unfinished backups";
         errorWithMsg(db, SQLITE_BUSY, Some(textBytes(zMsg)));
+        mutexLeave(db.mutex);
         return SQLITE_BUSY;
     }
 
@@ -283,13 +402,17 @@ pub safe func closeV2(db: Sqlite3): int {
 }
 
 # Close database connection db if there are no outstanding statements or backups on it, and it is a zombie: one that has
-# been passed to sqlite3_close() or sqlite3_close_v2(). Otherwise do nothing.
+# been passed to sqlite3_close() or sqlite3_close_v2(). Otherwise do nothing. The caller has the connection's mutex,
+# which this leaves, and frees with the connection.
 # C: sqlite3LeaveMutexAndCloseZombie
 safe func leaveMutexAndCloseZombie(db0: Sqlite3): void {
     let db = db0;
     # If there are outstanding sqlite3_stmt or sqlite3_backup objects or if the connection has not yet been closed by
     # sqlite3_close_v2(), then just leave the mutex and return.
-    if (db.eOpenState != SQLITE_STATE_ZOMBIE || connectionIsBusy(db)) { return; }
+    if (db.eOpenState != SQLITE_STATE_ZOMBIE || connectionIsBusy(db)) {
+        mutexLeave(db.mutex);
+        return;
+    }
 
     # If we reach this point, it means that the database connection has closed all sqlite3_stmt and sqlite3_backup
     # objects and has been passed to sqlite3_close (meaning that it is a zombie). Therefore, go ahead and free all
@@ -368,5 +491,8 @@ safe func leaveMutexAndCloseZombie(db0: Sqlite3): void {
     # sqliteMalloc() as the one that allocates the database structure?
     db.eOpenState = SQLITE_STATE_ERROR;
     if (db.hasAutovacDestr) { db.xAutovacDestr(); }
+    mutexLeave(db.mutex);
     db.eOpenState = SQLITE_STATE_CLOSED;
+    mutexUnmake(db.mutex);
+    db.mutex = 0;
 }

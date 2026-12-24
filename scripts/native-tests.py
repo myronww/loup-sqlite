@@ -9,12 +9,14 @@ runs it from the package's directory (tests read tests/data/ relative to it).
 The tests of tests/native/ run here only: they need what the interpreter lacks, the system calls of the unix VFS.
 
 The tests of loup.db are async functions, which need Loup's own runtime (`--runtime libos`); those of sqlite are built
-for libc. The two builds run at the same time.
+for libc. The tests of tests/threads/ are a build of their own, for libos, whose lists threads can share (decision
+0016).
+The builds run at the same time.
 
 Test files must therefore also be valid host.dual: declarations only at module scope.
 
     python3 scripts/native-tests.py                 # exit 0 when every test passes natively
-    python3 scripts/native-tests.py loup/db         # one package
+    python3 scripts/native-tests.py loup/db         # one build
 """
 import concurrent.futures
 import os
@@ -26,13 +28,19 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOUP = os.environ.get("LOUP", "loup")
-PACKAGES = {"sqlite": False, "loup/db": True}  # and whether their tests are async
+# The builds: the package, the directories below its tests/, whether they are for libos, and whether the tests are async
+BUILDS = {
+    "sqlite": ("sqlite", [".", "native"], False, False),
+    "sqlite/threads": ("sqlite", ["threads"], True, False),
+    "loup/db": ("loup/db", [".", "native"], True, True),
+}
 
 
-def run_package(package: str, is_async: bool) -> tuple[int, str]:
+def run_build(build_name: str) -> tuple[int, str]:
     """The exit code and what the tests printed."""
+    package, directories, is_libos, is_async = BUILDS[build_name]
     pkg = ROOT / "packages" / package
-    name = package.replace("/", "_") + "_native_tests"
+    name = build_name.replace("/", "_") + "_native_tests"
     work = ROOT / ".temp" / "native-tests" / name
     mods = work / name
     if work.exists():
@@ -40,7 +48,7 @@ def run_package(package: str, is_async: bool) -> tuple[int, str]:
     mods.mkdir(parents=True)
     declaration = r"^(async )?func (test_\w+)\(\): (?:Task\[void\]|void)"
     tests = []  # (module, function)
-    for src in sorted((pkg / "tests").glob("*_test.lpscr")) + sorted((pkg / "tests" / "native").glob("*_test.lpscr")):
+    for src in [f for d in directories for f in sorted((pkg / "tests" / d).glob("*_test.lpscr"))]:
         text = src.read_text()
         text = re.sub(r"^@mode\(host\.scripted\)", "@mode(host.dual)", text, count=1, flags=re.M)
         module = src.stem
@@ -65,7 +73,7 @@ def run_package(package: str, is_async: bool) -> tuple[int, str]:
             "    }",
         ]
     lines += [
-        f'    println(i"{package} native: {{$ {len(tests)} - failed $}} passed, {{$ failed $}} failed");',
+        f'    println(i"{build_name} native: {{$ {len(tests)} - failed $}} passed, {{$ failed $}} failed");',
         "    return if (failed == 0) { 0 } else { 1 };",
         "}",
     ]
@@ -77,20 +85,20 @@ def run_package(package: str, is_async: bool) -> tuple[int, str]:
 
     env = dict(os.environ)
     env["LOUPPATH"] = os.pathsep.join(filter(None, [str(ROOT / "packages"), str(work), env.get("LOUPPATH")]))
-    command = [LOUP, "build"] + (["--runtime", "libos"] if is_async else [])
+    command = [LOUP, "build"] + (["--runtime", "libos"] if is_libos else [])
     build = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
     if build.returncode != 0:
-        return 1, build.stdout + build.stderr + f"native-tests: the build of {package}'s tests failed\n"
+        return 1, build.stdout + build.stderr + f"native-tests: the build of {build_name}'s tests failed\n"
     run = subprocess.run([str(work / "native-tests")], cwd=pkg, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, errors="replace")
     return run.returncode, run.stdout
 
 
 def main() -> int:
-    packages = sys.argv[1:] or list(PACKAGES)
+    builds = sys.argv[1:] or list(BUILDS)
     code = 0
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        for rc, output in pool.map(lambda p: run_package(p, PACKAGES[p]), packages):
+        for rc, output in pool.map(run_build, builds):
             sys.stdout.write(output)
             code = code or rc
     return 1 if code else 0

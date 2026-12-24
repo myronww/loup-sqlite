@@ -18,8 +18,7 @@ byte lists and reference counting.
    C's NULL. The functions that set a hook do not return the previous `pArg`. A destructor is a closure without
    arguments.
 3. **A pointer that SQLite only keeps is an object** that implements `DataPtr` (`sqlite.db`): client data, pointer
-   values, auxiliary data. Its `reveal()` hands the object to the module that knows its class, as Loup has no
-   downcast.
+   values, auxiliary data. The module that knows its class gets it back with `as`.
 4. **Bytes given to SQLite** come in two forms. `bindText` and `bindBlob` take a list, which is C's `SQLITE_TRANSIENT`.
    The `64`, UTF-16 and result functions take a `ByteBuf`, an offset, a length and an `Xdel`: static, transient or a
    function, with C's meanings.
@@ -35,12 +34,14 @@ byte lists and reference counting.
 10. **The error log is ported** (`sqlite.util.log`), without the messages that name a line of the amalgamation
     ("misuse at line 90416 of [96c92aba00]") and those of a system `malloc` that failed. The messages of the unix VFS
     keep the line numbers of C's `os_unix.c`, which tell the calls apart.
-11. **`sqlite3_threadsafe()` is 0** until the mutexes come (E04), though `sqlite3_compileoption_get` lists the options
-    of the oracle's build.
+11. **`sqlite3_threadsafe()` is 1 only where threads may use the port** (decision 0016), though
+    `sqlite3_compileoption_get` lists the options of the oracle's build. `sqlite3_config` is `config(op)` for the
+    threading modes; its other options are functions of the modules that they are about.
 
 Left out, as they have no use here: `sqlite3_free_table`, `sqlite3_free_filename`, `sqlite3_malloc` and its kind,
-`sqlite3_database_file_object`, the memory alarm, `sqlite3_thread_cleanup`, `sqlite3_global_recover`; the mutexes and
-`sqlite3_unlock_notify` (E04); `sqlite3_load_extension` (`SQLITE_OMIT_LOAD_EXTENSION`); and the UTF-16 forms of printf.
+`sqlite3_database_file_object`, the memory alarm, `sqlite3_thread_cleanup`, `sqlite3_global_recover`;
+`sqlite3_unlock_notify` (`SQLITE_ENABLE_UNLOCK_NOTIFY` is off); `sqlite3_load_extension` (`SQLITE_OMIT_LOAD_EXTENSION`); and
+the UTF-16 forms of printf.
 
 ## Consequences
 

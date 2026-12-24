@@ -43,8 +43,8 @@ is the same for every database, whose drivers are packages such as `loup.db.sqli
 ## Consequences
 
 - `loup.db` is async, and native builds for libc refuse async code: a program that uses it is built with
-  `loup build --runtime libos`. `sqlite` works in all builds, but not from several threads (E04), and a query of the
-  driver holds its thread while it runs.
+  `loup build --runtime libos`. `sqlite` works in all builds, from several threads with that runtime
+  only (decision 0016), and a query of the driver holds its thread while it runs.
 - A pool on `sqlite::memory:` has one connection, as each connection has its own database in memory.
 - What the layer lacks (virtual tables, the pre-update hook, client data, limits) a program does with
   `Database.handle()` and `sqlite.api`.

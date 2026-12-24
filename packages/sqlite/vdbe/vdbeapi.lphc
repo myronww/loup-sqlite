@@ -31,7 +31,8 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_UTF16,
                            SQLITE_UTF16LE, SQLITE_UTF16BE, SQLITE_LIMIT_LENGTH, SQLITE_RANGE, SQLITE_MISUSE,
                            SQLITE_DONE, SQLITE_INTEGER, SQLITE_FLOAT, SQLITE_BLOB, SQLITE_TEXT, SQLITE_INSERT,
-                           SQLITE_UPDATE, SQLITE_DELETE, SQLITE_STMTSTATUS_MEMUSED);
+                           SQLITE_UPDATE, SQLITE_DELETE, SQLITE_STMTSTATUS_MEMUSED, SQLITE_MUTEX_STATIC_MAIN);
+from sqlite.mutex.mutex import (staticMutex, mutexEnter, mutexLeave);
 from sqlite.db import (Sqlite3, DataPtr);
 from sqlite.api.main import (errStr, apiExit, dbError);
 from sqlite.compile.objects import (FuncDef, NC_IsCheck, NC_GenCol, tableColumnToIndex);
@@ -79,15 +80,29 @@ safe func noStep(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
 safe func noFinal(pCtx: Sqlite3Context): void {
 }
 
+# The implementations of the built-in functions. sqlite3_initialize() registers them, and then freezes the table, which
+# the threads read without a mutex from then on.
 var gImpls: Hash[FuncImpl] = Hash[FuncImpl]();
+var gFrozen: bool = false;
 
-safe func implFor(zName: string): FuncImpl {
+# The implementations that are registered later, those of the application's functions, behind the main mutex. (C has
+# neither table: a FuncDef points to its functions.)
+var gAppImpls: Hash[FuncImpl] = Hash[FuncImpl]();
+
+# Ends the registration of the built-in functions.
+pub safe func freezeImpls(): void {
+    gFrozen = true;
+}
+
+# The implementation zName in a table, a new one if there is none.
+safe func implFor(aImpl: Hash[FuncImpl], zName: string): FuncImpl {
     let key = textBytes(zName);
-    match (gImpls.find(key)) {
+    let h = aImpl;
+    match (h.find(key)) {
         Some(x) => { return x; }
         None => {
             let x = FuncImpl();
-            safe { gImpls.insert(key, Some(x)); }
+            safe { h.insert(key, Some(x)); }
             return x;
         }
     }
@@ -95,21 +110,46 @@ safe func implFor(zName: string): FuncImpl {
 
 # Registers the step function that a FuncDef's xSFunc or xInverse names.
 pub safe func registerStep(zName: string, xStep: fn(Sqlite3Context, int, list[Mem]): void): void {
-    let x = implFor(zName);
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    let x = implFor(if (gFrozen) { gAppImpls } else { gImpls }, zName);
     x.xStep = xStep;
     x.hasStep = true;
+    mutexLeave(mutex);
 }
 
 # Registers the final function that a FuncDef's xFinalize or xValue names.
 pub safe func registerFinal(zName: string, xFinal: fn(Sqlite3Context): void): void {
-    let x = implFor(zName);
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    let x = implFor(if (gFrozen) { gAppImpls } else { gImpls }, zName);
     x.xFinal = xFinal;
     x.hasFinal = true;
+    mutexLeave(mutex);
 }
 
 # Forgets the implementation zName (sqlite.api.createfunc.functionDestroy).
 pub safe func unregisterImpl(zName: string): void {
-    gImpls.insert(textBytes(zName), None);
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    gAppImpls.insert(textBytes(zName), None);
+    mutexLeave(mutex);
+}
+
+# The implementation zName, if it is registered.
+safe func implOf(zName: string): Option[FuncImpl] {
+    let key = textBytes(zName);
+    match (gImpls.find(key)) {
+        Some(x) => { return Some(x); }
+        None => {}
+    }
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    defer mutexLeave(mutex);
+    match (gAppImpls.find(key)) {
+        Some(x) => { return Some(x); }
+        None => { return None; }
+    }
 }
 
 safe func unported(zName: string): void {
@@ -118,7 +158,7 @@ safe func unported(zName: string): void {
 
 # Calls a step function by name: (*pFunc->xSFunc)(pCtx, argc, argv), or xInverse.
 pub safe func callStep(zName: string, pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
-    match (gImpls.find(textBytes(zName))) {
+    match (implOf(zName)) {
         Some(x) => {
             if (x.hasStep) {
                 x.xStep(pCtx, argc, argv);
@@ -132,7 +172,7 @@ pub safe func callStep(zName: string, pCtx: Sqlite3Context, argc: int, argv: lis
 
 # Calls a final function by name: pFunc->xFinalize(pCtx), or xValue.
 pub safe func callFinal(zName: string, pCtx: Sqlite3Context): void {
-    match (gImpls.find(textBytes(zName))) {
+    match (implOf(zName)) {
         Some(x) => {
             if (x.hasFinal) {
                 x.xFinal(pCtx);
@@ -830,17 +870,22 @@ pub safe func vdbeSafety(p: Vdbe): bool {
 # the "i" parameter is out of range, then SQLITE_RANGE is returned. Otherwise SQLITE_OK.
 #
 # The error code stored in database p->db is overwritten with the return value in any case.
+#
+# If this returns SQLITE_OK, the caller must leave the connection's mutex.
 # C: vdbeUnbind
 safe func vdbeUnbind(p: Vdbe, i: int): int {
     let db = p.db;
     if (vdbeSafety(p)) { return SQLITE_MISUSE; }
+    mutexEnter(db.mutex);
     if (p.eVdbeState != VDBE_READY_STATE) {
         dbError(db, SQLITE_MISUSE);
+        mutexLeave(db.mutex);
         sqliteLog(SQLITE_MISUSE, "bind on a busy prepared statement: [%s]", [textArg(p.zSql)]);
         return SQLITE_MISUSE;
     }
     if (i < 0 || i >= p.nVar) {
         dbError(db, SQLITE_RANGE);
+        mutexLeave(db.mutex);
         return SQLITE_RANGE;
     }
     let pVar = p.aVar[i];
@@ -878,6 +923,7 @@ safe func bindTextStatic(p: Vdbe, i: int, zData: Option[ByteBuf], off: int, nDat
                 rc = apiExit(p.db, rc);
             }
         }
+        mutexLeave(p.db.mutex);
     } else if (xDel.kind != XDEL_STATIC && xDel.kind != XDEL_TRANSIENT) {
         match (zData) {
             Some(z) => { xDel.f(z); }
@@ -926,6 +972,7 @@ pub safe func bindDouble(p: Vdbe, i: int, rValue: float): int {
     if (rc == SQLITE_OK) {
         let pVar = p.aVar[i - 1];
         memSetDouble(edits: pVar, rValue);
+        mutexLeave(p.db.mutex);
     }
     return rc;
 }
@@ -936,13 +983,16 @@ pub safe func bindInt64(p: Vdbe, i: int, iValue: int): int {
     if (rc == SQLITE_OK) {
         let pVar = p.aVar[i - 1];
         memSetInt64(edits: pVar, iValue);
+        mutexLeave(p.db.mutex);
     }
     return rc;
 }
 
 # C: sqlite3_bind_null
 pub safe func bindNull(p: Vdbe, i: int): int {
-    return vdbeUnbind(p, i - 1);
+    let rc = vdbeUnbind(p, i - 1);
+    if (rc == SQLITE_OK) { mutexLeave(p.db.mutex); }
+    return rc;
 }
 
 # C: sqlite3_bind_pointer
@@ -951,6 +1001,7 @@ pub safe func bindPointer(p: Vdbe, i: int, pPtr: DataPtr, zPType: string, xDestr
     if (rc == SQLITE_OK) {
         let pVar = p.aVar[i - 1];
         memSetPointer(edits: pVar, pPtr, zPType, xDestructor);
+        mutexLeave(p.db.mutex);
     } else {
         xDestructor();
     }
@@ -979,12 +1030,15 @@ pub safe func bindZeroblob(p: Vdbe, i: int, n: int): int {
     if (rc == SQLITE_OK) {
         let pVar = p.aVar[i - 1];
         memSetZeroBlob(edits: pVar, n);
+        mutexLeave(p.db.mutex);
     }
     return rc;
 }
 
 # C: sqlite3_bind_zeroblob64
 pub safe func bindZeroblob64(p: Vdbe, i: int, n: int): int {
+    mutexEnter(p.db.mutex);
+    defer mutexLeave(p.db.mutex);
     var rc = SQLITE_OK;
     if (n < 0 || n > p.db.aLimit[SQLITE_LIMIT_LENGTH]) {   # C: n is a u64
         rc = SQLITE_TOOBIG;
@@ -1030,6 +1084,8 @@ pub func bindParameterIndex(pStmt: Option[Vdbe], zName: list[uint8]): int {
 # Transfer all bindings from the first statement over to the second: the internal call, which checks nothing.
 # C: sqlite3TransferBindings
 pub safe func moveBindings(pFrom: Vdbe, pTo: Vdbe): int {
+    mutexEnter(pTo.db.mutex);
+    defer mutexLeave(pTo.db.mutex);
     for (i in 0..pFrom.nVar) {
         let pMem = pTo.aVar[i];
         memMove(edits: pMem, edits: pFrom.aVar[i]);
@@ -1055,6 +1111,8 @@ pub safe func transferBindings(pFrom: Vdbe, pTo: Vdbe): int {
 # Set all the parameters in the compiled SQL statement to NULL.
 # C: sqlite3_clear_bindings
 pub safe func clearBindings(p0: Vdbe): int {
+    mutexEnter(p0.db.mutex);
+    defer mutexLeave(p0.db.mutex);
     let p = p0;
     for (i in 0..p.nVar) {
         let pVar = p.aVar[i];
@@ -1084,8 +1142,11 @@ pub func dataCount(pVm: Vdbe): int {
 
 # Check to see if column iCol of the given statement is valid. If it is, return the Mem of the value in that column. If
 # iCol is not valid, return a NULL, and set the connection's error.
+#
+# This enters the connection's mutex, which columnMallocFailure() leaves.
 # C: columnMem
 safe func columnMem(pVm: Vdbe, i: int): Mem {
+    mutexEnter(pVm.db.mutex);
     if (pVm.iResultRow >= 0 && i < pVm.nResColumn && i >= 0) {
         return pVm.aMem[pVm.iResultRow + i];
     }
@@ -1107,6 +1168,7 @@ safe func columnMallocFailure(p0: Vdbe): void {
     # NOMEM.
     let p = p0;
     p.rc = apiExit(p.db, p.rc);
+    mutexLeave(p.db.mutex);
 }
 
 # The value of column i of the current row. (C marks a static value as one that may not last: a result that takes it
@@ -1231,6 +1293,8 @@ safe func columnNameStatic(p: Vdbe, N: int, useUtf16: bool, useType: int): Optio
         return Some(z16);
     }
     if (N >= p.nResColumn) { return None; }
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
     let prior_mallocFailed = db.mallocFailed;
     let pName = p.aColName[N + useType * p.nResColumn];
     let ret = valueTextIn(pName, if (useUtf16) { SQLITE_UTF16LE } else { SQLITE_UTF8 });
@@ -1356,6 +1420,8 @@ pub func stmtBusy(pStmt: Option[Vdbe]): bool {
 # The first is the one that was prepared last.
 # C: sqlite3_next_stmt
 pub safe func nextStmt(db: Sqlite3, pStmt: Option[Vdbe]): Option[Vdbe] {
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
     var i = db.aStmt.len() - 1;
     match (pStmt) {
         Some(p) => {
@@ -1373,7 +1439,12 @@ pub safe func nextStmt(db: Sqlite3, pStmt: Option[Vdbe]): Option[Vdbe] {
 # C: sqlite3_stmt_status
 pub safe func stmtStatus(pVdbe0: Vdbe, op: int, resetFlag: bool): int {
     let pVdbe = pVdbe0;
-    if (op == SQLITE_STMTSTATUS_MEMUSED) { return stmtMemUsed(pVdbe); }
+    if (op == SQLITE_STMTSTATUS_MEMUSED) {
+        let db = pVdbe.db;
+        mutexEnter(db.mutex);
+        defer mutexLeave(db.mutex);
+        return stmtMemUsed(pVdbe);
+    }
     let v = pVdbe.aCounter[op];
     if (resetFlag) { pVdbe.aCounter[op] = 0; }
     return v;

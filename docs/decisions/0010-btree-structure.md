@@ -28,8 +28,8 @@ The build defines `SQLITE_OMIT_SHARED_CACHE`.
 4. **A page's methods are numbers:** `MemPage.xCellSize` is one of `CELLSIZE_*` and `MemPage.xParseCell` one
    of `PARSECELL_*`; `cellSizeOf` and `parseCellOf` in `sqlite.btree.btree` call the routine a number names.
 5. **Finding the `MemPage` of a pager page:** `MemPage` implements the pager's `PageExtra` (decision 0009) and
-   is stored in `PgHdr.pExtra`. `PageExtra.reveal()` makes the object hand itself to the code that knows its
-   class: `MemPage.reveal` stores the page in `BtShared.pRevealed`, where `btreePageFromDbPage` picks it up.
+   is stored in `PgHdr.pExtra`. `btreePageFromDbPage` gives it its class back with `as`. (At first the object did it
+   itself, through a method `reveal()` and a module variable, which threads could not have shared: decision 0016.)
    A `MemPage` therefore keeps its `pBt` and its `pDbPage` as in C, and btree.c's functions keep their
    parameters.
 6. **`MemPage.isInit` is the field `bIsInit`**, because `isInit()` is the method of `PageExtra`.
@@ -39,8 +39,7 @@ The build defines `SQLITE_OMIT_SHARED_CACHE`.
 8. **Memory** is charged as C allocates it (decision 0005): the `BtShared`, its temporary space, a cursor's saved
    key and its overflow cache, and the scratch buffers of the balancer and of the integrity check.
 9. **A `Db` holds its `Btree` as the interface `DbBtree`** (in `sqlite.db`, which `sqlite.btree.btreeint`
-   imports), by the same double dispatch as item 5: `btreeOfDb(pDb)` asks the object to `reveal()` itself and
-   returns the `Btree`.
+   imports): `btreeOfDb(pDb)` returns the `Btree`, as in item 5.
 10. **Corrupt pages.** Every page buffer has `PAGE_SLACK` (16) zero bytes past its end (pcache1), so a cell that
     starts in the last bytes of a corrupt page reads zeros where C reads the pager's extra space, and parsing
     ends as C's does. Nothing writes there: every copy names its size. Where C reads past other memory on a
@@ -51,6 +50,6 @@ The build defines `SQLITE_OMIT_SHARED_CACHE`.
 
 ## Consequences
 
-- `PageExtra` gains `reveal()`; nothing else in the pager changes.
+- Nothing in the pager changes.
 - `Db` gains `pBt: Option[DbBtree]` (item 9); the VDBE's cursor opcodes reach the b-tree through `btreeOfDb`.
 - Memory-mapped I/O is not ported (decision 0009), so `btreeSetMmapLimit` only records the limit.

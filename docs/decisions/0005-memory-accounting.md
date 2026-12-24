@@ -63,5 +63,5 @@ The port keeps 2 to 4 and drops 1.
 - `sqlite3_memory_used()` numbers are lower than C SQLite's and are not comparable across the two.
 - Lookaside statistics are always 0. A program that tunes lookaside by them sees no effect, as on a C build
   with lookaside disabled.
-- E04 (concurrency) puts the accounting state behind the malloc mutex (`SQLITE_MUTEX_STATIC_MEM`) and the
+- E04 (concurrency, decision 0016) put the accounting state behind the malloc mutex (`SQLITE_MUTEX_STATIC_MEM`) and the
   page-cache counters behind pcache1's.

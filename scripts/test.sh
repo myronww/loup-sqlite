@@ -48,7 +48,7 @@ fi
 
 for pkg in $PACKAGES; do
     step "loup test (packages/$pkg)"
-    # Not tests/native, whose tests need system calls. Four files at a time.
+    # Not tests/native and tests/threads, whose tests need system calls. Four files at a time.
     (cd "$ROOT/packages/$pkg" && "$LOUP" test --timeout 360 --jobs 4 tests/*_test.lpscr) || fail=1
 done
 

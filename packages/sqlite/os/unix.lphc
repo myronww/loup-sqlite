@@ -18,8 +18,9 @@
 # - A page of the system is at most 32 KiB, so that a region of the wal-index is a mapping of its own.
 # Left out: what the oracle's build on Linux leaves out (SQLITE_ENABLE_LOCKING_STYLE and so flock, named semaphores,
 # AFP, NFS and proxy locking, VxWorks, F2FS's atomic writes, SQLITE_ENABLE_SETLK_TIMEOUT, SQLITE_UNLINK_AFTER_CLOSE),
-# dynamic loading and xSetSystemCall and its kin (decision 0008). The mutexes come with E04; those that C allocates are
-# charged.
+# dynamic loading and xSetSystemCall and its kin (decision 0008).
+#
+# osInit() also installs the mutexes of sqlite.mutex.unix (decision 0016).
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_PERM, SQLITE_BUSY, SQLITE_NOMEM, SQLITE_READONLY,
                            SQLITE_READONLY_CANTINIT, SQLITE_READONLY_DIRECTORY, SQLITE_IOERR, SQLITE_IOERR_READ,
@@ -37,8 +38,11 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_PERM, SQLITE_BUSY, SQ
                            SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_TEMPFILENAME,
                            SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_EXTERNAL_READER,
                            SQLITE_ACCESS_EXISTS, SQLITE_SHM_UNLOCK, SQLITE_SHM_SHARED, SQLITE_SHM_NLOCK,
-                           SQLITE_WARNING);
-from sqlite.mem.malloc import (memCharge, memRelease, memRecharge);
+                           SQLITE_WARNING, SQLITE_MUTEX_FAST, SQLITE_MUTEX_STATIC_VFS1);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge, mallocInit);
+from sqlite.mutex.alloc import (mutexAlloc, mutexFree);
+from sqlite.mutex.mutex import (coreMutex, staticMutex, mutexInit, mutexEnter, mutexLeave);
+from sqlite.mutex.unix import (installUnixMutex);
 from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, VfsMethods, IntOut, FloatOut, TextOut, BufOut, ShmOut,
                           FcntlArg, SQLITE_DEFAULT_SECTOR_SIZE, pendingByte, tempDirectory, vfsFind,
                           vfsRegister, osRandomness);
@@ -56,6 +60,9 @@ from sqlite.util.random import (randomness, reset, setOsRandomness);
 from sqlite.util.rawmem import (ShmPage, mappedPage, memoryBarrier);
 from sqlite.util.uri import (uriParameterOf, uriBoolean);
 from sqlite.util.util import (strlen30);
+
+# C: SQLITE_MUTEX_STATIC_TEMPDIR
+const SQLITE_MUTEX_STATIC_TEMPDIR: int = SQLITE_MUTEX_STATIC_VFS1;
 
 # The locking levels (os.h).
 const NO_LOCK: int = 0;
@@ -90,13 +97,12 @@ const MX_MMAP: int = 0x7fff0000;
 
 # What C allocates, for the accounting of memory (decision 0005).
 # C: sizeof(unixFile), sizeof(unixInodeInfo), sizeof(UnixUnusedFd), sizeof(unixShm), sizeof(unixShmNode),
-#    sizeof(sqlite3_mutex), sizeof(char*)
+#    sizeof(char*)
 const SIZEOF_UNIXFILE: int = 120;
 const SIZEOF_INODEINFO: int = 80;
 const SIZEOF_UNUSEDFD: int = 16;
 const SIZEOF_SHM: int = 24;
 const SIZEOF_SHMNODE: int = 96;
-const SIZEOF_MUTEX: int = 40;
 const SIZEOF_PTR: int = 8;
 
 # How the databases of a VFS are locked.
@@ -148,8 +154,8 @@ class UnixInodeInfo {
     pub var aUnused: list[UnixUnusedFd] = [];   # Unused file descriptors to close, the newest last (C: pUnused)
     pub var nRef: int = 1;                      # Number of pointers to this structure
     pub var pShmNode: Option[UnixShmNode] = None;   # Shared memory associated with this inode
-    pub var charge: int = 0;                    # What it and its mutex are charged
-    pub var mutexCharge: int = 0;
+    pub var pLockMutex: int = 0;                # Hold this mutex for what the rules above say
+    pub var charge: int = 0;                    # What it is charged
 
     new(dev: int, ino: int) {
         this.dev = dev;
@@ -210,8 +216,8 @@ class UnixShmNode {
     pub var arrayCharge: int = 0;           # What apRegion is charged
     pub var nRef: int = 0;                  # Number of unixShm objects pointing to this
     pub var aLock: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];   # # shared locks on slot, -1==excl lock
+    pub var pShmMutex: int = 0;             # Mutex to access this object
     pub var charge: int = 0;
-    pub var mutexCharge: int = 0;
 
     new(pInode: UnixInodeInfo) { this.pInode = pInode; }
 }
@@ -253,6 +259,36 @@ const UNIXFILE_NOLOCK: int = 0x80;        # Do no file locking
 # A list of all unixInodeInfo objects.
 # C: inodeList
 var gInodes: list[UnixInodeInfo] = [];
+
+# Helper functions to obtain and relinquish the global mutex. The global mutex is used to protect the unixInodeInfo and
+# vxworksFileId objects used by this file, all of which may be shared by multiple threads.
+#
+# Function unixMutexHeld() is used to assert() that the global mutex is held when required. This function is only used
+# as part of assert() statements. e.g.
+#
+#   unixEnterMutex()
+#     assert( unixMutexHeld() );
+#   unixEnterLeave()
+#
+# To prevent deadlock, the global unixBigLock must must be acquired before the unixInodeInfo.pLockMutex mutex, if both
+# are held.  It is OK to get the pLockMutex without holding unixBigLock first, but if that happens, the unixBigLock
+# mutex must not be acquired until after pLockMutex is released.
+#
+#      OK:     enter(unixBigLock),  enter(pLockInfo)
+#      OK:     enter(unixBigLock)
+#      OK:     enter(pLockInfo)
+#   ERROR:     enter(pLockInfo), enter(unixBigLock)
+var gBigLock: int = 0;
+
+# C: unixEnterMutex
+safe func unixEnterMutex(): void {
+    mutexEnter(gBigLock);
+}
+
+# C: unixLeaveMutex
+safe func unixLeaveMutex(): void {
+    mutexLeave(gBigLock);
+}
 
 # An open file.
 #
@@ -416,7 +452,7 @@ pub class UnixFile implements OsFile {
     # Implement a memory barrier or memory fence on shared memory.
     #
     # All loads and stores begun before the barrier must complete before any load or store begun after the barrier.
-    # C: unixShmBarrier
+    # C: unixShmBarrier (which also enters and leaves unixBigLock "for redundancy")
     pub modifier func shmBarrier(): void {
         safe { memoryBarrier(); }
     }
@@ -658,7 +694,9 @@ safe func releaseInodeInfo(pInode0: UnixInodeInfo, zPath: Option[list[uint8]]): 
     let pInode = pInode0;
     pInode.nRef -= 1;
     if (pInode.nRef == 0) {
+        mutexEnter(pInode.pLockMutex);
         closePendingFds(pInode, zPath);
+        mutexLeave(pInode.pLockMutex);
         var i = 0;
         while (i < gInodes.len()) {
             if (gInodes[i] == pInode) {
@@ -669,7 +707,7 @@ safe func releaseInodeInfo(pInode0: UnixInodeInfo, zPath: Option[list[uint8]]): 
             }
             i += 1;
         }
-        memRelease(pInode.mutexCharge);
+        mutexFree(pInode.pLockMutex);
         memRelease(pInode.charge);
     }
 }
@@ -707,14 +745,14 @@ safe func findInodeInfo(pFile0: UnixFile): int {
         None => {
             let nCharge = memCharge(SIZEOF_INODEINFO);
             if (nCharge == 0) { return SQLITE_NOMEM; }
-            let nMutex = memCharge(SIZEOF_MUTEX);
-            if (nMutex == 0) {
+            let pLockMutex = mutexAlloc(SQLITE_MUTEX_FAST);
+            if (pLockMutex == 0 && coreMutex()) {
                 memRelease(nCharge);
                 return SQLITE_NOMEM;
             }
             let pInode = UnixInodeInfo(statbuf.st_dev, statbuf.st_ino);
             pInode.charge = nCharge;
-            pInode.mutexCharge = nMutex;
+            pInode.pLockMutex = pLockMutex;
             gInodes.push(pInode);
             pFile.pInode = Some(pInode);
         }
@@ -773,6 +811,8 @@ safe func unixCheckReservedLock(pFile0: UnixFile, pResOut0: IntOut): int {
     let pResOut = pResOut0;
     let pInode = inodeOf(pFile);
     var rc = SQLITE_OK;
+    mutexEnter(pInode.pLockMutex);
+    defer mutexLeave(pInode.pLockMutex);
 
     # Check if a thread in this process holds such a lock
     var reserved = pInode.eFileLock > SHARED_LOCK;
@@ -883,7 +923,16 @@ safe func unixLock(pFile0: UnixFile, eFileLock: int): int {
     # If there is already a lock of this type or more restrictive on the unixFile, do nothing.
     if (pFile.eFileLock >= eFileLock) { return SQLITE_OK; }
 
+    # Make sure the locking sequence is correct.
+    #
+    #  (1) We never move from unlocked to anything higher than shared lock.
+    #  (2) SQLite never explicitly requests a pending lock.
+    #  (3) A shared lock is always held when a reserve lock is requested.
+
+    # This mutex is needed because pFile->pInode is shared across threads
     let pInode = inodeOf(pFile);
+    mutexEnter(pInode.pLockMutex);
+    defer mutexLeave(pInode.pLockMutex);
 
     # If some thread using this PID has a lock via a different unixFile* handle that precludes the requested lock,
     # return BUSY.
@@ -986,6 +1035,8 @@ safe func unixUnlock(pFile0: UnixFile, eFileLock: int): int {
     let pFile = pFile0;
     if (pFile.eFileLock <= eFileLock) { return SQLITE_OK; }
     let pInode = inodeOf(pFile);
+    mutexEnter(pInode.pLockMutex);
+    defer mutexLeave(pInode.pLockMutex);
     var rc = SQLITE_OK;
     if (pFile.eFileLock > SHARED_LOCK) {
         if (eFileLock == SHARED_LOCK) {
@@ -1060,12 +1111,17 @@ safe func unixClose(pFile0: UnixFile): int {
     let pInode = inodeOf(pFile);
     verifyDbFile(pFile);
     unixUnlock(pFile, NO_LOCK);
+    unixEnterMutex();
+    defer unixLeaveMutex();
+
+    mutexEnter(pInode.pLockMutex);
     if (pInode.nLock != 0) {
         # If there are outstanding locks, do not actually close the file just yet because that would clear those locks.
         # Instead, add the file descriptor to pInode->pUnused list.  It will be automatically closed when the last lock
         # is cleared.
         setPendingFd(pFile, pInode);
     }
+    mutexLeave(pInode.pLockMutex);
     releaseInodeInfo(pInode, pFile.zPath);
     pFile.pInode = None;
     return closeUnixFile(pFile);
@@ -1515,11 +1571,14 @@ safe func unixFcntlExternalReader(pFile: UnixFile, piOut0: FcntlArg): int {
     piOut.i = 0;
     match (pFile.pShm) {
         Some(pShm) => {
+            let pShmNode = pShm.pShmNode;
             let f = Flock();
+            mutexEnter(pShmNode.pShmMutex);
+            defer mutexLeave(pShmNode.pShmMutex);
             f.l_type = F_WRLCK;
             f.l_start = UNIX_SHM_BASE + 3;
             f.l_len = SQLITE_SHM_NLOCK - 3;
-            if (sysFcntlLock(pShm.pShmNode.hShm, F_GETLK, f) < 0) { return SQLITE_IOERR_LOCK; }
+            if (sysFcntlLock(pShmNode.hShm, F_GETLK, f) < 0) { return SQLITE_IOERR_LOCK; }
             piOut.i = if (f.l_type != F_UNLCK) { 1 } else { 0 };
         }
         None => {}
@@ -1543,13 +1602,16 @@ safe func unixShmSystemLock(pShmNode: UnixShmNode, lockType: int, ofst: int, n: 
 }
 
 # Frees the unixShmNode of an inode, if it has one that no connection uses.
+#
+# This is not a VFS shared-memory method; it is a utility function called by VFS shared-memory methods. The caller has
+# the global mutex.
 # C: unixShmPurge
 safe func unixShmPurge(pInode0: UnixInodeInfo, zPath: Option[list[uint8]]): void {
     let pInode = pInode0;
     match (pInode.pShmNode) {
         Some(p) => {
             if (p.nRef == 0) {
-                memRelease(p.mutexCharge);
+                mutexFree(p.pShmMutex);
                 var i = 0;
                 while (i < p.apRegion.len()) {
                     if (p.hShm >= 0) {
@@ -1654,6 +1716,9 @@ safe func unixOpenSharedMemory(pDbFd0: UnixFile): int {
     let nShm = memCharge(SIZEOF_SHM);
     if (nShm == 0) { return SQLITE_NOMEM; }
 
+    unixEnterMutex();
+    defer unixLeaveMutex();
+
     # Check to see if a unixShmNode object already exists. Reuse an existing one if present. Create a new one if
     # necessary.
     var rc = SQLITE_OK;
@@ -1668,6 +1733,9 @@ safe func unixOpenSharedMemory(pDbFd0: UnixFile): int {
     }
 
     # Make the new connection a child of the unixShmNode
+    #
+    # (C then links the unixShm into the unixShmNode's list of them, pFirst, which only its assert()s read; the port has
+    # no such list.)
     match (pInode.pShmNode) {
         Some(pShmNode) => {
             pShmNode.nRef += 1;
@@ -1696,8 +1764,8 @@ safe func unixOpenShmNode(pDbFd: UnixFile, pInode0: UnixInodeInfo): int {
     pShmNode.charge = nCharge;
     pShmNode.zFilename = zShm;
     pInode.pShmNode = Some(pShmNode);
-    pShmNode.mutexCharge = memCharge(SIZEOF_MUTEX);
-    if (pShmNode.mutexCharge == 0) { return SQLITE_NOMEM; }
+    pShmNode.pShmMutex = mutexAlloc(SQLITE_MUTEX_FAST);
+    if (pShmNode.pShmMutex == 0 && coreMutex()) { return SQLITE_NOMEM; }
 
     if (!pInode.bProcessLock) {
         let mode = sStat.st_mode & MODE_PERMISSIONS;
@@ -1746,6 +1814,8 @@ safe func unixShmMap(pDbFd: UnixFile, iRegion: int, szRegion: int, bExtend: int,
     match (pDbFd.pShm) {
         Some(p) => {
             let pShmNode = p.pShmNode;
+            mutexEnter(pShmNode.pShmMutex);
+            defer mutexLeave(pShmNode.pShmMutex);
             rc = unixShmGrow(pShmNode, iRegion, szRegion, bExtend);
             # C: shmpage_out
             if (pShmNode.apRegion.len() > iRegion) { pp.page = Some(pShmNode.apRegion[iRegion]); }
@@ -1853,6 +1923,8 @@ safe func unixShmLockOf(p0: UnixShm, ofst: int, n: int, flags: int): int {
     #    c) An exclusive lock where the requested lock is not already held
     #
     # The SQLite core never requests an exclusive lock that it already holds. This is assert()ed below.
+    mutexEnter(pShmNode.pShmMutex);
+    defer mutexLeave(pShmNode.pShmMutex);
     if ((flags & SQLITE_SHM_UNLOCK) != 0) {
         if (((p.exclMask | p.sharedMask) & mask) == 0) { return SQLITE_OK; }
 
@@ -1922,11 +1994,13 @@ safe func unixShmUnmap(pDbFd0: UnixFile, deleteFlag: int): int {
             pDbFd.pShm = None;
 
             # If pShmNode->nRef has reached 0, then close the underlying shared-memory file, too
+            unixEnterMutex();
             pShmNode.nRef -= 1;
             if (pShmNode.nRef == 0) {
                 if (deleteFlag != 0 && pShmNode.hShm >= 0) { sysUnlink(pShmNode.zFilename); }
                 unixShmPurge(pShmNode.pInode, pDbFd.zPath);
             }
+            unixLeaveMutex();
         }
     }
     return SQLITE_OK;
@@ -2044,6 +2118,8 @@ safe func fillInUnixFile(p0: UnixFile, eStyle: int, h: int, pId0: Sqlite3File, z
     pNew.eStyle = if ((ctrlFlags & UNIXFILE_NOLOCK) != 0) { STYLE_NOLOCK } else { eStyle };
 
     if (pNew.eStyle == STYLE_POSIX) {
+        unixEnterMutex();
+        defer unixLeaveMutex();
         rc = findInodeInfo(pNew);
         if (rc != SQLITE_OK) {
             # If an error occurred in findInodeInfo(), close the file descriptor immediately, before releasing the
@@ -2086,6 +2162,7 @@ safe func fillInUnixFile(p0: UnixFile, eStyle: int, h: int, pId0: Sqlite3File, z
 var gTempDirs: list[Option[list[uint8]]] = [];
 
 safe func unixTempFileInit(): void {
+    if (gTempDirs.len() > 0) { return; }
     gTempDirs = [
         sysGetenv("SQLITE_TMPDIR"),
         sysGetenv("TMPDIR"),
@@ -2137,6 +2214,9 @@ func hex64(r: uint64): list[uint8] {
 safe func unixGetTempname(nBuf: int, zBuf0: TextOut): int {
     let zBuf = zBuf0;
     zBuf.z = Some([]);
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_TEMPDIR);
+    mutexEnter(mutex);
+    defer mutexLeave(mutex);
     match (unixTempFileDir()) {
         None => { return SQLITE_IOERR_GETTEMPPATH; }
         Some(zDir) => {
@@ -2174,9 +2254,13 @@ safe func findReusableFd(zPath: list[uint8], flags0: int): Option[UnixUnusedFd] 
     # Even if a subsequent open() call does succeed, the consequences of not searching for a reusable file descriptor
     # are not dire.
     let sStat = Stat();
+    unixEnterMutex();
+    defer unixLeaveMutex();
     if (gInodes.len() == 0 || sysStat(zPath, sStat) != 0) { return None; }
     match (lookupInode(sStat.st_dev, sStat.st_ino)) {
         Some(pInode) => {
+            mutexEnter(pInode.pLockMutex);
+            defer mutexLeave(pInode.pLockMutex);
             let flags = flags0 & (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE);
             var i = pInode.aUnused.len() - 1;
             while (i >= 0) {
@@ -2605,14 +2689,30 @@ safe func unixVfs(zName: string, eStyle: int): Sqlite3Vfs {
 # This routine registers all VFS implementations for unix-like operating systems.  This routine, and the
 # sqlite3_os_end() routine that follows, should be the only routines in this file that are visible from other files.
 #
-# This routine is called once during SQLite initialization and by a single thread.  The memory allocation and mutex
-# subsystems have not necessarily been initialized when this routine is called, and so they should not be used.
+# A program calls it before it opens its first database (C: sqlite3_initialize does), and before it configures the
+# mutexes' use (sqlite3_config). More than one thread may call it. SQLITE_NOMEM is returned if there is no memory for
+# what passes between the program and the system.
 #
-# A program calls it before it opens its first database. SQLITE_NOMEM is returned if there is no memory for what passes
-# between the program and the system.
+# It installs the mutexes of the platform before the VFSes, as sqlite3_initialize initializes them before it calls
+# sqlite3_os_init.
 # C: sqlite3_os_init
 pub safe func osInit(): int {
+    let lock: Mutex[int] = gInitLock;
+    let guard = lock.lock();
+    defer guard.release();
+    return osInitLocked();
+}
+
+# Loup's own mutex, as SQLite has none before osInit.
+var gInitLock: Mutex[int] = Mutex.new(0);
+
+safe func osInitLocked(): int {
     if (!sysInit()) { return SQLITE_NOMEM; }
+    var rc = installUnixMutex();
+    if (rc == SQLITE_OK) { rc = mutexInit(); }
+    if (rc != SQLITE_OK) { return rc; }
+    mallocInit();
+    gBigLock = staticMutex(SQLITE_MUTEX_STATIC_VFS1);
     if (gVfs.len() == 0) {
         gVfs = [
             unixVfs("unix", STYLE_POSIX),
@@ -2622,13 +2722,13 @@ pub safe func osInit(): int {
         ];
     }
 
-    # Register all VFSes defined in the aVfs[] array
-    for (i in 0..gVfs.len()) { vfsRegister(gVfs[i], i == 0); }
-
     # Initialize temp file dir array.
     unixTempFileInit();
 
     # C: sqlite3_randomness asks the default VFS (random.c)
     setOsRandomness(vfsRandomness);
+
+    # Register all VFSes defined in the aVfs[] array
+    for (i in 0..gVfs.len()) { vfsRegister(gVfs[i], i == 0); }
     return SQLITE_OK;
 }

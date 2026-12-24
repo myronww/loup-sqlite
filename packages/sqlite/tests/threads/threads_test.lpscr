@@ -1,0 +1,326 @@
+@mode(host.scripted)
+
+# Threads (E04, decision 0016): the mutexes, connections of several threads to one file, one connection for several
+# threads, and the sorter's worker threads. What the threads do together must leave what they would leave one after the
+# other. These tests are run by scripts/native-tests.py only: the interpreter has no threads that run at the same time.
+
+from debug.assert import (expectEq);
+from sqlite import (Database, OpenMode, TransactionMode, CheckpointMode, Value, SqliteError, BusyError);
+from sqlite.api.connection import (threadsafe, dbMutex);
+from sqlite.api.open import (initialize, shutdown, openV2, config, apiMutexAlloc);
+from sqlite.api.open import (close as closeConnection);
+from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_MISUSE, SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE,
+                           SQLITE_MUTEX_STATIC_APP1, SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_MEMORY,
+                           SQLITE_OPEN_NOMUTEX, SQLITE_CONFIG_MULTITHREAD);
+from sqlite.mem.malloc import (memoryUsed);
+from sqlite.mutex.alloc import (mutexFree);
+from sqlite.mutex.mutex import (mutexEnter, mutexTry, mutexLeave, mutexHeld, mutexNotheld);
+from sqlite.mutex.threads import (SqliteThread, threadCreate, threadJoin);
+from sqlite.os.os import (vfsFind, osDelete);
+from sqlite.os.unix import (osInit);
+from sqlite.util.bytes import (textBytes);
+
+func removeFiles(path: string): void {
+    safe {
+        expectEq(osInit(), SQLITE_OK, "init");
+        let p = vfsFind(None).unwrap();
+        for (end in ["", "-wal", "-shm", "-journal"]) { osDelete(p, textBytes(path + end), 0); }
+    }
+}
+
+# Runs f(0), f(1) ... f(n - 1) in n threads at the same time. An f that throws fails the test.
+func inThreads(n: int, f: fn(int): void): void {
+    var threads: list[SqliteThread] = [];
+    let task = f;
+    safe {
+        expectEq(osInit(), SQLITE_OK, "init");
+        for (i in 0..n) {
+            let k = i;
+            match (threadCreate(func(): int {
+                try {
+                    task(k);
+                    return 0;
+                } catch (Exception as e) {
+                    println(i"thread {$ k $}: {$ e.message $}");
+                    return 1;
+                }
+            })) {
+                Some(t) => { threads.push(t); }
+                None => { throw SqliteError("no thread", 7); }
+            }
+        }
+        var bad = 0;
+        for (t in threads) { bad += threadJoin(t); }
+        expectEq(bad, 0, "threads that failed");
+    }
+}
+
+func intOf(db: Database, sql: string): int {
+    return db.queryOne(sql).unwrap().at(0).asInt();
+}
+
+func textOf(db: Database, sql: string): string {
+    return db.queryOne(sql).unwrap().at(0).asText();
+}
+
+class Counter {
+    pub var n: int = 0;
+
+    pub new() {}
+}
+
+func test_mutexes(): void {
+    safe {
+        expectEq(osInit(), SQLITE_OK, "init");
+        expectEq(threadsafe(), 1, "threadsafe");
+        for (id in [SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_APP1]) {
+            let m = apiMutexAlloc(id);
+            expectEq(m != 0, true, "made");
+            expectEq(mutexNotheld(m), true, "free");
+            let c = Counter();
+            inThreads(4, func(k: int): void {
+                for (i in 0..50000) {
+                    safe {
+                        mutexEnter(m);
+                        c.n = c.n + 1;
+                        mutexLeave(m);
+                    }
+                }
+            });
+            expectEq(c.n, 200000, "no count is lost");
+            mutexEnter(m);
+            expectEq(mutexHeld(m), true, "held");
+            # Another thread does not get it; the same one does if it is recursive
+            inThreads(1, func(k: int): void {
+                safe {
+                    expectEq(mutexTry(m), SQLITE_BUSY, "try");
+                    expectEq(mutexHeld(m), false, "not held by this one");
+                }
+            });
+            expectEq(mutexTry(m), if (id == SQLITE_MUTEX_RECURSIVE) { SQLITE_OK } else { SQLITE_BUSY }, "try again");
+            if (id == SQLITE_MUTEX_RECURSIVE) { mutexLeave(m); }
+            mutexLeave(m);
+            expectEq(mutexTry(m), SQLITE_OK, "free again");
+            mutexLeave(m);
+            if (id < 2) { mutexFree(m); }
+        }
+        expectEq(apiMutexAlloc(SQLITE_MUTEX_STATIC_APP1) == apiMutexAlloc(SQLITE_MUTEX_STATIC_APP1), true, "static");
+        expectEq(apiMutexAlloc(99), 0, "no such mutex");
+    }
+}
+
+# Which connections have a mutex of their own. (The process has used SQLite by now, so its mode cannot change.)
+func test_threading_modes(): void {
+    safe {
+        expectEq(initialize(), SQLITE_OK, "init");
+        expectEq(config(SQLITE_CONFIG_MULTITHREAD), SQLITE_MISUSE, "too late");
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY;
+        let (rc, a) = openV2(textBytes("x"), flags, None);
+        expectEq(rc, SQLITE_OK, "open");
+        expectEq(dbMutex(a.unwrap()) != 0, true, "serialized");
+        closeConnection(a.unwrap());
+        let (rc2, b) = openV2(textBytes("x"), flags | SQLITE_OPEN_NOMUTEX, None);
+        expectEq(rc2, SQLITE_OK, "open");
+        expectEq(dbMutex(b.unwrap()), 0, "multi-thread");
+        closeConnection(b.unwrap());
+    }
+}
+
+# Threads that find SQLite shut down start it once.
+func test_initialize_together(): void {
+    for (round in 0..20) {
+        safe { shutdown(); }
+        inThreads(4, func(k: int): void {
+            let db = Database.memory();
+            expectEq(intOf(db, "SELECT abs(-7)"), 7, "it works");
+            db.close();
+        });
+    }
+}
+
+func writeTogether(path: string, wal: bool): void {
+    removeFiles(path);
+    let db = Database.open(path);
+    if (wal) { db.queryOne("PRAGMA journal_mode = wal"); }
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, w INT, n INT, x TEXT)");
+    db.execute("CREATE INDEX i ON t(w, n)");
+    # Four write, two read
+    inThreads(6, func(k: int): void {
+        let c = Database.open(path, busyTimeout = 60000);
+        if (k < 4) {
+            for (i in 0..25) {
+                c.transaction(func(d: Database): int {
+                    let before = intOf(d, "SELECT count(*) FROM t");
+                    d.execute("INSERT INTO t(w, n, x) VALUES (?, ?, hex(randomblob(200)))", [k, 2 * i]);
+                    d.execute("INSERT INTO t(w, n, x) VALUES (?, ?, hex(randomblob(200)))", [k, 2 * i + 1]);
+                    expectEq(intOf(d, "SELECT count(*) FROM t"), before + 2, "alone in the transaction");
+                    return 0;
+                }, TransactionMode.Immediate);
+            }
+        } else {
+            var last = 0;
+            for (i in 0..60) {
+                let n = intOf(c, "SELECT count(*) FROM t");
+                expectEq(n % 2, 0, "whole transactions only");
+                expectEq(n >= last, true, "none is lost");
+                last = n;
+            }
+        }
+        c.close();
+    });
+    expectEq(intOf(db, "SELECT count(*) FROM t"), 200, "rows");
+    expectEq(intOf(db, "SELECT count(DISTINCT w * 1000 + n) FROM t"), 200, "different rows");
+    expectEq(textOf(db, "PRAGMA integrity_check"), "ok", "integrity");
+    db.close();
+    removeFiles(path);
+}
+
+func test_connections_rollback_journal(): void {
+    writeTogether("/tmp/loup-sqlite-threads-a.db", false);
+}
+
+func test_connections_wal(): void {
+    writeTogether("/tmp/loup-sqlite-threads-b.db", true);
+}
+
+# Shared memory databases of the memdb VFS
+func test_connections_memdb(): void {
+    let path = "file:/threads-test?vfs=memdb";
+    let db = Database.open(path, uri = true);
+    db.execute("CREATE TABLE t(w INT, n INT)");
+    inThreads(4, func(k: int): void {
+        let c = Database.open(path, busyTimeout = 60000, uri = true);
+        for (i in 0..50) {
+            c.transaction(func(d: Database): int {
+                d.execute("INSERT INTO t VALUES (?, ?)", [k, i]);
+                return 0;
+            }, TransactionMode.Immediate);
+        }
+        c.close();
+    });
+    expectEq(intOf(db, "SELECT count(DISTINCT w * 1000 + n) FROM t"), 200, "rows");
+    expectEq(textOf(db, "PRAGMA integrity_check"), "ok", "integrity");
+    db.close();
+}
+
+# One connection for all: its mutex lets the calls in one after the other.
+func test_shared_connection(): void {
+    let db = Database.memory();
+    db.execute("CREATE TABLE t(w INT, n INT, x TEXT)");
+    inThreads(4, func(k: int): void {
+        for (i in 0..200) {
+            db.execute("INSERT INTO t VALUES (?, ?, printf('%d-%s', ?, 'x'))", [k, i, i]);
+            if (i % 20 == 0) {
+                expectEq(db.query("SELECT n FROM t WHERE w = ?", [k]).len(), i + 1, "its own rows");
+            }
+        }
+    });
+    expectEq(intOf(db, "SELECT count(DISTINCT w * 1000 + n) FROM t"), 800, "rows");
+    expectEq(textOf(db, "PRAGMA integrity_check"), "ok", "integrity");
+    db.close();
+}
+
+# A backup, a few pages at a time, of a connection that other threads write to: each step locks both connections.
+func test_backup_while_written(): void {
+    let db = Database.memory();
+    db.execute("CREATE TABLE t(w INT, n INT, x TEXT)");
+    db.execute("INSERT INTO t SELECT 9, value, hex(zeroblob(300)) FROM json_each('[1,2,3,4,5,6,7,8,9,10]')");
+    let copy = Database.memory();
+    inThreads(4, func(k: int): void {
+        if (k == 0) {
+            db.backupTo(copy, 2);
+        } else {
+            for (i in 0..100) { db.execute("INSERT INTO t VALUES (?, ?, hex(randomblob(100)))", [k, i]); }
+        }
+    });
+    expectEq(intOf(db, "SELECT count(*) FROM t"), 310, "rows");
+    let n = intOf(copy, "SELECT count(*) FROM t");
+    expectEq(n >= 10 && n <= 310, true, "rows of the copy");
+    expectEq(textOf(copy, "PRAGMA integrity_check"), "ok", "integrity of the copy");
+    copy.close();
+    db.close();
+}
+
+# What the parts of the port share between connections: functions, the schema's parser, statistics, triggers, temporary
+# files, JSON, the date functions, window functions, ALTER TABLE.
+func workload(k: int): string {
+    let db = Database.memory();
+    db.createFunction("twice", 1, func(a: list[Value]): Value { return Value.Integer(a[0].asInt() * 2 + 0 * k); });
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL)");
+    db.execute("CREATE TABLE log(what TEXT, id INT REFERENCES t(id) ON DELETE CASCADE)");
+    db.execute("CREATE INDEX ta ON t(a, b)");
+    db.execute("CREATE TRIGGER tr AFTER INSERT ON t WHEN new.a % 3 = 0 BEGIN"
+               + " INSERT INTO log VALUES ('i' || new.b, new.id); END");
+    db.execute("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300)"
+               + " INSERT INTO t SELECT i, twice(i) % 97, printf('%05d', i * 7919 % 1000), i / 7.0 FROM s");
+    db.execute("ANALYZE");
+    db.execute("ALTER TABLE t RENAME COLUMN b TO bb");
+    db.execute("ALTER TABLE log ADD COLUMN extra DEFAULT 5");
+    var out = "";
+    for (sql in ["SELECT group_concat(what, ' ') FROM (SELECT what FROM log ORDER BY what LIMIT 20)",
+                 "SELECT sum(x) FROM (SELECT row_number() OVER (PARTITION BY a % 5 ORDER BY bb) * a AS x FROM t)",
+                 "SELECT json_group_array(json_object('a', a, 'b', bb)) FROM t WHERE a < 9",
+                 "SELECT strftime('%Y-%m-%d', '2024-02-28', '+2 days') || upper(hex(zeroblob(3)))",
+                 "SELECT group_concat(stat, '/') FROM sqlite_stat1",
+                 "SELECT count(*) FROM t JOIN log ON t.id = log.id AND t.a = twice(t.id) % 97",
+                 "SELECT group_concat(sql, ';') FROM sqlite_schema"]) {
+        out = out + textOf(db, "SELECT CAST((" + sql + ") AS TEXT)") + "\n";
+    }
+    db.close();
+    return out;
+}
+
+func test_workloads(): void {
+    let expected = workload(9);
+    inThreads(4, func(k: int): void {
+        for (i in 0..8) { expectEq(workload(k), expected, "the same as alone"); }
+    });
+}
+
+func sorted(path: string, threads: int): (string, string) {
+    let db = Database.open(path);
+    db.queryOne("PRAGMA threads = " + str(threads));
+    db.execute("PRAGMA cache_size = 20");
+    let sum = textOf(db, "SELECT md FROM (SELECT count(*) || ' ' || sum(a * rn % 1009) || ' ' || max(b) AS md FROM"
+                     + " (SELECT a, b, row_number() OVER (ORDER BY b, a) AS rn FROM t))");
+    db.execute("DROP INDEX IF EXISTS tb");
+    db.execute("CREATE INDEX tb ON t(b, a)");
+    let check = textOf(db, "PRAGMA integrity_check");
+    db.close();
+    return (sum, check);
+}
+
+func test_sorter_threads(): void {
+    let path = "/tmp/loup-sqlite-threads-c.db";
+    removeFiles(path);
+    let db = Database.open(path);
+    db.execute("CREATE TABLE t(a INT, b TEXT)");
+    db.execute("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60000)"
+               + " INSERT INTO t SELECT i, printf('%08d%s', i * 7919 % 60013, 'some more text for a longer record')"
+               + " FROM s");
+    db.close();
+    let (sum, check) = sorted(path, 0);
+    expectEq(check, "ok", "no threads");
+    for (n in [1, 2, 4, 8]) {
+        let (sum2, check2) = sorted(path, n);
+        expectEq(sum2, sum, "the same order");
+        expectEq(check2, "ok", "integrity");
+    }
+    # Sorters of several connections, each with its threads
+    inThreads(3, func(k: int): void {
+        let c = Database.open(path);
+        c.queryOne("PRAGMA threads = 3");
+        c.execute("PRAGMA cache_size = 20");
+        expectEq(intOf(c, "SELECT count(*) FROM (SELECT DISTINCT b || a AS x FROM t ORDER BY x DESC)"), 60000, "rows");
+        c.close();
+    });
+    removeFiles(path);
+}
+
+# The memory of the threads is given back.
+func test_memory_of_threads(): void {
+    workload(0);
+    let before = memoryUsed();
+    inThreads(4, func(k: int): void { workload(k); });
+    expectEq(memoryUsed(), before, "memory");
+}

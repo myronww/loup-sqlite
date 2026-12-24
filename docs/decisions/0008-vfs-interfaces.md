@@ -54,5 +54,4 @@ table of function pointers to an `interface` with one class per C implementation
   holder until it closes or spills. The pager and the WAL call only the `sqlite3Os*` wrappers of `sqlite.os.os`.
 - The pager and the b-tree were ported and tested against the memdb VFS before a file-backed VFS existed. The
   default VFS (`unix`) came with E03 s2, on system calls of its own (decision 0013).
-- The mutexes C takes in memdb.c and os.c come with the mutex epic (E04); until then the port is single-threaded,
-  and the calls are marked where they go.
+- The mutexes C takes in memdb.c and os.c came with the mutex epic (E04, decision 0016).

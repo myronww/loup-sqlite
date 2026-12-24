@@ -31,8 +31,8 @@ the mapping instead of a buffer of its own.
    reinitializer `fn(PgHdr): void`, the cache's stress callback `fn(PgHdr): int` capturing the pager. `xGet`
    (the routine that fetches a page) is a number naming the routine.
 4. **The backup** is the interface `PagerBackup` (`update`, `restart`), which backup.c's port
-   (`sqlite.api.backup`) implements; `sqlite3PagerBackupPtr` becomes a getter and a setter. Its `reveal` gives
-   that module its own class back, as decision 0010 does for the b-tree.
+   (`sqlite.api.backup`) implements; `sqlite3PagerBackupPtr` becomes a getter and a setter. That module
+   gets its own class back with `as`, as decision 0010 does for the b-tree.
 5. **The WAL:** the pager's WAL code calls `sqlite.pager.wal`, the port of wal.c (E07; it was a stub before). The
    pages of the wal-index are `ShmPage`s of 32768 bytes that `xShmMap` hands out (decision 0013: shared memory, or
    a `ByteBuf`), and hold C's bytes: little-endian integers at the offsets of `WalIndexHdr` and `WalCkptInfo`.
