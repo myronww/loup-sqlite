@@ -8907,6 +8907,8 @@ static void katSql(const char *zFile, int bUnix){
 **   @lk FILE T OFF N    takes a lock on N bytes of FILE from OFF, r or w, or gives it up, u, as another process would (it
 **                       is a lock of the open file, which conflicts with those of the process); prints 0 or an errno
 **   @lkq FILE OFF N     prints for each of these bytes the lock that SQLite has on it: r, w or -
+**   @fds                prints how many files are open that were not at the start, with those of @lk
+**   @cpf FILE FILE2     makes FILE2 a copy of FILE, which SQLite may have open
 **   @lkx                closes the files that @lk and @lkq opened
 **   @full PATH, @acc FLAGS PATH, @del SYNC PATH  call xFullPathname, xAccess and xDelete of the VFS "unix" */
 static char kuName[32];
@@ -8942,6 +8944,12 @@ static ssize_t kuReadlink(const char *z, char *p, size_t n){ return kuFail("read
 static void *kuMmap(void *p, size_t n, int a, int b, int fd, off_t o){
   return kuFail("mmap") ? MAP_FAILED : mmap(p, n, a, b, fd, o);
 }
+static int kuFdCount(void){
+  int i, n = 0;
+  for(i=0; i<256; i++) n += fcntl(i, F_GETFD)>=0;
+  return n;
+}
+static int kuFdBase = 0;
 static int kuSleep(sqlite3_vfs *p, int n){ return n; }
 static void kuInstall(void){
   static const struct { const char *z; sqlite3_syscall_ptr x; } a[] = {
@@ -8956,6 +8964,7 @@ static void kuInstall(void){
   /* No VFS sleeps: nobody gives up a lock while SQLite waits for it */
   static const char *azVfs[] = { "unix", "unix-none", "unix-dotfile", "unix-excl" };
   int i;
+  kuFdBase = kuFdCount();
   for(i=0; i<4; i++) sqlite3_vfs_find(azVfs[i])->xSleep = kuSleep;
   for(i=0; i<(int)(sizeof(a)/sizeof(a[0])); i++){
     if( p->xSetSystemCall(p, a[i].z, a[i].x) ){ printf("no system call %s\n", a[i].z); exit(2); }
@@ -8974,6 +8983,18 @@ static int kuLkFile(const char *z){
   kuLkFd[i] = open(z, O_RDWR|O_CLOEXEC);
   if( kuLkFd[i]>=0 ) kuLkCnt++;
   return kuLkFd[i];
+}
+/* It reads by the descriptor of SQLite: to close another one would drop the locks of the process */
+static void kuCopy(const char *z, const char *z2){
+  char aBuf[4096];
+  int n, i, fd = -1, out = open(z2, O_RDWR|O_CREAT|O_TRUNC, 0644);
+  sqlite3_int64 o = 0;
+  struct stat s, s2;
+  if( stat(z, &s) || out<0 ){ printf("no copy\n"); if( out>=0 ) close(out); return; }
+  for(i=0; i<256 && fd<0; i++) if( fstat(i, &s2)==0 && s2.st_ino==s.st_ino && s2.st_dev==s.st_dev ) fd = i;
+  if( fd<0 ) printf("not open\n");
+  else while( (n = pread(fd, aBuf, sizeof(aBuf), o))>0 ){ pwrite(out, aBuf, n, o); o += n; }
+  close(out);
 }
 static int kuCommand(char *zLine){
   sqlite3_vfs *p = sqlite3_vfs_find("unix");
@@ -9032,6 +9053,8 @@ static int kuCommand(char *zLine){
       else printf("%c", f.l_type==F_UNLCK ? '-' : f.l_type==F_RDLCK ? 'r' : 'w');
     }
     printf("\n");
+  }else if( strcmp(zLine, "@fds")==0 ){ printf("fds %d\n", kuFdCount() - kuFdBase);
+  }else if( KU_ARGS("@cpf ", "%1000s %1000s", z, z2)==2 ){ kuCopy(z, z2);
   }else if( strcmp(zLine, "@lkx")==0 ){ while( kuLkCnt>0 ) close(kuLkFd[--kuLkCnt]);
   }else if( KU_ARGS("@full ", "%1000s", z)==1 ){
     char zOut[600];

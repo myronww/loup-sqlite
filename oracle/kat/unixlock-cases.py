@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes unixlock.cases: scripts for `kat unix` in which another process has locks on the files (@lk), and which look at
-the locks that SQLite takes (@lkq). Written once, from fixed seeds: python3 unixlock-cases.py > unixlock.cases
+"""Writes unixlock.cases: scripts for `kat unix` in which another process has locks on the files (@lk), and which look
+at the locks that SQLite takes (@lkq). From fixed seeds: python3 unixlock-cases.py > unixlock.cases
 """
 import random
 import sys
@@ -8,8 +8,8 @@ import sys
 PENDING = 0x40000000
 FOLDER = "/tmp/loup-sqlite-kat"
 out = [
-    "# Files of the operating system (kat unix): locks that another process has, and those that SQLite takes. Written by",
-    "# unixlock-cases.py",
+    "# Files of the operating system (kat unix): locks that another process has, and those that SQLite takes.",
+    "# Written by unixlock-cases.py",
     "@mkd " + FOLDER,
     "@cd " + FOLDER,
 ]
@@ -81,6 +81,29 @@ for kind in ("", "r", "w"):
     out.append("SELECT count(*) FROM t;")
     out.append("@close 0")
 
+# A hot journal, which only a connection that nobody else keeps from it rolls back
+for lock in ("", "r 1", "w 1", "r 2", "w 0", "u 1"):
+    create(False)
+    out += ["@openv 0 70 file:a.db", "PRAGMA cache_size=2;", "BEGIN;", "INSERT INTO t VALUES(5,zeroblob(90000));",
+            "@cpf a.db b.db", "@cpf a.db-journal b.db-journal", "ROLLBACK;", "@close 0"]
+    if lock:
+        out.append(f"@lk b.db {lock[0]} {PENDING + int(lock[2])} 1")
+    for fault in ("x 0 0 0", "fcntl 2 1 5", "fcntl 3 1 5", "fcntl 4 1 5", "x 0 0 0"):
+        out += ["@openv 1 70 file:b.db", "@sys " + fault, "SELECT count(*) FROM t;", "@fc 4 0 main", "@sys x 0 0 0",
+                f"@lkq b.db {PENDING} 4", "@st b.db", "@st b.db-journal", "@close 1", "@fds"]
+    out += ["@lkx", "@rm b.db", "@rm b.db-journal"]
+
+# Descriptors that cannot be closed yet, because a connection of the process has a lock on the file, are used again
+for wal in (False, True):
+    create(wal)
+    out += ["@fds", "@openv 0 70 file:a.db", "BEGIN;", "SELECT count(*) FROM t;", "@fds"]
+    for flags in (70, 70, 65, 65, 66):
+        out += [f"@openv {i} {flags} file:a.db" for i in (1, 2)] + ["SELECT count(*) FROM t;", "@fds"]
+        out += ["@close 1", "@fds", f"@openv 1 {flags} file:a.db", "INSERT INTO t VALUES(1,1);", "@fds", "@close 2",
+                "@fds", "@close 1", "@fds"]
+        look(wal)
+    out += ["@use 0", "COMMIT;", "@fds", "@close 0", "@fds"]
+
 # The locks come and go
 for seed in range(60):
     r = random.Random(seed)
@@ -110,7 +133,7 @@ for seed in range(60):
             out.append(r.choice(["SELECT count(*) FROM t;"] * 3 + ["INSERT INTO t VALUES(1,zeroblob(2000));"] * 4
                                 + ["BEGIN;", "BEGIN IMMEDIATE;", "BEGIN EXCLUSIVE;", "COMMIT;", "COMMIT;", "ROLLBACK;",
                                    "PRAGMA wal_checkpoint(PASSIVE);", "PRAGMA wal_checkpoint(TRUNCATE);",
-                                   "PRAGMA journal_mode=DELETE;", "PRAGMA journal_mode=WAL;",
+                                   "PRAGMA journal_mode=DELETE;", "PRAGMA journal_mode=WAL;", "@fc 40 0 main", "@fds",
                                    "PRAGMA locking_mode=EXCLUSIVE;", "PRAGMA locking_mode=NORMAL;"]))
             out.append("@errno")
             out.append("@fc 4 0 main")

@@ -152,7 +152,8 @@ def main() -> int:
                     print(f"script {seed} ({name}), step {k}: {lines[k] if k < len(lines) else 'the files'}")
                     print(f"  want {want[k]}\n  got  {got[k]}")
                     break
-    print(f"procs: {last - first - bad} of {last - first} scripts the same ({steps} statements, {busy} found it locked)")
+    good = last - first - bad
+    print(f"procs: {good} of {last - first} scripts the same ({steps} statements, {busy} found it locked)")
     return 1 if bad else 0
 
 
