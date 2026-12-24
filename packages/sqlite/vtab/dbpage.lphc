@@ -1,0 +1,328 @@
+@mode(host.native)
+
+# sqlite.vtab.dbpage: the "sqlite_dbpage" virtual table of dbpage.c (SQLite 3.46.0).
+#
+# The sqlite_dbpage virtual table is used to read or write whole raw pages of the database file. The pager interface is
+# used so that uncommitted changes and changes recorded in the WAL file are correctly retrieved.
+#
+# Usage example:
+#
+#    SELECT data FROM sqlite_dbpage('aux1') WHERE pgno=123;
+#
+# This is an eponymous virtual table so it does not need to be created before use. The optional argument to the
+# sqlite_dbpage() table name is the schema for the database file that is to be read. The default schema is "main".
+#
+# The data field of sqlite_dbpage table can be updated. The new value must be a BLOB which is the correct page size,
+# otherwise the update fails. Rows may not be deleted or inserted.
+
+from sqlite.btree.btree import (btreePager, btreeGetPageSize, btreeLastPage, btreeBeginTransaction);
+from sqlite.btree.btreeint import (btreeOfDb);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_CONSTRAINT, SQLITE_NULL, SQLITE_BLOB,
+                           SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_SCAN_UNIQUE, SQLITE_VTAB_DIRECTONLY,
+                           SQLITE_VTAB_USES_ALL_SCHEMAS);
+from sqlite.db import (Sqlite3, SQLITE_Defensive, findDbName);
+from sqlite.os.os import (IntOut, pendingByte);
+from sqlite.pager.pager import (Pager, DbPageOut, pagerGet, pagerGetData, pagerUnref, pagerUnrefPageOne, pagerWrite);
+from sqlite.util.bytes import (copy, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.vdbe.vdbeapi import (contextDbHandle, resultBlob, resultInt, resultText, resultZeroblob, valueBlob,
+                                 valueBytes, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabModule, VtabCursorMethods, VtabOut,
+                                 VtabCursorOut, IndexInfo, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+
+# Columns
+const DBPAGE_COLUMN_PGNO: int = 0;
+const DBPAGE_COLUMN_DATA: int = 1;
+const DBPAGE_COLUMN_SCHEMA: int = 2;
+
+# C: dbpage_module
+class DbpageModule implements VtabModule {
+    pub new() {}
+
+    # Connect to or create a dbpagevfs virtual table.
+    # C: dbpageConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        vtabConfig(db, SQLITE_VTAB_DIRECTONLY, 0);
+        vtabConfig(db, SQLITE_VTAB_USES_ALL_SCHEMAS, 0);
+        let rc = declareVtab(db, textBytes("CREATE TABLE x(pgno INTEGER PRIMARY KEY, data BLOB, schema HIDDEN)"));
+        if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(DbpageTable(db))); }
+        return rc;
+    }
+
+    # C has the same function as xCreate and as xConnect: the port calls the latter.
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# C: struct DbpageTable
+class DbpageTable : VtabBase {
+    pub var db: Sqlite3;                  # The database
+
+    pub new(db: Sqlite3) {
+        super();
+        this.db = db;
+    }
+
+    # C: dbpageDisconnect, as xDestroy
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # idxNum:
+    #
+    #     0     schema=main, full table scan
+    #     1     schema=main, pgno=?1
+    #     2     schema=?1, full table scan
+    #     3     schema=?1, pgno=?2
+    # C: dbpageBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var iPlan = 0;
+
+        # If there is a schema= constraint, it must be honored. Report a ridiculously large estimated cost if the
+        # schema= constraint is unavailable
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let p = pIdxInfo.aConstraint[i];
+            if (p.iColumn != DBPAGE_COLUMN_SCHEMA) { continue; }
+            if (p.op != SQLITE_INDEX_CONSTRAINT_EQ) { continue; }
+            if (!p.usable) {
+                # No solution.
+                return SQLITE_CONSTRAINT;
+            }
+            iPlan = 2;
+            let u = pIdxInfo.aConstraintUsage[i];
+            u.argvIndex = 1;
+            u.omit = true;
+            break;
+        }
+
+        # If we reach this point, it means that either there is no schema= constraint (in which case we use the "main"
+        # schema) or else the schema constraint was accepted. Lower the estimated cost accordingly
+        pIdxInfo.estimatedCost = 1.0e6;
+
+        # Check for constraints against pgno
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let p = pIdxInfo.aConstraint[i];
+            if (p.usable && p.iColumn <= 0 && p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                pIdxInfo.estimatedRows = 1;
+                pIdxInfo.idxFlags = SQLITE_INDEX_SCAN_UNIQUE;
+                pIdxInfo.estimatedCost = 1.0;
+                let u = pIdxInfo.aConstraintUsage[i];
+                u.argvIndex = if (iPlan != 0) { 2 } else { 1 };
+                u.omit = true;
+                iPlan = iPlan | 1;
+                break;
+            }
+        }
+        pIdxInfo.idxNum = iPlan;
+
+        if (pIdxInfo.aOrderBy.len() >= 1 && pIdxInfo.aOrderBy[0].iColumn <= 0 && !pIdxInfo.aOrderBy[0].desc) {
+            pIdxInfo.orderByConsumed = true;
+        }
+        return SQLITE_OK;
+    }
+
+    # Open a new dbpagevfs cursor.
+    # C: dbpageOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, DbpageCursor(this.db)));
+        return SQLITE_OK;
+    }
+
+    # The update fails with the message zErr.
+    # C: dbpageUpdate's label update_fail
+    safe modifier func fail(pVtab0: Sqlite3Vtab, zErr: string): int {
+        let pVtab = pVtab0;
+        pVtab.zErrMsg = mprintf("%s", [PrintfArg.Text(textBytes(zErr))]);
+        return SQLITE_ERROR;
+    }
+
+    # C: dbpageUpdate
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nArg: int, argv: list[Mem], pRowid: IntOut): int {
+        let db = this.db;
+        if ((db.flags & SQLITE_Defensive) != 0) { return this.fail(pVtab, "read-only"); }
+        if (nArg == 1) { return this.fail(pVtab, "cannot delete"); }
+        let pgno = valueInt(argv[0]);
+        if (valueType(argv[0]) == SQLITE_NULL || valueInt(argv[1]) != pgno) {
+            return this.fail(pVtab, "cannot insert");
+        }
+        let iDb = findDbName(db, valueTextBytes(argv[4]));
+        if (iDb < 0) { return this.fail(pVtab, "no such schema"); }
+        let oBt = btreeOfDb(db.aDb[iDb]);
+        if (oBt == None) { return this.fail(pVtab, "bad page number"); }
+        let pBt = oBt.unwrap();
+        if (pgno < 1 || pgno > btreeLastPage(pBt)) { return this.fail(pVtab, "bad page number"); }
+        let szPage = btreeGetPageSize(pBt);
+        let pVal = argv[3];
+        if (valueType(pVal) != SQLITE_BLOB || valueBytes(edits: pVal) != szPage) {
+            return this.fail(pVtab, "bad page value");
+        }
+        let pDbPage = DbPageOut();
+        var rc = pagerGet(btreePager(pBt), pgno, pDbPage, 0);
+        if (rc != SQLITE_OK) { return rc; }
+        let pPg = pDbPage.p.unwrap();
+        if (valueBlob(edits: pVal)) {
+            rc = pagerWrite(pPg);
+            if (rc == SQLITE_OK) {
+                let aData = pagerGetData(pPg);
+                copy(edits: aData, 0, pVal.z, pVal.zOff, szPage);
+            }
+        }
+        pagerUnref(pDbPage.p);
+        return rc;
+    }
+
+    # Since we do not know in advance which database files will be written by the sqlite_dbpage virtual table, start a
+    # write transaction on them all.
+    # C: dbpageBegin
+    pub override safe modifier func begin(pVtab: Sqlite3Vtab): int {
+        let db = this.db;
+        for (i in 0..db.aDb.len()) {
+            match (btreeOfDb(db.aDb[i])) {
+                Some(pBt) => { btreeBeginTransaction(pBt, 1, None); }
+                None => {}
+            }
+        }
+        return SQLITE_OK;
+    }
+}
+
+# C: struct DbpageCursor
+class DbpageCursor implements VtabCursorMethods {
+    pub var db: Sqlite3;                  # The connection (C: the table's)
+    pub var pgno: int = -1;               # Current page number
+    pub var mxPgno: int = 0;              # Last page to visit on this scan
+    pub var pPager: Option[Pager] = None; # Pager being read/written
+    pub var pPage1: DbPageOut;            # Page 1 of the database
+    pub var iDb: int = 0;                 # Index of database to analyze
+    pub var szPage: int = 0;              # Size of each page in bytes
+
+    pub new(db: Sqlite3) {
+        this.db = db;
+        this.pPage1 = DbPageOut();
+    }
+
+    # C: if( pCsr->pPage1 ) sqlite3PagerUnrefPageOne(pCsr->pPage1)
+    safe modifier func releasePage1(): void {
+        match (this.pPage1.p) {
+            Some(pPg) => { pagerUnrefPageOne(pPg); }
+            None => {}
+        }
+        this.pPage1 = DbPageOut();
+    }
+
+    # Close a dbpagevfs cursor.
+    # C: dbpageClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.releasePage1();
+        return SQLITE_OK;
+    }
+
+    # Move a dbpagevfs cursor to the next entry in the file.
+    # C: dbpageNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        this.pgno += 1;
+        return SQLITE_OK;
+    }
+
+    # C: dbpageEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int {
+        return if (this.pgno > this.mxPgno) { 1 } else { 0 };
+    }
+
+    # idxNum:
+    #
+    #     0     schema=main, full table scan
+    #     1     schema=main, pgno=?1
+    #     2     schema=?1, full table scan
+    #     3     schema=?1, pgno=?2
+    #
+    # idxStr is not used
+    # C: dbpageFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        let db = this.db;
+
+        # Default setting is no rows of result
+        this.pgno = 1;
+        this.mxPgno = 0;
+
+        this.iDb = 0;
+        if ((idxNum & 2) != 0) {
+            this.iDb = findDbName(db, valueTextBytes(argv[0]));
+            if (this.iDb < 0) { return SQLITE_OK; }
+        }
+        let oBt = btreeOfDb(db.aDb[this.iDb]);
+        if (oBt == None) { return SQLITE_OK; }
+        let pBt = oBt.unwrap();
+        let pPager = btreePager(pBt);
+        this.pPager = Some(pPager);
+        this.szPage = btreeGetPageSize(pBt);
+        this.mxPgno = btreeLastPage(pBt);
+        if ((idxNum & 1) != 0) {
+            let iPg = valueInt(argv[idxNum >> 1]);
+            if (iPg < 1 || iPg > this.mxPgno) {
+                this.pgno = 1;
+                this.mxPgno = 0;
+            } else {
+                this.pgno = iPg;
+                this.mxPgno = iPg;
+            }
+        }
+        this.releasePage1();
+        return pagerGet(pPager, 1, this.pPage1, 0);
+    }
+
+    # C: dbpageColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        var rc = SQLITE_OK;
+        if (i == DBPAGE_COLUMN_PGNO) {
+            resultInt(ctx, this.pgno);
+        } else if (i == DBPAGE_COLUMN_DATA) {
+            if (this.pgno == pendingByte() / this.szPage + 1) {
+                # The pending byte page. Assume it is zeroed out. Attempting to request this page from the page is an
+                # SQLITE_CORRUPT error.
+                resultZeroblob(ctx, this.szPage);
+            } else {
+                let pDbPage = DbPageOut();
+                rc = pagerGet(this.pPager.unwrap(), this.pgno, pDbPage, 0);
+                if (rc == SQLITE_OK) {
+                    resultBlob(ctx, Some(pagerGetData(pDbPage.p.unwrap())), 0, this.szPage, xdelTransient());
+                }
+                pagerUnref(pDbPage.p);
+            }
+        } else {
+            let z = contextDbHandle(ctx).aDb[this.iDb].zDbSName;
+            resultText(ctx, Some(fromList(z)), 0, z.len(), xdelTransient());
+        }
+        return rc;
+    }
+
+    # C: dbpageRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.pgno;
+        return SQLITE_OK;
+    }
+}
+
+safe func noDestroy(): void {
+}
+
+# Invoke this routine to register the "dbpage" virtual table module
+# C: sqlite3DbpageRegister
+pub safe func dbpageRegister(db: Sqlite3): int {
+    let m = newVtabModule(DbpageModule());
+    m.hasCreate = true;
+    m.createIsConnect = true;
+    m.hasDestroy = true;
+    m.hasUpdate = true;
+    m.hasBegin = true;
+    return createModule(db, textBytes("sqlite_dbpage"), Some(m), noDestroy, false);
+}

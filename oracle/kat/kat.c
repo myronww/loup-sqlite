@@ -8855,6 +8855,7 @@ static int ksLocaltime(const void *pT, void *pTm){
   return 0;
 }
 static void ksIoLine(void){
+  tvGoneLines();
   if( ksIo && kvLogCnt ) printf("io %d %08x\n", kvLogCnt, kvLogHash);
   kvLogDrop();
 }

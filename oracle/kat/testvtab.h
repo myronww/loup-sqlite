@@ -569,7 +569,18 @@ static sqlite3_module tvModule = {
   tvRollbackTo, tvShadowName, tvIntegrity
 };
 static sqlite3_module tvModuleC, tvModuleE, tvModuleR;
-static void tvGone(void *p){ printf("vt module %s gone\n", (const char*)p); }
+/* The destructors of the modules. sqlite3_close calls them in the order of its hash table, which depends on all other
+** modules that the connection has: the lines are printed at the end of the command, in the order of the names. */
+static const char *const tvNames[] = { "tv", "tvc", "tve" };
+static int tvGoneN[3];
+static void tvGone(void *p){
+  int i;
+  for(i=0; i<3; i++) if( strcmp(tvNames[i], (const char*)p)==0 ) tvGoneN[i]++;
+}
+static void tvGoneLines(void){
+  int i;
+  for(i=0; i<3; i++) for(; tvGoneN[i]>0; tvGoneN[i]--) printf("vt module %s gone\n", tvNames[i]);
+}
 static void tvRegister(sqlite3 *db){
   int rc;
   tvModuleC = tvModuleE = tvModuleR = tvModule;

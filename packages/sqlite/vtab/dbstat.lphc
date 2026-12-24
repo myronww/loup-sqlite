@@ -1,0 +1,738 @@
+@mode(host.native)
+
+# sqlite.vtab.dbstat: the "dbstat" virtual table of dbstat.c (SQLite 3.46.0): how the b-trees of a database use its
+# pages, with a row for each page, or one for each b-tree (aggregate=TRUE).
+#
+# The copies of pages and the lists of cells, whose sizes the database file controls, are charged (decision 0005); the
+# table, the cursor and the paths, which are at most 136 bytes long, are not.
+#
+# Left out: the file control 230440, with which C asks a ZIPVFS file where its pages are and how large. No VFS here is
+# one, so the answer is always that of any other file.
+#
+# Not as in C: a table made with a database as its argument, CREATE VIRTUAL TABLE temp.t USING dbstat(aux1), keeps the
+# number of that database. After a DETACH, C reads whatever is at that number, past the end of the array too. Here a
+# number that no open database has is an error.
+
+from sqlite.btree.btree import (btreePager, btreeGetPageSize, btreeGetReserveNoMutex);
+from sqlite.btree.btreeint import (Btree, dbBtree, btreeOfDb);
+from sqlite.compile.build import (findDb);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_ROW, SQLITE_NOMEM, SQLITE_CONSTRAINT, SQLITE_CORRUPT,
+                           SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_LIMIT_LENGTH, SQLITE_VTAB_DIRECTONLY);
+from sqlite.db import (Sqlite3, findDbName);
+from sqlite.funcs.args import (resultTextS);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.os.os import (IntOut);
+from sqlite.pager.pager import (DbPageOut, pagerGet, pagerGetData, pagerPagecount, pagerUnref);
+from sqlite.parse.token import (tokenInit);
+from sqlite.util.bytes import (ByteBuf, copy, fromList, get2, get4, getByte, getVarint, getVarint32, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, strNew);
+from sqlite.vdbe.vdbe import (step, finalize, reset);
+from sqlite.vdbe.vdbeapi import (columnInt64, columnText, contextDbHandle, resultInt, resultInt64, resultText,
+                                 valueDouble, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Vdbe, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabModule, VtabCursorMethods,
+                                 VtabOut, VtabCursorOut, IndexInfo, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, xdelTransient);
+
+# The pager and btree modules arrange objects in memory so that there are always approximately 200 bytes of addressable
+# memory following each page buffer. This way small buffer overreads caused by corrupt database pages do not cause
+# undefined behaviour. This module pads each page buffer by the following number of bytes for the same purpose.
+const DBSTAT_PAGE_PADDING_BYTES: int = 256;
+
+# C: sizeof(StatCell), sizeof(u32)
+const SIZEOF_STATCELL: int = 32;
+const SIZEOF_U32: int = 4;
+
+# The number of entries of StatCursor.aPage[]
+const MAX_DEPTH: int = 32;
+
+# Page paths:
+#
+#   The value of the 'path' column describes the path taken from the root-node of the b-tree structure to each page. The
+#   value of the root-node path is '/'.
+#
+#   The value of the path for the left-most child page of the root of a b-tree is '/000/'. (Btrees store content ordered
+#   from left to right so the pages to the left have smaller keys than the pages to the right.) The next to left-most
+#   child of the root page is '/001', and so on, each sibling page identified by a 3-digit hex value. The children of
+#   the 451st left-most sibling have paths such as '/1c2/000/, '/1c2/001/' etc.
+#
+#   Overflow pages are specified by appending a '+' character and a six-digit hexadecimal value to the path to the cell
+#   they are linked from. For example, the three overflow pages in a chain linked from the left-most cell of the 450th
+#   child of the root page are identified by the paths:
+#
+#      '/1c2/000+000000'         // First page in overflow chain
+#      '/1c2/000+000001'         // Second page in overflow chain
+#      '/1c2/000+000002'         // Third page in overflow chain
+#
+#   If the paths are sorted using the BINARY collation sequence, then the overflow pages associated with a cell will
+#   appear earlier in the sort-order than its child page:
+#
+#      '/1c2/000/'               // Left-most child of 451st child of root
+const zDbstatSchema: string =
+    "CREATE TABLE x("
+    + " name       TEXT,"             #  0 Name of table or index
+    + " path       TEXT,"             #  1 Path to page from root (NULL for agg)
+    + " pageno     INTEGER,"          #  2 Page number (page count for aggregates)
+    + " pagetype   TEXT,"             #  3 'internal', 'leaf', 'overflow', or NULL
+    + " ncell      INTEGER,"          #  4 Cells on page (0 for overflow)
+    + " payload    INTEGER,"          #  5 Bytes of payload on this page
+    + " unused     INTEGER,"          #  6 Bytes of unused space on this page
+    + " mx_payload INTEGER,"          #  7 Largest payload size of all cells
+    + " pgoffset   INTEGER,"          #  8 Offset of page in file (NULL for agg)
+    + " pgsize     INTEGER,"          #  9 Size of the page (sum for aggregate)
+    + " schema     TEXT HIDDEN,"      # 10 Database schema being analyzed
+    + " aggregate  BOOLEAN HIDDEN"    # 11 aggregate info for each table
+    + ")";
+
+# Size information for a single cell within a btree page
+# C: struct StatCell
+class StatCell {
+    pub var nLocal: int = 0;              # Bytes of local payload
+    pub var iChildPg: int = 0;            # Child node (or 0 if this is a leaf)
+    pub var nOvfl: int = 0;               # Entries in aOvfl[]
+    pub var aOvfl: list[int] = [];        # Array of overflow page numbers
+    pub var ovflCharge: int = 0;          # What it is charged
+    pub var nLastOvfl: int = 0;           # Bytes of payload on final overflow page
+    pub var iOvfl: int = 0;               # Iterates through aOvfl[]
+
+    pub new() {}
+}
+
+# Size information for a single btree page
+# C: struct StatPage
+class StatPage {
+    pub var iPgno: int = 0;               # Page number
+    pub var aPg: ByteBuf;                 # Page buffer from sqlite3_malloc()
+    pub var pgCharge: int = 0;            # What it is charged, 0 if there is none (C: aPg==0)
+    pub var iCell: int = 0;               # Current cell
+    pub var zPath: list[uint8] = [];      # Path to this page
+
+    # Variables populated by statDecodePage():
+    pub var flags: int = 0;               # Copy of flags byte
+    pub var nCell: int = 0;               # Number of cells on page
+    pub var nUnused: int = 0;             # Number of unused bytes on page
+    pub var aCell: list[StatCell] = [];   # Array of parsed cells
+    pub var cellCharge: int = 0;          # What it is charged
+    pub var iRightChildPg: int = 0;       # Right-child page number (or 0)
+    pub var nMxPayload: int = 0;          # Largest payload of any cell on the page
+
+    pub new() { this.aPg = fromList([]); }
+
+    # C: statClearCells
+    pub safe modifier func clearCells(): void {
+        for (pCell in this.aCell) { memRelease(pCell.ovflCharge); }
+        memRelease(this.cellCharge);
+        this.cellCharge = 0;
+        this.nCell = 0;
+        this.aCell = [];
+    }
+
+    # C: statClearPage
+    pub safe modifier func clearPage(): void {
+        this.clearCells();
+        this.iPgno = 0;
+        this.iCell = 0;
+        this.zPath = [];
+        this.flags = 0;
+        this.nUnused = 0;
+        this.iRightChildPg = 0;
+        this.nMxPayload = 0;
+    }
+
+    # C: sqlite3_free(aPg)
+    pub safe modifier func freeBuffer(): void {
+        memRelease(this.pgCharge);
+        this.pgCharge = 0;
+        this.aPg = fromList([]);
+    }
+
+    # The page is not a b-tree page that can be read.
+    # C: statDecodePage's label statPageIsCorrupt
+    safe modifier func corrupt(): int {
+        this.flags = 0;
+        this.clearCells();
+        return SQLITE_OK;
+    }
+
+    # Populate the StatPage object with information about the all cells found on the page currently under analysis.
+    # C: statDecodePage
+    pub safe modifier func decode(pBt: Btree): int {
+        let aData = this.aPg;
+        let iHdr = if (this.iPgno == 1) { 100 } else { 0 };
+        var nHdr = 0;
+        var isLeaf = false;
+        this.flags = getByte(aData, iHdr);
+        if (this.flags == 0x0A || this.flags == 0x0D) {
+            isLeaf = true;
+            nHdr = 8;
+        } else if (this.flags == 0x05 || this.flags == 0x02) {
+            nHdr = 12;
+        } else {
+            return this.corrupt();
+        }
+        nHdr += iHdr;
+        this.nCell = get2(aData, iHdr + 3);
+        this.nMxPayload = 0;
+        let szPage = btreeGetPageSize(pBt);
+
+        var nUnused = get2(aData, iHdr + 5) - nHdr - 2 * this.nCell;
+        nUnused += getByte(aData, iHdr + 7);
+        var iOff = get2(aData, iHdr + 1);
+        while (iOff != 0) {
+            if (iOff >= szPage) { return this.corrupt(); }
+            nUnused += get2(aData, iOff + 2);
+            let iNext = get2(aData, iOff);
+            if (iNext < iOff + 4 && iNext > 0) { return this.corrupt(); }
+            iOff = iNext;
+        }
+        this.nUnused = nUnused;
+        this.iRightChildPg = if (isLeaf) { 0 } else { get4(aData, iHdr + 8) };
+        if (this.nCell == 0) { return SQLITE_OK; }
+
+        let nUsable = szPage - btreeGetReserveNoMutex(pBt);    # Usable bytes per page
+        this.cellCharge = memCharge((this.nCell + 1) * SIZEOF_STATCELL);
+        if (this.cellCharge == 0) { return SQLITE_NOMEM; }
+        for (i in 0..this.nCell) {
+            let pCell = StatCell();
+            this.aCell.push(pCell);
+            iOff = get2(aData, nHdr + i * 2);
+            if (iOff < nHdr || iOff >= szPage) { return this.corrupt(); }
+            if (!isLeaf) {
+                pCell.iChildPg = get4(aData, iOff);
+                iOff += 4;
+            }
+            # A table interior node. nPayload==0.
+            if (this.flags == 0x05) { continue; }
+
+            let r = getVarint32(aData, iOff);
+            let nPayload = r.1;           # Bytes of payload total (local+overflow)
+            iOff += r.0;
+            if (this.flags == 0x0D) {
+                let dummy = getVarint(aData, iOff);
+                iOff += dummy.0;
+            }
+            # C keeps nMxPayload in an int. One that is negative there is of a page that is corrupt, which the next
+            # test finds, and no maximum in the end.
+            if (nPayload > 0x7fffffff) {
+                this.nMxPayload = nPayload - 0x100000000;
+                return this.corrupt();
+            }
+            if (nPayload > this.nMxPayload) { this.nMxPayload = nPayload; }
+            let nLocal = getLocalPayload(nUsable, this.flags, nPayload);
+            if (nLocal < 0) { return this.corrupt(); }
+            pCell.nLocal = nLocal;
+            if (nPayload <= nLocal) { continue; }
+
+            let nOvfl = (nPayload - nLocal + nUsable - 4 - 1) / (nUsable - 4);
+            if (iOff + nLocal + 4 > nUsable) { return this.corrupt(); }
+            pCell.nLastOvfl = (nPayload - nLocal) - (nOvfl - 1) * (nUsable - 4);
+            pCell.nOvfl = nOvfl;
+            pCell.ovflCharge = memCharge(SIZEOF_U32 * nOvfl);
+            if (pCell.ovflCharge == 0) { return SQLITE_NOMEM; }
+            var iPrev = get4(aData, iOff + nLocal);
+            pCell.aOvfl.push(iPrev);
+            for (j in 1..nOvfl) {
+                let pPg = DbPageOut();
+                let rc = pagerGet(btreePager(pBt), iPrev, pPg, 0);
+                if (rc != SQLITE_OK) { return rc; }
+                iPrev = get4(pagerGetData(pPg.p.unwrap()), 0);
+                pCell.aOvfl.push(iPrev);
+                pagerUnref(pPg.p);
+            }
+        }
+        return SQLITE_OK;
+    }
+}
+
+# For a single cell on a btree page, compute the number of bytes of content (payload) stored on that page. That is to
+# say, compute the number of bytes of content not found on overflow pages.
+# C: getLocalPayload
+func getLocalPayload(nUsable: int, flags: int, nTotal: int): int {
+    let nMinLocal = (nUsable - 12) * 32 / 255 - 23;
+    let nMaxLocal = if (flags == 0x0D) {
+        nUsable - 35                                  # Table leaf node
+    } else {
+        (nUsable - 12) * 64 / 255 - 23               # Index interior and leaf nodes
+    };
+    # In C, the remainder of a negative number is negative: a payload below the minimum is all local.
+    if (nTotal < nMinLocal) { return nTotal; }
+    let nLocal = nMinLocal + (nTotal - nMinLocal) % (nUsable - 4);
+    return if (nLocal > nMaxLocal) { nMinLocal } else { nLocal };
+}
+
+# C: dbstat_module
+class StatModule implements VtabModule {
+    pub new() {}
+
+    # Connect to or create a new DBSTAT virtual table.
+    # C: statConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        var iDb = 0;
+        if (azArg.len() >= 4) {
+            iDb = findDb(db, tokenInit(azArg[3]));
+            if (iDb < 0) {
+                pOut.zErr = mprintf("no such database: %s", [PrintfArg.Text(azArg[3])]);
+                return SQLITE_ERROR;
+            }
+        }
+        vtabConfig(db, SQLITE_VTAB_DIRECTONLY, 0);
+        let rc = declareVtab(db, textBytes(zDbstatSchema));
+        if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(StatTable(db, iDb))); }
+        return rc;
+    }
+
+    # C has the same function as xCreate and as xConnect: the port calls the latter.
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# An instance of the DBSTAT virtual table
+# C: struct StatTable
+class StatTable : VtabBase {
+    pub var db: Sqlite3;                  # Database connection that owns this vtab
+    pub var iDb: int;                     # Index of database to analyze
+
+    pub new(db: Sqlite3, iDb: int) {
+        super();
+        this.db = db;
+        this.iDb = iDb;
+    }
+
+    # C: statDisconnect, as xDestroy
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # Compute the best query strategy and return the result in idxNum.
+    #
+    #   idxNum-Bit        Meaning
+    #   ----------        ----------------------------------------------
+    #      0x01           There is a schema=? term in the WHERE clause
+    #      0x02           There is a name=? term in the WHERE clause
+    #      0x04           There is an aggregate=? term in the WHERE clause
+    #      0x08           Output should be ordered by name and path
+    # C: statBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var iSchema = -1;
+        var iName = -1;
+        var iAgg = -1;
+
+        # Look for a valid schema=? constraint. If found, change the idxNum to 1 and request the value of that
+        # constraint be sent to xFilter. And lower the cost estimate to encourage the constrained version to be used.
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let pConstraint = pIdxInfo.aConstraint[i];
+            if (pConstraint.op != SQLITE_INDEX_CONSTRAINT_EQ) { continue; }
+            # Force DBSTAT table should always be the right-most table in a join
+            if (!pConstraint.usable) { return SQLITE_CONSTRAINT; }
+            if (pConstraint.iColumn == 0) {           # name
+                iName = i;
+            } else if (pConstraint.iColumn == 10) {   # schema
+                iSchema = i;
+            } else if (pConstraint.iColumn == 11) {   # aggregate
+                iAgg = i;
+            }
+        }
+        var nArg = 0;
+        var idxNum = pIdxInfo.idxNum;
+        if (iSchema >= 0) {
+            nArg += 1;
+            let u = pIdxInfo.aConstraintUsage[iSchema];
+            u.argvIndex = nArg;
+            u.omit = true;
+            idxNum = idxNum | 0x01;
+        }
+        if (iName >= 0) {
+            nArg += 1;
+            let u = pIdxInfo.aConstraintUsage[iName];
+            u.argvIndex = nArg;
+            idxNum = idxNum | 0x02;
+        }
+        if (iAgg >= 0) {
+            nArg += 1;
+            let u = pIdxInfo.aConstraintUsage[iAgg];
+            u.argvIndex = nArg;
+            idxNum = idxNum | 0x04;
+        }
+        pIdxInfo.estimatedCost = 1.0;
+
+        # Records are always returned in ascending order of (name, path). If this will satisfy the client, set the
+        # orderByConsumed flag so that SQLite does not do an external sort.
+        let nOrderBy = pIdxInfo.aOrderBy.len();
+        if ((nOrderBy == 1 || nOrderBy == 2) && pIdxInfo.aOrderBy[0].iColumn == 0 && !pIdxInfo.aOrderBy[0].desc
+            && (nOrderBy == 1 || (pIdxInfo.aOrderBy[1].iColumn == 1 && !pIdxInfo.aOrderBy[1].desc))) {
+            pIdxInfo.orderByConsumed = true;
+            idxNum = idxNum | 0x08;
+        }
+        pIdxInfo.idxNum = idxNum;
+        return SQLITE_OK;
+    }
+
+    # Open a new DBSTAT cursor.
+    # C: statOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, StatCursor(this)));
+        return SQLITE_OK;
+    }
+}
+
+# The cursor for scanning the dbstat virtual table
+# C: struct StatCursor
+class StatCursor implements VtabCursorMethods {
+    pub var pTab: StatTable;
+    pub var pStmt: Option[Vdbe] = None;   # Iterates through set of root pages
+    pub var isEof: bool = false;          # After pStmt has returned SQLITE_DONE
+    pub var isAgg: bool = false;          # Aggregate results for each table
+    pub var iDb: int;                     # Schema used for this query
+
+    pub var aPage: list[StatPage] = [];   # Pages in path to current page
+    pub var iPage: int = 0;               # Current entry in aPage[]
+
+    # Values to return.
+    pub var iPageno: int = 0;             # Value of 'pageno' column
+    pub var zName: Option[list[uint8]] = None;       # Value of 'name' column
+    pub var zPath: Option[list[uint8]] = None;       # Value of 'path' column
+    pub var zPagetype: string = "";       # Value of 'pagetype' column
+    pub var nPage: int = 0;               # Number of pages in current btree
+    pub var nCell: int = 0;               # Value of 'ncell' column
+    pub var nMxPayload: int = 0;          # Value of 'mx_payload' column
+    pub var nUnused: int = 0;             # Value of 'unused' column
+    pub var nPayload: int = 0;            # Value of 'payload' column
+    pub var iOffset: int = 0;             # Value of 'pgOffset' column
+    pub var szPage: int = 0;              # Value of 'pgSize' column
+
+    pub new(pTab: StatTable) {
+        this.pTab = pTab;
+        this.iDb = pTab.iDb;
+        for (i in 0..MAX_DEPTH) { this.aPage.push(StatPage()); }
+    }
+
+    # C: statResetCsr
+    safe modifier func resetCsr(): void {
+        # In some circumstances, specifically if an OOM has occurred, the call to sqlite3_reset() may cause the pager to
+        # be reset (emptied). It is important that statClearPage() is called to free any page refs before this happens.
+        # dbsqlfuzz 9ed3e4e3816219d3509d711636c38542bf3f40b1.
+        for (p in this.aPage) {
+            p.clearPage();
+            p.freeBuffer();
+        }
+        reset(this.pStmt);
+        this.iPage = 0;
+        this.zPath = None;
+        this.isEof = false;
+    }
+
+    # Resize the space-used counters inside of the cursor
+    # C: statResetCounts
+    safe modifier func resetCounts(): void {
+        this.nCell = 0;
+        this.nMxPayload = 0;
+        this.nUnused = 0;
+        this.nPayload = 0;
+        this.szPage = 0;
+        this.nPage = 0;
+    }
+
+    # C: sqlite3_finalize(pCsr->pStmt)
+    safe modifier func finalizeStmt(): void {
+        let pStmt = this.pStmt;
+        this.pStmt = None;
+        finalize(pStmt);
+    }
+
+    # Close a DBSTAT cursor.
+    # C: statClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.resetCsr();
+        this.finalizeStmt();
+        return SQLITE_OK;
+    }
+
+    # Populate the iOffset and szPage member variables. Based on the current value of iPageno.
+    # C: statSizeAndOffset
+    safe modifier func sizeAndOffset(pBt: Btree): void {
+        # C measures the pages of the database that the table was made for, and not those of the one that schema=
+        # names. pBt is this one, for a number that no database with a b-tree has any more.
+        var szPg = btreeGetPageSize(pBt);
+        let db = this.pTab.db;
+        if (this.pTab.iDb < db.aDb.len()) {
+            match (btreeOfDb(db.aDb[this.pTab.iDb])) {
+                Some(p) => { szPg = btreeGetPageSize(p); }
+                None => {}
+            }
+        }
+        this.szPage += szPg;
+        # C's page numbers are 32 bits wide: the one before page 0, which a corrupt chain can name, is 4294967295.
+        this.iOffset = this.szPage * ((this.iPageno - 1) & 0xffffffff);
+    }
+
+    # Load a copy of the page data for page iPg into the buffer belonging to page object pPg. Allocate the buffer if
+    # necessary. Return SQLITE_OK if successful, or an SQLite error code otherwise.
+    # C: statGetPage
+    safe modifier func getPage(pBt: Btree, iPg: int, pPg0: StatPage): int {
+        let pPg = pPg0;
+        let pgsz = btreeGetPageSize(pBt);
+        if (pPg.pgCharge == 0) {
+            pPg.pgCharge = memCharge(pgsz + DBSTAT_PAGE_PADDING_BYTES);
+            if (pPg.pgCharge == 0) { return SQLITE_NOMEM; }
+            pPg.aPg = ByteBuf(pgsz + DBSTAT_PAGE_PADDING_BYTES);
+        }
+        let pDbPage = DbPageOut();
+        let rc = pagerGet(btreePager(pBt), iPg, pDbPage, 0);
+        if (rc == SQLITE_OK) {
+            let aPg = pPg.aPg;
+            copy(edits: aPg, 0, pagerGetData(pDbPage.p.unwrap()), 0, pgsz);
+            pagerUnref(pDbPage.p);
+        }
+        return rc;
+    }
+
+    # The name of the b-tree that pStmt is at, up to its first zero byte.
+    # C: (char *)sqlite3_column_text(pCsr->pStmt, 0)
+    safe modifier func takeName(): void {
+        match (columnText(this.pStmt.unwrap(), 0)) {
+            Some(z) => {
+                var n = 0;
+                while (n < z.len() && z[n] != 0) { n += 1; }
+                this.zName = Some(z[0 : n]);
+            }
+            None => { this.zName = None; }
+        }
+    }
+
+    # Move a DBSTAT cursor to the next entry. Normally, the next entry will be the next page, but in aggregated mode
+    # (isAgg), the next entry is the next btree.
+    # C: statNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        let pBt = dbBtree(this.pTab.db.aDb[this.iDb]);
+        this.zPath = None;
+        while (true) {                    # C: the label statNextRestart
+            var rc = SQLITE_OK;
+            if (this.iPage < 0) {
+                # Start measuring space on the next btree
+                this.resetCounts();
+                let pStmt = this.pStmt.unwrap();
+                if (step(pStmt) != SQLITE_ROW || pagerPagecount(btreePager(pBt)) == 0) {
+                    this.isEof = true;
+                    return reset(this.pStmt);
+                }
+                let iRoot = columnInt64(pStmt, 1) & 0xffffffff;
+                let p = this.aPage[0];
+                rc = this.getPage(pBt, iRoot, p);
+                p.iPgno = iRoot;
+                p.iCell = 0;
+                if (!this.isAgg) { p.zPath = textBytes("/"); }
+                this.iPage = 0;
+                this.nPage = 1;
+            } else {
+                # Continue analyzing the btree previously started
+                let p = this.aPage[this.iPage];
+                if (!this.isAgg) { this.resetCounts(); }
+                while (p.iCell < p.nCell) {
+                    let pCell = p.aCell[p.iCell];
+                    while (pCell.iOvfl < pCell.nOvfl) {
+                        let nUsable = btreeGetPageSize(pBt) - btreeGetReserveNoMutex(pBt);
+                        this.nPage += 1;
+                        this.sizeAndOffset(pBt);
+                        if (pCell.iOvfl < pCell.nOvfl - 1) {
+                            this.nPayload += nUsable - 4;
+                        } else {
+                            this.nPayload += pCell.nLastOvfl;
+                            this.nUnused += nUsable - 4 - pCell.nLastOvfl;
+                        }
+                        let iOvfl = pCell.iOvfl;
+                        pCell.iOvfl += 1;
+                        if (!this.isAgg) {
+                            this.takeName();
+                            this.iPageno = pCell.aOvfl[iOvfl];
+                            this.zPagetype = "overflow";
+                            this.zPath = mprintf("%s%.3x+%.6x", [PrintfArg.Text(p.zPath), PrintfArg.Int(p.iCell),
+                                                                PrintfArg.Int(iOvfl)]);
+                            return if (this.zPath == None) { SQLITE_NOMEM } else { SQLITE_OK };
+                        }
+                    }
+                    if (p.iRightChildPg != 0) { break; }
+                    p.iCell += 1;
+                }
+
+                if (p.iRightChildPg == 0 || p.iCell > p.nCell) {
+                    p.clearPage();
+                    this.iPage -= 1;
+                    # When computing aggregate space usage over an entire btree, this is the exit point from this
+                    # function (C: label-statNext-done)
+                    if (this.isAgg && this.iPage < 0) { return SQLITE_OK; }
+                    continue;
+                }
+                this.iPage += 1;
+                if (this.iPage >= MAX_DEPTH) {
+                    this.resetCsr();
+                    return SQLITE_CORRUPT;
+                }
+                let p1 = this.aPage[this.iPage];
+                p1.iPgno = if (p.iCell == p.nCell) { p.iRightChildPg } else { p.aCell[p.iCell].iChildPg };
+                rc = this.getPage(pBt, p1.iPgno, p1);
+                this.nPage += 1;
+                p1.iCell = 0;
+                if (!this.isAgg) {
+                    match (mprintf("%s%.3x/", [PrintfArg.Text(p.zPath), PrintfArg.Int(p.iCell)])) {
+                        Some(z) => { p1.zPath = z; }
+                        None => { rc = SQLITE_NOMEM; }
+                    }
+                }
+                p.iCell += 1;
+            }
+
+            # Populate the StatCursor fields with the values to be returned by the xColumn() and xRowid() methods.
+            if (rc != SQLITE_OK) { return rc; }
+            let p = this.aPage[this.iPage];
+            this.takeName();
+            this.iPageno = p.iPgno;
+            rc = p.decode(pBt);
+            if (rc != SQLITE_OK) { return rc; }
+            this.sizeAndOffset(pBt);
+            if (p.flags == 0x05 || p.flags == 0x02) {         # table internal, index internal
+                this.zPagetype = "internal";
+            } else if (p.flags == 0x0D || p.flags == 0x0A) {  # table leaf, index leaf
+                this.zPagetype = "leaf";
+            } else {
+                this.zPagetype = "corrupted";
+            }
+            this.nCell += p.nCell;
+            this.nUnused += p.nUnused;
+            if (p.nMxPayload > this.nMxPayload) { this.nMxPayload = p.nMxPayload; }
+            if (!this.isAgg) { this.zPath = Some(p.zPath); }
+            for (pCell in p.aCell) { this.nPayload += pCell.nLocal; }
+
+            # If computing aggregate space usage by btree, continue with the next page. The loop will exit via the
+            # return at label-statNext-done
+            if (!this.isAgg) { return SQLITE_OK; }
+        }
+        return SQLITE_OK;
+    }
+
+    # C: statEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int {
+        return if (this.isEof) { 1 } else { 0 };
+    }
+
+    # Initialize a cursor according to the query plan idxNum using the arguments in argv[0]. See statBestIndex() for a
+    # description of the meaning of the bits in idxNum.
+    # C: statFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        let db = this.pTab.db;
+        var iArg = 0;                     # Count of argv[] parameters used so far
+        var zName: Option[list[uint8]] = None;       # Only provide analysis of this table
+        this.resetCsr();
+        this.finalizeStmt();
+        if ((idxNum & 0x01) != 0) {
+            # schema=? constraint is present. Get its value
+            this.iDb = findDbName(db, valueTextBytes(argv[iArg]));
+            iArg += 1;
+            if (this.iDb < 0) {
+                this.iDb = 0;
+                this.isEof = true;
+                return SQLITE_OK;
+            }
+        } else {
+            this.iDb = this.pTab.iDb;
+            if (this.iDb >= db.aDb.len()) { return SQLITE_ERROR; }
+        }
+        if ((idxNum & 0x02) != 0) {
+            # name=? constraint is present
+            zName = valueTextBytes(argv[iArg]);
+            iArg += 1;
+        }
+        if ((idxNum & 0x04) != 0) {
+            # aggregate=? constraint is present
+            this.isAgg = valueDouble(argv[iArg]) != 0.0;
+        } else {
+            this.isAgg = false;
+        }
+        let pSql = strNew(db.aLimit[SQLITE_LIMIT_LENGTH]);   # Query of btrees to analyze
+        pSql.appendf("SELECT * FROM ("
+                     + "SELECT 'sqlite_schema' AS name,1 AS rootpage,'table' AS type"
+                     + " UNION ALL "
+                     + "SELECT name,rootpage,type"
+                     + " FROM \"%w\".sqlite_schema WHERE rootpage!=0)", [PrintfArg.Text(db.aDb[this.iDb].zDbSName)]);
+        match (zName) {
+            Some(z) => { pSql.appendf("WHERE name=%Q", [PrintfArg.Text(z)]); }
+            None => {}
+        }
+        if ((idxNum & 0x08) != 0) { pSql.appendf(" ORDER BY name", []); }
+        let zSql = pSql.finish();
+        if (zSql == None) { return SQLITE_NOMEM; }
+        let pOut = PrepareOut();
+        let rc = prepareV2(db, fromList(zSql.unwrap()), 0, -1, pOut);
+        match (pOut.pStmt) {
+            Some(v) => { this.pStmt = Some(v); }
+            None => {}
+        }
+        if (rc != SQLITE_OK) { return rc; }
+        this.iPage = -1;
+        return this.next(pCur);
+    }
+
+    # C: statColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        if (i == 0) {                     # name
+            resultOptText(ctx, this.zName);
+        } else if (i == 1) {              # path
+            if (!this.isAgg) { resultOptText(ctx, this.zPath); }
+        } else if (i == 2) {              # pageno
+            resultInt64(ctx, if (this.isAgg) { this.nPage } else { this.iPageno });
+        } else if (i == 3) {              # pagetype
+            if (!this.isAgg) { resultTextS(ctx, this.zPagetype); }
+        } else if (i == 4) {              # ncell
+            resultInt64(ctx, this.nCell);
+        } else if (i == 5) {              # payload
+            resultInt64(ctx, this.nPayload);
+        } else if (i == 6) {              # unused
+            resultInt64(ctx, this.nUnused);
+        } else if (i == 7) {              # mx_payload
+            resultInt64(ctx, this.nMxPayload);
+        } else if (i == 8) {              # pgoffset
+            if (!this.isAgg) { resultInt64(ctx, this.iOffset); }
+        } else if (i == 9) {              # pgsize
+            resultInt64(ctx, this.szPage);
+        } else if (i == 10) {             # schema
+            resultOptText(ctx, Some(contextDbHandle(ctx).aDb[this.iDb].zDbSName));
+        } else {                          # aggregate
+            resultInt(ctx, if (this.isAgg) { 1 } else { 0 });
+        }
+        return SQLITE_OK;
+    }
+
+    # C: statRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iPageno;
+        return SQLITE_OK;
+    }
+}
+
+# C: sqlite3_result_text(ctx, z, -1, SQLITE_TRANSIENT)
+pub safe func resultOptText(ctx: Sqlite3Context, z0: Option[list[uint8]]): void {
+    match (z0) {
+        Some(z) => { resultText(ctx, Some(fromList(z)), 0, z.len(), xdelTransient()); }
+        None => { resultText(ctx, None, 0, -1, xdelTransient()); }
+    }
+}
+
+safe func noDestroy(): void {
+}
+
+# Invoke this routine to register the "dbstat" virtual table module
+# C: sqlite3DbstatRegister
+pub safe func dbstatRegister(db: Sqlite3): int {
+    let m = newVtabModule(StatModule());
+    m.hasCreate = true;
+    m.createIsConnect = true;
+    m.hasDestroy = true;
+    return createModule(db, textBytes("dbstat"), Some(m), noDestroy, false);
+}
