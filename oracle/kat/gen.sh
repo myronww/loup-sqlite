@@ -34,7 +34,7 @@ echo "wrote tests/data/btree.kat ($(wc -l < "$OUT/btree.kat") lines)"
 "$BIN" btree "$DIR/vbtree.cases" > "$OUT/vbtree.kat"
 echo "wrote tests/data/vbtree.kat ($(wc -l < "$OUT/vbtree.kat") lines)"
 # SQL text run from end to end, from scripts.
-for f in sql funcs window frames pragma pragmafile pragmaschema pragmacheck pragmaopt json jsontext jsonedit jsonb jsonbad jsonenv jsonlimit vtab vtabtxn vtabopt vtabschema vtabedge vtabpragma vtabrandom dbstat dbpage dbstatbad dbstatrandom jsoneach vacuum vacuuminto vacuumobj vacuumbad vacuumfault vacuumlock vacuumjrnl vacuumrandom backup backupsize wal walsize walckpt walrecover walspill wallock walro walshm walproto walbig walrace walfault walheap walrandom apistmt apifunc apihook apiblob apiclose apimore apirandom apifault; do
+for f in sql funcs window frames pragma pragmafile pragmaschema pragmacheck pragmaopt json jsontext jsonedit jsonb jsonbad jsonenv jsonlimit vtab vtabtxn vtabopt vtabschema vtabedge vtabpragma vtabrandom dbstat dbpage dbstatbad dbstatrandom bytecode jsoneach vacuum vacuuminto vacuumobj vacuumbad vacuumfault vacuumlock vacuumjrnl vacuumrandom backup backupsize wal walsize walckpt walrecover walspill wallock walro walshm walproto walbig walrace walfault walheap walrandom apistmt apifunc apihook apiblob apiclose apimore apirandom apifault; do
     "$BIN" sql "$DIR/$f.cases" > "$OUT/$f.kat"
     echo "wrote tests/data/$f.kat ($(wc -l < "$OUT/$f.kat") lines)"
 done

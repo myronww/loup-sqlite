@@ -1,0 +1,362 @@
+@mode(host.native)
+
+# sqlite.vtab.vdbevtab: the virtual tables of vdbevtab.c (SQLite 3.46.0) for examining the bytecode content of a
+# prepared statement: bytecode(), its instructions, and tables_used(), the tables and indexes that it opens. Their
+# argument is SQL text, or a statement that sqlite3_bind_pointer() passed with the type "stmt-pointer".
+#
+# The values of the current row are not charged (decision 0005).
+#
+# The columns that the oracle's build leaves empty are so here: comment is NULL (no SQLITE_ENABLE_EXPLAIN_COMMENTS),
+# nexec and ncycle are 0 (no SQLITE_ENABLE_STMT_SCANSTATUS).
+#
+# Not as in C: the cursor keeps the instruction that it is at, and C the program that has it.
+
+from sqlite.compile.objects import (Sqlite3Vtab, isVirtual);
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_CONSTRAINT, SQLITE_TEXT,
+                           SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_ISNULL);
+from sqlite.db import (Sqlite3);
+from sqlite.funcs.args import (resultTextS);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.vdbe.opcodes import (OP_OpenWrite, opcodeName);
+from sqlite.vdbe.vdbe import (finalize);
+from sqlite.vdbe.vdbeapi import (resultInt, resultText, valuePointer, valueTextBytes);
+from sqlite.vdbe.vdbeaux import (displayP4, nextOpcode);
+from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgramList, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabModule,
+                                 VtabCursorMethods, VtabOut, VtabCursorOut, IndexInfo, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelTransient);
+
+# bytecode() schema
+const zBytecodeSchema: string =
+    "CREATE TABLE x("
+    + "addr INT,"
+    + "opcode TEXT,"
+    + "p1 INT,"
+    + "p2 INT,"
+    + "p3 INT,"
+    + "p4 TEXT,"
+    + "p5 INT,"
+    + "comment TEXT,"
+    + "subprog TEXT,"
+    + "nexec INT,"
+    + "ncycle INT,"
+    + "stmt HIDDEN"
+    + ");";
+
+# Tables_used() schema
+const zTablesUsedSchema: string =
+    "CREATE TABLE x("
+    + "type TEXT,"
+    + "schema TEXT,"
+    + "name TEXT,"
+    + "wr INT,"
+    + "subprog TEXT,"
+    + "stmt HIDDEN"
+    + ");";
+
+# C: bytecodevtabModule, with what C passes as pAux
+class BytecodeModule implements VtabModule {
+    pub var isTabUsed: bool;              # True for tables_used(). False for bytecode()
+
+    pub new(isTabUsed: bool) { this.isTabUsed = isTabUsed; }
+
+    # Create a new bytecode() table-valued function.
+    # C: bytecodevtabConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let rc = declareVtab(db, textBytes(if (this.isTabUsed) { zTablesUsedSchema } else { zBytecodeSchema }));
+        if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(BytecodeVtab(db, this.isTabUsed))); }
+        return rc;
+    }
+
+    # The module has no xCreate: CREATE VIRTUAL TABLE refuses it.
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        panic("sqlite.vtab.vdbevtab: xCreate");
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# An instance of the bytecode() table-valued function.
+# C: struct bytecodevtab
+class BytecodeVtab : VtabBase {
+    pub var db: Sqlite3;                  # Database connection
+    pub var bTablesUsed: bool;            # True for tables_used(). False for bytecode(). (C: 2 or 0)
+
+    pub new(db: Sqlite3, bTablesUsed: bool) {
+        super();
+        this.db = db;
+        this.bTablesUsed = bTablesUsed;
+    }
+
+    # Constructor for a new bytecodevtab_cursor object.
+    # C: bytecodevtabOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, BytecodeCursor(this)));
+        return SQLITE_OK;
+    }
+
+    # We must have a single stmt=? constraint that will be passed through into the xFilter method. If there is no valid
+    # stmt=? constraint, then return an SQLITE_CONSTRAINT error.
+    # C: bytecodevtabBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var rc = SQLITE_CONSTRAINT;
+        # The column before stmt: subprog of tables_used(). For bytecode() it is ncycle, though, and not subprog, in C
+        # too: there "ncycle IS NULL" is what leaves out the subprograms.
+        let iBaseCol = if (this.bTablesUsed) { 4 } else { 10 };
+        pIdxInfo.estimatedCost = 100.0;
+        pIdxInfo.estimatedRows = 100;
+        pIdxInfo.idxNum = 0;
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let p = pIdxInfo.aConstraint[i];
+            if (!p.usable) { continue; }
+            let u = pIdxInfo.aConstraintUsage[i];
+            if (p.op == SQLITE_INDEX_CONSTRAINT_EQ && p.iColumn == iBaseCol + 1) {
+                rc = SQLITE_OK;
+                u.omit = true;
+                u.argvIndex = 1;
+            }
+            if (p.op == SQLITE_INDEX_CONSTRAINT_ISNULL && p.iColumn == iBaseCol) {
+                u.omit = true;
+                pIdxInfo.idxNum = 1;
+            }
+        }
+        return rc;
+    }
+}
+
+# A cursor for scanning through the bytecode
+# C: struct bytecodevtab_cursor
+class BytecodeCursor implements VtabCursorMethods {
+    pub var pTab: BytecodeVtab;
+    pub var pStmt: Option[Vdbe] = None;   # The statement whose bytecode is displayed
+    pub var iRowid: int = 0;              # The rowid of the output table
+    pub var iAddr: int = 0;               # Address
+    pub var needFinalize: bool = false;   # Cursors owns pStmt and must finalize it
+    pub var showSubprograms: bool = false;           # Provide a listing of subprograms
+    pub var pOp: Option[VdbeOp] = None;   # The instruction, None after the last one (C: aOp[iAddr])
+    pub var pInit: Option[VdbeOp] = None;            # The first instruction of its program (C: aOp[0])
+    pub var zP4: Option[list[uint8]] = None;         # Rendered P4 value
+    pub var zType: Option[list[uint8]] = None;       # tables_used.type
+    pub var zSchema: Option[list[uint8]] = None;     # tables_used.schema
+    pub var zName: Option[list[uint8]] = None;       # tables_used.name
+    pub var sub: SubProgramList;          # Subprograms
+
+    pub new(pTab: BytecodeVtab) {
+        this.pTab = pTab;
+        this.sub = SubProgramList();
+    }
+
+    # Clear all internal content from a bytecodevtab cursor.
+    # C: bytecodevtabCursorClear
+    safe modifier func clear(): void {
+        this.zP4 = None;
+        this.sub = SubProgramList();
+        this.pOp = None;
+        this.pInit = None;
+        let pStmt = this.pStmt;
+        this.pStmt = None;
+        if (this.needFinalize) { finalize(pStmt); }
+        this.needFinalize = false;
+        this.zType = None;
+        this.zSchema = None;
+        this.zName = None;
+    }
+
+    # Destructor for a bytecodevtab_cursor.
+    # C: bytecodevtabClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.clear();
+        return SQLITE_OK;
+    }
+
+    # Advance a bytecodevtab_cursor to its next row of output.
+    # C: bytecodevtabNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        this.zP4 = None;
+        if (this.zName != None) {
+            this.zName = None;
+            this.zType = None;
+            this.zSchema = None;
+        }
+        let v = this.pStmt.unwrap();
+        let r = nextOpcode(v, this.showSubprograms, this.sub, if (this.pTab.bTablesUsed) { 2 } else { 0 }, this.iRowid);
+        this.iRowid = r.1;
+        this.iAddr = r.2;
+        if (r.0 != SQLITE_OK) {
+            this.sub = SubProgramList();
+            this.pOp = None;
+            this.pInit = None;
+        } else if (r.3 < 0) {
+            this.pOp = Some(v.aOp[r.2]);
+            this.pInit = Some(v.aOp[0]);
+        } else {
+            let pProgram = this.sub.a[r.3];
+            this.pOp = Some(pProgram.aOp[r.2]);
+            this.pInit = Some(pProgram.aOp[0]);
+        }
+        return SQLITE_OK;
+    }
+
+    # Return TRUE if the cursor has been moved off of the last row of output.
+    # C: bytecodevtabEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int {
+        return if (this.pOp == None) { 1 } else { 0 };
+    }
+
+    # Finds the table or index that the instruction pOp opens.
+    # C: bytecodevtabColumn (its part for tables_used)
+    safe modifier func findName(pOp: VdbeOp): void {
+        let pDb = this.pTab.db.aDb[pOp.p3];
+        let iRoot = pOp.p2;
+        let pSchema = pDb.pSchema;
+        this.zSchema = Some(pDb.zDbSName);
+        var k = pSchema.tblHash.firstElem();
+        while (k >= 0) {
+            let pTab = pSchema.tblHash.elemData(k);
+            if (!isVirtual(pTab) && pTab.tnum == iRoot) {
+                this.zName = Some(pTab.zName);
+                this.zType = Some(textBytes("table"));
+                break;
+            }
+            k = pSchema.tblHash.nextElem(k);
+        }
+        if (this.zName == None) {
+            k = pSchema.idxHash.firstElem();
+            while (k >= 0) {
+                let pIdx = pSchema.idxHash.elemData(k);
+                if (pIdx.tnum == iRoot) {
+                    this.zName = Some(pIdx.zName);
+                    this.zType = Some(textBytes("index"));
+                }
+                k = pSchema.idxHash.nextElem(k);
+            }
+        }
+    }
+
+    # Return values of columns for the row at which the bytecodevtab_cursor is currently pointing.
+    # C: bytecodevtabColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, iCol: int): int {
+        let pOp = this.pOp.unwrap();
+        var i = iCol;
+        if (this.pTab.bTablesUsed) {
+            if (i == 4) {
+                i = 8;
+            } else {
+                if (i <= 2 && this.zType == None) { this.findName(pOp); }
+                i += 20;
+            }
+        }
+        if (i == 0) {                     # addr
+            resultInt(ctx, this.iAddr);
+        } else if (i == 1) {              # opcode
+            resultTextS(ctx, opcodeName(pOp.opcode));
+        } else if (i == 2) {              # p1
+            resultInt(ctx, pOp.p1);
+        } else if (i == 3) {              # p2
+            resultInt(ctx, pOp.p2);
+        } else if (i == 4) {              # p3
+            resultInt(ctx, pOp.p3);
+        } else if (i == 5) {              # p4
+            if (this.zP4 == None) { this.zP4 = displayP4(this.pTab.db, pOp); }
+            resultOptText(ctx, this.zP4);
+        } else if (i == 6) {              # p5
+            resultInt(ctx, pOp.p5);
+        } else if (i == 8) {              # subprog
+            # Result is NULL for the main program
+            if (this.iRowid == this.iAddr + 1) { return SQLITE_OK; }
+            match (this.pInit.unwrap().p4z) {
+                Some(z) => { resultOptText(ctx, Some(z[3 : z.len()])); }      # after "-- "
+                None => { resultTextS(ctx, "(FK)"); }
+            }
+        } else if (i == 9 || i == 10) {   # nexec, ncycle
+            resultInt(ctx, 0);
+        } else if (i == 20) {             # tables_used.type
+            resultOptText(ctx, this.zType);
+        } else if (i == 21) {             # tables_used.schema
+            resultOptText(ctx, this.zSchema);
+        } else if (i == 22) {             # tables_used.name
+            resultOptText(ctx, this.zName);
+        } else if (i == 23) {             # tables_used.wr
+            resultInt(ctx, if (pOp.opcode == OP_OpenWrite) { 1 } else { 0 });
+        }
+        return SQLITE_OK;
+    }
+
+    # Return the rowid for the current row. In this implementation, the rowid is the same as the output value.
+    # C: bytecodevtabRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+
+    # Initialize a cursor.
+    #
+    #    idxNum==0     means show all subprograms
+    #    idxNum==1     means show only the main bytecode and omit subprograms.
+    # C: bytecodevtabFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        this.clear();
+        this.iRowid = 0;
+        this.iAddr = 0;
+        this.showSubprograms = idxNum == 0;
+        var rc = SQLITE_OK;
+        if (valueType(argv[0]) == SQLITE_TEXT) {
+            match (valueTextBytes(argv[0])) {
+                Some(zSql) => {
+                    let pOut = PrepareOut();
+                    rc = prepareV2(this.pTab.db, fromList(zSql), 0, -1, pOut);
+                    match (pOut.pStmt) {
+                        Some(v) => { this.pStmt = Some(v); }
+                        None => {}
+                    }
+                    this.needFinalize = true;
+                }
+                None => { rc = SQLITE_NOMEM; }
+            }
+        } else {
+            match (valuePointer(argv[0], "stmt-pointer")) {
+                Some(p) => { this.pStmt = Some(p as Vdbe); }
+                None => {}
+            }
+        }
+        if (this.pStmt == None) {
+            let pVtab = pCur.pVtab;
+            pVtab.zErrMsg = mprintf("argument to %s() is not a valid SQL statement",
+                                    [PrintfArg.Text(textBytes(if (this.pTab.bTablesUsed) { "tables_used" }
+                                                              else { "bytecode" }))]);
+            return SQLITE_ERROR;
+        }
+        this.next(pCur);
+        return rc;
+    }
+}
+
+# C: sqlite3_result_text(ctx, z, -1, SQLITE_STATIC)
+safe func resultOptText(ctx: Sqlite3Context, z0: Option[list[uint8]]): void {
+    match (z0) {
+        Some(z) => {
+            var n = 0;
+            while (n < z.len() && z[n] != 0) { n += 1; }
+            resultText(ctx, Some(fromList(z)), 0, n, xdelTransient());
+        }
+        None => { resultText(ctx, None, 0, -1, xdelTransient()); }
+    }
+}
+
+safe func noDestroy(): void {
+}
+
+# C: sqlite3VdbeBytecodeVtabInit
+pub safe func bytecodeVtabInit(db: Sqlite3): int {
+    let rc = createModule(db, textBytes("bytecode"), Some(newVtabModule(BytecodeModule(false))), noDestroy, false);
+    if (rc != SQLITE_OK) { return rc; }
+    return createModule(db, textBytes("tables_used"), Some(newVtabModule(BytecodeModule(true))), noDestroy, false);
+}

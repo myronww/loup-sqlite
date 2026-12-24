@@ -19,8 +19,9 @@
 **   @explain K M    sqlite3_stmt_explain     @sstat K OP R  sqlite3_stmt_status
 **   @next           sqlite3_next_stmt, to the end
 **   @prep16 K SQL   sqlite3_prepare16_v2     @prep3 K F SQL  sqlite3_prepare_v3 with the flags F
-**   @bindx K I V    binds V: t16:HEX, t64:ENC:HEX, b64:HEX, s:HEX (static text), p:TYPE (a pointer), z:N, z64:N, i:N
-**                   (sqlite3_bind_int), v:J:C (the value of column C of statement J)
+**   @bindx K I V    binds V: t16:HEX, t64:ENC:HEX, b64:HEX, s:HEX (static text), p:TYPE (a pointer), st:J (one to
+**                   statement J, for bytecode), z:N, z64:N, i:N (sqlite3_bind_int), v:J:C (the
+**                   value of column C of statement J)
 **   @xfer K J       sqlite3_transfer_bindings from K to J
 **   @col K I        all the forms of a column's value
 **   @func KIND NAME N ENC   creates a function of N arguments; KIND is one of kzFuncs, or "-" to delete it. With a
@@ -379,6 +380,7 @@ static void kzBind(char **a){
     rc = sqlite3_bind_text64(p, k, zText, n, kzGone, SQLITE_UTF8);
   }else if( strncmp(a[3], "p:", 2)==0 ){
     rc = sqlite3_bind_pointer(p, k, kzDup("bound"), strcmp(z, "kind")==0 ? "kind" : "other", kzGone);
+  }else if( strncmp(a[3], "st:", 3)==0 ){ rc = sqlite3_bind_pointer(p, k, ksStmt[atoi(z)], "stmt-pointer", 0);
   }else if( strncmp(a[3], "z:", 2)==0 ){ rc = sqlite3_bind_zeroblob(p, k, atoi(z));
   }else if( strncmp(a[3], "z64:", 4)==0 ){ rc = sqlite3_bind_zeroblob64(p, k, strtoll(z, 0, 10));
   }else if( strncmp(a[3], "i:", 2)==0 ){ rc = sqlite3_bind_int(p, k, atoi(z));

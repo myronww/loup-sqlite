@@ -265,8 +265,25 @@ static int tvBestIndex(sqlite3_vtab *pVtab, sqlite3_index_info *pInfo){
   if( p->bUnique && bRow ) pInfo->idxFlags = SQLITE_INDEX_SCAN_UNIQUE;
   return rc;
 }
+/* The destructors of the modules, and xDisconnect of the tables that have the name of their module. sqlite3_close
+** calls them in the order of its hash table, which depends on all other modules that the connection has: the lines are
+** printed at the end of the command, in the order of the names. */
+static const char *const tvNames[] = { "tv", "tvc", "tve" };
+static int tvGoneN[3], tvLeftN[3];
+static int tvCount(int *aN, const char *z){
+  int i;
+  for(i=0; i<3; i++) if( strcmp(tvNames[i], z)==0 ){ aN[i]++; return 1; }
+  return 0;
+}
+static void tvGone(void *p){ tvCount(tvGoneN, (const char*)p); }
+static void tvGoneLines(void){
+  int i;
+  for(i=0; i<3; i++) for(; tvLeftN[i]>0; tvLeftN[i]--) printf("vt xDisconnect %s\n", tvNames[i]);
+  for(i=0; i<3; i++) for(; tvGoneN[i]>0; tvGoneN[i]--) printf("vt module %s gone\n", tvNames[i]);
+}
 static int tvDisconnect(sqlite3_vtab *pVtab){
-  tvLog((TvTab*)pVtab, "xDisconnect", "");
+  TvTab *p = (TvTab*)pVtab;
+  if( p->bQuiet || !tvCount(tvLeftN, p->zName) ) tvLog(p, "xDisconnect", "");
   sqlite3_free(pVtab);
   return SQLITE_OK;
 }
@@ -569,18 +586,6 @@ static sqlite3_module tvModule = {
   tvRollbackTo, tvShadowName, tvIntegrity
 };
 static sqlite3_module tvModuleC, tvModuleE, tvModuleR;
-/* The destructors of the modules. sqlite3_close calls them in the order of its hash table, which depends on all other
-** modules that the connection has: the lines are printed at the end of the command, in the order of the names. */
-static const char *const tvNames[] = { "tv", "tvc", "tve" };
-static int tvGoneN[3];
-static void tvGone(void *p){
-  int i;
-  for(i=0; i<3; i++) if( strcmp(tvNames[i], (const char*)p)==0 ) tvGoneN[i]++;
-}
-static void tvGoneLines(void){
-  int i;
-  for(i=0; i<3; i++) for(; tvGoneN[i]>0; tvGoneN[i]--) printf("vt module %s gone\n", tvNames[i]);
-}
 static void tvRegister(sqlite3 *db){
   int rc;
   tvModuleC = tvModuleE = tvModuleR = tvModule;
