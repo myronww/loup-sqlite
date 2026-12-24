@@ -39,6 +39,8 @@ The port keeps 2 to 4 and drops 1.
 - **What is charged:** the allocations that are large or whose size SQL controls, the ones limits are for:
   page-cache buffers, text and blob values, `sqlite3_str` growth, record and sorter buffers, and per-statement
   register and cursor arrays. Small fixed-size objects (an `Expr`, a `Table`) are not charged one by one.
+  What an application gives a connection is (E24): its functions, collations and client data, and the error message.
+  The parser is not: C keeps it on the stack.
   `sqlite3_memory_used()` therefore reports SQLite's working memory, not the process's total, and differs from
   C SQLite's figure for the same database. A charge sits next to the allocation it stands for, named by its
   C counterpart (`C: sqlite3DbMallocRawNN`).

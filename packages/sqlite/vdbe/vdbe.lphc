@@ -2,7 +2,8 @@
 
 # Port of vdbe.c (SQLite 3.46.0 amalgamation): the interpreter of the bytecode engine, sqlite3VdbeExec. After
 # it, the functions of vdbeapi.c that run a statement: sqlite3Step, sqlite3_step, sqlite3_reset and
-# sqlite3_finalize.
+# sqlite3_finalize; and those that need the parser: sqlite3_stmt_explain, sqlite3_expanded_sql and
+# sqlite3_normalized_sql.
 #
 # In C sqlite3VdbeExec is one function: a loop around a switch with a case for each opcode. The cases share its
 # local variables and leave through its labels. Here each case is a function named after its opcode (cases
@@ -20,17 +21,12 @@
 # - The frame of a sub-program is an object, and the register that holds it in C refers to it by its number
 #   in the Vdbe's aFrame. A Loup list is copied when it is assigned, so a frame's copy of its caller's cursors
 #   (apCsr) is taken each time the sub-program is called, not only when the frame is made.
-# - sqlite3_log is not ported: an aborted statement is not logged.
 # - C's db->pVfs, which OP_OpenEphemeral opens its b-tree with, is the VFS of the main database's pager (dbVfs):
 #   the connection keeps its name only (Sqlite3.zVfs).
 # - A b-tree payload has no offset into its buffer: a register that holds a part of a buffer is copied before
 #   OP_Insert or OP_IdxInsert hands it to the b-tree (bytesAtZero).
-# Left out, each with what brings it:
-# - the update hook and the pre-update hook of OP_Insert and OP_Delete (E24);
-# - the trace callbacks of OP_Init and OP_ResultRow (sqlite3_trace_v2, E24), the busy handler's counter (E06),
-#   sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
-#   SQLITE_ENABLE_STMT_SCANSTATUS add;
-# - in sqlite3Step, the profile callback (E24).
+# Left out: sqlite3VdbeEnter and sqlite3VdbeLeave (no shared cache), and what SQLITE_DEBUG, VDBE_PROFILE and
+# SQLITE_ENABLE_STMT_SCANSTATUS add.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, SQLITE_INTERRUPT, SQLITE_ROW,
                            SQLITE_DONE, SQLITE_SCHEMA, SQLITE_TOOBIG, SQLITE_MISMATCH, SQLITE_CORRUPT,
@@ -40,14 +36,17 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_BUSY, S
                            SQLITE_STMTSTATUS_FILTER_HIT, SQLITE_READONLY, SQLITE_FULL, SQLITE_LOCKED,
                            SQLITE_CORRUPT_INDEX, SQLITE_STMTSTATUS_SORT, SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE,
                            SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_TRANSIENT_DB,
-                           SQLITE_CONSTRAINT);
+                           SQLITE_CONSTRAINT, SQLITE_MISUSE, SQLITE_INSERT, SQLITE_UPDATE, SQLITE_DELETE,
+                           SQLITE_TRACE_STMT, SQLITE_TRACE_PROFILE, SQLITE_TRACE_ROW);
 from sqlite.db import (Sqlite3, Savepoint, SQLITE_DeferFKs, SQLITE_CorruptRdOnly, SQLITE_QueryOnly,
                        DBFLAG_SchemaChange, SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK,
-                       expirePreparedStatements, writableSchema, SQLITE_LegacyAlter);
-from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit, resetAllSchemas, checkpoint);
+                       expirePreparedStatements, writableSchema, SQLITE_LegacyAlter,
+                       SQLITE_TRACE_LEGACY, SQLITE_TRACE_XPROFILE);
+from sqlite.api.main import (errStr, systemError, closeSavepoints, rollbackAll, apiExit, resetAllSchemas, checkpoint,
+                             closeZombie);
 from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault);
 from sqlite.util.treeview import (setCoding);
-from sqlite.os.os import (IntOut);
+from sqlite.os.os import (IntOut, osCurrentTimeInt64, vfsFind);
 from sqlite.util.ctype import (CTYPE_MAP);
 from sqlite.util.random import (randomness);
 from sqlite.pager.pager import (PAGER_JOURNALMODE_QUERY, PAGER_JOURNALMODE_OFF, PAGER_JOURNALMODE_MEMORY,
@@ -73,10 +72,12 @@ from sqlite.compile.objects import (OE_Ignore, OE_Abort, OPFLAG_PERMUTE, OPFLAG_
                                     OPFLAG_SAVEPOSITION, OPFLAG_PREFORMAT, SQLITE_JUMPIFNULL, SQLITE_NULLEQ,
                                     KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL, COLFLAG_GENERATED, COLFLAG_VIRTUAL,
                                     COLTYPE_BLOB, COLTYPE_INT, COLTYPE_INTEGER, COLTYPE_REAL, COLTYPE_TEXT, stdType,
-                                    fkClearTriggerCache, FuncDef, OPFLAG_NOCHNG, OE_Replace);
+                                    fkClearTriggerCache, FuncDef, OPFLAG_NOCHNG, OE_Replace, OPFLAG_ISUPDATE, Table,
+                                    hasRowid);
 from sqlite.util.bytes import (ByteBuf, fromList, getByte, putByte, copy, textBytes, getVarint32);
 from sqlite.util.util import (strlen30, strICmp, logEst, addInt64, subInt64, mulInt64, atoF, atoi64, toInt32);
-from sqlite.util.printf import (PrintfArg, RCStr, rcStrRef, rcStrUnref, rcStrCharge);
+from sqlite.util.log import (sqliteLog);
+from sqlite.util.printf import (PrintfArg, dbMPrintf, textArg, RCStr, rcStrRef, rcStrUnref, rcStrCharge);
 from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int, MEM_Real, MEM_Blob, MEM_IntReal,
                                  MEM_AffMask, MEM_FromBind, MEM_Cleared, MEM_Term, MEM_Zero, MEM_Subtype, MEM_TypeMask,
                                  MEM_Dyn, MEM_Static, MEM_Ephem, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC, SQLITE_AFF_REAL,
@@ -86,7 +87,7 @@ from sqlite.vdbe.vdbemem import (Mem, MEM_Undefined, MEM_Null, MEM_Str, MEM_Int,
                                  memSetZeroBlob, memSetInt64, memTooBig, memShallowCopy, copyCell, memMove, memSetStr,
                                  applyAffinity, applyNumericAffinity, valueType, memCompare, memSetRowSet, memInit,
                                  memReleaseMalloc, intFloatCompare, isNoBuf, xdelFunc, xdelRCStr, memCopy,
-                                 xdelTransient, memSetPointer);
+                                 xdelTransient, memSetPointer, noopDestructor);
 from sqlite.vdbe.vdbesort import (VdbeSorter, SorterOut, vdbeSorterInit, vdbeSorterWrite, vdbeSorterRewind,
                                   vdbeSorterNext, vdbeSorterRowkey, vdbeSorterCompare, vdbeSorterReset);
 from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, makeRecord, serialTypeLen, oneByteSerialTypeLen, serialGet,
@@ -101,16 +102,17 @@ from sqlite.vdbe.vdbeint import (VtabCursorOut, VtabOut, ValueList, vtabMethods,
                                  P4_FUNCCTX, SQLITE_PREPARE_SAVESQL, SIZEOF_CONTEXT,
                                  SIZEOF_MEM, SIZEOF_PTR, VDBE_READY_STATE, VDBE_RUN_STATE, VDBE_HALT_STATE,
                                  CURTYPE_BTREE, CURTYPE_PSEUDO, CURTYPE_SORTER, CURTYPE_VTAB, CACHE_STALE, P4_KEYINFO,
-                                 P4_INT32, VdbeTxtBlbCache);
+                                 P4_INT32, P4_TABLE, VdbeTxtBlbCache);
 from sqlite.vdbe.vdbeaux import (vdbeError, vdbeHalt, vdbeReset, vdbeRewind, vdbeDelete, vdbeList, checkFk,
                                  transferError, setChanges, frameRestore, frameMemDel, initMemArray, freeCursor,
                                  freeCursorNN, deleteAuxData, finishMoveto, handleMovedCursor, cursorRestore,
-                                 memFromBtree, memFromBtreeZeroOffset, idxRowid, idxKeyCompare, freeErrMsg);
+                                 memFromBtree, memFromBtreeZeroOffset, idxRowid, idxKeyCompare, freeErrMsg,
+                                 preUpdateHook);
 from sqlite.vtab.vtab import (vtabBegin, vtabSavepoint, vtabImportErrmsg, vtabLock, vtabUnlock);
-from sqlite.vdbe.vdbeapi import (callStep, memFinalize, memAggValue, valueTextUtf8, valueTextBytes);
+from sqlite.vdbe.vdbeapi import (callStep, memFinalize, memAggValue, valueTextUtf8, valueTextBytes, vdbeSafety);
 
 # C: SQLITE_MAX_SCHEMA_RETRY
-const SQLITE_MAX_SCHEMA_RETRY: int = 50;
+pub const SQLITE_MAX_SCHEMA_RETRY: int = 50;
 
 const LARGEST_INT64: int = 9223372036854775807;
 const SMALLEST_INT64: int = -9223372036854775807 - 1;
@@ -206,6 +208,20 @@ pub safe func installStatementHooks(xParseSchema: fn(Vdbe, int, Option[list[uint
     gExec = xExec;
     gAnalysisLoad = xAnalysisLoad;
     gReprepare = xReprepare;
+}
+
+# vdbetrace.c's sqlite3VdbeExpandSql and tokenize.c's sqlite3Normalize, which need the tokenizer.
+safe func noTokenizer(p: Vdbe, zSql: list[uint8]): Option[list[uint8]] {
+    panic("sqlite.vdbe.vdbe: the tokenizer's functions are not installed (run sqlite.compile.prepare.installCompiler)");
+}
+var gExpandSql: fn(Vdbe, list[uint8]): Option[list[uint8]] = noTokenizer;
+var gNormalize: fn(Vdbe, list[uint8]): Option[list[uint8]] = noTokenizer;
+
+# Installs sqlite3VdbeExpandSql and sqlite3Normalize (sqlite.compile.prepare.installCompiler).
+pub safe func installTokenizerHooks(xExpandSql: fn(Vdbe, list[uint8]): Option[list[uint8]],
+                                    xNormalize: fn(Vdbe, list[uint8]): Option[list[uint8]]): void {
+    gExpandSql = xExpandSql;
+    gNormalize = xNormalize;
 }
 
 # vacuum.c's sqlite3RunVacuum, which prepares and runs statements.
@@ -617,6 +633,7 @@ safe func opHalt(x0: Exec, pOp: VdbeOp): int {
         } else {
             vdbeError(p, "%s", [zP4]);
         }
+        sqliteLog(pOp.p1, "abort at %d in [%s]: %s", [PrintfArg.Int(x.pc), textArg(p.zSql), textArg(p.zErrMsg)]);
     }
     x.rc = vdbeHalt(p);
     if (x.rc == SQLITE_BUSY) {
@@ -944,6 +961,7 @@ safe func opResultRow(x0: Exec, pOp: VdbeOp): int {
     p.cacheCtr = (p.cacheCtr + 2) | 1;
     p.iResultRow = pOp.p1;
     if (x.db.mallocFailed) { return D_NOMEM; }
+    if ((x.db.mTrace & SQLITE_TRACE_ROW) != 0) { x.db.xTraceV2(SQLITE_TRACE_ROW, Some(p.link), [], 0); }
     p.pc = x.pc + 1;
     x.rc = SQLITE_ROW;
     return D_RETURN;
@@ -3760,6 +3778,12 @@ safe func opNewRowid(x0: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# This function evaluates to true if either the update hook or the preupdate hook are enabled for database connect DB.
+# C: HAS_UPDATE_HOOK
+func hasUpdateHook(db: Sqlite3): bool {
+    return db.hasPreUpdateCallback || db.hasUpdateCallback;
+}
+
 # Opcode: Insert P1 P2 P3 P4 P5
 # Synopsis: intkey=r[P3] data=r[P2]
 #
@@ -3786,8 +3810,6 @@ safe func opNewRowid(x0: Exec, pOp: VdbeOp): int {
 # change. Make sure this does not cause any problems.)
 #
 # This instruction only works on tables. The equivalent instruction for indices is OP_IdxInsert.
-#
-# The update hook and the pre-update hook come with E24: no connection has one, so no table is passed to them.
 # C: case OP_Insert
 safe func opInsert(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
@@ -3798,6 +3820,22 @@ safe func opInsert(x0: Exec, pOp: VdbeOp): int {
     let pKey = p.aMem[pOp.p3];        # MEM cell holding key for the record
     let px = BtreePayload();          # Payload to be inserted
     px.nKey = pKey.i;
+    var pTab: Option[Table] = None;   # Table structure - used by update and pre-update hooks
+    var zDb: list[uint8] = [];        # database name - used by the update hook
+
+    if (pOp.p4type == P4_TABLE && hasUpdateHook(db)) {
+        zDb = db.aDb[pC.iDb].zDbSName;
+        let pTab1 = pOp.pTab.unwrap();
+        pTab = Some(pTab1);
+        # Invoke the pre-update hook, if any
+        if (db.hasPreUpdateCallback && (pOp.p5 & OPFLAG_ISUPDATE) == 0) {
+            preUpdateHook(p, pC, SQLITE_INSERT, zDb, pTab1, px.nKey, pOp.p2, -1);
+        }
+        if (!db.hasUpdateCallback || pTab1.bNoACol) {
+            # Prevent post-update hook from running in cases when it should not
+            pTab = None;
+        }
+    }
     if ((pOp.p5 & OPFLAG_ISNOOP) != 0) { return D_NEXT; }
     if ((pOp.p5 & OPFLAG_NCHANGE) != 0) {
         p.nChange += 1;
@@ -3821,6 +3859,13 @@ safe func opInsert(x0: Exec, pOp: VdbeOp): int {
 
     # Invoke the update-hook if required.
     if (x.rc != SQLITE_OK) { return D_ERROR; }
+    match (pTab) {
+        Some(pTab2) => {
+            db.xUpdateCallback(if ((pOp.p5 & OPFLAG_ISUPDATE) != 0) { SQLITE_UPDATE } else { SQLITE_INSERT }, zDb,
+                               pTab2.zName, px.nKey);
+        }
+        None => {}
+    }
     return D_NEXT;
 }
 
@@ -3873,14 +3918,32 @@ safe func opRowCell(x0: Exec, pOp: VdbeOp): int {
 #
 # If the OPFLAG_ISUPDATE flag is set in P2, then P3 contains the address of the memory cell that contains the value
 # that the rowid of the row will be set to by the update.
-#
-# The update hook and the pre-update hook come with E24: no connection has one, so no table is passed to them.
 # C: case OP_Delete
 safe func opDelete(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
     let p = x.p;
     let opflags = pOp.p2;
     let pC = p.apCsr[pOp.p1].unwrap();
+    let db = x.db;
+
+    # If the update-hook or pre-update-hook will be invoked, set zDb to the name of the db to pass as to it. Also set
+    # local pTab to a copy of p4.pTab. Finally, if p5 is true, indicating that this cursor was last moved with OP_Next
+    # or OP_Prev, not Seek or NotFound, set VdbeCursor.movetoTarget to the current rowid.
+    var pTab: Option[Table] = None;
+    var zDb: list[uint8] = [];
+    if (pOp.p4type == P4_TABLE && hasUpdateHook(db)) {
+        zDb = db.aDb[pC.iDb].zDbSName;
+        let pTab1 = pOp.pTab.unwrap();
+        pTab = Some(pTab1);
+        if ((pOp.p5 & OPFLAG_SAVEPOSITION) != 0 && pC.isTable != 0) {
+            pC.movetoTarget = btreeIntegerKey(pC.pCursor.unwrap());
+        }
+        # Invoke the pre-update-hook if required.
+        if (db.hasPreUpdateCallback) {
+            preUpdateHook(p, pC, if ((opflags & OPFLAG_ISUPDATE) != 0) { SQLITE_UPDATE } else { SQLITE_DELETE }, zDb,
+                          pTab1, pC.movetoTarget, pOp.p3, -1);
+        }
+    }
     if ((opflags & OPFLAG_ISNOOP) != 0) { return D_NEXT; }
 
     # Only flags that can be set are SAVEPOISTION and AUXDELETE
@@ -3893,6 +3956,14 @@ safe func opDelete(x0: Exec, pOp: VdbeOp): int {
     # Invoke the update-hook if required.
     if ((opflags & OPFLAG_NCHANGE) != 0) {
         p.nChange += 1;
+        match (pTab) {
+            Some(pTab2) => {
+                if (db.hasUpdateCallback && hasRowid(pTab2)) {
+                    db.xUpdateCallback(SQLITE_DELETE, zDb, pTab2.zName, pC.movetoTarget);
+                }
+            }
+            None => {}
+        }
     }
     return D_NEXT;
 }
@@ -4332,7 +4403,7 @@ safe func opSorterInsert(x0: Exec, pOp: VdbeOp): int {
 # uses of IdxDelete (example: the EXCEPT operator) it does not matter that no matching entry is found. For those
 # cases, P5 is zero. Also, do not raise this (self-correcting and non-critical) error if in writable_schema mode.
 #
-# C's sqlite3ReportError logs the corruption (sqlite3_log is not ported) and returns its code.
+# C's sqlite3ReportError also logs the corruption, with a line of the C code (decision 0014).
 # C: case OP_IdxDelete
 safe func opIdxDelete(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
@@ -4630,17 +4701,17 @@ safe func opCreateBtree(x0: Exec, pOp: VdbeOp): int {
 #    0x0001     Disable Auth and Trace callbacks while the statements in P4 are running.
 #
 #    0x0002     Set db.nAnalysisLimit to P2 while the statements in P4 are running.
-#
-# There is no trace to disable: sqlite3_trace_v2 comes with E24.
 # C: case OP_SqlExec
 safe func opSqlExec(x0: Exec, pOp: VdbeOp): int {
     let x = x0;
     let db = x.db;
     db.nSqlExec += 1;
     let hasAuth = db.hasAuth;
+    let mTrace = db.mTrace;
     let savedAnalysisLimit = db.nAnalysisLimit;
     if ((pOp.p1 & 0x0001) != 0) {
         db.hasAuth = false;
+        db.mTrace = 0;
     }
     if ((pOp.p1 & 0x0002) != 0) {
         db.nAnalysisLimit = pOp.p2;
@@ -4649,6 +4720,7 @@ safe func opSqlExec(x0: Exec, pOp: VdbeOp): int {
     x.rc = rc;
     db.nSqlExec -= 1;
     db.hasAuth = hasAuth;
+    db.mTrace = mTrace;
     db.nAnalysisLimit = savedAnalysisLimit;
     if (rc != SQLITE_OK) {
         match (zErr) {
@@ -5531,7 +5603,7 @@ safe func opVInitIn(x: Exec, pOp: VdbeOp): int {
     let pRhs = ValueList(pC.pCursor.unwrap(), p.aMem[pOp.p3]);
     let pOut = out2Prerelease(p, pOp);
     pOut.flags = MEM_Null;
-    memSetPointer(edits: pOut, pRhs);
+    memSetPointer(edits: pOut, pRhs, "ValueList", noopDestructor);
     return D_NEXT;
 }
 
@@ -6008,6 +6080,26 @@ safe func opFilter(x: Exec, pOp: VdbeOp): int {
     return D_NEXT;
 }
 
+# Hands the text zTrace of the statement p, or of a trigger that it runs, to the trace callback.
+# C: the trace of case OP_Init
+safe func traceStmt(db: Sqlite3, p: Vdbe, zTrace: Option[list[uint8]]): void {
+    match (zTrace) {
+        Some(z) => {
+            if ((db.mTrace & SQLITE_TRACE_LEGACY) != 0) {
+                db.xTraceLegacy(gExpandSql(p, z));
+            } else if (db.nVdbeExec > 1) {
+                match (dbMPrintf(db, "-- %s", [PrintfArg.Text(z)])) {
+                    Some(z2) => { db.xTraceV2(SQLITE_TRACE_STMT, Some(p.link), z2, 0); }
+                    None => { db.xTraceV2(SQLITE_TRACE_STMT, Some(p.link), [], 0); }
+                }
+            } else {
+                db.xTraceV2(SQLITE_TRACE_STMT, Some(p.link), z, 0);
+            }
+        }
+        None => {}
+    }
+}
+
 # Opcode: Trace P1 P2 * P4 *
 #
 # Write P4 on the statement trace output if statement tracing is enabled.
@@ -6030,6 +6122,13 @@ safe func opFilter(x: Exec, pOp: VdbeOp): int {
 safe func opInit(x: Exec, pOp0: VdbeOp): int {
     let pOp = pOp0;
     let p = x.p;
+    # If the P4 argument is not NULL, then it must be an SQL comment string.
+    #
+    # The callback can compute the same text that would have been returned by the legacy sqlite3_trace() interface by
+    # using the X argument when X begins with "--" and invoking sqlite3_expanded_sql(P) otherwise.
+    if ((x.db.mTrace & (SQLITE_TRACE_STMT | SQLITE_TRACE_LEGACY)) != 0 && p.minWriteFileFormat != 254) {
+        traceStmt(x.db, p, if (pOp.p4z != None) { pOp.p4z } else { p.zSql });
+    }
     if (pOp.p1 >= ONCE_RESET_THRESHOLD) {
         if (pOp.opcode == OP_Trace) { return D_NEXT; }
         var i = 1;
@@ -6288,7 +6387,8 @@ pub safe func vdbeExec(p0: Vdbe): int {
         p.iCurrentTime = 0;
         if (db.isInterrupted) { d = D_INTERRUPT; }
     }
-    x.pc = p.pc - 1;
+    # (C: pOp is still the first opcode when the errors above are reported.)
+    x.pc = if (d == D_NOMEM || d == D_INTERRUPT) { 0 } else { p.pc - 1 };
     while (true) {
         # The loop through the opcodes. Errors are detected by individual opcodes, with an immediate jump to
         # abort_due_to_error.
@@ -6336,6 +6436,8 @@ pub safe func vdbeExec(p0: Vdbe): int {
             }
             p.rc = x.rc;
             systemError(db, x.rc);
+            sqliteLog(x.rc, "statement aborts at %d: [%s] %s", [PrintfArg.Int(x.pc), textArg(p.zSql),
+                                                                textArg(p.zErrMsg)]);
             if (p.eVdbeState == VDBE_RUN_STATE) { vdbeHalt(p); }
             if (x.rc == SQLITE_IOERR_NOMEM) { oomFault(db); }
             if (x.rc == SQLITE_CORRUPT && !db.autoCommit) {
@@ -6367,21 +6469,51 @@ pub safe func vdbeExec(p0: Vdbe): int {
 
 # ---- vdbeapi.c ----
 
+# Invoke the profile callback. This routine is only called if we already know that the profile callback is defined and
+# needs to be invoked.
+# C: invokeProfileCallback
+safe func invokeProfileCallback(db: Sqlite3, p0: Vdbe): void {
+    let p = p0;
+    let iNow = IntOut();
+    osCurrentTimeInt64(vfsFind(db.zVfs).unwrap(), iNow);
+    let iElapse = (iNow.v - p.startTime) * 1000000;
+    if (db.hasProfile) {
+        match (p.zSql) {
+            Some(z) => { db.xProfile(z, iElapse); }
+            None => { db.xProfile([], iElapse); }
+        }
+    }
+    if ((db.mTrace & SQLITE_TRACE_PROFILE) != 0) {
+        db.xTraceV2(SQLITE_TRACE_PROFILE, Some(p.link), [], iElapse);
+    }
+    p.startTime = 0;
+}
+
+# The checkProfileCallback(DB,P) function checks to see if a profile callback is needed, and it invokes the callback if
+# it is needed.
+# C: checkProfileCallback
+safe func checkProfileCallback(db: Sqlite3, p: Vdbe): void {
+    if (p.startTime > 0) { invokeProfileCallback(db, p); }
+}
+
 # The following routine destroys a virtual machine that is created by the sqlite3_compile() routine. The
 # integer returned is an SQLITE_ success/failure code that describes the result of executing the virtual
 # machine.
 #
 # This routine sets the error code and string returned by sqlite3_errcode(), sqlite3_errmsg() and
 # sqlite3_errmsg16(). A statement that is None is a harmless no-op.
-# C: sqlite3_finalize (the zombie connection it may close comes with sqlite3_close, E24)
+# C: sqlite3_finalize
 pub safe func finalize(pStmt: Option[Vdbe]): int {
     match (pStmt) {
         None => { return SQLITE_OK; }
         Some(v) => {
             let db = v.db;
+            if (vdbeSafety(v)) { return SQLITE_MISUSE; }
+            checkProfileCallback(db, v);
             var rc = vdbeReset(v);
             vdbeDelete(v);
             rc = apiExit(db, rc);
+            closeZombie(db);
             return rc;
         }
     }
@@ -6398,6 +6530,7 @@ pub safe func reset(pStmt: Option[Vdbe]): int {
         None => { return SQLITE_OK; }
         Some(v) => {
             let db = v.db;
+            checkProfileCallback(db, v);
             var rc = vdbeReset(v);
             vdbeRewind(v);
             rc = apiExit(db, rc);
@@ -6461,6 +6594,13 @@ pub safe func sqlite3Step(p0: Vdbe): int {
                 db.isInterrupted = false;
             }
 
+            if ((db.mTrace & (SQLITE_TRACE_PROFILE | SQLITE_TRACE_XPROFILE)) != 0 && db.initBusy == 0
+                && p.zSql != None) {
+                let iNow = IntOut();
+                osCurrentTimeInt64(vfsFind(db.zVfs).unwrap(), iNow);
+                p.startTime = iNow.v;
+            }
+
             db.nVdbeActive += 1;
             if (!p.readOnly) { db.nVdbeWrite += 1; }
             if (p.bIsReader) { db.nVdbeRead += 1; }
@@ -6480,6 +6620,8 @@ pub safe func sqlite3Step(p0: Vdbe): int {
         db.errCode = SQLITE_ROW;
         return SQLITE_ROW;
     } else {
+        # If the statement completed successfully, invoke the profile callback
+        checkProfileCallback(db, p);
         p.iResultRow = -1;
         if (rc == SQLITE_DONE && db.autoCommit) {
             p.rc = doWalCallbacks(db);
@@ -6507,6 +6649,7 @@ pub safe func sqlite3Step(p0: Vdbe): int {
 pub safe func step(v0: Vdbe): int {
     let v = v0;
     let db = v.db;
+    if (vdbeSafety(v)) { return SQLITE_MISUSE; }
     # Counter to prevent infinite loop of reprepares
     var cnt = 0;
     let wasCoding = setCoding(true);
@@ -6544,4 +6687,87 @@ pub safe func step(v0: Vdbe): int {
     }
     setCoding(wasCoding);
     return rc;
+}
+
+# Set the explain mode for a statement
+# C: sqlite3_stmt_explain
+pub safe func stmtExplain(v0: Vdbe, eMode: int): int {
+    let v = v0;
+    var rc = SQLITE_OK;
+    if (v.explain == eMode) {
+        rc = SQLITE_OK;
+    } else if (eMode < 0 || eMode > 2) {
+        rc = SQLITE_ERROR;
+    } else if ((v.prepFlags & SQLITE_PREPARE_SAVESQL) == 0) {
+        rc = SQLITE_ERROR;
+    } else if (v.eVdbeState != VDBE_READY_STATE) {
+        rc = SQLITE_BUSY;
+    } else if (v.nMem >= 10 && (eMode != 2 || v.haveEqpOps)) {
+        # No reprepare necessary
+        v.explain = eMode;
+        rc = SQLITE_OK;
+    } else {
+        v.explain = eMode;
+        let wasCoding = setCoding(true);
+        rc = gReprepare(v);
+        setCoding(wasCoding);
+        v.haveEqpOps = eMode == 2;
+    }
+    if (v.explain != 0) {
+        v.nResColumn = 12 - 4 * v.explain;
+    } else {
+        v.nResColumn = v.nResAlloc;
+    }
+    return rc;
+}
+
+# Return the SQL associated with a prepared statement with bound parameters expanded. None if there is no text, or
+# memory runs out.
+#
+# The SQLITE_TRACE_SIZE_LIMIT option (which puts an upper bound on the size of string literals) is not in this build.
+# C: sqlite3_expanded_sql
+pub safe func expandedSql(pStmt: Option[Vdbe]): Option[list[uint8]] {
+    match (pStmt) {
+        Some(p) => {
+            match (p.zSql) {
+                Some(zSql) => { return gExpandSql(p, zSql); }
+                None => { return None; }
+            }
+        }
+        None => { return None; }
+    }
+}
+
+# C: sizeof(sqlite3_str)
+const SIZEOF_STR: int = 32;
+
+# Return the normalized SQL associated with a prepared statement.
+# C: sqlite3_normalized_sql
+pub safe func normalizedSql(pStmt: Option[Vdbe]): Option[list[uint8]] {
+    match (pStmt) {
+        Some(p0) => {
+            let p = p0;
+            if (p.zNormSql == None) {
+                match (p.zSql) {
+                    Some(zSql) => {
+                        # C: sqlite3_str_new() allocates the object that collects the text
+                        let charge = dbMallocRaw(None, SIZEOF_STR);
+                        if (charge == 0) { return None; }
+                        let zNorm = gNormalize(p, zSql);
+                        dbFree(None, charge);
+                        match (zNorm) {
+                            Some(z) => {
+                                p.normCharge = dbMallocRaw(Some(p.db), z.len() + 1);
+                                if (p.normCharge != 0) { p.zNormSql = Some(z); }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            return p.zNormSql;
+        }
+        None => { return None; }
+    }
 }

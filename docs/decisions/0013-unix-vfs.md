@@ -34,7 +34,7 @@ memory barriers between them. A `ByteBuf` (decision 0002) is a list of the proce
    mmap_size` keep and report the limit as C does.
 6. **Tests make a system call fail with `setSysFault`** in place of `xSetSystemCall` (decision 0008).
 
-Left out: messages to `sqlite3_log` (E24), the mutexes (E04), and what the build leaves out: locking styles of other
+Left out: the mutexes (E04), and what the build leaves out: locking styles of other
 systems, `SQLITE_ENABLE_SETLK_TIMEOUT`, batch atomic writes of F2FS, loadable extensions.
 
 ## Consequences

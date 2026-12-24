@@ -6,18 +6,17 @@
 # SQL text is a (ByteBuf, offset): C's NUL-terminated string. The tokenizer stops at a zero byte, and a byte past
 # the end of the buffer reads as one, so a buffer needs no terminator.
 #
-# sqlite3RunParser is runParser; its token loop is runParserTokens, which hands each token to a callback. The
-# interrupt check comes with the connection's interrupt flag (E24), and sqlite3_log with the API (E24); freeing
-# what the parse left half-built (pNewTable, pNewTrigger, pVList, apVtabLock) comes with those objects.
+# sqlite3RunParser is runParser; its token loop is runParserTokens, which hands each token to a callback. 
+# Freeing what the parse left half-built (pNewTable, pNewTrigger, pVList, apVtabLock) comes with those objects.
 # sqlite3Normalize (SQLITE_ENABLE_NORMALIZE) takes the statement's double-quoted strings as a list, where C reads
 # them from the Vdbe (sqlite3VdbeUsesDoubleQuotedString).
 # sqlite3IsIdChar (IdChar) is sqlite.util.ctype.isIdChar. Left out: the EBCDIC tables.
 
-from sqlite.consts import (SQLITE_OK, SQLITE_TOOBIG, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_DONE, SQLITE_LIMIT_SQL_LENGTH);
+from sqlite.consts import (SQLITE_OK, SQLITE_TOOBIG, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_DONE, SQLITE_INTERRUPT,
+                           SQLITE_LIMIT_SQL_LENGTH);
 from sqlite.api.main import (errStr);
-from sqlite.mem.malloc import (oomFault);
 from sqlite.parse.context import (Parse, errorMsgT, releaseTabRefs, inRenameObject, inSpecialParse);
-from sqlite.parse.parser import (parserAlloc, parser, parserFree);
+from sqlite.parse.parser import (parserInit, parser, parserFinalize);
 from sqlite.compile.build import (deleteTable, deleteTrigger);
 from sqlite.parse.stack import (YyParser);
 from sqlite.parse.token import (Token);
@@ -31,7 +30,11 @@ from sqlite.parse.keywordhash import (keywordCodeOf);
 from sqlite.util.bytes import (ByteBuf, getByte, fromList, textBytes);
 from sqlite.util.ctype import (isSpace, isDigit, isXdigit, isIdChar, isQuote, toLower, toUpper);
 from sqlite.util.util import (dequote);
-from sqlite.util.printf import (StrAccum, PrintfArg, dbMPrintf);
+from sqlite.util.log import (sqliteLog);
+from sqlite.util.printf import (StrAccum, PrintfArg, dbMPrintf, textArg);
+
+# As much of an SQL text as a message of the log can hold (sqlite.util.log)
+const LOG_TEXT_MAX: int = 210;
 
 # Character classes for tokenizing.
 # C: CC_X ... CC_BOM
@@ -395,8 +398,8 @@ pub func analyzeFilterKeyword(z: ByteBuf, off: int, lastToken: int): int {
 }
 
 # How runParserTokens ended: rc is SQLITE_OK (the input ran out, or the parser stopped), SQLITE_TOOBIG (past
-# the SQL length limit) or SQLITE_ERROR (an unrecognized token, at errOff, errN bytes); tail is the offset of the
-# first byte not consumed.
+# the SQL length limit), SQLITE_INTERRUPT (the connection was interrupted) or SQLITE_ERROR (an unrecognized token, at
+# errOff, errN bytes); tail is the offset of the first byte not consumed.
 pub class TokenRun {
     pub var rc: int = SQLITE_OK;
     pub var errOff: int = 0;
@@ -409,7 +412,8 @@ pub class TokenRun {
 # input the parser gets TK_SEMI (unless the last token was one) and then 0. WINDOW, OVER and FILTER become
 # TK_ID where they are not keywords. mxSqlLen is the connection's SQLITE_LIMIT_SQL_LENGTH.
 # C: sqlite3RunParser (its loop)
-pub func runParserTokens(z: ByteBuf, off: int, mxSqlLen0: int, xParse: fn(int, int, int): bool): TokenRun {
+pub func runParserTokens(z: ByteBuf, off: int, mxSqlLen0: int, xInterrupted: fn(): bool,
+                          xParse: fn(int, int, int): bool): TokenRun {
     let res = TokenRun();
     var mxSqlLen = mxSqlLen0;
     var p = off;
@@ -422,6 +426,10 @@ pub func runParserTokens(z: ByteBuf, off: int, mxSqlLen0: int, xParse: fn(int, i
             break;
         }
         if (tokenType >= TK_WINDOW) {
+            if (xInterrupted()) {
+                safe { res.rc = SQLITE_INTERRUPT; }
+                break;
+            }
             if (tokenType == TK_SPACE) {
                 p += n;
                 continue;
@@ -462,6 +470,13 @@ pub func runParserTokens(z: ByteBuf, off: int, mxSqlLen0: int, xParse: fn(int, i
     return res;
 }
 
+# The text at z[off], which ends at a zero byte or with the buffer, as it goes into a message of the log.
+safe func textFrom(z: ByteBuf, off: int): list[uint8] {
+    var n = 0;
+    while (n < LOG_TEXT_MAX && off + n < z.d.len() && getByte(z, off + n) != 0) { n += 1; }
+    return z.d[off : off + n];
+}
+
 # Runs the parser on the SQL at z[off]: returns the number of errors (0 or 1). The outcome is in pParse: rc,
 # zErrMsg, and zTail, the offset of the first byte not parsed.
 # C: sqlite3RunParser
@@ -469,19 +484,14 @@ pub safe func runParser(pParse0: Parse, z: ByteBuf, off: int): int {
     let pParse = pParse0;
     var nErr = 0;
     let db = pParse.db;
+    if (db.nVdbeActive == 0) { db.isInterrupted = false; }
     pParse.rc = SQLITE_OK;
     pParse.zSql = z;
     pParse.zTail = off;
     let nTabRef = pParse.aTabRef.len();
-    var engine: YyParser = YyParser(pParse);
-    match (parserAlloc(pParse)) {
-        Some(e) => { engine = e; }
-        None => {
-            oomFault(db);
-            return SQLITE_NOMEM;
-        }
-    }
-    let res = runParserTokens(z, off, db.aLimit[SQLITE_LIMIT_SQL_LENGTH], func(tokenType: int, p: int, n: int): bool {
+    let engine = parserInit(pParse);
+    let res = runParserTokens(z, off, db.aLimit[SQLITE_LIMIT_SQL_LENGTH], func(): bool { return db.isInterrupted; },
+                              func(tokenType: int, p: int, n: int): bool {
         var more = true;
         safe {
             let pp = pParse;
@@ -491,13 +501,13 @@ pub safe func runParser(pParse0: Parse, z: ByteBuf, off: int): int {
         }
         return more;
     });
-    if (res.rc == SQLITE_TOOBIG) {
-        pParse.rc = SQLITE_TOOBIG;
+    if (res.rc == SQLITE_TOOBIG || res.rc == SQLITE_INTERRUPT) {
+        pParse.rc = res.rc;
         pParse.nErr += 1;
     } else if (res.rc == SQLITE_ERROR) {
         errorMsgT(pParse, "unrecognized token: \"%T\"", Token(z, res.errOff, res.errN));
     }
-    parserFree(engine);
+    parserFinalize(engine);
     # C: the grammar's actions and destructors have freed the statement's trees by now, and with them the
     # references of their FROM clauses to the schema's tables
     releaseTabRefs(pParse, nTabRef);
@@ -514,6 +524,7 @@ pub safe func runParser(pParse0: Parse, z: ByteBuf, off: int): int {
             pParse.zErrMsg = dbMPrintf(db, "%s",
                                              [PrintfArg.Text(textBytes(errStr(pParse.rc)))]);
         }
+        sqliteLog(pParse.rc, "%s in \"%s\"", [textArg(pParse.zErrMsg), PrintfArg.Text(textFrom(z, off))]);
         nErr += 1;
     }
     pParse.zTail = res.tail;

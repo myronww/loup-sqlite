@@ -31,15 +31,13 @@
 # - sqlite3VdbeTransferError sets the connection's message as sqlite.compile.prepare does (C: the value pErr).
 #   The buffer that C copies the message to is charged (Sqlite3.errBufCharge): it is kept between messages
 #   and grows for a longer one, and when it cannot grow the message is lost and the code is kept, as in C. The
-#   value is charged when the first message comes (Sqlite3.errValCharge); a message set by
-#   sqlite.compile.prepare goes through neither.
+#   value is charged when the first message comes (Sqlite3.errValCharge).
 # - A statement's message (sqlite3VdbeError) is charged its length and terminator, so a message that cannot be
 #   allocated leaves the connection out of memory as in C. What C allocates while it formats a text of more
 #   than 70 bytes is not charged.
 # - sqlite3VdbeMemFromBtree and sqlite3VdbeMemFromBtreeZeroOffset of vdbemem.c are here, after the cursor
 #   functions: sqlite.vdbe.vdbemem is below the b-tree.
 # Left out:
-# - sqlite3VdbePreUpdateHook (with the hook, E24);
 # - sqlite3VdbeSetP4KeyInfo: with build.c's sqlite3KeyInfoOfIndex, which is above this module;
 # - the comments (sqlite3VdbeComment, sqlite3VdbeNoopComment, sqlite3VdbeDisplayComment: no
 #   SQLITE_ENABLE_EXPLAIN_COMMENTS), sqlite3VdbeScanStatus* (no SQLITE_ENABLE_STMT_SCANSTATUS), displayP4Expr (no
@@ -54,7 +52,7 @@ from sqlite.consts import (SQLITE_STMTSTATUS_REPREPARE, SQLITE_OK, SQLITE_ERROR,
                            SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_ABORT_ROLLBACK, SQLITE_TXN_WRITE,
                            SQLITE_CONSTRAINT_COMMITHOOK, SQLITE_ACCESS_EXISTS, SQLITE_OPEN_READWRITE,
                            SQLITE_OPEN_CREATE, SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_SUPER_JOURNAL,
-                           SQLITE_IOCAP_SEQUENTIAL, SQLITE_SYNC_NORMAL);
+                           SQLITE_IOCAP_SEQUENTIAL, SQLITE_SYNC_NORMAL, SQLITE_UPDATE);
 from sqlite.db import (Sqlite3, StmtLink, SQLITE_MAX_LENGTH, SQLITE_TriggerEQP, SQLITE_DeferFKs, SQLITE_CorruptRdOnly,
                        DBFLAG_SchemaChange, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK);
 from sqlite.collseq import (CollSeq);
@@ -73,16 +71,18 @@ from sqlite.btree.btree import (btreeTxnState, btreePager, btreeGetFilename, btr
                                 btreeTableMoveto, btreeCursorRestore, btreeCursorHasMoved, btreeMaxRecordSize,
                                 btreePayload, btreePayloadFetch, btreePayloadFetchOffset, btreePayloadSize);
 from sqlite.compile.objects import (FuncDef, VTable, Table, OE_Abort, OE_Fail, NC_SelfRef, OPFLAG_TYPEOFARG,
-                                    OPFLAG_P2ISREG, KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL);
+                                    OPFLAG_P2ISREG, KEYINFO_ORDER_DESC, KEYINFO_ORDER_BIGNULL, hasRowid,
+                                    primaryKeyIndex);
 from sqlite.parse.context import (Parse, progressCheck);
 from sqlite.util.bytes import (fromList, getByte, putByte, textBytes, getVarint32);
 from sqlite.util.util import (strlen30);
+from sqlite.util.log import (sqliteLog);
 from sqlite.util.printf import (PrintfArg, StrAccum, dbMPrintf, snprintf, rcStrUnref);
 from sqlite.vdbe.vdbemem import (Mem, Xdel, MEM_Null, MEM_Undefined, MEM_Str, MEM_Int, MEM_IntReal, MEM_Real,
                                  MEM_Agg, MEM_Dyn, noBuf, memInit, memRelease, memSetNull, memSetInt64, memSetStr,
                                  valueFree, valueNew, memCopy, valueApplyAffinity, xdelStatic, xdelTransient,
                                  MEM_Blob, MEM_Ephem, memClearAndResize, memReleaseMalloc);
-from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, keyInfoUnref, serialTypeLen, serialGet,
+from sqlite.vdbe.record import (KeyInfo, UnpackedRecord, keyInfoUnref, serialTypeLen, serialGet, freeUnpackedRecord,
                                 recordCompareWithSkip);
 from sqlite.vdbe.opcodes import (OP_Blob, OP_Init, OP_Goto, OP_String8, OP_Null, OP_Integer, OP_ResultRow, OP_PureFunc,
                                  OP_Function, OP_Explain, OP_ParseSchema, OP_EndCoroutine, OP_Expire, OP_Noop,
@@ -96,7 +96,7 @@ from sqlite.vdbe.vdbeint import (Vdbe, VdbeOp, SubProgram, SubProgramList, Sqlit
                                  SQLITE_PREPARE_SAVESQL, SIZEOF_OP, SIZEOF_MEM, SIZEOF_PTR, ADDR, VDBE_INIT_STATE,
                                  VDBE_READY_STATE, VDBE_RUN_STATE, VdbeCursor, VdbeFrame, AuxData, CURTYPE_SORTER,
                                  CURTYPE_BTREE, CURTYPE_VTAB, VDBE_HALT_STATE, CACHE_STALE, SIZEOF_CONTEXT,
-                                 SIZEOF_VDBE);
+                                 SIZEOF_VDBE, PreUpdate);
 
 
 # The table reference of a P4_TABLEREF operand is given back with build.c's sqlite3DeleteTable, which is above
@@ -127,6 +127,7 @@ pub safe func vdbeCreate(pParse0: Parse): Option[Vdbe] {
     let p = Vdbe(db);
     p.charge = dbMallocRaw(Some(db), SIZEOF_VDBE);
     if (p.charge == 0) { return None; }
+    p.link.pStmt = Some(p);
     db.aStmt.push(p.link);
     pParse.pVdbe = Some(p);
     addOp2(p, OP_Init, 0, 1);
@@ -2153,8 +2154,11 @@ safe func vdbeCommit(db: Sqlite3, p: Vdbe): int {
     while (true) {
         if (retryCount != 0) {
             if (retryCount > 100) {
+                sqliteLog(SQLITE_FULL, "MJ delete: %s", [PrintfArg.Text(zSuper)]);
                 osDelete(pVfs, zSuper, 0);
                 break;
+            } else if (retryCount == 1) {
+                sqliteLog(SQLITE_FULL, "MJ collide: %s", [PrintfArg.Text(zSuper)]);
             }
         }
         retryCount += 1;
@@ -2556,6 +2560,7 @@ pub safe func transferError(p: Vdbe): int {
                     var copy: list[uint8] = [];
                     for (c in z) { copy.push(c); }
                     db.zErrMsg = Some(copy);
+                    db.errIs16 = false;
                 } else {
                     db.zErrMsg = None;
                 }
@@ -2693,7 +2698,25 @@ safe func vdbeClearObject(db: Sqlite3, p0: Vdbe): void {
     p.szOpAlloc = 0;
     p.zSql = None;
     p.zNormSql = None;
+    dbFree(Some(p.db), p.normCharge);
+    p.normCharge = 0;
     p.pDblStr = [];
+}
+
+# What sqlite3_stmt_status(SQLITE_STMTSTATUS_MEMUSED) and sqlite3_db_status(SQLITE_DBSTATUS_STMT_USED) count of the
+# statement p: the sum of what its parts are charged, but for the P4 operands. (C runs sqlite3VdbeDelete with
+# db->pnBytesFreed set, which counts what it would free; it includes the statement's text and the operands.)
+pub func stmtMemUsed(p: Vdbe): int {
+    var n = p.charge + p.szOpAlloc + p.pFreeCharge + p.labelCharge + p.colNameCharge;
+    for (pMem in p.aColName) { n += pMem.szMalloc; }
+    for (pMem in p.aVar) { n += pMem.szMalloc; }
+    var pSub = p.pProgram;
+    while (pSub != None) {
+        let x = pSub.unwrap();
+        n += x.charge;
+        pSub = x.pNext;
+    }
+    return n;
 }
 
 # Delete an entire VDBE.
@@ -2708,6 +2731,7 @@ pub safe func vdbeDelete(p0: Vdbe): void {
         if (link != p.link) { aStmt.push(link); }
     }
     db.aStmt = aStmt;
+    p.link.pStmt = None;
     if (p.labelCharge != 0) {
         dbFree(Some(db), p.labelCharge);
         p.labelCharge = 0;
@@ -2924,4 +2948,64 @@ pub safe func idxKeyCompare(db: Sqlite3, pC: VdbeCursor, pUnpacked: UnpackedReco
     res.v = recordCompareWithSkip(m.n, m.z, m.zOff, pUnpacked, false);
     memReleaseMalloc(edits: m);
     return SQLITE_OK;
+}
+
+# If the second argument is not NULL, release any allocations associated with the memory cells in the p->aMem[] array.
+# Also free the UnpackedRecord structure itself, using sqlite3DbFree().
+#
+# This function is used to free UnpackedRecord structures allocated by the vdbeUnpackRecord() function found in
+# vdbeapi.c.
+# C: vdbeFreeUnpacked
+safe func vdbeFreeUnpacked(nField: int, pRec: Option[UnpackedRecord]): void {
+    match (pRec) {
+        Some(p) => {
+            for (i in 0..nField) {
+                let pMem = p.aMem[i];
+                if (pMem.szMalloc != 0) { memReleaseMalloc(edits: pMem); }
+            }
+            freeUnpackedRecord(p);
+        }
+        None => {}
+    }
+}
+
+# Invoke the pre-update hook. If this is an UPDATE or DELETE pre-update call, then cursor passed as the second argument
+# should point to the row about to be update or deleted. If the application calls sqlite3_preupdate_old(), the required
+# value will be read from the row the cursor points to.
+#
+# iKey10 is the initial key value, iReg the register for the new.* record.
+# C: sqlite3VdbePreUpdateHook
+pub safe func preUpdateHook(v: Vdbe, pCsr: VdbeCursor, op: int, zDb: list[uint8], pTab: Table, iKey10: int,
+                            iReg: int, iBlobWrite: int): void {
+    let db = v.db;
+    var iKey1 = iKey10;
+    var iKey2 = 0;
+    let p = PreUpdate(v, pCsr, op, pTab);
+    if (!hasRowid(pTab)) {
+        iKey1 = 0;
+        match (primaryKeyIndex(pTab)) {
+            Some(pPk) => { p.pPk = Some(pPk); }
+            None => {}
+        }
+    } else {
+        iKey2 = if (op == SQLITE_UPDATE) { v.aMem[iReg].i } else { iKey1 };
+    }
+    p.iNewReg = iReg;
+    p.iKey1 = iKey1;
+    p.iKey2 = iKey2;
+    p.iBlobWrite = iBlobWrite;
+
+    db.pPreUpdate = Some(p);
+    db.xPreUpdateCallback(db, op, zDb, pTab.zName, iKey1, iKey2);
+    db.pPreUpdate = None;
+    dbFree(Some(db), p.recordCharge);
+    vdbeFreeUnpacked(p.keyinfo.nKeyField + 1, p.pUnpacked);
+    vdbeFreeUnpacked(p.keyinfo.nKeyField + 1, p.pNewUnpacked);
+    if (p.aNew.len() != 0) {
+        for (i in 0..pCsr.nField) {
+            let pMem = p.aNew[i];
+            memRelease(edits: pMem);
+        }
+        dbFree(Some(db), p.newCharge);
+    }
 }

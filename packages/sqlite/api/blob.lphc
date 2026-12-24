@@ -1,0 +1,403 @@
+@mode(host.native)
+
+# Port of vdbeblob.c (SQLite 3.46.0 amalgamation).
+#
+# This file contains code used to implement incremental BLOB I/O.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_ABORT, SQLITE_NOMEM, SQLITE_ROW, SQLITE_SCHEMA,
+                           SQLITE_DELETE);
+from sqlite.db import (Sqlite3, SQLITE_ForeignKeys, schemaToIndex);
+from sqlite.api.main import (errorWithMsg, dbError, apiExit);
+from sqlite.btree.btreeint import (BtCursor);
+from sqlite.btree.btree import (btreePayloadChecked, btreePutData, btreeIncrblobCursor, btreeIntegerKey);
+from sqlite.compile.build import (locateTable);
+from sqlite.compile.objects import (Table, XN_EXPR, isVirtual, hasRowid, isView);
+from sqlite.compile.prepare import (errMsg);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree);
+from sqlite.parse.context import (Parse, parseObjectInit, parseObjectReset, errorMsg);
+from sqlite.util.bytes import (ByteBuf, textBytes);
+from sqlite.util.printf import (PrintfArg, dbMPrintf);
+from sqlite.util.treeview import (setCoding);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.opcodes import (OP_Transaction, OP_TableLock, OP_OpenRead, OP_OpenWrite, OP_NotExists, OP_Column,
+                                 OP_ResultRow, OP_Halt, OP_Noop);
+from sqlite.vdbe.record import (serialTypeLen);
+from sqlite.vdbe.vdbe import (SQLITE_MAX_SCHEMA_RETRY, step, finalize, vdbeExec);
+from sqlite.vdbe.vdbeaux import (vdbeCreate, vdbeFinalize, addOp4Int, addOpList, changeP5, usesBtree, makeReady,
+                                 preUpdateHook);
+from sqlite.vdbe.vdbeint import (Vdbe, P4_INT32);
+from sqlite.vdbe.vdbemem import (memSetInt64);
+
+# C: sizeof(Incrblob)
+const SIZEOF_INCRBLOB: int = 56;
+
+# Valid sqlite3_blob* handles point to Incrblob structures.
+# C: struct Incrblob, sqlite3_blob
+pub class Incrblob {
+    pub var nByte: int = 0;                    # Size of open blob, in bytes
+    pub var iOffset: int = 0;                  # Byte offset of blob in cursor data
+    pub var iCol: int = 0;                     # Table column this handle is open on
+    pub var pCsr: Option[BtCursor] = None;     # Cursor pointing at blob row
+    pub var pStmt: Option[Vdbe] = None;        # Statement holding cursor open
+    pub var db: Sqlite3;                       # The associated database
+    pub var zDb: list[uint8] = [];             # Database name
+    pub var pTab: Option[Table] = None;        # Table object
+    pub var charge: int = 0;                   # What it is charged (decision 0005)
+
+    pub new(db: Sqlite3) {
+        this.db = db;
+    }
+}
+
+# This function is used by both blob_open() and blob_reopen(). It seeks the b-tree cursor associated with blob handle p
+# to point to row iRow. If successful, SQLITE_OK is returned and subsequent calls to sqlite3_blob_read() or
+# sqlite3_blob_write() access the specified row.
+#
+# If an error occurs, or if the specified row does not exist or does not contain a value of type TEXT or BLOB in the
+# column nominated when the blob handle was opened, then an error code is returned, with an error message. The blob
+# handle is then invalid: p.pStmt is None.
+# C: blobSeekToRow
+safe func blobSeekToRow(p0: Incrblob, iRow: int): (int, Option[list[uint8]]) {
+    let p = p0;
+    let db = p.db;
+    let v = p.pStmt.unwrap();
+    var rc = SQLITE_OK;                        # Error code
+    var zErr: Option[list[uint8]] = None;      # Error message
+
+    # Set the value of register r[1] in the SQL statement to integer iRow. This is done directly as a performance
+    # optimization
+    memSetInt64(edits: v.aMem[1], iRow);
+
+    # If the statement has been run before (and is paused at the OP_ResultRow) then back it up to the point where it
+    # does the OP_NotExists. This could have been down with an extra OP_Goto, but simply setting the program counter is
+    # faster.
+    if (v.pc > 4) {
+        v.pc = 4;
+        rc = vdbeExec(v);
+    } else {
+        rc = step(v);
+    }
+    if (rc == SQLITE_ROW) {
+        let pC = v.apCsr[0].unwrap();
+        let vType = if (pC.rec.nHdrParsed > p.iCol) { pC.rec.aType[p.iCol] } else { 0 };
+        if (vType < 12) {
+            zErr = dbMPrintf(db, "cannot open value of type %s",
+                             [PrintfArg.Text(textBytes(if (vType == 0) { "null" } else if (vType == 7) { "real" }
+                                                       else { "integer" }))]);
+            rc = SQLITE_ERROR;
+            finalize(Some(v));
+            p.pStmt = None;
+        } else {
+            p.iOffset = pC.rec.aOffset[p.iCol];
+            p.nByte = serialTypeLen(vType);
+            let pCsr = pC.pCursor.unwrap();
+            p.pCsr = Some(pCsr);
+            btreeIncrblobCursor(pCsr);
+        }
+    }
+
+    if (rc == SQLITE_ROW) {
+        rc = SQLITE_OK;
+    } else if (p.pStmt != None) {
+        rc = finalize(Some(v));
+        p.pStmt = None;
+        if (rc == SQLITE_OK) {
+            zErr = dbMPrintf(db, "no such rowid: %lld", [PrintfArg.Int(iRow)]);
+            rc = SQLITE_ERROR;
+        } else {
+            zErr = dbMPrintf(db, "%s", [PrintfArg.Text(errMsg(db))]);
+        }
+    }
+    return (rc, zErr);
+}
+
+# What stops column iCol of pTab from being written through a blob handle, "" if nothing does.
+#
+# If the value is being opened for writing, check that the column is not indexed, and that it is not part of a foreign
+# key.
+# C: sqlite3_blob_open (zFault)
+func faultOf(db: Sqlite3, pTab: Table, iCol: int): string {
+    var zFault = "";
+    if ((db.flags & SQLITE_ForeignKeys) != 0) {
+        # Check that the column is not part of an FK child key definition. It is not necessary to check if it is part of
+        # a parent key, as parent key columns must be indexed. The check below will pick up this case.
+        var pFKey = pTab.pFKey;
+        while (pFKey != None) {
+            let x = pFKey.unwrap();
+            for (pCol in x.aCol) {
+                if (pCol.iFrom == iCol) { zFault = "foreign key"; }
+            }
+            pFKey = x.pNextFrom;
+        }
+    }
+    var pIdx = pTab.pIndex;
+    while (pIdx != None) {
+        let x = pIdx.unwrap();
+        for (j in 0..x.nKeyCol) {
+            # FIXME: Be smarter about indexes that use expressions
+            if (x.aiColumn[j] == iCol || x.aiColumn[j] == XN_EXPR) { zFault = "indexed"; }
+        }
+        pIdx = x.pNext;
+    }
+    return zFault;
+}
+
+# Codes the program of a blob handle on column iCol of pTab, and makes it ready to run.
+#
+# This VDBE program seeks a btree cursor to the identified db/table/row entry. The reason for using a vdbe program
+# instead of writing code to use the b-tree layer directly is that the vdbe program will take advantage of the various
+# transaction, locking and error handling infrastructure built into the vdbe.
+#
+# After seeking the cursor, the vdbe executes an OP_ResultRow. Code external to the Vdbe then "borrows" the b-tree
+# cursor and uses it to implement the blob_read(), blob_write() and blob_bytes() functions.
+#
+# The sqlite3_blob_close() function finalizes the vdbe program, which closes the b-tree cursor and (possibly) commits
+# the transaction.
+# C: sqlite3_blob_open (openBlob)
+safe func codeOpenBlob(pParse0: Parse, v: Vdbe, pTab: Table, wrFlag: bool): void {
+    let pParse = pParse0;
+    let db = pParse.db;
+    let openBlob = [
+        OP_TableLock, 0, 0, 0,     # 0: Acquire a read or write lock
+        OP_OpenRead, 0, 0, 0,      # 1: Open a cursor
+        # blobSeekToRow() will initialize r[1] to the desired rowid
+        OP_NotExists, 0, 5, 1,     # 2: Seek the cursor to rowid=r[1]
+        OP_Column, 0, 0, 1,        # 3
+        OP_ResultRow, 1, 0, 0,     # 4
+        OP_Halt, 0, 0, 0           # 5
+    ];
+    let iDb = schemaToIndex(db, pTab.pSchema);
+    let pSchema = pTab.pSchema.unwrap();
+    addOp4Int(v, OP_Transaction, iDb, if (wrFlag) { 1 } else { 0 }, pSchema.schema_cookie, pSchema.iGeneration);
+    changeP5(v, 1);
+    let aOp = addOpList(v, 6, openBlob, 0);
+
+    # Make sure a mutex is held on the table to be accessed
+    usesBtree(v, iDb);
+
+    if (!db.mallocFailed) {
+        # Configure the OP_TableLock instruction (SQLITE_OMIT_SHARED_CACHE)
+        v.aOp[aOp].opcode = OP_Noop;
+
+        # Remove either the OP_OpenWrite or OpenRead. Set the P2 parameter of the other to pTab->tnum.
+        let pOpen = v.aOp[aOp + 1];
+        if (wrFlag) { pOpen.opcode = OP_OpenWrite; }
+        pOpen.p2 = pTab.tnum;
+        pOpen.p3 = iDb;
+
+        # Configure the number of columns. Configure the cursor to think that the table has one more column than it
+        # really does. An OP_Column to retrieve this imaginary column will always return an SQL NULL. This is useful
+        # because it means we can invoke OP_Column to fill in the vdbe cursors type and offset cache without causing any
+        # IO.
+        pOpen.p4type = P4_INT32;
+        pOpen.p4i = pTab.nCol() + 1;
+        v.aOp[aOp + 3].p2 = pTab.nCol();
+        pParse.nVar = 0;
+        pParse.nMem = 1;
+        pParse.nTab = 1;
+        makeReady(v, pParse);
+    }
+}
+
+# Finds the table and the column for a blob handle, and codes its program: pBlob gets them. The result code, and the
+# error message if there is one.
+# C: sqlite3_blob_open, one turn of its loop up to blobSeekToRow
+safe func prepareBlob(pParse: Parse, pBlob0: Incrblob, zDb: Option[list[uint8]], zTable: list[uint8],
+                      zColumn: list[uint8], wrFlag: bool): (int, Option[list[uint8]]) {
+    let pBlob = pBlob0;
+    let db = pBlob.db;
+    let pTabOpt = locateTable(pParse, 0, zTable, zDb);
+    var bFound = false;
+    match (pTabOpt) {
+        Some(t) => {
+            if (isVirtual(t)) {
+                errorMsg(pParse, "cannot open virtual table: %s", [PrintfArg.Text(zTable)]);
+            } else if (!hasRowid(t)) {
+                errorMsg(pParse, "cannot open table without rowid: %s", [PrintfArg.Text(zTable)]);
+            } else if (isView(t)) {
+                errorMsg(pParse, "cannot open view: %s", [PrintfArg.Text(zTable)]);
+            } else {
+                bFound = true;
+            }
+        }
+        None => {}
+    }
+    if (!bFound) { return (SQLITE_ERROR, pParse.zErrMsg); }
+    let pTab = pTabOpt.unwrap();
+    pBlob.pTab = Some(pTab);
+    pBlob.zDb = db.aDb[schemaToIndex(db, pTab.pSchema)].zDbSName;
+
+    # Now search pTab for the exact column.
+    var iCol = 0;
+    while (iCol < pTab.nCol() && strICmp(pTab.aCol[iCol].zCnName, zColumn) != 0) { iCol += 1; }
+    if (iCol == pTab.nCol()) {
+        return (SQLITE_ERROR, dbMPrintf(db, "no such column: \"%s\"", [PrintfArg.Text(zColumn)]));
+    }
+    if (wrFlag) {
+        let zFault = faultOf(db, pTab, iCol);
+        if (zFault != "") {
+            return (SQLITE_ERROR, dbMPrintf(db, "cannot open %s column for writing",
+                                            [PrintfArg.Text(textBytes(zFault))]));
+        }
+    }
+
+    match (vdbeCreate(pParse)) {
+        Some(v) => {
+            pBlob.pStmt = Some(v);
+            codeOpenBlob(pParse, v, pTab, wrFlag);
+        }
+        None => {}
+    }
+    pBlob.iCol = iCol;
+    return (SQLITE_OK, None);
+}
+
+# Open a blob handle: on the value in column zColumn of row iRow of table zTable, for writing if wrFlag. zDb is the name
+# of the database, or None for the first that has the table.
+# C: sqlite3_blob_open
+pub safe func blobOpen(db: Sqlite3, zDb: Option[list[uint8]], zTable: list[uint8], zColumn: list[uint8], iRow: int,
+                       wrFlag: bool): (int, Option[Incrblob]) {
+    var nAttempt = 0;
+    var rc = SQLITE_OK;
+    var zErr: Option[list[uint8]] = None;
+    let pBlob = Incrblob(db);
+    pBlob.charge = dbMallocRaw(Some(db), SIZEOF_INCRBLOB);
+    # What this compiles, a virtual table's declaration too, is coded, not recorded (sqlite.util.treeview's setCoding).
+    let wasCoding = setCoding(true);
+    while (pBlob.charge != 0) {
+        let sParse = Parse(db);
+        parseObjectInit(sParse);
+        let (rcP, zErrP) = prepareBlob(sParse, pBlob, zDb, zTable, zColumn, wrFlag);
+        rc = rcP;
+        zErr = zErrP;
+        if (rc == SQLITE_OK && !db.mallocFailed) {
+            let (rcS, zErrS) = blobSeekToRow(pBlob, iRow);
+            rc = rcS;
+            zErr = zErrS;
+            nAttempt += 1;
+        }
+        parseObjectReset();
+        if (nAttempt >= SQLITE_MAX_SCHEMA_RETRY || rc != SQLITE_SCHEMA) { break; }
+    }
+    setCoding(wasCoding);
+    var ppBlob: Option[Incrblob] = None;
+    if (rc == SQLITE_OK && !db.mallocFailed) {
+        ppBlob = Some(pBlob);
+    } else {
+        if (pBlob.pStmt != None) { vdbeFinalize(pBlob.pStmt.unwrap()); }
+        pBlob.pStmt = None;
+        dbFree(Some(db), pBlob.charge);
+        pBlob.charge = 0;
+    }
+    errorWithMsg(db, rc, zErr);
+    rc = apiExit(db, rc);
+    return (rc, ppBlob);
+}
+
+# Close a blob handle that was previously created using sqlite3_blob_open().
+# C: sqlite3_blob_close
+pub safe func blobClose(pBlob: Option[Incrblob]): int {
+    match (pBlob) {
+        Some(p0) => {
+            let p = p0;
+            let pStmt = p.pStmt;
+            dbFree(Some(p.db), p.charge);
+            p.charge = 0;
+            p.pStmt = None;
+            return finalize(pStmt);
+        }
+        None => {}
+    }
+    return SQLITE_OK;
+}
+
+# Perform a read or write operation on a blob: n bytes at iOffset of it, to or from z at oZ.
+# C: blobReadWrite
+safe func blobReadWrite(p0: Incrblob, z: ByteBuf, oZ: int, n: int, iOffset: int, bWrite: bool): int {
+    let p = p0;
+    let db = p.db;
+    var rc = SQLITE_OK;
+    if (n < 0 || iOffset < 0 || iOffset + n > p.nByte) {
+        # Request is out of range. Return a transient error.
+        rc = SQLITE_ERROR;
+    } else if (p.pStmt == None) {
+        # If there is no statement handle, then the blob-handle has already been invalidated. Return SQLITE_ABORT in
+        # this case.
+        rc = SQLITE_ABORT;
+    } else {
+        let v = p.pStmt.unwrap();
+        let pCsr = p.pCsr.unwrap();
+        # Call either BtreeData() or BtreePutData(). If SQLITE_ABORT is returned, clean-up the statement handle.
+        if (bWrite && db.hasPreUpdateCallback) {
+            # If a pre-update hook is registered and this is a write cursor, invoke it here.
+            #
+            # TODO: The preupdate-hook is passed SQLITE_DELETE, even though this operation should really be an
+            # SQLITE_UPDATE. This is probably incorrect, but is convenient because at this point the new.* values are
+            # not easily obtainable. And for the sessions module, an SQLITE_UPDATE where the PK columns do not change is
+            # handled in the same way as an SQLITE_DELETE (the SQLITE_DELETE code is actually slightly more efficient).
+            # Since you cannot write to a PK column using the incremental-blob API, this works. For the sessions module
+            # anyhow.
+            let iKey = btreeIntegerKey(pCsr);
+            preUpdateHook(v, v.apCsr[0].unwrap(), SQLITE_DELETE, p.zDb, p.pTab.unwrap(), iKey, -1, p.iCol);
+        }
+        if (bWrite) {
+            rc = btreePutData(pCsr, iOffset + p.iOffset, n, z, oZ);
+        } else {
+            rc = btreePayloadChecked(pCsr, iOffset + p.iOffset, n, z, oZ);
+        }
+        if (rc == SQLITE_ABORT) {
+            vdbeFinalize(v);
+            p.pStmt = None;
+        } else {
+            v.rc = rc;
+        }
+    }
+    dbError(db, rc);
+    return apiExit(db, rc);
+}
+
+# Read data from a blob handle.
+# C: sqlite3_blob_read
+pub safe func blobRead(pBlob: Incrblob, z: ByteBuf, oZ: int, n: int, iOffset: int): int {
+    return blobReadWrite(pBlob, z, oZ, n, iOffset, false);
+}
+
+# Write data to a blob handle.
+# C: sqlite3_blob_write
+pub safe func blobWrite(pBlob: Incrblob, z: ByteBuf, oZ: int, n: int, iOffset: int): int {
+    return blobReadWrite(pBlob, z, oZ, n, iOffset, true);
+}
+
+# Query a blob handle for the size of the data.
+#
+# The Incrblob.nByte field is fixed for the lifetime of the Incrblob so no mutex is required for access.
+# C: sqlite3_blob_bytes
+pub func blobBytes(p: Incrblob): int {
+    return if (p.pStmt != None) { p.nByte } else { 0 };
+}
+
+# Move an existing blob handle to point to a different row of the same database table.
+#
+# If an error occurs, or if the specified row does not exist or does not contain a blob or text value, then an error
+# code is returned and the database handle error code and message set. If this happens, then all subsequent calls to
+# sqlite3_blob_xxx() functions (except blob_close()) immediately return SQLITE_ABORT.
+# C: sqlite3_blob_reopen
+pub safe func blobReopen(p: Incrblob, iRow: int): int {
+    let db = p.db;
+    var rc = SQLITE_OK;
+    match (p.pStmt) {
+        Some(v0) => {
+            let v = v0;
+            v.rc = SQLITE_OK;
+            let (rcS, zErr) = blobSeekToRow(p, iRow);
+            rc = rcS;
+            if (rc != SQLITE_OK) { errorWithMsg(db, rc, zErr); }
+        }
+        None => {
+            # If there is no statement handle, then the blob-handle has already been invalidated. Return SQLITE_ABORT in
+            # this case.
+            rc = SQLITE_ABORT;
+        }
+    }
+    return apiExit(db, rc);
+}

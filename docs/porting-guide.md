@@ -36,12 +36,12 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `mutex/` | mutex.c, mutex_unix.c, mutex_noop.c, threads.c, notify.c | E04 |
 | `pager/` | pcache.c, pcache1.c, pager.c, wal.c | E05, E06, E07 |
 | `btree/` | btree.c, btmutex.c | E08 |
-| `vdbe/` | vdbemem.c, vdbeaux.c, vdbe.c, vdbeapi.c, vdbesort.c, vdbeblob.c, vdbetrace.c | E09, E10 |
+| `vdbe/` | vdbemem.c, vdbeaux.c, vdbe.c, vdbeapi.c, vdbesort.c, vdbetrace.c | E09, E10 |
 | `parse/` | tokenize.c, the parser (from parse.y), keywordhash | E11 |
 | `compile/` | resolve.c, walker.c, expr.c, callback.c, auth.c, build.c, prepare.c, alter.c, attach.c, insert.c, update.c, delete.c, upsert.c, select.c, window.c, where*.c, trigger.c, fkey.c, analyze.c, vacuum.c, pragma.c | E12 to E22 |
 | `funcs/` | func.c (as `core`), date.c, json.c (`func` is a Loup keyword, so it can name neither a directory nor a module) | E19, E20 |
 | `vtab/` | vtab.c, dbstat.c, dbpage.c, vdbevtab.c | E22, E23 |
-| `api/` | main.c, legacy.c, table.c, backup.c, the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
+| `api/` | main.c, table.c, vdbeblob.c, backup.c, the automatic extensions of loadext.c, sqlite3_serialize (memdb.c), the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
 | `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
@@ -142,7 +142,8 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 - **Out of memory.** The libOS heap is fatal when it cannot grow, so most `mallocFailed` paths cannot happen.
   Keep the flags where the C behaviour after OOM is observable (`SQLITE_NOMEM` from limits such as
   `SQLITE_MAX_LENGTH`); drop pure allocation-failure branches, with a `# C: OOM path dropped` note.
-- **The public API (E24)** maps rc codes to Loup `Result` and exceptions for callers, in one place.
+- **The public API (E24)** has C's functions, with result codes (decision 0014). The idiomatic layer above it (E24 s3) maps
+  them to Loup `Result` and exceptions for callers, in one place.
 
 ## 7. Platform
 

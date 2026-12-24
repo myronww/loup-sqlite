@@ -12,13 +12,12 @@
 # up, it takes the meta values, the last page and the rows of the schema table from the Db (Db.aMeta, Db.mxPage,
 # Db.aSchemaRow). A Db has a b-tree when Db.hasBt is set.
 #
-# Not here: sqlite3_prepare16 and its variants, and SQLITE_PREPARE_NORMALIZE (E24). sqlite3Prepare's check for schema
-# locks is for shared-cache mode, which is not in this build.
+# Not here: sqlite3Prepare's check for schema locks, which is for shared-cache mode: that is not in this build.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_ABORT, SQLITE_ROW, SQLITE_DONE, SQLITE_NOMEM,
                            SQLITE_IOERR_NOMEM, SQLITE_CORRUPT, SQLITE_INTERRUPT, SQLITE_LOCKED, SQLITE_SCHEMA,
-                           SQLITE_TOOBIG, SQLITE_ERROR_RETRY, SQLITE_UTF8, SQLITE_NULL, SQLITE_TXN_NONE,
-                           SQLITE_LIMIT_SQL_LENGTH, SQLITE_PREPARE_PERSISTENT);
+                           SQLITE_TOOBIG, SQLITE_ERROR_RETRY, SQLITE_UTF8, SQLITE_UTF16LE, SQLITE_NULL, SQLITE_TXN_NONE,
+                           SQLITE_LIMIT_SQL_LENGTH, SQLITE_LIMIT_LENGTH, SQLITE_PREPARE_PERSISTENT);
 from sqlite.db import (Sqlite3, SQLITE_WriteSchema, SQLITE_ResetDatabase, SQLITE_LegacyFileFmt,
                        SQLITE_NoSchemaError, SQLITE_NullCallback, DBFLAG_EncodingFixed, DBFLAG_SchemaChange,
                        DBFLAG_SchemaKnownOk, DBFLAG_Vacuum, EXTRA_SCHEMA_CHECKS, dbHasProperty, dbSetProperty,
@@ -29,10 +28,11 @@ from sqlite.btree.btree import (btreeTxnState, btreeBeginTransaction, btreeCommi
 from sqlite.pager.pager import (installStartTransactions);
 from sqlite.os.os import (IntOut);
 from sqlite.vdbe.vdbeint import (Vdbe, SQLITE_PREPARE_SAVESQL, SQLITE_PREPARE_MASK);
-from sqlite.vdbe.vdbemem import (memMove);
-from sqlite.api.main import (errorWithMsg, errStr, dbError, apiExit, safetyCheckOk, installResetAllSchemas);
+from sqlite.api.main import (errorWithMsg, errStr, dbError, apiExit, safetyCheckOk, safetyCheckSickOrOk,
+                             installResetAllSchemas);
 from sqlite.parse.context import (Parse, parseObjectInit, parseObjectReset, parseFault, parseTooBig);
-from sqlite.parse.tokenize import (runParser, getToken);
+from sqlite.parse.tokenize import (runParser, getToken, normalize);
+from sqlite.vdbe.vdbetrace import (vdbeExpandSql);
 from sqlite.compile.objects import (DB_SchemaLoaded, stdType);
 from sqlite.compile.build import (findIndex, indexHasDuplicateRootPage, resetOneSchema, resetAllSchemasOfConnection,
                                   unlinkAndDeleteTable, unlinkAndDeleteIndex, SQLITE_MAX_FILE_FORMAT,
@@ -52,12 +52,16 @@ from sqlite.compile.renamefuncs import (renameWalkWith, registerAlterFunctions);
 from sqlite.compile.analyze import (analysisLoad, registerStatFunctions, installStatReader, StatRow, STAT_SQL_STAT1,
                                     STAT_SQL_STAT4_COUNT, STAT_SQL_STAT4);
 from sqlite.vdbe.vdbeaux import (installDeleteTable, vdbeError, vdbeFinalize, vdbeSetSql, vdbeSwap, resetStepResult);
-from sqlite.vdbe.vdbeapi import (installFunctionCalls, columnCount, columnName, columnText, columnBlob, columnType);
-from sqlite.vdbe.vdbe import (installSchemaHooks, installStatementHooks, step, finalize, installVtabHooks);
-from sqlite.mem.malloc import (oomFault, installParseFault);
+from sqlite.vdbe.vdbeapi import (installFunctionCalls, moveBindings, columnCount, columnName, columnText, columnBlob,
+                                 columnType);
+from sqlite.vdbe.vdbe import (installSchemaHooks, installStatementHooks, installTokenizerHooks, step, finalize,
+                              installVtabHooks);
+from sqlite.vdbe.vdbemem import (utf16to8, memRelease);
+from sqlite.mem.malloc import (dbMallocRaw, dbFree, oomFault, installParseFault);
 from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getByte);
 from sqlite.util.ctype import (toLower, isSpace);
 from sqlite.util.treeview import (setCoding);
+from sqlite.util.utf import (utf8CharLen, utf16ByteLen);
 from sqlite.util.printf import (PrintfArg, dbMPrintf);
 from sqlite.util.util import (getUInt32, absInt32, toInt32);
 from sqlite.vtab.vtab import (vtabUnlockList);
@@ -146,14 +150,30 @@ safe func corruptSchema(pData0: InitData, azObj: list[Option[list[uint8]]], zExt
 
 # The connection's error message: its own, or the text of its error code.
 # C: sqlite3_errmsg (main.c)
-pub func errMsg(db: Sqlite3): list[uint8] {
+pub safe func errMsg(db: Sqlite3): list[uint8] {
+    if (!safetyCheckSickOrOk(db)) { return textBytes(errStr(SQLITE_MISUSE)); }
+    if (db.mallocFailed) { return textBytes(errStr(SQLITE_NOMEM)); }
     if (db.errCode != 0) {
         match (db.zErrMsg) {
-            Some(z) => { return z; }
+            Some(z) => { if (convertErr(db, z.len(), false)) { return z; } }
             None => {}
         }
     }
     return textBytes(errStr(db.errCode));
+}
+
+# Notes that the value that holds db's message, n bytes in UTF-8, goes to a caller in UTF-16 (to16) or UTF-8. C converts
+# the value in place, which takes a new buffer: false if there is no memory for it.
+# C: sqlite3_value_text and sqlite3_value_text16 of pErr (sqlite3VdbeMemTranslate)
+pub safe func convertErr(db0: Sqlite3, n: int, to16: bool): bool {
+    let db = db0;
+    if (db.errIs16 == to16) { return true; }
+    let charge = dbMallocRaw(Some(db), if (to16) { 2 * n + 2 } else { 4 * n + 1 });
+    if (charge == 0) { return false; }
+    dbFree(Some(db), db.errBufCharge);
+    db.errBufCharge = charge;
+    db.errIs16 = to16;
+    return true;
 }
 
 # What sqlite3Prepare gives back.
@@ -354,19 +374,10 @@ pub safe func reprepare(p: Vdbe): int {
     }
     let pNew = pOut.pStmt.unwrap();
     vdbeSwap(pNew, p);
-    transferBindings(pNew, p);
+    moveBindings(pNew, p);
     resetStepResult(pNew);
     vdbeFinalize(pNew);
     return SQLITE_OK;
-}
-
-# Moves the values bound to the parameters of statement pFrom to those of pTo, which has as many.
-# C: sqlite3TransferBindings (vdbeapi.c)
-safe func transferBindings(pFrom: Vdbe, pTo: Vdbe): void {
-    for (i in 0..pFrom.nVar) {
-        let pMem = pTo.aVar[i];
-        memMove(edits: pMem, edits: pFrom.aVar[i]);
-    }
 }
 
 # The official API: the legacy version does not save the original SQL text in the prepared statement, and so if a schema
@@ -387,6 +398,63 @@ pub safe func prepareV2(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, pOut
 pub safe func prepareV3(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pOut: PrepareOut): int {
     let flags = SQLITE_PREPARE_SAVESQL | (prepFlags & SQLITE_PREPARE_MASK);
     return lockAndPrepare(db, zSql, iSql, nBytes, flags, None, pOut);
+}
+
+# Compile the UTF-16 encoded SQL statement that starts at zSql[iSql] into a statement handle; pOut.zTail is an offset in
+# zSql too.
+# C: sqlite3Prepare16
+safe func prepare16With(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes0: int, prepFlags: int, pOut0: PrepareOut): int {
+    let pOut = pOut0;
+    # This function currently works by first transforming the UTF-16 encoded string to UTF-8, then invoking
+    # sqlite3_prepare(). The tricky bit is figuring out the pointer to return in *pzTail.
+    var nBytes = nBytes0;
+    var rc = SQLITE_OK;
+    pOut.pStmt = None;
+    if (!safetyCheckOk(db)) { return SQLITE_MISUSE; }
+    if (nBytes >= 0) {
+        var sz = 0;
+        while (sz < nBytes && (getByte(zSql, iSql + sz) != 0 || getByte(zSql, iSql + sz + 1) != 0)) { sz += 2; }
+        nBytes = sz;
+    }
+    match (utf16to8(Some(db), zSql, iSql, nBytes, SQLITE_UTF16LE)) {
+        Some(m0) => {
+            let m = m0;
+            let zSql8 = fromList(m.z.d[m.zOff : m.zOff + m.n]);
+            let pOut8 = PrepareOut();
+            pOut8.zTail = -1;
+            rc = lockAndPrepare(db, zSql8, 0, -1, prepFlags, None, pOut8);
+            let pStmt = pOut8.pStmt;
+            pOut.pStmt = pStmt;
+            if (pOut8.zTail >= 0) {
+                # If sqlite3_prepare returns a tail pointer, we calculate the equivalent pointer into the UTF-16 string
+                # by counting the unicode characters between zSql8 and zTail8, and then returning a pointer the same
+                # number of characters into the UTF-16 string.
+                let chars_parsed = utf8CharLen(zSql8, 0, pOut8.zTail);
+                pOut.zTail = iSql + utf16ByteLen(zSql, iSql, chars_parsed);
+            }
+            memRelease(edits: m);
+        }
+        None => {}
+    }
+    return apiExit(db, rc);
+}
+
+# Two versions of the official API. Legacy and new use. In the legacy version, the original SQL text is not saved in the
+# prepared statement and so if a schema change occurs, SQLITE_SCHEMA is returned by sqlite3_step(). In the new version,
+# the original SQL text is retained and the statement is automatically recompiled if an schema change occurs.
+# C: sqlite3_prepare16
+pub safe func prepare16(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, pOut: PrepareOut): int {
+    return prepare16With(db, zSql, iSql, nBytes, 0, pOut);
+}
+
+# C: sqlite3_prepare16_v2
+pub safe func prepare16V2(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, pOut: PrepareOut): int {
+    return prepare16With(db, zSql, iSql, nBytes, SQLITE_PREPARE_SAVESQL, pOut);
+}
+
+# C: sqlite3_prepare16_v3
+pub safe func prepare16V3(db: Sqlite3, zSql: ByteBuf, iSql: int, nBytes: int, prepFlags: int, pOut: PrepareOut): int {
+    return prepare16With(db, zSql, iSql, nBytes, SQLITE_PREPARE_SAVESQL | (prepFlags & SQLITE_PREPARE_MASK), pOut);
 }
 
 # Execute SQL code. Return one of the SQLITE_ success/failure codes, and the error message if it is a failure.
@@ -898,6 +966,11 @@ safe func startTransactions(db: Sqlite3): void {
          func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }, false);
 }
 
+# C: sqlite3Normalize, as sqlite3_normalized_sql calls it for the statement p
+safe func normalizeSql(p: Vdbe, zSql: list[uint8]): Option[list[uint8]] {
+    return normalize(fromList(zSql), 0, p.pDblStr, p.db.aLimit[SQLITE_LIMIT_LENGTH]);
+}
+
 # Installs the compiler's upward calls (sqlite.compile.hooks): sqlite3SelectPrep, which name resolution calls for
 # the subqueries it meets, sqlite3Select, with which expr.c codes them, sqlite3Init, with which sqlite3ReadSchema
 # reads the schema, and the result-set functions a view's columns are made with; and sqlite3DeleteTable, with which
@@ -920,6 +993,7 @@ pub safe func installCompiler(): void {
     installSchemaHooks(resetOneSchema, rootPageMoved, unlinkAndDeleteTable, unlinkAndDeleteIndex,
                        unlinkAndDeleteTrigger);
     installStatementHooks(parseSchemaOp, execOp, analysisLoad, reprepare);
+    installTokenizerHooks(vdbeExpandSql, normalizeSql);
     installStatReader(readStat);
     installFunctionCalls();
     registerStatFunctions();

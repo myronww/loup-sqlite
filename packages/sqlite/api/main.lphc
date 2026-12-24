@@ -1,6 +1,7 @@
 @mode(host.native)
 
-# Port of main.c (SQLite 3.46.0 amalgamation), the parts the engine needs before the connection API (E24):
+# Port of main.c (SQLite 3.46.0 amalgamation), the parts that the engine itself uses; sqlite.api.open,
+# sqlite.api.connection, sqlite.api.extend and sqlite.api.hooks have the rest:
 # sqlite3ErrStr, what ends a transaction for sqlite3VdbeHalt (sqlite3CloseSavepoints and sqlite3RollbackAll),
 # sqlite3_progress_handler and sqlite3_interrupt, with util.c's sqlite3SystemError and sqlite3Error and
 # malloc.c's sqlite3ApiExit, which set the connection's error. And what the PRAGMAs set: the busy handler, the run-time
@@ -17,18 +18,21 @@ from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_BUSY, SQLITE_MISUSE, 
                            SQLITE_TXN_WRITE, SQLITE_LIMIT_LENGTH, SQLITE_CHECKPOINT_PASSIVE,
                            SQLITE_CHECKPOINT_TRUNCATE, SQLITE_FCNTL_DATA_VERSION, SQLITE_FCNTL_RESERVE_BYTES,
                            SQLITE_FCNTL_RESET_CACHE);
-from sqlite.db import (Sqlite3, SQLITE_STATE_OPEN, DBFLAG_SchemaChange, SQLITE_DeferFKs, SQLITE_CorruptRdOnly,
+from sqlite.db import (Sqlite3, SQLITE_STATE_OPEN, SQLITE_STATE_SICK, SQLITE_STATE_BUSY, SQLITE_STATE_ZOMBIE,
+                       DBFLAG_SchemaChange, SQLITE_DeferFKs, SQLITE_CorruptRdOnly,
                        expirePreparedStatements, findDbName, SQLITE_N_LIMIT, SQLITE_MAX_LENGTH, SQLITE_MAX_SQL_LENGTH,
                        SQLITE_MAX_COLUMN, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_COMPOUND_SELECT, SQLITE_MAX_VDBE_OP,
                        SQLITE_MAX_FUNCTION_ARG, SQLITE_MAX_ATTACHED, SQLITE_MAX_LIKE_PATTERN_LENGTH,
                        SQLITE_MAX_VARIABLE_NUMBER, SQLITE_MAX_TRIGGER_DEPTH, SQLITE_MAX_WORKER_THREADS, SQLITE_MAX_DB);
-from sqlite.mem.malloc import (oomClear, dbFree, tooBigToParser);
+from sqlite.mem.malloc import (oomClear, dbFree, dbMallocRaw, tooBigToParser);
 from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
 from sqlite.btree.btreeint import (Btree, btreeOfDb, dbVfs);
 from sqlite.btree.btree import (btreeTxnState, btreeRollback, btreePager, btreeCheckpoint, btreeSetPageSize,
                                 btreeGetRequestedReserve, btreeClearCache);
 from sqlite.pager.pager import (pagerShrink, pagerFile, pagerDataVersion);
 from sqlite.os.os import (Sqlite3Vfs, IntOut, FcntlArg, osGetLastError, osSleep, osFileControl, vfsFind);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.log import (sqliteLog);
 from sqlite.util.printf import (PrintfArg, dbMPrintf);
 from sqlite.vtab.vtab import (vtabRollback);
 
@@ -45,6 +49,22 @@ pub safe func installResetAllSchemas(xReset: fn(Sqlite3): void): void {
 # build.c's sqlite3ResetAllSchemasOfConnection, for the modules below build.c (OP_Savepoint).
 pub safe func resetAllSchemas(db: Sqlite3): void {
     gResetAllSchemas(db);
+}
+
+safe func noCloseZombie(db: Sqlite3): void {
+}
+var gCloseZombie: fn(Sqlite3): void = noCloseZombie;
+
+# Installs sqlite.api.open's leaveMutexAndCloseZombie (sqlite.api.open.initialize).
+pub safe func installCloseZombie(xClose: fn(Sqlite3): void): void {
+    gCloseZombie = xClose;
+}
+
+# Close the connection db if it is a zombie (one that sqlite3_close_v2 left, as it had statements or backups) and has no
+# more of them; for the modules below sqlite.api.open.
+# C: sqlite3LeaveMutexAndCloseZombie
+pub safe func closeZombie(db: Sqlite3): void {
+    if (db.eOpenState == SQLITE_STATE_ZOMBIE) { gCloseZombie(db); }
 }
 
 # Load the sqlite3.iSysErrno field if that is an appropriate thing to do based on the SQLite error code in rc.
@@ -66,15 +86,32 @@ pub safe func systemError(db: Sqlite3, rc0: int): void {
     }
 }
 
+# C: logBadConnection (util.c)
+safe func logBadConnection(zType: string): void {
+    sqliteLog(SQLITE_MISUSE, "API call with %s database connection pointer", [PrintfArg.Text(textBytes(zType))]);
+}
+
 # Whether db is open, and may be used: one whose opening failed can only tell its error and be closed.
 # C: sqlite3SafetyCheckOk (util.c)
-pub func safetyCheckOk(db: Sqlite3): bool {
-    return db.eOpenState == SQLITE_STATE_OPEN;
+pub safe func safetyCheckOk(db: Sqlite3): bool {
+    if (db.eOpenState == SQLITE_STATE_OPEN) { return true; }
+    if (safetyCheckSickOrOk(db)) { logBadConnection("unopened"); }
+    return false;
+}
+
+# As safetyCheckOk, but a connection whose opening failed passes too.
+# C: sqlite3SafetyCheckSickOrOk (util.c)
+pub safe func safetyCheckSickOrOk(db: Sqlite3): bool {
+    let e = db.eOpenState;
+    if (e == SQLITE_STATE_SICK || e == SQLITE_STATE_OPEN || e == SQLITE_STATE_BUSY) { return true; }
+    logBadConnection("invalid");
+    return false;
 }
 
 # The connection's error code, as much of it as extended result codes are on for.
 # C: sqlite3_errcode (main.c)
-pub func dbErrCode(db: Sqlite3): int {
+pub safe func dbErrCode(db: Sqlite3): int {
+    if (!safetyCheckSickOrOk(db)) { return SQLITE_MISUSE; }
     if (db.mallocFailed) { return SQLITE_NOMEM; }
     return db.errCode & db.errMask;
 }
@@ -92,6 +129,9 @@ pub safe func dbError(db0: Sqlite3, errCode: int): void {
     }
 }
 
+# C: sizeof(Mem), what a value is charged
+const SIZEOF_MEM: int = 56;
+
 # Sets the connection's error: its code, and its message, if any.
 # C: sqlite3ErrorWithMsg
 pub safe func errorWithMsg(db0: Sqlite3, rc: int, zMsg: Option[list[uint8]]): void {
@@ -99,11 +139,21 @@ pub safe func errorWithMsg(db0: Sqlite3, rc: int, zMsg: Option[list[uint8]]): vo
     dbError(db, rc);
     match (zMsg) {
         Some(z) => {
+            if (!db.hasErr) {
+                # C: db->pErr = sqlite3ValueNew(db)
+                db.errValCharge = dbMallocRaw(Some(db), SIZEOF_MEM);
+                db.hasErr = db.errValCharge != 0;
+                if (!db.hasErr) { return; }
+            }
+            # The value takes the text's allocation in the place of the one that it had
+            let charge = dbMallocRaw(Some(db), z.len() + 1);
+            dbFree(Some(db), db.errBufCharge);
+            db.errBufCharge = charge;
+            db.errIs16 = false;
             # C: sqlite3ValueSetStr refuses a text past the length limit, and the value is NULL
             let bFits = z.len() <= db.aLimit[SQLITE_LIMIT_LENGTH];
             if (!bFits) { tooBigToParser(db); }
-            db.zErrMsg = if (bFits) { zMsg } else { None };
-            db.hasErr = true;
+            db.zErrMsg = if (bFits && db.errBufCharge != 0) { zMsg } else { None };
         }
         None => {}
     }
@@ -497,8 +547,8 @@ pub safe func dbNameToBtree(db: Sqlite3, zDbName: Option[list[uint8]]): Option[B
 }
 
 # Invoke the xFileControl method on a particular database. The operations that hand out a file or a VFS
-# (SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_VFS_POINTER and SQLITE_FCNTL_JOURNAL_POINTER) come with the API (E24):
-# pagerFile, pagerVfs and pagerJrnlFile give them.
+# (SQLITE_FCNTL_FILE_POINTER, SQLITE_FCNTL_VFS_POINTER and SQLITE_FCNTL_JOURNAL_POINTER) are functions of their own:
+# dbFile, dbFileVfs and dbJournalFile of sqlite.api.connection.
 # C: sqlite3_file_control
 pub safe func fileControl(db0: Sqlite3, zDbName: Option[list[uint8]], op: int, pArg0: FcntlArg): int {
     let db = db0;

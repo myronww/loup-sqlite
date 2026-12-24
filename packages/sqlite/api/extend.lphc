@@ -1,0 +1,331 @@
+@mode(host.native)
+
+# sqlite.api.extend: what an application adds to a connection, of main.c (SQLite 3.46.0): SQL functions and collating
+# sequences, with the callbacks that ask for a collation; and the automatic extensions of loadext.c. Virtual table
+# modules are added by sqlite.compile.vtab's createModule, and the hooks are in sqlite.api.hooks.
+#
+# A callback is a closure: it holds what C passes to it as an argument (pApp, pCtx), and a destructor takes none
+# (decision 0014). The closures of a function are registered under names of their own, which the function's definition
+# gives (decision 0007). Left out: sqlite3_load_extension and what it needs (SQLITE_OMIT_LOAD_EXTENSION).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_BUSY, SQLITE_NOMEM, SQLITE_MISUSE, SQLITE_UTF8,
+                           SQLITE_UTF16, SQLITE_UTF16LE, SQLITE_UTF16BE, SQLITE_UTF16_ALIGNED);
+from sqlite.db import (Sqlite3, expirePreparedStatements);
+from sqlite.api.createfunc import (createFunc, freeDestructor);
+from sqlite.api.main import (errorWithMsg, dbError, apiExit);
+from sqlite.collseq import (CollSeq);
+from sqlite.compile.callback import (findCollSeq);
+from sqlite.compile.objects import (FuncDestructor);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge, oomFault);
+from sqlite.util.bytes import (ByteBuf, textBytes);
+from sqlite.util.printf import (PrintfArg, dbMPrintf, textArg);
+from sqlite.vdbe.vdbeapi import (registerStep, registerFinal);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem, utf16to8, memRelease as valueRelease);
+
+safe func noStep(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+}
+
+safe func noFinal(pCtx: Sqlite3Context): void {
+}
+
+safe func noDestroy(): void {
+}
+
+# The implementation of an SQL function: a scalar function has xSFunc, an aggregate function has xStep and xFinal, and
+# an aggregate window function has xValue and xInverse too. One with none of them deletes the function.
+# C: the parameters xSFunc, xStep, xFinal, xValue, xInverse and xDestroy of sqlite3_create_function_v2 and
+#    sqlite3_create_window_function
+pub class FunctionImpl {
+    pub var xSFunc: fn(Sqlite3Context, int, list[Mem]): void = noStep;
+    pub var hasSFunc: bool = false;
+    pub var xStep: fn(Sqlite3Context, int, list[Mem]): void = noStep;
+    pub var hasStep: bool = false;
+    pub var xFinal: fn(Sqlite3Context): void = noFinal;
+    pub var hasFinal: bool = false;
+    pub var xValue: fn(Sqlite3Context): void = noFinal;
+    pub var hasValue: bool = false;
+    pub var xInverse: fn(Sqlite3Context, int, list[Mem]): void = noStep;
+    pub var hasInverse: bool = false;
+    pub var xDestroy: fn(): void = noDestroy;
+    pub var hasDestroy: bool = false;
+
+    pub new() {}
+
+    pub modifier func setFunc(xSFunc: fn(Sqlite3Context, int, list[Mem]): void): void {
+        this.xSFunc = xSFunc;
+        this.hasSFunc = true;
+    }
+
+    pub modifier func setStep(xStep: fn(Sqlite3Context, int, list[Mem]): void): void {
+        this.xStep = xStep;
+        this.hasStep = true;
+    }
+
+    pub modifier func setFinal(xFinal: fn(Sqlite3Context): void): void {
+        this.xFinal = xFinal;
+        this.hasFinal = true;
+    }
+
+    pub modifier func setValue(xValue: fn(Sqlite3Context): void): void {
+        this.xValue = xValue;
+        this.hasValue = true;
+    }
+
+    pub modifier func setInverse(xInverse: fn(Sqlite3Context, int, list[Mem]): void): void {
+        this.xInverse = xInverse;
+        this.hasInverse = true;
+    }
+
+    pub modifier func setDestroy(xDestroy: fn(): void): void {
+        this.xDestroy = xDestroy;
+        this.hasDestroy = true;
+    }
+}
+
+# C: sizeof(FuncDestructor)
+const SIZEOF_FUNCDESTRUCTOR: int = 24;
+
+# The number of functions that createFunctionApi has registered: each has names of its own.
+var gNextImpl: int = 1;
+
+# Worker function used by all function creation APIs that create a new function: registers the closures of f and creates
+# the function with their names.
+# C: createFunctionApi
+safe func createFunctionApi(db: Sqlite3, zFunc: list[uint8], nArg: int, enc: int, f: FunctionImpl): int {
+    let pArg = FuncDestructor();
+    if (f.hasDestroy) {
+        pArg.charge = memCharge(SIZEOF_FUNCDESTRUCTOR);
+        if (pArg.charge == 0) {
+            oomFault(db);
+            f.xDestroy();
+            return apiExit(db, SQLITE_ERROR);
+        }
+        pArg.xDestroy = f.xDestroy;
+        pArg.hasDestroy = true;
+    }
+    # No C function has such a name. One holds what FuncDef.xSFunc and xFinalize name, the other xInverse and xValue.
+    let zImpl = "app " + str(gNextImpl);
+    let zWindow = "app window " + str(gNextImpl);
+    gNextImpl += 1;
+    pArg.aImpl = [zImpl, zWindow];
+    if (f.hasSFunc) { registerStep(zImpl, f.xSFunc); } else if (f.hasStep) { registerStep(zImpl, f.xStep); }
+    if (f.hasFinal) { registerFinal(zImpl, f.xFinal); }
+    if (f.hasInverse) { registerStep(zWindow, f.xInverse); }
+    if (f.hasValue) { registerFinal(zWindow, f.xValue); }
+
+    let rc = createFunc(db, zFunc, nArg, enc, 0, if (f.hasSFunc) { zImpl } else { "" },
+                        if (f.hasStep) { zImpl } else { "" }, if (f.hasFinal) { zImpl } else { "" },
+                        if (f.hasValue) { zWindow } else { "" }, if (f.hasInverse) { zWindow } else { "" },
+                        Some(pArg));
+    if (pArg.nRef == 0) { freeDestructor(pArg); }
+    return apiExit(db, rc);
+}
+
+# Create new user functions: zFunc with nArg arguments (-1 for any number) and the text encoding and flags enc.
+# C: sqlite3_create_function, sqlite3_create_function_v2, sqlite3_create_window_function
+pub safe func createFunction(db: Sqlite3, zFunc: list[uint8], nArg: int, enc: int, f: FunctionImpl): int {
+    return createFunctionApi(db, zFunc, nArg, enc, f);
+}
+
+# As createFunction, with a name in UTF-16.
+# C: sqlite3_create_function16
+pub safe func createFunction16(db: Sqlite3, zFunctionName: ByteBuf, nArg: int, eTextRep: int, f: FunctionImpl): int {
+    match (utf16to8(Some(db), zFunctionName, 0, -1, SQLITE_UTF16LE)) {
+        Some(m0) => {
+            let m = m0;
+            let rc = createFunctionApi(db, m.z.d[m.zOff : m.zOff + m.n], nArg, eTextRep, f);
+            valueRelease(edits: m);
+            return rc;
+        }
+        None => { return apiExit(db, SQLITE_MISUSE); }
+    }
+}
+
+# Create a new collating function for database "db". The name is zName and the encoding is enc. hasCompare false deletes
+# the collation (C: a NULL xCompare).
+# C: createCollation
+safe func createCollation(db: Sqlite3, zName: list[uint8], enc: int,
+                          xCompare: fn(int, ByteBuf, int, int, ByteBuf, int): int, hasCompare: bool,
+                          xDel: fn(): void, hasDel: bool): int {
+    # If SQLITE_UTF16 is specified as the encoding type, transform this to one of SQLITE_UTF16LE or SQLITE_UTF16BE using
+    # the SQLITE_UTF16NATIVE macro. SQLITE_UTF16 is not used internally.
+    var enc2 = enc;
+    if (enc2 == SQLITE_UTF16 || enc2 == SQLITE_UTF16_ALIGNED) { enc2 = SQLITE_UTF16LE; }
+    if (enc2 < SQLITE_UTF8 || enc2 > SQLITE_UTF16BE) { return SQLITE_MISUSE; }
+
+    # Check if this call is removing or replacing an existing collation sequence. If so, and there are active VMs,
+    # return busy. If there are no active VMs, invalidate any pre-compiled statements.
+    match (findCollSeq(db, enc2, Some(zName), false)) {
+        Some(pColl) => {
+            if (pColl.hasXCmp) {
+                if (db.nVdbeActive != 0) {
+                    let zMsg = "unable to delete/modify collation sequence due to active statements";
+                    errorWithMsg(db, SQLITE_BUSY, Some(textBytes(zMsg)));
+                    return SQLITE_BUSY;
+                }
+                expirePreparedStatements(db, 0);
+
+                # If collation sequence pColl was created directly by a call to sqlite3_create_collation, and not
+                # generated by synthCollSeq(), then any copies made by synthCollSeq() need to be invalidated. Also,
+                # collation destructor - CollSeq.xDel() - function may need to be called.
+                if ((pColl.enc & (bnot SQLITE_UTF16_ALIGNED)) == enc2) {
+                    let encOld = pColl.enc;
+                    let aColl = db.aCollSeq.find(zName).unwrap();
+                    for (j in 0..3) {
+                        let p = aColl[j];
+                        if (p.enc == encOld) {
+                            let xDelOld = p.xDel;
+                            if (p.hasXDel) { xDelOld(); }
+                            p.hasXCmp = false;
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+
+    match (findCollSeq(db, enc2, Some(zName), true)) {
+        Some(pColl0) => {
+            let pColl = pColl0;
+            pColl.xCmp = xCompare;
+            pColl.hasXCmp = hasCompare;
+            pColl.isBinCollFunc = false;
+            pColl.xDel = xDel;
+            pColl.hasXDel = hasDel;
+            pColl.enc = enc2 | (enc & SQLITE_UTF16_ALIGNED);
+        }
+        None => { return SQLITE_NOMEM; }
+    }
+    dbError(db, SQLITE_OK);
+    return SQLITE_OK;
+}
+
+# Register a new collation sequence with the database handle db.
+# C: sqlite3_create_collation
+pub safe func createCollationV1(db: Sqlite3, zName: list[uint8], enc: int,
+                                xCompare: fn(int, ByteBuf, int, int, ByteBuf, int): int, hasCompare: bool): int {
+    return createCollationV2(db, zName, enc, xCompare, hasCompare, noDestroy, false);
+}
+
+# Register a new collation sequence with the database handle db.
+# C: sqlite3_create_collation_v2
+pub safe func createCollationV2(db: Sqlite3, zName: list[uint8], enc: int,
+                                xCompare: fn(int, ByteBuf, int, int, ByteBuf, int): int, hasCompare: bool,
+                                xDel: fn(): void, hasDel: bool): int {
+    return apiExit(db, createCollation(db, zName, enc & 0xff, xCompare, hasCompare, xDel, hasDel));
+}
+
+# Register a new collation sequence with the database handle db: zName is in UTF-16.
+# C: sqlite3_create_collation16
+pub safe func createCollation16(db: Sqlite3, zName: ByteBuf, enc: int,
+                                xCompare: fn(int, ByteBuf, int, int, ByteBuf, int): int, hasCompare: bool): int {
+    var rc = SQLITE_OK;
+    match (utf16to8(Some(db), zName, 0, -1, SQLITE_UTF16LE)) {
+        Some(m0) => {
+            let m = m0;
+            rc = createCollation(db, m.z.d[m.zOff : m.zOff + m.n], enc & 0xff, xCompare, hasCompare, noDestroy, false);
+            valueRelease(edits: m);
+        }
+        None => {}
+    }
+    return apiExit(db, rc);
+}
+
+# Register a collation sequence factory callback with the database handle db. Replace any previously installed collation
+# sequence factory.
+# C: sqlite3_collation_needed
+pub safe func collationNeeded(db0: Sqlite3, xCollNeeded: fn(Sqlite3, int, list[uint8]): void, has: bool): int {
+    let db = db0;
+    db.xCollNeeded = xCollNeeded;
+    db.hasCollNeeded = has;
+    db.hasCollNeeded16 = false;
+    return SQLITE_OK;
+}
+
+# Register a collation sequence factory callback with the database handle db. Replace any previously installed collation
+# sequence factory. It is told the name in UTF-16.
+# C: sqlite3_collation_needed16
+pub safe func collationNeeded16(db0: Sqlite3, xCollNeeded16: fn(Sqlite3, int, list[uint8]): void, has: bool): int {
+    let db = db0;
+    db.hasCollNeeded = false;
+    db.xCollNeeded16 = xCollNeeded16;
+    db.hasCollNeeded16 = has;
+    return SQLITE_OK;
+}
+
+# An automatic extension: its name stands for the address of the function in C.
+class AutoExt {
+    pub var zName: string;
+    pub var xInit: fn(Sqlite3): (int, Option[list[uint8]]);
+
+    pub new(zName: string, xInit: fn(Sqlite3): (int, Option[list[uint8]])) {
+        this.zName = zName;
+        this.xInit = xInit;
+    }
+}
+
+# The following object holds the list of automatically loaded extensions, and what it is charged.
+# C: sqlite3Autoext (struct sqlite3AutoExtList)
+var gAutoExt: list[AutoExt] = [];
+var gAutoExtCharge: int = 0;
+
+# Register a statically linked extension that is automatically loaded by every new database connection: xInit gets the
+# connection, and gives a result code and an error message. One whose name is there already is not added again.
+# (C calls sqlite3_initialize first; here sqlite.api.open does, when a connection is opened.)
+# C: sqlite3_auto_extension
+pub safe func autoExtension(zName: string, xInit: fn(Sqlite3): (int, Option[list[uint8]])): int {
+    for (x in gAutoExt) {
+        if (x.zName == zName) { return SQLITE_OK; }
+    }
+    match (memRecharge(gAutoExtCharge, (gAutoExt.len() + 1) * 8)) {
+        Some(c) => { gAutoExtCharge = c; }
+        None => { return SQLITE_NOMEM; }
+    }
+    gAutoExt.push(AutoExt(zName, xInit));
+    return SQLITE_OK;
+}
+
+# Cancel a prior call to sqlite3_auto_extension. Remove xInit from the set of routines that is invoked for each new
+# database connection, if it is currently on the list. If xInit is not on the list, then this routine is a no-op.
+#
+# Return 1 if xInit was found on the list and removed. Return 0 if xInit was not on the list.
+# C: sqlite3_cancel_auto_extension
+pub safe func cancelAutoExtension(zName: string): int {
+    var i = gAutoExt.len() - 1;
+    while (i >= 0) {
+        if (gAutoExt[i].zName == zName) {
+            gAutoExt[i] = gAutoExt[gAutoExt.len() - 1];
+            gAutoExt.pop();
+            return 1;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+# Reset the automatic extension loading mechanism.
+# C: sqlite3_reset_auto_extension
+pub safe func resetAutoExtension(): void {
+    memRelease(gAutoExtCharge);
+    gAutoExtCharge = 0;
+    gAutoExt = [];
+}
+
+# Load all automatic extensions.
+#
+# If anything goes wrong, set an error in the database connection.
+# C: sqlite3AutoLoadExtensions
+pub safe func autoLoadExtensions(db: Sqlite3): void {
+    var i = 0;
+    while (i < gAutoExt.len()) {
+        let x = gAutoExt[i];
+        let (rc, zErrmsg) = x.xInit(db);
+        if (rc != SQLITE_OK) {
+            errorWithMsg(db, rc, dbMPrintf(db, "automatic extension loading failed: %s", [textArg(zErrmsg)]));
+            return;
+        }
+        i += 1;
+    }
+}

@@ -8465,7 +8465,8 @@ static void katAttach(void){
 **   @hook 0|1       sqlite3_wal_hook: prints its calls, or removes it
 **   @int I          sqlite3_interrupt on connection I
 **   @io 0|1         prints after each command how many calls the VFS received, and a hash of them
-**   @reset_db       forgets every file, and the rows of the tables of these modules */
+**   @reset_db       forgets every file, and the rows of the tables of these modules
+** The commands for the rest of the API are in api.h. */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
 static int ksCur = 0, ksAuthOn = 0, ksDenyOp = 0, ksZone = 0;
@@ -8485,10 +8486,15 @@ static int ksAuth(void *p, int op, const char *z1, const char *z2, const char *z
   if( op==ksDenyOp && z1 && strcmp(z1, ksDenyName)==0 ) return SQLITE_DENY;
   return SQLITE_OK;
 }
+static char ksPre[200];       /* what ksErr prints before the error, after what the calls that it makes print */
 static void ksErr(sqlite3 *db, int rc){
-  printf("error %d %d ", rc, sqlite3_extended_errcode(db));
-  ksText((const unsigned char*)sqlite3_errmsg(db), (int)strlen(sqlite3_errmsg(db)));
-  printf(" at %d\n", sqlite3_error_offset(db));
+  int ec = sqlite3_extended_errcode(db);
+  const char *z = sqlite3_errmsg(db);
+  int off = sqlite3_error_offset(db);
+  printf("%serror %d %d ", ksPre, rc, ec);
+  ksPre[0] = 0;
+  ksText((const unsigned char*)z, (int)strlen(z));
+  printf(" at %d\n", off);
 }
 static void ksValue(sqlite3_value *p){
   int i, n;
@@ -8579,6 +8585,7 @@ static void ksDone(sqlite3 *db){
   printf("ok %lld %lld %lld\n", sqlite3_changes64(db), sqlite3_total_changes64(db), sqlite3_last_insert_rowid(db));
 }
 static void ksSql(sqlite3 *db, const char *z){
+  if( db==0 ){ printf("no connection\n"); return; }
   while( *z ){
     sqlite3_stmt *st = 0;
     const char *tail = 0;
@@ -8660,10 +8667,12 @@ static int ksWalHook(void *p, sqlite3 *db, const char *zDb, int nFrame){
   printf("hook %s %d\n", zDb, nFrame);
   return SQLITE_OK;
 }
+#include "api.h"
 static void ksCommand(char *zLine){
   char *a[4];
   int n = 0, i;
   sqlite3 *db = ksDb[ksCur];
+  if( kzCommand(zLine) ) return;
   a[n++] = zLine;
   while( n<4 && (zLine = strchr(zLine, ' '))!=0 ){
     *zLine++ = 0;

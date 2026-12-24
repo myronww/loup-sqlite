@@ -43,5 +43,5 @@ value is never NULL, so nothing in it says that a method is not there.
 - `sqlite.vtab.pragmavtab` and `sqlite.funcs.jsoneach` are the models of a module. `sqlite.tests.testvtab` is one with
   every method, and has a twin in C, `oracle/kat/testvtab.h`; the scripts `vtab*.cases` compare the calls that the two
   print.
-- A module written in C cannot be loaded: E24 decides what of `sqlite3_create_module` the C interface offers.
+- A module written in C cannot be loaded: the port offers no interface to C (decision 0014).
 - `EXPLAIN` prints a virtual table's address as `vtab:0`.

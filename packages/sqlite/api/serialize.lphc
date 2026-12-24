@@ -1,0 +1,167 @@
+@mode(host.native)
+
+# sqlite.api.serialize: sqlite3_serialize() and sqlite3_deserialize(), of memdb.c (SQLite 3.46.0). They live here
+# because sqlite.os.memdb, the VFS, is below the b-tree, which they need.
+#
+# C finds the MemStore of a database by its file, whose methods it compares with memdb's. A port's file is an OsFile
+# (decision 0008), which cannot be turned back into its class: a file control of memdb's own, SQLITE_FCNTL_MEMSTORE,
+# gives the store.
+#
+# The buffers are the application's: they are not charged (decision 0014).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_ROW, SQLITE_DONE, SQLITE_SERIALIZE_NOCOPY);
+from sqlite.db import (Sqlite3, findDbName);
+from sqlite.api.main import (fileControl);
+from sqlite.btree.btreeint import (Btree, btreeOfDb);
+from sqlite.btree.btree import (btreePager, btreeGetPageSize);
+from sqlite.compile.prepare import (PrepareOut, prepareV2, exec);
+from sqlite.mem.malloc import (memCharge, memRelease);
+from sqlite.os.memdb import (MemStore, SQLITE_FCNTL_MEMSTORE, takeMemStore, memdbMaxsize);
+from sqlite.os.os import (FcntlArg);
+from sqlite.pager.pager import (Pager, DbPageOut, pagerGet, pagerGetData, pagerUnref);
+from sqlite.util.bytes import (ByteBuf, copy, fill, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.vdbe.vdbe import (step, finalize, reset);
+from sqlite.vdbe.vdbeapi import (columnInt, columnInt64);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# Translate a database connection pointer and schema name into a MemFile pointer. (Its store, here.)
+# C: memdbFromDbSchema
+safe func memdbFromDbSchema(db: Sqlite3, zSchema: list[uint8]): Option[MemStore] {
+    if (fileControl(db, Some(zSchema), SQLITE_FCNTL_MEMSTORE, FcntlArg()) != SQLITE_OK) { return None; }
+    match (takeMemStore()) {
+        Some(pStore) => { return if (pStore.zFName != None) { None } else { Some(pStore) }; }
+        None => { return None; }
+    }
+}
+
+# Prepares zFormat with the name of a schema as a statement. (The result code, and the statement in pOut.)
+safe func prepareSchemaSql(db: Sqlite3, zFormat: string, zSchema: list[uint8], pOut: PrepareOut): int {
+    let zSql = mprintf(zFormat, [PrintfArg.Text(zSchema)]).unwrap();
+    let charge = memCharge(zSql.len() + 1);
+    if (charge == 0) { return SQLITE_NOMEM; }
+    let rc = prepareV2(db, fromList(zSql), 0, -1, pOut);
+    memRelease(charge);
+    return rc;
+}
+
+# Return the serialization of a database, and its size (-1 if there is no such database). It is a copy, or with
+# SQLITE_SERIALIZE_NOCOPY the buffer that holds a database in memory: None if the database is not in one.
+# C: sqlite3_serialize
+pub safe func serialize(db: Sqlite3, zSchema0: Option[list[uint8]], mFlags: int): (int, Option[ByteBuf]) {
+    let zSchema = match (zSchema0) { Some(z) => z, None => db.aDb[0].zDbSName };
+    let p = memdbFromDbSchema(db, zSchema);
+    let iDb = findDbName(db, Some(zSchema));
+    if (iDb < 0) { return (-1, None); }
+    match (p) {
+        Some(pStore) => {
+            if ((mFlags & SQLITE_SERIALIZE_NOCOPY) != 0) { return (pStore.sz, Some(pStore.aData)); }
+            let n = memCharge(pStore.sz);
+            if (n == 0) { return (pStore.sz, None); }
+            memRelease(n);
+            let pOut = ByteBuf(pStore.sz);
+            copy(edits: pOut, 0, pStore.aData, 0, pStore.sz);
+            return (pStore.sz, Some(pOut));
+        }
+        None => {}
+    }
+    match (btreeOfDb(db.aDb[iDb])) {
+        Some(pBt) => { return serializePages(db, pBt, zSchema, mFlags); }
+        None => { return (-1, None); }
+    }
+}
+
+# C: the part of sqlite3_serialize for a database that is not in a MemStore
+safe func serializePages(db: Sqlite3, pBt: Btree, zSchema: list[uint8], mFlags: int): (int, Option[ByteBuf]) {
+    let szPage = btreeGetPageSize(pBt);
+    let pPrep = PrepareOut();
+    if (prepareSchemaSql(db, "PRAGMA \"%w\".page_count", zSchema, pPrep) != SQLITE_OK) { return (-1, None); }
+    let pStmt = pPrep.pStmt.unwrap();
+    var pOut: Option[ByteBuf] = None;
+    var piSize = -1;
+    var rc = step(pStmt);
+    if (rc == SQLITE_ROW) {
+        var sz = columnInt64(pStmt, 0) * szPage;
+        if (sz == 0) {
+            reset(Some(pStmt));
+            exec(db, textBytes("BEGIN IMMEDIATE; COMMIT;"),
+                 func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }, false);
+            rc = step(pStmt);
+            if (rc == SQLITE_ROW) { sz = columnInt64(pStmt, 0) * szPage; }
+        }
+        piSize = sz;
+        if ((mFlags & SQLITE_SERIALIZE_NOCOPY) == 0) {
+            let n = memCharge(sz);
+            if (n != 0) {
+                pOut = Some(copyPages(btreePager(pBt), columnInt(pStmt, 0), szPage, sz));
+                memRelease(n);
+            }
+        }
+    }
+    finalize(Some(pStmt));
+    return (piSize, pOut);
+}
+
+# The content of a database of nPage pages.
+# C: the loop over the pages of sqlite3_serialize
+safe func copyPages(pPager: Pager, nPage: int, szPage: int, sz: int): ByteBuf {
+    let pOut = ByteBuf(sz);
+    for (pgno in 1..nPage + 1) {
+        let pPage = DbPageOut();
+        let iTo = szPage * (pgno - 1);
+        let rc = pagerGet(pPager, pgno, pPage, 0);
+        match (pPage.p) {
+            Some(pPg) => {
+                if (rc == SQLITE_OK) {
+                    copy(edits: pOut, iTo, pagerGetData(pPg), 0, szPage);
+                } else {
+                    fill(edits: pOut, iTo, szPage, 0);
+                }
+            }
+            None => { fill(edits: pOut, iTo, szPage, 0); }
+        }
+        pagerUnref(pPage.p);
+    }
+    return pOut;
+}
+
+# Convert zSchema to a MemDB and initialize its content: the szDb bytes at the start of pData, which stays the
+# database's buffer, of szBuf bytes in all. mFlags has zero or more SQLITE_DESERIALIZE_* flags; without
+# SQLITE_DESERIALIZE_FREEONCLOSE, C's application would free pData, for which there is no need here.
+# C: sqlite3_deserialize
+pub safe func deserialize(db0: Sqlite3, zSchema0: Option[list[uint8]], pData: ByteBuf, szDb: int, szBuf: int,
+                          mFlags: int): int {
+    let db = db0;
+    let zSchema = match (zSchema0) { Some(z) => z, None => db.aDb[0].zDbSName };
+    let iDb = findDbName(db, Some(zSchema));
+    if (iDb < 2 && iDb != 0) { return SQLITE_ERROR; }
+    let pPrep = PrepareOut();
+    var rc = prepareSchemaSql(db, "ATTACH x AS %Q", zSchema, pPrep);
+    if (rc != SQLITE_OK) {
+        finalize(pPrep.pStmt);
+        return rc;
+    }
+    let pStmt = pPrep.pStmt.unwrap();
+    db.initIDb = iDb;
+    db.initReopenMemdb = true;
+    rc = step(pStmt);
+    db.initReopenMemdb = false;
+    if (rc != SQLITE_DONE) {
+        rc = SQLITE_ERROR;
+    } else {
+        match (memdbFromDbSchema(db, zSchema)) {
+            Some(p) => {
+                let pStore = p;
+                pStore.aData = pData;
+                pStore.sz = szDb;
+                pStore.szAlloc = szBuf;
+                pStore.szMax = if (szBuf < memdbMaxsize()) { memdbMaxsize() } else { szBuf };
+                pStore.mFlags = mFlags;
+                rc = SQLITE_OK;
+            }
+            None => { rc = SQLITE_ERROR; }
+        }
+    }
+    finalize(Some(pStmt));
+    return rc;
+}

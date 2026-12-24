@@ -10,6 +10,7 @@ FOLDER = "/tmp/loup-sqlite-kat"
 out = [
     "# Files of the operating system (kat unix): locks that another process has, and those that SQLite takes.",
     "# Written by unixlock-cases.py",
+    "@logs 1",
     "@mkd " + FOLDER,
     "@cd " + FOLDER,
 ]
