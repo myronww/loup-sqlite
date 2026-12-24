@@ -2552,7 +2552,7 @@ files
 """)
 
 # ---------------------------------------------------------------------------------------------------------
-# The write-ahead log (not ported: E07)
+# The write-ahead log: its own scripts are wal*.cases
 
 case("a VFS without shared memory has no write-ahead log", f"""
 {db()}

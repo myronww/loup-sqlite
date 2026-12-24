@@ -6205,6 +6205,11 @@ struct KvFile {
   int eWriter;              /* its lock */
   int bReadonly;            /* opens as read-only */
   int eMoved;               /* SQLITE_FCNTL_HAS_MOVED: 0 not supported, 1 moved, 2 not moved */
+  unsigned char *aShm[16];  /* the pages of its shared memory */
+  int nShm;
+  int nShmRef;              /* handles that have it mapped */
+  int nShmWr;               /* those that may write to it */
+  int aShmLock[8];          /* its locks: -1 exclusive, else the number of shared ones */
   KvFile *pNext;
 };
 typedef struct KvHandle KvHandle;
@@ -6214,6 +6219,11 @@ struct KvHandle {
   int eLock;
   int flags;
   int id;
+  /* four bytes that were padding: the size of a handle is in the accounts of memory */
+  unsigned char eShm;       /* kvShm when it was opened */
+  unsigned char bMapped;    /* it has the shared memory mapped */
+  unsigned char shared;     /* the shared locks it holds on the shared memory, a bit for each */
+  unsigned char excl;       /* and the exclusive ones */
 };
 static KvFile *kvFiles = 0;
 static int kvTempSeq = 0;
@@ -6224,6 +6234,11 @@ static char kvFailOp[16] = "";
 static int kvFailN = 0;
 static int kvFailRc = 0;
 static int kvFailPersist = 0;
+static int kvShm = 0;            /* the shared memory of files opened from now on: 0 none, 1 read-write, 2 read-only */
+static int kvPersistWal = 0;     /* the answer to SQLITE_FCNTL_PERSIST_WAL, if it is not 0 */
+static char kvWhenOp[16] = "";   /* kvWhen is called in the middle of the kvWhenN-th call kvWhenOp */
+static int kvWhenN = 0;
+static void (*kvWhen)(void) = 0;
 static int kvFailFired = 0;      /* a call was made to fail since kvReset */
 static char kvLogBuf[1<<18];
 static int kvLogN = 0;
@@ -6265,6 +6280,7 @@ static void kvLogDrop(void){
 }
 /* The result a call is made to fail with, or 0: the kvFailN-th call of the kind kvFailOp ("*": any) from now. */
 static int kvFault(const char *zOp){
+  if( kvWhenN>0 && (kvWhenOp[0]=='*' || strcmp(kvWhenOp, zOp)==0) && --kvWhenN==0 ) kvWhen();
   if( kvFailN>0 && (kvFailOp[0]=='*' || strcmp(kvFailOp, zOp)==0) ){
     if( --kvFailN==0 ){
       if( kvFailPersist ) kvFailN = 1;
@@ -6295,13 +6311,17 @@ static KvFile *kvCreate(const char *zName){
   *pp = p;
   return p;
 }
+static void kvShmFree(KvFile *p){
+  while( p->nShm>0 ) free(p->aShm[--p->nShm]);
+}
+static void kvFree(KvFile *p){ kvShmFree(p); free(p->a); free(p); }
 /* Removes a file from the directory; its content lives on while handles are open on it. */
 static void kvUnlink(KvFile *p){
   KvFile **pp = &kvFiles;
   while( *pp && *pp!=p ) pp = &(*pp)->pNext;
   if( *pp ) *pp = p->pNext;
   p->pNext = 0;
-  if( p->nRef==0 ){ free(p->a); free(p); }
+  if( p->nRef==0 ) kvFree(p);
 }
 static void kvResize(KvFile *p, sqlite3_int64 n){
   p->a = (unsigned char*)realloc(p->a, n>0 ? n : 1);
@@ -6324,7 +6344,7 @@ static int kvClose(sqlite3_file *pFile){
   if( (h->flags & SQLITE_OPEN_DELETEONCLOSE) && kvFind(p->zName)==p ){
     kvUnlink(p);
   }else if( p->nRef==0 && kvFind(p->zName)!=p ){
-    free(p->a); free(p);
+    kvFree(p);
   }
   return SQLITE_OK;
 }
@@ -6448,6 +6468,7 @@ static int kvFileControl(sqlite3_file *pFile, int op, void *pArg){
     kvLog("fcntl %s %d -> %d", h->p->zName, op, h->p->eMoved==1);
     return SQLITE_OK;
   }
+  if( op==SQLITE_FCNTL_PERSIST_WAL && kvPersistWal ) *(int*)pArg = kvPersistWal;
   if( op==SQLITE_FCNTL_SIZE_HINT || op==SQLITE_FCNTL_MMAP_SIZE ){
     kvLog("fcntl %s %d %lld", h->p->zName, op, *(sqlite3_int64*)pArg);
   }else if( op==SQLITE_FCNTL_SYNC ){
@@ -6462,6 +6483,112 @@ static int kvSectorSize(sqlite3_file *pFile){ return kvSector; }
 static int kvDeviceCharacteristics(sqlite3_file *pFile){ return kvDevChar; }
 static int kvFetch(sqlite3_file *pFile, sqlite3_int64 iOfst, int iAmt, void **pp){ *pp = 0; return SQLITE_OK; }
 static int kvUnfetch(sqlite3_file *pFile, sqlite3_int64 iOfst, void *p){ return SQLITE_OK; }
+/* Shared memory, for the wal-index, with the rules of the unix VFS: the memory belongs to the file, the handles that map
+** it are counted, and it starts empty when the first one does. A handle of mode 2 may only read it: SQLITE_READONLY, or
+** SQLITE_READONLY_CANTINIT while no handle that may write has it mapped. */
+static int kvShmMap(sqlite3_file *pFile, int iPg, int pgsz, int bExtend, void volatile **pp){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int rc = kvFault("shmmap");
+  *pp = 0;
+  if( rc==0 && !h->bMapped ){
+    if( h->eShm==2 && p->nShmWr==0 ){
+      rc = SQLITE_READONLY_CANTINIT;
+    }else{
+      if( p->nShmRef==0 ) kvShmFree(p);
+      p->nShmRef++;
+      if( h->eShm==1 ) p->nShmWr++;
+      h->bMapped = 1;
+    }
+  }
+  if( rc==0 ){
+    if( bExtend && h->eShm==1 ) while( p->nShm<=iPg ) p->aShm[p->nShm++] = calloc(1, pgsz);
+    if( iPg<p->nShm ) *pp = p->aShm[iPg];
+    if( h->eShm==2 ) rc = SQLITE_READONLY;
+  }
+  kvLog("shmmap %s %d %d %d -> %d %d", p->zName, iPg, pgsz, bExtend, rc, *pp!=0);
+  return rc;
+}
+/* Lets go of the locks of mask that the handle holds. */
+static void kvShmDrop(KvHandle *h, int mask){
+  KvFile *p = h->p;
+  int i;
+  for(i=0; i<8; i++){
+    if( (mask & (1<<i))==0 ) continue;
+    if( h->excl & (1<<i) ) p->aShmLock[i] = 0;
+    else if( h->shared & (1<<i) ) p->aShmLock[i]--;
+  }
+  h->shared &= ~mask;
+  h->excl &= ~mask;
+}
+static int kvShmLock(sqlite3_file *pFile, int ofst, int n, int flags){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  int mask = ((1<<n)-1)<<ofst;
+  int rc = 0, i;
+  if( flags & SQLITE_SHM_UNLOCK ){
+    kvFault("shmunlock");
+    kvShmDrop(h, mask);
+  }else{
+    rc = kvFault("shmlock");
+    if( rc==0 && (flags & SQLITE_SHM_SHARED) ){
+      if( (h->shared & mask)==0 ){
+        if( p->aShmLock[ofst]<0 ) rc = SQLITE_BUSY;
+        else{ p->aShmLock[ofst]++; h->shared |= mask; }
+      }
+    }else if( rc==0 ){
+      for(i=ofst; i<ofst+n; i++) if( p->aShmLock[i] ) rc = SQLITE_BUSY;
+      if( rc==0 ){
+        for(i=ofst; i<ofst+n; i++) p->aShmLock[i] = -1;
+        h->excl |= mask;
+      }
+    }
+  }
+  kvLog("shmlock %s %d %d %d -> %d", p->zName, ofst, n, flags, rc);
+  return rc;
+}
+static void kvShmBarrier(sqlite3_file *pFile){
+  kvFault("shmbarrier");
+  kvLog("shmbarrier %s", ((KvHandle*)pFile)->p->zName);
+}
+static int kvShmUnmap(sqlite3_file *pFile, int deleteFlag){
+  KvHandle *h = (KvHandle*)pFile;
+  KvFile *p = h->p;
+  kvLog("shmunmap %s %d", p->zName, deleteFlag);
+  kvShmDrop(h, 255);
+  if( h->bMapped ){
+    h->bMapped = 0;
+    p->nShmRef--;
+    if( h->eShm==1 ) p->nShmWr--;
+  }
+  if( deleteFlag && p->nShmRef==0 ) kvShmFree(p);
+  return SQLITE_OK;
+}
+/* What the shared memory of a file holds: the number of its pages, the header of the wal-index and a hash of what each
+** page that holds frames of the WAL says of them, and the locks. Pages after the last frame are left out, as SQLite
+** fills some of them with memory it has not set. */
+static void kvShmState(KvFile *p){
+  int i;
+  printf("shm %d %d", p->nShm, p->nShmRef);
+  if( p->nShm>0 ){
+    unsigned mxFrame;
+    memcpy(&mxFrame, &p->aShm[0][16], 4);
+    printf(" ");
+    for(i=0; i<136; i++) printf("%02x", p->aShm[0][i]);
+    for(i=0; i<p->nShm; i++){
+      int off = i==0 ? 136 : 0;
+      if( mxFrame<=(unsigned)(i==0 ? 0 : 4062 + 4096*(i-1)) ) break;
+      printf(" %08x", kvHash(&p->aShm[i][off], 32768-off));
+    }
+  }
+  printf(" locks");
+  for(i=0; i<8; i++) printf(" %d", p->aShmLock[i]);
+  printf("\n");
+}
+static const sqlite3_io_methods kvIoMethodsShm = {
+  3, kvClose, kvRead, kvWrite, kvTruncate, kvSync, kvFileSize, kvLock, kvUnlock, kvCheckReservedLock,
+  kvFileControl, kvSectorSize, kvDeviceCharacteristics, kvShmMap, kvShmLock, kvShmBarrier, kvShmUnmap, kvFetch, kvUnfetch
+};
 static const sqlite3_io_methods kvIoMethods = {
   3, kvClose, kvRead, kvWrite, kvTruncate, kvSync, kvFileSize, kvLock, kvUnlock, kvCheckReservedLock,
   kvFileControl, kvSectorSize, kvDeviceCharacteristics, 0, 0, 0, 0, kvFetch, kvUnfetch
@@ -6498,7 +6625,9 @@ static int kvOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile, int
     h->eLock = 0;
     h->flags = flags;
     h->id = ++kvHandleSeq;
-    h->base.pMethods = &kvIoMethods;
+    h->eShm = (unsigned char)kvShm;
+    h->bMapped = h->shared = h->excl = 0;
+    h->base.pMethods = kvShm ? &kvIoMethodsShm : &kvIoMethods;
     if( pOutFlags ) *pOutFlags = flags;
   }
   kvLog("open %s %x -> %d", zName, flags, rc);
@@ -6551,8 +6680,7 @@ static void kvReset(void){
   while( kvFiles ){
     KvFile *p = kvFiles;
     kvFiles = p->pNext;
-    free(p->a);
-    free(p);
+    kvFree(p);
   }
   kvTempSeq = 0;
   kvHandleSeq = 0;
@@ -6561,6 +6689,9 @@ static void kvReset(void){
   kvFailN = 0;
   kvFailPersist = 0;
   kvFailFired = 0;
+  kvShm = 0;
+  kvPersistWal = 0;
+  kvWhenN = 0;
   kvLogDrop();
 }
 
@@ -8308,8 +8439,8 @@ static void katAttach(void){
 **   @flag N 0|1     clears or sets the bits N (in hex) of sqlite3.flags     @opt N: sets dbOptFlags to N
 **   @auth 0|1       prints the calls of the authorizer, or stops     @deny OP Z: the authorizer denies OP on Z
 **   @schema         prints the schemas in memory     @files: prints the files and a hash of each
-**   @put FILE OFF HEX  changes bytes of a file     @ext 0|1  extended result codes
-**   @fault OP N RC  makes the N-th call OP of the VFS from here on fail with RC
+**   @put FILE OFF HEX  changes bytes of a file, but not after its end     @ext 0|1  extended result codes
+**   @fault OP N RC  makes the N-th call OP of the VFS from here on fail with RC; "@fault OP N RC 1": and all after it
 **   @time MS TICK   sets the clock of the VFS to julian day MS/86400000 (it starts at 0); it fails if MS is negative, and
 **                   goes on by TICK ms each time it is read
 **   @tz 0|1|2       what localtime_r gives: nothing (as at the start), or the time in a made-up zone (ksLocaltime)
@@ -8320,8 +8451,20 @@ static void katAttach(void){
 **   @bfin I         ends it
 **   @pending N      puts the pending byte of every file at N; 0 puts it back at 0x40000000
 **   @heap N         no more than N bytes over what is in use now may be allocated; 0 removes the limit
+**   @mem            prints how many bytes are in use
 **   @vtab           gives the connection the modules of testvtab.h
 **   @vfail M N RC   makes the N-th call of the method M of these modules from here on fail with RC
+**   @shm N          the shared memory of the files opened from here on: 0 none, 1 read and write, 2 read only
+**   @shmst FILE     prints the shared memory of a file (kvShmState)     @shmput FILE OFF HEX  changes bytes of it
+**   @cp FILE FILE2  makes FILE2 a copy of FILE, if there is one      @cut FILE N  makes a file N bytes long
+**   @chmod FILE N   whether a file opens as read-only
+**   @sector N, @devchar N  what the VFS answers to xSectorSize and xDeviceCharacteristics
+**   @persist N      the answer to SQLITE_FCNTL_PERSIST_WAL
+**   @when OP N I SQL  runs SQL on connection I (sqlite3_exec) in the middle of the N-th call OP of the VFS from here on
+**   @ckpt M NAME    sqlite3_wal_checkpoint_v2 on database NAME ("-": all) in mode M
+**   @hook 0|1       sqlite3_wal_hook: prints its calls, or removes it
+**   @int I          sqlite3_interrupt on connection I
+**   @io 0|1         prints after each command how many calls the VFS received, and a hash of them
 **   @reset_db       forgets every file, and the rows of the tables of these modules */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
@@ -8505,6 +8648,18 @@ static void ksSchema(sqlite3 *db){
   }
 }
 static sqlite3_backup *ksBackup[4];
+static int ksIo = 0, ksWhenDb = 0;
+static char ksWhenSql[1<<12];
+static void ksWhen(void){
+  char *zErr = 0;
+  int rc = sqlite3_exec(ksDb[ksWhenDb], ksWhenSql, ksExecRow, 0, &zErr);
+  printf("when %d %s\n", rc, zErr ? zErr : "-");
+  sqlite3_free(zErr);
+}
+static int ksWalHook(void *p, sqlite3 *db, const char *zDb, int nFrame){
+  printf("hook %s %d\n", zDb, nFrame);
+  return SQLITE_OK;
+}
 static void ksCommand(char *zLine){
   char *a[4];
   int n = 0, i;
@@ -8601,12 +8756,12 @@ static void ksCommand(char *zLine){
     KvFile *p = kvFind(a[1]);
     int off = atoi(a[2]);
     const char *z = a[3];
-    for(; z[0] && z[1]; z+=2) p->a[off++] = (unsigned char)(sqlite3HexToInt(z[0])*16 + sqlite3HexToInt(z[1]));
+    for(; p && z[0] && z[1] && off<p->n; z+=2) p->a[off++] = (unsigned char)(sqlite3HexToInt(z[0])*16 + sqlite3HexToInt(z[1]));
   }else if( strcmp(a[0], "@fault")==0 ){
     snprintf(kvFailOp, sizeof(kvFailOp), "%s", a[1]);
     kvFailN = atoi(a[2]);
     kvFailRc = atoi(a[3]);
-    kvFailPersist = 0;
+    kvFailPersist = strchr(a[3], ' ')!=0;
   }else if( strcmp(a[0], "@vtab")==0 ){ tvRegister(db);
   }else if( strcmp(a[0], "@vfail")==0 ){
     snprintf(tvFailOp, sizeof(tvFailOp), "%s", a[1]);
@@ -8634,6 +8789,42 @@ static void ksCommand(char *zLine){
     sqlite3_test_control(SQLITE_TESTCTRL_PENDING_BYTE, atoi(a[1])>0 ? atoi(a[1]) : 0x40000000);
   }else if( strcmp(a[0], "@heap")==0 ){
     sqlite3_hard_heap_limit64(atoi(a[1])>0 ? sqlite3_memory_used()+atoi(a[1]) : 0);
+  }else if( strcmp(a[0], "@mem")==0 ){ printf("mem %d\n", (int)sqlite3_memory_used());
+  }else if( strcmp(a[0], "@shm")==0 ){ kvShm = i;
+  }else if( strcmp(a[0], "@shmst")==0 ){ kvShmState(kvFind(a[1]));
+  }else if( strcmp(a[0], "@shmput")==0 ){
+    KvFile *p = kvFind(a[1]);
+    int off = atoi(a[2]);
+    const char *z = a[3];
+    for(; z[0] && z[1]; z+=2, off++){
+      p->aShm[off>>15][off&32767] = (unsigned char)(sqlite3HexToInt(z[0])*16 + sqlite3HexToInt(z[1]));
+    }
+  }else if( strcmp(a[0], "@cp")==0 ){
+    KvFile *p = kvFind(a[1]), *q = kvFind(a[2]);
+    if( p ){
+      if( q==0 ) q = kvCreate(a[2]);
+      kvResize(q, 0);
+      kvResize(q, p->n);
+      memcpy(q->a, p->a, p->n);
+    }
+  }else if( strcmp(a[0], "@cut")==0 ){ kvResize(kvFind(a[1]), atoi(a[2]));
+  }else if( strcmp(a[0], "@chmod")==0 ){ kvFind(a[1])->bReadonly = atoi(a[2]);
+  }else if( strcmp(a[0], "@sector")==0 ){ kvSector = i;
+  }else if( strcmp(a[0], "@devchar")==0 ){ kvDevChar = i;
+  }else if( strcmp(a[0], "@persist")==0 ){ kvPersistWal = i;
+  }else if( strcmp(a[0], "@when")==0 ){
+    snprintf(kvWhenOp, sizeof(kvWhenOp), "%s", a[1]);
+    kvWhenN = atoi(a[2]);
+    ksWhenDb = a[3][0]-'0';
+    snprintf(ksWhenSql, sizeof(ksWhenSql), "%s", &a[3][2]);
+    kvWhen = ksWhen;
+  }else if( strcmp(a[0], "@ckpt")==0 ){
+    int nLog = -9, nCkpt = -9;
+    int rc = sqlite3_wal_checkpoint_v2(db, a[2][0]=='-' ? 0 : a[2], i, &nLog, &nCkpt);
+    printf("ckpt %d %d %d\n", rc, nLog, nCkpt);
+  }else if( strcmp(a[0], "@hook")==0 ){ sqlite3_wal_hook(db, i ? ksWalHook : 0, 0);
+  }else if( strcmp(a[0], "@int")==0 ){ sqlite3_interrupt(ksDb[i]);
+  }else if( strcmp(a[0], "@io")==0 ){ ksIo = i; kvLogDrop();
   }else if( strcmp(a[0], "@reset_db")==0 ){
     kvReset();
     kvLogDigest = 1;
@@ -8654,6 +8845,10 @@ static int ksLocaltime(const void *pT, void *pTm){
   gmtime_r(&t, (struct tm*)pTm);
   return 0;
 }
+static void ksIoLine(void){
+  if( ksIo && kvLogCnt ) printf("io %d %08x\n", kvLogCnt, kvLogHash);
+  kvLogDrop();
+}
 static void katSql(const char *zFile){
   FILE *f = fopen(zFile, "rb");
   static char zLine[1<<16], zSql[1<<18];
@@ -8671,6 +8866,7 @@ static void katSql(const char *zFile){
       if( nSql>0 ){
         zSql[nSql] = 0;
         ksSql(ksDb[ksCur], zSql);
+        ksIoLine();
         printf(".\n");
         nSql = 0;
       }
@@ -8678,6 +8874,7 @@ static void katSql(const char *zFile){
       z[strlen(z)-1] = 0;
       printf("> %s\n", z);
       ksCommand(z);
+      ksIoLine();
       printf(".\n");
       continue;
     }

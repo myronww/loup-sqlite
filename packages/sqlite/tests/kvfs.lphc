@@ -10,13 +10,19 @@
 # RESERVED, and EXCLUSIVE once the others have let go of SHARED (until then the request leaves a PENDING lock
 # and answers SQLITE_BUSY). The n-th call of a kind can be made to fail with a result code. Nothing here is
 # charged to SQLite's memory accounting, as the C twin uses malloc.
+#
+# A file opened while kvSetShm is not 0 has shared memory, for the wal-index, with the rules of the unix VFS: the memory
+# belongs to the file, the handles that map it are counted, and it starts empty when the first one does. In mode 2 the
+# handle may only read it: SQLITE_READONLY, or SQLITE_READONLY_CANTINIT while no handle that may write has it mapped.
+# kvSetWhen runs a function in the middle of the n-th call of a kind: what another process does at that moment.
 
 from sqlite.consts import (SQLITE_OK, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_MISUSE, SQLITE_NOTFOUND, SQLITE_READONLY,
                            SQLITE_IOERR_SHORT_READ, SQLITE_IOERR_DELETE_NOENT, SQLITE_OPEN_READONLY,
                            SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_DELETEONCLOSE,
                            SQLITE_OPEN_EXCLUSIVE, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_MMAP_SIZE,
-                           SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_SYNC, SQLITE_OK_SYMLINK);
-from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize, getByte, putByte, textBytes);
+                           SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_SYNC, SQLITE_FCNTL_PERSIST_WAL, SQLITE_OK_SYMLINK,
+                           SQLITE_READONLY_CANTINIT, SQLITE_SHM_UNLOCK, SQLITE_SHM_SHARED);
+from sqlite.util.bytes import (ByteBuf, fromList, copy, fill, resize, getByte, putByte, get4le, textBytes);
 from sqlite.util.random import (setPrngSeed);
 from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64);
 from sqlite.pager.pager import (setPendingByte, configStmtjrnlSpill);
@@ -37,6 +43,10 @@ pub class KvFile {
     pub var bReadonly: bool = false;   # opens as read-only
     pub var eMoved: int = 0;       # SQLITE_FCNTL_HAS_MOVED: 0 not supported, 1 moved, 2 not moved
     pub var id: int = 0;           # tells files of one name apart (C compares addresses)
+    pub var aShm: list[ByteBuf] = [];    # the pages of its shared memory
+    pub var nShmRef: int = 0;            # handles that have it mapped
+    pub var nShmWr: int = 0;             # those that may write to it
+    pub var aShmLock: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];   # its locks: -1 exclusive, else the number of shared ones
 
     pub new(zName: string, id: int) {
         this.zName = zName;
@@ -55,6 +65,17 @@ var gFailOp: string = "";
 var gFailN: int = 0;
 var gFailRc: int = 0;
 var gFailPersist: bool = false;
+# C: kvShm: the shared memory of the files opened from now on: 0 none, 1 read and write, 2 read only
+var gShm: int = 0;
+# C: kvPersistWal: the answer to SQLITE_FCNTL_PERSIST_WAL, if it is not 0
+var gPersistWal: int = 0;
+# C: kvWhenOp, kvWhenN and what then happens
+var gWhenOp: string = "";
+var gWhenN: int = 0;
+var gWhen: fn(): void = nothing;
+
+func nothing(): void {
+}
 var gLog: list[string] = [];
 var gQuiet: bool = false;
 var gDigest: bool = false;
@@ -160,6 +181,10 @@ pub safe func kvTakeLog(): list[string] {
 # The result a call is made to fail with, or 0: the gFailN-th call of the kind gFailOp ("*": any) from now.
 # C: kvFault
 safe func kvFault(zOp: string): int {
+    if (gWhenN > 0 && (gWhenOp == "*" || gWhenOp == zOp)) {
+        gWhenN -= 1;
+        if (gWhenN == 0) { gWhen(); }
+    }
     if (gFailN > 0 && (gFailOp == "*" || gFailOp == zOp)) {
         gFailN -= 1;
         if (gFailN == 0) {
@@ -176,6 +201,20 @@ pub safe func kvSetFail(zOp: string, n: int, rc: int, persist: bool): void {
     gFailN = n;
     gFailRc = rc;
     gFailPersist = persist;
+}
+
+pub safe func kvSetShm(eMode: int): void {
+    gShm = eMode;
+}
+
+pub safe func kvSetPersistWal(n: int): void {
+    gPersistWal = n;
+}
+
+pub safe func kvSetWhen(zOp: string, n: int, x: fn(): void): void {
+    gWhenOp = zOp;
+    gWhenN = n;
+    gWhen = x;
 }
 
 pub safe func kvSetSector(n: int): void {
@@ -253,6 +292,10 @@ pub safe func kvReset(): void {
     gDevChar = 0;
     gFailN = 0;
     gFailPersist = false;
+    gShm = 0;
+    gPersistWal = 0;
+    gWhenN = 0;
+    gWhen = nothing;
     gLog = [];
     gLogCnt = 0;
     gLogHash = 0;
@@ -426,6 +469,7 @@ safe func kvFileControl(h: KvHandle, op: int, pArg0: FcntlArg): int {
         kvLog("fcntl " + h.p.zName + " " + str(op) + " -> " + str(moved));
         return SQLITE_OK;
     }
+    if (op == SQLITE_FCNTL_PERSIST_WAL && gPersistWal != 0) { pArg.i = gPersistWal; }
     if (op == SQLITE_FCNTL_SIZE_HINT || op == SQLITE_FCNTL_MMAP_SIZE) {
         kvLog("fcntl " + h.p.zName + " " + str(op) + " " + str(pArg.i));
     } else if (op == SQLITE_FCNTL_SYNC) {
@@ -441,17 +485,139 @@ safe func kvFileControl(h: KvHandle, op: int, pArg0: FcntlArg): int {
     return SQLITE_NOTFOUND;
 }
 
+# C: kvShmMap
+safe func kvShmMap(h0: KvHandle, iPg: int, pgsz: int, bExtend: int, pp0: BufOut): int {
+    let h = h0;
+    let pp = pp0;
+    let p = h.p;
+    var rc = kvFault("shmmap");
+    pp.buf = None;
+    if (rc == 0 && !h.bMapped) {
+        if (h.eShm == 2 && p.nShmWr == 0) {
+            rc = SQLITE_READONLY_CANTINIT;
+        } else {
+            if (p.nShmRef == 0) { p.aShm = []; }
+            p.nShmRef += 1;
+            if (h.eShm == 1) { p.nShmWr += 1; }
+            h.bMapped = true;
+        }
+    }
+    if (rc == 0) {
+        if (bExtend != 0 && h.eShm == 1) {
+            while (p.aShm.len() <= iPg) { p.aShm.push(ByteBuf(pgsz)); }
+        }
+        if (iPg < p.aShm.len()) { pp.buf = Some(p.aShm[iPg]); }
+        if (h.eShm == 2) { rc = SQLITE_READONLY; }
+    }
+    kvLog("shmmap " + p.zName + " " + str(iPg) + " " + str(pgsz) + " " + str(bExtend) + " -> " + str(rc) + " "
+          + str(if (pp.buf != None) { 1 } else { 0 }));
+    return rc;
+}
+
+# C: kvShmLock
+safe func kvShmLock(h0: KvHandle, ofst: int, n: int, flags: int): int {
+    let h = h0;
+    let p = h.p;
+    let mask = ((1 << n) - 1) << ofst;
+    var rc = 0;
+    if ((flags & SQLITE_SHM_UNLOCK) != 0) {
+        kvFault("shmunlock");
+        kvShmDrop(h, mask);
+    } else {
+        rc = kvFault("shmlock");
+        if (rc == 0 && (flags & SQLITE_SHM_SHARED) != 0) {
+            if ((h.shr & mask) == 0) {
+                if (p.aShmLock[ofst] < 0) {
+                    rc = SQLITE_BUSY;
+                } else {
+                    p.aShmLock[ofst] += 1;
+                    h.shr = h.shr | mask;
+                }
+            }
+        } else if (rc == 0) {
+            for (i in ofst..ofst + n) {
+                if (p.aShmLock[i] != 0) { rc = SQLITE_BUSY; }
+            }
+            if (rc == 0) {
+                for (i in ofst..ofst + n) { p.aShmLock[i] = -1; }
+                h.excl = h.excl | mask;
+            }
+        }
+    }
+    kvLog("shmlock " + p.zName + " " + str(ofst) + " " + str(n) + " " + str(flags) + " -> " + str(rc));
+    return rc;
+}
+
+# Lets go of the locks of mask that the handle holds.
+# C: kvShmDrop
+safe func kvShmDrop(h0: KvHandle, mask: int): void {
+    let h = h0;
+    let p = h.p;
+    for (i in 0..8) {
+        let b = 1 << i;
+        if ((mask & b) == 0) { continue; }
+        if ((h.excl & b) != 0) {
+            p.aShmLock[i] = 0;
+        } else if ((h.shr & b) != 0) {
+            p.aShmLock[i] -= 1;
+        }
+    }
+    h.shr = h.shr & (bnot mask);
+    h.excl = h.excl & (bnot mask);
+}
+
+# C: kvShmUnmap
+safe func kvShmUnmap(h0: KvHandle, deleteFlag: int): int {
+    let h = h0;
+    let p = h.p;
+    kvLog("shmunmap " + p.zName + " " + str(deleteFlag));
+    kvShmDrop(h, 255);
+    if (h.bMapped) {
+        h.bMapped = false;
+        p.nShmRef -= 1;
+        if (h.eShm == 1) { p.nShmWr -= 1; }
+    }
+    if (deleteFlag != 0 && p.nShmRef == 0) { p.aShm = []; }
+    return SQLITE_OK;
+}
+
+# What the shared memory of a file holds, for the scripts: the number of its pages, the header of the wal-index and a
+# hash of what each page that holds frames of the WAL says of them, and the locks. Pages after the last frame are left
+# out, as C fills some of them with memory it has not set.
+# C: kvShmState
+pub safe func kvShmState(p: KvFile): string {
+    var s = "shm " + str(p.aShm.len()) + " " + str(p.nShmRef);
+    if (p.aShm.len() > 0) {
+        let a = p.aShm[0];
+        let mxFrame = get4le(a, 16);
+        s = s + " " + hexBytes(a, 0, 136);
+        for (i in 0..p.aShm.len()) {
+            if (mxFrame <= (if (i == 0) { 0 } else { 4062 + 4096 * (i - 1) })) { break; }
+            let off = if (i == 0) { 136 } else { 0 };
+            s = s + " " + hex8(kvHash(p.aShm[i], off, 32768 - off));
+        }
+    }
+    s = s + " locks";
+    for (n in p.aShmLock) { s = s + " " + str(n); }
+    return s;
+}
+
 # C: KvHandle
 pub class KvHandle implements OsFile {
     pub var p: KvFile;
     pub var eLock: int = 0;
     pub var flags: int = 0;
     pub var id: int = 0;
+    pub var eShm: int = 0;           # kvSetShm's mode when it was opened
+    pub var bMapped: bool = false;   # it has the shared memory mapped
+    pub var shr: int = 0;         # the shared locks it holds on the shared memory, a bit for each
+    pub var excl: int = 0;           # and the exclusive ones
 
     pub new(p: KvFile, flags: int, id: int) {
         this.p = p;
         this.flags = flags;
         this.id = id;
+        safe { this.eShm = gShm; }
     }
 
     # C: kvIoMethods.iVersion
@@ -531,21 +697,34 @@ pub class KvHandle implements OsFile {
         return r;
     }
 
-    # C: xShmMap is NULL: no WAL on kv
+    # C: xShmMap is NULL in the methods of a file opened without shared memory: no WAL
     pub modifier func hasShm(): bool {
-        return false;
+        return this.eShm != 0;
     }
+
     pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: BufOut): int {
-        panic("kvfs: no xShmMap");
+        var r: int = 0;
+        safe { r = kvShmMap(this, iPg, pgsz, bExtend, pp); }
+        return r;
     }
+
     pub modifier func shmLock(offset: int, n: int, flags: int): int {
-        panic("kvfs: no xShmLock");
+        var r: int = 0;
+        safe { r = kvShmLock(this, offset, n, flags); }
+        return r;
     }
+
     pub modifier func shmBarrier(): void {
-        panic("kvfs: no xShmBarrier");
+        safe {
+            kvFault("shmbarrier");
+            kvLog("shmbarrier " + this.p.zName);
+        }
     }
+
     pub modifier func shmUnmap(deleteFlag: int): int {
-        panic("kvfs: no xShmUnmap");
+        var r: int = 0;
+        safe { r = kvShmUnmap(this, deleteFlag); }
+        return r;
     }
 
     # C: kvFetch: nothing is mapped

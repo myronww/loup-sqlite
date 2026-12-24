@@ -33,10 +33,10 @@ the mapping instead of a buffer of its own.
 4. **The backup** is the interface `PagerBackup` (`update`, `restart`), which backup.c's port
    (`sqlite.api.backup`) implements; `sqlite3PagerBackupPtr` becomes a getter and a setter. Its `reveal` gives
    that module its own class back, as decision 0010 does for the b-tree.
-5. **The WAL:** the pager's WAL code is ported now, against `sqlite.pager.wal`. Until wal.c is ported (E07)
-   that module only declares the functions and stops the program if one runs. No WAL is opened before then
-   without an explicit `journal_mode=WAL`, which `sqlite3PagerOpenWal` only allows on a VFS with shared memory
-   or in exclusive locking mode.
+5. **The WAL:** the pager's WAL code calls `sqlite.pager.wal`, the port of wal.c (E07; it was a stub before). The
+   pages of the wal-index are `ByteBuf`s of 32768 bytes that `xShmMap` hands out, each from its first byte, and
+   hold C's bytes: little-endian integers at the offsets of `WalIndexHdr` and `WalCkptInfo`. `Wal.hdr` is a
+   buffer with one `WalIndexHdr`. Loads and stores of shared memory are plain until E04 brings threads.
 6. **Memory-mapped pages are not ported.** A page is a `ByteBuf` (decision 0002) and cannot alias a mapping, and
    loup has no `mmap`. `getPageMMap`, `pagerAcquireMapPage`, `pagerReleaseMapPage` and `pagerFreeMapHdrs` are
    left out; `bUseFetch` is never set, so the pager behaves as C does with `mmap_size` 0 (its default). The pager
@@ -75,15 +75,13 @@ the mapping instead of a buffer of its own.
 ## Consequences
 
 - The b-tree's port calls the pager with C's signatures.
-- E07 replaces `sqlite.pager.wal`'s body; nothing in the pager changes then.
+- wal.c calls `sqlite3SectorSize`, a function of pager.c, so that one is in `sqlite.os.os`, below both.
 - `PRAGMA mmap_size` will be accepted and have no effect. Whether to align the oracle's build with that
   (`-DSQLITE_MAX_MMAP_SIZE=0`) or to port mapping later is a scope question for the project owner.
 - The bitvec port (`sqlite.util.bitvec`) now charges its nodes, because the pager depends on its allocations
   failing as C's do.
-- Until E07 the code that only runs with a WAL open is ported but not run: `pagerUndoCallback`,
-  `pagerRollbackWal`, `pagerWalFrames`, `pagerBeginReadTransaction`, `pagerWalCallback`,
-  `pagerExclusiveLockStatic`, `pagerOpenWalStatic`, `pagerCloseWal` and the WAL branches of the other
-  functions. E07's tests must cover them.
+- The code that only runs with a WAL open is covered by E07's scripts, `oracle/kat/wal*.cases`, not by the
+  pager's own cases.
 - Two paths cannot be put in a case because C's own assertions reject them in a debug build: moving a page
   onto one that is still referenced (`SQLITE_CORRUPT`), and closing an in-memory database inside a
   transaction.

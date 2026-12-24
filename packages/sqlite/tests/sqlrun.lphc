@@ -7,17 +7,20 @@
 from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_DONE, SQLITE_DENY, SQLITE_NULL, SQLITE_INTEGER, SQLITE_FLOAT,
                            SQLITE_TEXT, SQLITE_STMTSTATUS_REPREPARE);
 from sqlite.db import (Sqlite3, expirePreparedStatements, DBFLAG_EncodingFixed);
-from sqlite.api.main import (safetyCheckOk, limit);
+from sqlite.api.main import (safetyCheckOk, limit, walCheckpointV2, walHook);
 from sqlite.api.backup import (Backup, backupInit, backupStep, backupFinish, backupRemaining, backupPagecount);
 from sqlite.api.open import (open, openV2, close);
 from sqlite.compile.callback import (setTextEncoding, findFunction);
 from sqlite.compile.prepare import (PrepareOut, prepare, prepareV2, exec, errMsg);
 from sqlite.funcs.date import (Tm, setLocaltime);
 from sqlite.mem.malloc import (memoryUsed, hardHeapLimit64);
+from sqlite.os.os import (IntOut);
 from sqlite.pager.pager import (setPendingByte);
-from sqlite.tests.kvfs import (kvSetNow, kvFiles, kvFind, kvHash, kvReset, kvSetFail, kvSetQuiet, hex8, hexOf, textOf);
+from sqlite.tests.kvfs import (kvSetNow, kvFiles, kvFind, kvHash, kvReset, kvSetFail, kvSetQuiet, kvSetDigest,
+                               kvTakeLog, kvSetShm, kvShmState, kvSetWhen, kvSetPersistWal, kvSetSector, kvSetDevChar,
+                               kvResize, fileOf, hex8, hexOf, textOf);
 from sqlite.tests.testvtab import (setOutput, setVtabFail, forgetStores, registerTestVtabs);
-from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getByte, putByte, putBE);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes, getByte, putByte, putBE, copy);
 from sqlite.util.util import (floatBits);
 from sqlite.vdbe.vdbe import (step, finalize, reset);
 from sqlite.vdbe.opcodes import (OP_CollSeq);
@@ -190,9 +193,12 @@ pub class SqlRun {
     pub var denyOp: int = 0;
     pub var denyName: string = "";
     pub var authOn: bool = false;
+    pub var io: bool = false;
     pub var out: list[string] = [];
+    pub var nUsed: int = 0;   # the memory in use when it began: other tests of the process may hold some
 
     pub new() {
+        safe { this.nUsed = memoryUsed(); }
         for (i in 0..10) {
             this.aDb.push(None);
             this.aStmt.push(None);
@@ -203,6 +209,10 @@ pub class SqlRun {
 # The lines printed since the last call.
 pub safe func takeOut(r0: SqlRun): list[string] {
     let r = r0;
+    # C: ksIoLine
+    if (r.io) {
+        for (s in kvTakeLog()) { r.out.push(s); }
+    }
     let z = r.out;
     r.out = [];
     return z;
@@ -346,6 +356,93 @@ safe func gmtime(t: int): Tm {
     return tm;
 }
 
+# Runs z on db with sqlite3_exec, printing its rows; zWhat begins the line of the result.
+# C: the @exec command, ksWhen
+safe func runExec(r: SqlRun, db: Sqlite3, z: list[uint8], zWhat: string): void {
+    let (rc, zErr) = exec(db, z, func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+        var s = "exec";
+        for (k in 0..azCol.len()) {
+            s = s + " " + textOf(azCol[k]) + "=";
+            if (k < azVal.len() && azVal[k] != None) {
+                s = s + escaped(azVal[k].unwrap());
+            } else {
+                s = s + "-";
+            }
+        }
+        safe { put(r, s); }
+        return if (azVal.len() > 0 && optName(azVal[0]) == "stop") { 1 } else { 0 };
+    }, true);
+    put(r, zWhat + " " + str(rc) + " " + optName(zErr));
+}
+
+# The commands about the write-ahead log and the files. Returns false if cmd is not one of them.
+safe func runWalCommand(r0: SqlRun, f: list[string], zLine: string): bool {
+    let r = r0;
+    let cmd = f[0];
+    if (cmd == "@mem") {
+        put(r, "mem " + str(memoryUsed() - r.nUsed));
+    } else if (cmd == "@shm") {
+        kvSetShm(decimalOf(f[1]));
+    } else if (cmd == "@shmst") {
+        put(r, kvShmState(kvFind(f[1]).unwrap()));
+    } else if (cmd == "@shmput") {
+        let p = kvFind(f[1]).unwrap();
+        var off = decimalOf(f[2]);
+        for (k in 0..f[3].len() // 2) {
+            let a = p.aShm[off >> 15];
+            putByte(edits: a, off & 32767, hexNum(f[3][2 * k : 2 * k + 2]));
+            off += 1;
+        }
+    } else if (cmd == "@cp") {
+        match (kvFind(f[1])) {
+            Some(p) => {
+                let q = fileOf(f[2]);
+                kvResize(q, 0);
+                kvResize(q, p.a.len());
+                let a = q.a;
+                copy(edits: a, 0, p.a, 0, p.a.len());
+            }
+            None => {}
+        }
+    } else if (cmd == "@cut") {
+        kvResize(kvFind(f[1]).unwrap(), decimalOf(f[2]));
+    } else if (cmd == "@chmod") {
+        let p = kvFind(f[1]).unwrap();
+        p.bReadonly = f[2] != "0";
+    } else if (cmd == "@sector") {
+        kvSetSector(decimalOf(f[1]));
+    } else if (cmd == "@devchar") {
+        kvSetDevChar(decimalOf(f[1]));
+    } else if (cmd == "@persist") {
+        kvSetPersistWal(decimalOf(f[1]));
+    } else if (cmd == "@when") {
+        let d = r.aDb[decimalOf(f[3])].unwrap();
+        let z = textBytes(zLine[f[1].len() + f[2].len() + 10 : zLine.len()]);
+        kvSetWhen(f[1], decimalOf(f[2]), func(): void { safe { runExec(r, d, z, "when"); } });
+    } else if (cmd == "@ckpt") {
+        let nLog = IntOut();
+        let nCkpt = IntOut();
+        let zDb = if (f[2] == "-") { None } else { Some(textBytes(f[2])) };
+        let rc = walCheckpointV2(r.aDb[r.cur].unwrap(), zDb, decimalOf(f[1]), Some(nLog), Some(nCkpt));
+        put(r, "ckpt " + str(rc) + " " + str(nLog.v) + " " + str(nCkpt.v));
+    } else if (cmd == "@hook") {
+        walHook(r.aDb[r.cur].unwrap(), func(d: Sqlite3, zDb: list[uint8], n: int): int {
+            safe { put(r, "hook " + textOf(zDb) + " " + str(n)); }
+            return SQLITE_OK;
+        }, f[1] != "0");
+    } else if (cmd == "@int") {
+        let d = r.aDb[decimalOf(f[1])].unwrap();
+        d.isInterrupted = true;
+    } else if (cmd == "@io") {
+        r.io = f[1] != "0";
+        kvSetQuiet(!r.io);
+        kvSetDigest(r.io);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 # Runs the command zLine.
 # C: ksCommand
 pub safe func runCommand(r0: SqlRun, zLine: string): void {
@@ -387,16 +484,18 @@ pub safe func runCommand(r0: SqlRun, zLine: string): void {
         return;
     }
     if (cmd == "@put") {
-        let a = kvFind(f[1]).unwrap().a;
+        let pFile = kvFind(f[1]);
+        if (pFile == None) { return; }
+        let a = pFile.unwrap().a;
         var off = decimalOf(f[2]);
         for (k in 0..f[3].len() // 2) {
-            putByte(edits: a, off, hexNum(f[3][2 * k : 2 * k + 2]));
+            if (off < a.len()) { putByte(edits: a, off, hexNum(f[3][2 * k : 2 * k + 2])); }
             off += 1;
         }
         return;
     }
     if (cmd == "@fault") {
-        kvSetFail(f[1], decimalOf(f[2]), decimalOf(f[3]), false);
+        kvSetFail(f[1], decimalOf(f[2]), decimalOf(f[3]), f.len() > 4);
         return;
     }
     if (cmd == "@time") {
@@ -455,9 +554,10 @@ pub safe func runCommand(r0: SqlRun, zLine: string): void {
     if (cmd == "@reset_db") {
         forgetStores();
         kvReset();
-        kvSetQuiet(true);
+        kvSetQuiet(!r.io);
         return;
     }
+    if (runWalCommand(r, f, zLine)) { return; }
     if (cmd == "@step") {
         let st = r.aStmt[i].unwrap();
         let rc = step(st);
@@ -528,21 +628,7 @@ pub safe func runCommand(r0: SqlRun, zLine: string): void {
     } else if (cmd == "@limit") {
         limit(db, i, decimalOf(f[2]));
     } else if (cmd == "@exec") {
-        let (rc, zErr) = exec(db, textBytes(zLine[6 : zLine.len()]),
-                              func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
-            var s = "exec";
-            for (k in 0..azCol.len()) {
-                s = s + " " + textOf(azCol[k]) + "=";
-                if (k < azVal.len() && azVal[k] != None) {
-                    s = s + escaped(azVal[k].unwrap());
-                } else {
-                    s = s + "-";
-                }
-            }
-            safe { put(r, s); }
-            return if (azVal.len() > 0 && optName(azVal[0]) == "stop") { 1 } else { 0 };
-        }, true);
-        put(r, "exec " + str(rc) + " " + optName(zErr));
+        runExec(r, db, textBytes(zLine[6 : zLine.len()]), "exec");
     } else if (cmd == "@win") {
         runWindow(r, db, f[1], decimalOf(f[2]), zLine[7 + f[1].len() + f[2].len() : zLine.len()]);
     } else if (cmd == "@flag") {
