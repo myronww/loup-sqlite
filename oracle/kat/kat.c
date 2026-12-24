@@ -8849,16 +8849,20 @@ static void ksIoLine(void){
   if( ksIo && kvLogCnt ) printf("io %d %08x\n", kvLogCnt, kvLogHash);
   kvLogDrop();
 }
-static void katSql(const char *zFile){
-  FILE *f = fopen(zFile, "rb");
+static void kuInstall(void);
+static int kuCommand(char*);
+static void katSql(const char *zFile, int bUnix){
+  FILE *f = strcmp(zFile, "-") ? fopen(zFile, "rb") : stdin;
   static char zLine[1<<16], zSql[1<<18];
   int nSql = 0;
   if( f==0 ){ perror(zFile); exit(2); }
-  sqlite3_vfs_register(&kvVfs, 1);
+  sqlite3_vfs_register(&kvVfs, !bUnix);
+  if( bUnix ){ kuInstall(); umask(022); }
   kvLogDigest = 1;
   sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
   sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, 1);
   printf("# SQL text run from end to end (oracle/kat): see katSql in kat.c. The scripts are *.cases.\n");
+  fflush(stdout);
   while( 1 ){
     char *z = fgets(zLine, sizeof(zLine), f);
     if( z && z[0]=='#' ) continue;
@@ -8873,9 +8877,10 @@ static void katSql(const char *zFile){
       if( z==0 ) break;
       z[strlen(z)-1] = 0;
       printf("> %s\n", z);
-      ksCommand(z);
+      if( !bUnix || !kuCommand(z) ) ksCommand(z);
       ksIoLine();
       printf(".\n");
+      fflush(stdout);
       continue;
     }
     if( z[0]=='\n' ) continue;
@@ -8885,6 +8890,162 @@ static void katSql(const char *zFile){
   }
   fclose(f);
 }
+/* ---- SQL text run on the files of the operating system: the VFSes of os_unix.c.
+**
+** "kat unix FILE" runs a script as katSql does, with "unix" as the default VFS and "kv" beside it; if FILE is "-", it reads
+** the script from standard input and answers each command before it reads the next, so that several processes can work on
+** a database in turn. These commands are added:
+**   @st FILE            prints the size and the permissions of a file     @hash FILE  prints a hash of its bytes (it opens
+**                       and closes the file, which drops the locks of this process on it)
+**   @rm FILE, @rmd DIR  delete a file or an empty directory     @mkd DIR  makes a directory
+**   @cd DIR             changes the working directory     @ln Z FILE  makes a symbolic link to Z     @mode FILE N  chmod
+**   @sys NAME N K E     makes K calls of the system call NAME fail with errno E, the first being the N-th from here on, as
+**                       tests do with xSetSystemCall; N=0 ends that     @sysn  prints how many calls of NAME there were
+**   @fc OP N NAME       sqlite3_file_control on database NAME of the current connection with an int64 or int argument N,
+**                       and prints the argument afterwards; "@fc OP s NAME" for an operation that gives a text
+**   @errno              sqlite3_system_errno
+**   @lk FILE T OFF N    takes a lock on N bytes of FILE from OFF, r or w, or gives it up, u, as another process would (it
+**                       is a lock of the open file, which conflicts with those of the process); prints 0 or an errno
+**   @lkq FILE OFF N     prints for each of these bytes the lock that SQLite has on it: r, w or -
+**   @lkx                closes the files that @lk and @lkq opened
+**   @full PATH, @acc FLAGS PATH, @del SYNC PATH  call xFullPathname, xAccess and xDelete of the VFS "unix" */
+static char kuName[32];
+static int kuAt = 0, kuCnt = 0, kuErrno = 0, kuSeen = 0;
+static int kuFail(const char *zName){
+  if( kuAt==0 || strcmp(zName, kuName) ) return 0;
+  kuSeen++;
+  if( kuSeen>=kuAt && kuSeen<kuAt+kuCnt ){ errno = kuErrno; return 1; }
+  return 0;
+}
+static int kuOpen(const char *z, int f, int m){ return kuFail("open") ? -1 : open(z, f, m); }
+static int kuClose(int fd){ return kuFail("close") ? -1 : close(fd); }
+static int kuAccess(const char *z, int m){ return kuFail("access") ? -1 : access(z, m); }
+static char *kuGetcwd(char *z, size_t n){ return kuFail("getcwd") ? 0 : getcwd(z, n); }
+static int kuStat(const char *z, struct stat *p){ return kuFail("stat") ? -1 : stat(z, p); }
+static int kuFstat(int fd, struct stat *p){ return kuFail("fstat") ? -1 : fstat(fd, p); }
+static int kuLstat(const char *z, struct stat *p){ return kuFail("lstat") ? -1 : lstat(z, p); }
+static int kuFtruncate(int fd, off_t n){ return kuFail("ftruncate") ? -1 : ftruncate(fd, n); }
+static int kuFcntl(int fd, int op, ...){
+  void *p; va_list ap;
+  va_start(ap, op); p = va_arg(ap, void*); va_end(ap);
+  return kuFail("fcntl") ? -1 : fcntl(fd, op, p);
+}
+static ssize_t kuRead(int fd, void *p, size_t n){ return kuFail("read") ? -1 : read(fd, p, n); }
+static ssize_t kuPread(int fd, void *p, size_t n, off_t o){ return kuFail("pread") ? -1 : pread(fd, p, n, o); }
+static ssize_t kuPwrite(int fd, const void *p, size_t n, off_t o){ return kuFail("pwrite") ? -1 : pwrite(fd, p, n, o); }
+static int kuFchmod(int fd, mode_t m){ return kuFail("fchmod") ? -1 : fchmod(fd, m); }
+static int kuFchown(int fd, uid_t u, gid_t g){ return kuFail("fchown") ? -1 : fchown(fd, u, g); }
+static int kuUnlink(const char *z){ return kuFail("unlink") ? -1 : unlink(z); }
+static int kuMkdir(const char *z, mode_t m){ return kuFail("mkdir") ? -1 : mkdir(z, m); }
+static int kuRmdir(const char *z){ return kuFail("rmdir") ? -1 : rmdir(z); }
+static ssize_t kuReadlink(const char *z, char *p, size_t n){ return kuFail("readlink") ? -1 : readlink(z, p, n); }
+static void *kuMmap(void *p, size_t n, int a, int b, int fd, off_t o){
+  return kuFail("mmap") ? MAP_FAILED : mmap(p, n, a, b, fd, o);
+}
+static int kuSleep(sqlite3_vfs *p, int n){ return n; }
+static void kuInstall(void){
+  static const struct { const char *z; sqlite3_syscall_ptr x; } a[] = {
+#define KU(z,x) { z, (sqlite3_syscall_ptr)x }
+    KU("open",kuOpen), KU("close",kuClose), KU("access",kuAccess), KU("getcwd",kuGetcwd), KU("stat",kuStat),
+    KU("fstat",kuFstat), KU("lstat",kuLstat), KU("ftruncate",kuFtruncate), KU("fcntl",kuFcntl), KU("read",kuRead),
+    KU("pread",kuPread), KU("pwrite",kuPwrite), KU("fchmod",kuFchmod), KU("fchown",kuFchown), KU("unlink",kuUnlink),
+    KU("mkdir",kuMkdir), KU("rmdir",kuRmdir), KU("readlink",kuReadlink), KU("mmap",kuMmap),
+#undef KU
+  };
+  sqlite3_vfs *p = sqlite3_vfs_find("unix");
+  /* No VFS sleeps: nobody gives up a lock while SQLite waits for it */
+  static const char *azVfs[] = { "unix", "unix-none", "unix-dotfile", "unix-excl" };
+  int i;
+  for(i=0; i<4; i++) sqlite3_vfs_find(azVfs[i])->xSleep = kuSleep;
+  for(i=0; i<(int)(sizeof(a)/sizeof(a[0])); i++){
+    if( p->xSetSystemCall(p, a[i].z, a[i].x) ){ printf("no system call %s\n", a[i].z); exit(2); }
+  }
+}
+/* sscanf on what follows the command: its own space in a format would match no space too, and "@rm" be "@rmd". */
+#define KU_ARGS(z, ...) (strncmp(zLine, z, strlen(z)) ? 0 : sscanf(&zLine[strlen(z)], __VA_ARGS__))
+/* The descriptor for the locks of @lk and @lkq on a file. It stays open: closing it would drop the locks of SQLite. */
+static char kuLkName[8][200];
+static int kuLkFd[8], kuLkCnt = 0;
+static int kuLkFile(const char *z){
+  int i;
+  for(i=0; i<kuLkCnt; i++) if( strcmp(z, kuLkName[i])==0 ) return kuLkFd[i];
+  if( kuLkCnt==8 ){ printf("too many files\n"); exit(2); }
+  strcpy(kuLkName[i], z);
+  kuLkFd[i] = open(z, O_RDWR|O_CLOEXEC);
+  if( kuLkFd[i]>=0 ) kuLkCnt++;
+  return kuLkFd[i];
+}
+static int kuCommand(char *zLine){
+  sqlite3_vfs *p = sqlite3_vfs_find("unix");
+  sqlite3 *db = ksDb[ksCur];
+  char z[1024], z2[1024];
+  int n, m, k, e;
+  if( KU_ARGS("@st ", "%1000s", z)==1 ){
+    struct stat s;
+    if( stat(z, &s) ) printf("st -\n"); else printf("st %lld %o\n", (long long)s.st_size, (int)(s.st_mode & 0777));
+  }else if( KU_ARGS("@hash ", "%1000s", z)==1 ){
+    FILE *f = fopen(z, "rb");
+    unsigned h = 0;
+    if( f==0 ){ printf("hash -\n"); return 1; }
+    while( (k = getc(f))!=EOF ) h = h*31 + k;
+    fclose(f);
+    printf("hash %08x\n", h);
+  }else if( KU_ARGS("@rm ", "%1000s", z)==1 ){ unlink(z);
+  }else if( KU_ARGS("@rmd ", "%1000s", z)==1 ){ rmdir(z);
+  }else if( KU_ARGS("@mkd ", "%1000s", z)==1 ){ mkdir(z, 0777);
+  }else if( KU_ARGS("@cd ", "%1000s", z)==1 ){ if( chdir(z) ) printf("cannot change to it\n");
+  }else if( KU_ARGS("@ln ", "%1000s %1000s", z, z2)==2 ){ if( symlink(z, z2) ) printf("no link\n");
+  }else if( KU_ARGS("@mode ", "%1000s %o", z, &n)==2 ){ chmod(z, n);
+  }else if( KU_ARGS("@sys ", "%31s %d %d %d", z, &n, &k, &e)==4 ){
+    strcpy(kuName, z); kuAt = n; kuCnt = k; kuErrno = e; kuSeen = 0;
+  }else if( strcmp(zLine, "@sysn")==0 ){ printf("sysn %d\n", kuSeen);
+  }else if( KU_ARGS("@fc ", "%d s %100s", &n, z)==2 ){
+    char *zOut = 0;
+    k = sqlite3_file_control(db, z, n, &zOut);
+    printf("fc %d %s\n", k, zOut ? zOut : "-");
+    sqlite3_free(zOut);
+  }else if( KU_ARGS("@fc ", "%d %d %100s", &n, &m, z)==3 ){
+    sqlite3_int64 v = m;
+    int i = m;
+    int bInt = n!=SQLITE_FCNTL_SIZE_HINT && n!=SQLITE_FCNTL_MMAP_SIZE;
+    k = sqlite3_file_control(db, z, n, bInt ? (void*)&i : (void*)&v);
+    printf("fc %d %lld\n", k, bInt ? (long long)i : (long long)v);
+  }else if( strcmp(zLine, "@errno")==0 ){ printf("errno %d\n", sqlite3_system_errno(db));
+  }else if( KU_ARGS("@lk ", "%199s %1s %d %d", z, z2, &n, &m)==4 ){
+    struct flock f;
+    memset(&f, 0, sizeof(f));
+    f.l_type = z2[0]=='r' ? F_RDLCK : z2[0]=='w' ? F_WRLCK : F_UNLCK;
+    f.l_start = n;
+    f.l_len = m;
+    k = kuLkFile(z);
+    printf("lk %d\n", k<0 ? -1 : fcntl(k, 37 /* F_OFD_SETLK */, &f) ? errno : 0);
+  }else if( KU_ARGS("@lkq ", "%199s %d %d", z, &n, &m)==3 ){
+    k = kuLkFile(z);
+    printf("lkq ");
+    for(e=n; e<n+m; e++){
+      struct flock f;
+      memset(&f, 0, sizeof(f));
+      f.l_type = F_WRLCK;
+      f.l_start = e;
+      f.l_len = 1;
+      if( k<0 || fcntl(k, 36 /* F_OFD_GETLK */, &f) ) printf("?");
+      else printf("%c", f.l_type==F_UNLCK ? '-' : f.l_type==F_RDLCK ? 'r' : 'w');
+    }
+    printf("\n");
+  }else if( strcmp(zLine, "@lkx")==0 ){ while( kuLkCnt>0 ) close(kuLkFd[--kuLkCnt]);
+  }else if( KU_ARGS("@full ", "%1000s", z)==1 ){
+    char zOut[600];
+    k = p->xFullPathname(p, z, p->mxPathname+1, zOut);
+    printf("full %d %s\n", k, zOut);
+  }else if( KU_ARGS("@acc ", "%d %1000s", &n, z)==2 ){
+    int r = -1;
+    k = p->xAccess(p, z, n, &r);
+    printf("acc %d %d\n", k, r);
+  }else if( KU_ARGS("@del ", "%d %1000s", &n, z)==2 ){ printf("del %d\n", p->xDelete(p, z, n));
+  }else return 0;
+  return 1;
+}
+
 int main(int argc, char **argv){
   if( argc<2 ){ fprintf(stderr, "usage: kat varint|atof|atoi|fpdecode|int64totext|arith|logest|utf|random|hash|keyword|bitvec|rowset|complete|printf|malloc|pcache v\n"); return 2; }
   /* The port has 64-bit doubles only (decision 0004). Initialize first: it resets the flag. */
@@ -8916,7 +9077,8 @@ int main(int argc, char **argv){
   if( strcmp(argv[1], "pcache")==0 ){ katPcache(argc>2 ? atoi(argv[2]) : 0); return 0; }
   if( strcmp(argv[1], "vfs")==0 ){ katVfs(); return 0; }
   if( strcmp(argv[1], "pager")==0 && argc>2 ){ katPager(argv[2]); return 0; }
-  if( strcmp(argv[1], "sql")==0 && argc>2 ){ katSql(argv[2]); return 0; }
+  if( strcmp(argv[1], "sql")==0 && argc>2 ){ katSql(argv[2], 0); return 0; }
+  if( strcmp(argv[1], "unix")==0 && argc>2 ){ katSql(argv[2], 1); return 0; }
   if( strcmp(argv[1], "btree")==0 && argc>2 ){ katBtree(argv[2]); return 0; }
   fprintf(stderr, "kat: unknown subcommand %s\n", argv[1]);
   return 2;

@@ -10,7 +10,7 @@ Status: foundations. The plan is in [docs/ROADMAP.md](docs/ROADMAP.md) and is tr
 
 | Path | What |
 |---|---|
-| `packages/sqlite/` | The `sqlite` Loup package (`host.native` modules, `.lphc`); tests in `packages/sqlite/tests/*_test.lpscr` |
+| `packages/sqlite/` | The `sqlite` Loup package (`host.native` modules, `.lphc`); tests in `packages/sqlite/tests/*_test.lpscr`, and those that need system calls in `tests/native/` |
 | `oracle/` | Reference C SQLite 3.46.0 with the port's compile options, the SQL corpus and its goldens ([oracle/README.md](oracle/README.md)) |
 | `probes/` | Small programs that pin the Loup behaviour the port relies on; rerun them on each Loup release |
 | `bench/` | Performance benchmarks of Loup building blocks |

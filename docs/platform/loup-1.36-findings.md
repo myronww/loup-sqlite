@@ -36,9 +36,10 @@ Porting rule: every C expression that relies on unsigned wraparound must use a `
 
 | Area | State in 1.36 | Port impact |
 |---|---|---|
-| Positioned file I/O, fsync, truncate, byte-range locks | Hosted `io.fs` has whole-file and append operations; a `FileHandle` (read and append, async `readAt`, size) exists only with `--runtime libos`; `sys.contract` is an interface only. No fsync, truncate, range locks or pwrite anywhere | **Blocker** for the VFS (E03): ask L1 accepted by loup; loup will port `FileHandle` to the libc runtime |
+| Positioned file I/O, fsync, truncate, byte-range locks | Hosted `io.fs` has whole-file and append operations; a `FileHandle` (read and append, async `readAt`, size) exists only with `--runtime libos`; `sys.contract` is an interface only. No fsync, truncate, range locks or pwrite anywhere | The unix VFS makes the system calls itself, with inline assembly (decision 0013); ask L1 accepted by loup: loup will port `FileHandle` to the libc runtime |
 | Threads, mutexes, atomics | `Thread`, `Mutex` and `Atomic` are built-in names (no import) on both native routes: `Mutex` holds an `int` but works as a plain lock, threads return `int` and capture only Sendable values, `Atomic` is 64-bit seq-cst. Missing: recursive mutex (re-entry is a fault), condition variable, 32-bit atomics | E04 can start on the built-ins; ask L2 accepted by loup for the rest |
-| File-backed and shared mmap | None | WAL across processes and `mmap_size` (optional): ask to loup (wi_19JQ6DEAVWJS) |
+| File-backed and shared mmap | None | The unix VFS maps the wal-index with a system call of its own, and database files are not mapped (decision 0013). Ask to loup (wi_19JQ6DEAVWJS) |
+| Environment variables | `system.env.get` has no implementation in native builds (loup#1119) | `sysGetenv` reads `/proc/self/environ` |
 | Pointers | None in hosted modes; `reinterpret` and raw loads/stores exist only in the libOS seam | Pages, cells and records live in byte buffers (E0P task wi_1CD0AEGTQ59D) |
 | Freestanding mode | No exceptions, no growable collections, no heap without `@allocator` | The SQLite core is **not** written freestanding; see `docs/decisions/0001-hosted-core-helios-seam.md` |
 | `portable` mode | No heap state | Cannot hold the core; fine for pure helpers |

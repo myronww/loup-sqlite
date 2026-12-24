@@ -4,10 +4,11 @@
 # checkpoints.
 #
 # Differences from C:
-# - The wal-index is made of pages of 32768 bytes that connections share. Each is a ByteBuf (decision 0002), whose
-#   first byte is the page's: xShmMap gives BufOut.off 0. Its integers are little-endian, as on the machine of the
-#   oracle, so the bytes are C's. The structs WalIndexHdr and WalCkptInfo are offsets into them (HDR_*, CKPT_*), and
-#   Wal.hdr is a buffer of its own that holds one WalIndexHdr.
+# - The wal-index is made of pages of 32768 bytes that connections share. Each is a ShmPage
+#   (sqlite.util.rawmem, decision 0013): memory that processes share, or a ByteBuf where a VFS or heap memory holds
+#   it. Its integers are little-endian, as on the machine of the oracle, so the bytes are C's. The structs WalIndexHdr
+#   and WalCkptInfo are offsets into them (HDR_*, CKPT_*), and Wal.hdr is a buffer of its own that holds one
+#   WalIndexHdr.
 # - AtomicLoad and AtomicStore are plain loads and stores until threads come (E04).
 # - walIndexRecover's gotos are functions: walRecoverFrames reads the log, walRecoverFinish writes the header.
 # Left out: what the oracle's build leaves out (SQLITE_USE_SEH, SQLITE_ENABLE_SNAPSHOT, SQLITE_ENABLE_SETLK_TIMEOUT and
@@ -202,7 +203,8 @@ from sqlite.mem.malloc import (memCharge, memRecharge, memRelease);
 from sqlite.util.bytes import (ByteBuf, get4, put4, get4le, put4le, get2le, put2le, getByte, putByte, putList, copy,
                                fill, compare);
 from sqlite.util.random import (randomness);
-from sqlite.os.os import (Sqlite3File, Sqlite3Vfs, IntOut, BufOut, FcntlArg, osOpen, osClose, osDelete, osRead,
+from sqlite.util.rawmem import (ShmPage, shmGet2, shmPut2, shmGet4, shmPut4, shmClear, shmRead, shmWrite, shmEquals);
+from sqlite.os.os import (Sqlite3File, Sqlite3Vfs, IntOut, ShmOut, FcntlArg, osOpen, osClose, osDelete, osRead,
                           osWrite, osTruncate, osSync, osFileSize, osLock, osSleep, osFileControl, osFileControlHint,
                           osDeviceCharacteristics, osShmMap, osShmLock, osShmBarrier, osShmUnmap, osUnfetch,
                           sectorSize);
@@ -427,7 +429,7 @@ pub class Wal {
     pub var pWalFd: Sqlite3File;          # File handle for WAL file
     pub var iCallback: int = 0;           # Value to pass to log callback (or 0)
     pub var mxWalSize: int = 0;           # Truncate WAL to this size upon reset
-    pub var apWiData: list[Option[ByteBuf]] = [];   # The pages of the wal-index in memory
+    pub var apWiData: list[Option[ShmPage]] = [];   # The pages of the wal-index in memory
     pub var aWiCharge: list[int] = [];    # What each page is charged, if it is in heap memory
     pub var szPage: int = 0;              # Database page size
     pub var readLock: int = -1;           # Which read lock is being held.  -1 for none
@@ -496,7 +498,7 @@ class SlotBuf {
 class WalSegment {
     pub var iNext: int = 0;       # Next slot in aIndex[] not yet returned
     pub var aIndex: SlotBuf;      # i0, i1, i2... such that aPgno[iN] ascend
-    pub var pPage: Option[ByteBuf] = None;   # The page of the wal-index that holds aPgno
+    pub var pPage: Option[ShmPage] = None;   # The page of the wal-index that holds aPgno
     pub var iPgno: int = 0;       # The offset in it of the array of page numbers
     pub var nEntry: int = 0;      # Nr. of entries in aPgno[] and aIndex[]
     pub var iZero: int = 0;       # Frame number associated with aPgno[0]
@@ -557,11 +559,11 @@ const WALINDEX_HASH: int = 16384;
 #
 # Scenario (3) can only occur when pWal->writeLock is false and iPage==0
 # C: walIndexPageRealloc
-safe func walIndexPageRealloc(pWal0: Wal, iPage: int, ppPage0: BufOut): int {
+safe func walIndexPageRealloc(pWal0: Wal, iPage: int, ppPage0: ShmOut): int {
     let pWal = pWal0;
     let ppPage = ppPage0;
     var rc = SQLITE_OK;
-    ppPage.buf = None;
+    ppPage.page = None;
 
     # Enlarge the pWal->apWiData[] array if required
     if (pWal.apWiData.len() <= iPage) {
@@ -581,18 +583,18 @@ safe func walIndexPageRealloc(pWal0: Wal, iPage: int, ppPage0: BufOut): int {
         if (n == 0) {
             rc = SQLITE_NOMEM;
         } else {
-            let p = ByteBuf(WALINDEX_PGSZ);
+            let p = ShmPage(ByteBuf(WALINDEX_PGSZ));
             pWal.aWiCharge[iPage] = n;
             pWal.apWiData[iPage] = Some(p);
-            ppPage.buf = Some(p);
+            ppPage.page = Some(p);
         }
     } else {
-        let pp = BufOut();
+        let pp = ShmOut();
         rc = osShmMap(pWal.pDbFd, iPage, WALINDEX_PGSZ, if (pWal.writeLock) { 1 } else { 0 }, pp);
-        match (pp.buf) {
+        match (pp.page) {
             Some(p) => {
                 pWal.apWiData[iPage] = Some(p);
-                ppPage.buf = Some(p);
+                ppPage.page = Some(p);
             }
             None => {}
         }
@@ -605,12 +607,12 @@ safe func walIndexPageRealloc(pWal0: Wal, iPage: int, ppPage0: BufOut): int {
 }
 
 # C: walIndexPage
-safe func walIndexPage(pWal: Wal, iPage: int, ppPage0: BufOut): int {
+safe func walIndexPage(pWal: Wal, iPage: int, ppPage0: ShmOut): int {
     let ppPage = ppPage0;
     if (iPage < pWal.apWiData.len()) {
         match (pWal.apWiData[iPage]) {
             Some(p) => {
-                ppPage.buf = Some(p);
+                ppPage.page = Some(p);
                 return SQLITE_OK;
             }
             None => {}
@@ -621,7 +623,7 @@ safe func walIndexPage(pWal: Wal, iPage: int, ppPage0: BufOut): int {
 
 # The first page of the wal-index, which holds the two copies of the header and the WalCkptInfo. It must be mapped.
 # C: walCkptInfo, walIndexHdr
-safe func walIndexPage0(pWal: Wal): ByteBuf {
+safe func walIndexPage0(pWal: Wal): ShmPage {
     match (pWal.apWiData[0]) {
         Some(p) => { return p; }
         None => { panic("sqlite.pager.wal: the header of the wal-index is not mapped"); }
@@ -630,16 +632,16 @@ safe func walIndexPage0(pWal: Wal): ByteBuf {
 
 # Whether pWal->hdr differs from the header in the wal-index (C: a memcmp with walIndexHdr(pWal)).
 safe func walHdrDiffers(pWal: Wal): bool {
-    return compare(walIndexPage0(pWal), 0, pWal.hdr, 0, SIZEOF_WALINDEXHDR) != 0;
+    return !shmEquals(walIndexPage0(pWal), 0, pWal.hdr, 0, SIZEOF_WALINDEXHDR);
 }
 
 # C: pInfo->aReadMark[i]
-func readMark(pInfo: ByteBuf, i: int): int {
-    return get4le(pInfo, CKPT_AREADMARK + 4 * i);
+func readMark(pInfo: ShmPage, i: int): int {
+    return shmGet4(pInfo, CKPT_AREADMARK + 4 * i);
 }
 
-func setReadMark(edits pInfo: ByteBuf, i: int, v: int): void {
-    put4le(edits: pInfo, CKPT_AREADMARK + 4 * i, v);
+func setReadMark(edits pInfo: ShmPage, i: int, v: int): void {
+    shmPut4(edits: pInfo, CKPT_AREADMARK + 4 * i, v);
 }
 
 # Generate or extend an 8 byte checksum based on the data in array aByte[] and the initial values of aIn[0] and aIn[1]
@@ -696,9 +698,9 @@ safe func walIndexWriteHdr(pWal: Wal): void {
     let (s1, s2) = walChecksumBytes(true, hdr, 0, HDR_ACKSUM, 0, 0);
     put4le(edits: hdr, HDR_ACKSUM, s1);
     put4le(edits: hdr, HDR_ACKSUM + 4, s2);
-    copy(edits: aHdr, SIZEOF_WALINDEXHDR, hdr, 0, SIZEOF_WALINDEXHDR);
+    shmWrite(edits: aHdr, SIZEOF_WALINDEXHDR, hdr, 0, SIZEOF_WALINDEXHDR);
     walShmBarrier(pWal);
-    copy(edits: aHdr, 0, hdr, 0, SIZEOF_WALINDEXHDR);
+    shmWrite(edits: aHdr, 0, hdr, 0, SIZEOF_WALINDEXHDR);
 }
 
 # Extends pWal->hdr.aFrameCksum by nByte bytes, in the byte order of the WAL's checksums.
@@ -814,20 +816,20 @@ func walNextHash(iPriorHash: int): int {
 # becomes the return value from walHashGet().
 # C: struct WalHashLoc
 class WalHashLoc {
-    pub var page: BufOut;         # The page of the wal-index, whose hash table is at WALINDEX_HASH
+    pub var page: ShmOut;         # The page of the wal-index, whose hash table is at WALINDEX_HASH
     pub var iPgno: int = 0;       # The offset in it of aPgno; aPgno[0] is the page of first frame indexed
     pub var iZero: int = 0;       # One less than the frame number of first indexed
 
-    new() { this.page = BufOut(); }
+    new() { this.page = ShmOut(); }
 }
 
 # C: pLoc->aHash[i]
-func hashSlot(aHash: ByteBuf, i: int): int {
-    return get2le(aHash, WALINDEX_HASH + SIZEOF_HT_SLOT * i);
+func hashSlot(aHash: ShmPage, i: int): int {
+    return shmGet2(aHash, WALINDEX_HASH + SIZEOF_HT_SLOT * i);
 }
 
-func setHashSlot(edits aHash: ByteBuf, i: int, v: int): void {
-    put2le(edits: aHash, WALINDEX_HASH + SIZEOF_HT_SLOT * i, v);
+func setHashSlot(edits aHash: ShmPage, i: int, v: int): void {
+    shmPut2(edits: aHash, WALINDEX_HASH + SIZEOF_HT_SLOT * i, v);
 }
 
 # Return pointers to the hash table and page number array stored on page iHash of the wal-index. The wal-index is broken
@@ -843,7 +845,7 @@ func setHashSlot(edits aHash: ByteBuf, i: int, v: int): void {
 safe func walHashGet(pWal: Wal, iHash: int, pLoc0: WalHashLoc): int {
     let pLoc = pLoc0;
     var rc = walIndexPage(pWal, iHash, pLoc.page);
-    if (pLoc.page.buf != None) {
+    if (pLoc.page.page != None) {
         if (iHash == 0) {
             pLoc.iPgno = WALINDEX_HDR_SIZE;
             pLoc.iZero = 0;
@@ -870,8 +872,8 @@ func walFramePage(iFrame: int): int {
 safe func walFramePgno(pWal: Wal, iFrame: int): int {
     let iHash = walFramePage(iFrame);
     let p = pWal.apWiData[iHash].unwrap();
-    if (iHash == 0) { return get4le(p, WALINDEX_HDR_SIZE + 4 * (iFrame - 1)); }
-    return get4le(p, 4 * ((iFrame - 1 - HASHTABLE_NPAGE_ONE) % HASHTABLE_NPAGE));
+    if (iHash == 0) { return shmGet4(p, WALINDEX_HDR_SIZE + 4 * (iFrame - 1)); }
+    return shmGet4(p, 4 * ((iFrame - 1 - HASHTABLE_NPAGE_ONE) % HASHTABLE_NPAGE));
 }
 
 # Remove entries from the hash table that point to WAL slots greater than pWal->hdr.mxFrame.
@@ -889,7 +891,7 @@ safe func walCleanupHash(pWal: Wal): void {
     # pWal->hdr.mxFrame. It is guaranteed that the page said hash-table and array reside on is already mapped.(1)
     let sLoc = WalHashLoc();   # Hash table location
     if (walHashGet(pWal, walFramePage(mxFrame), sLoc) != SQLITE_OK) { return; }
-    let p = sLoc.page.buf.unwrap();
+    let p = sLoc.page.page.unwrap();
 
     # Zero all hash-table entries that correspond to frame numbers greater than pWal->hdr.mxFrame.
     let iLimit = mxFrame - sLoc.iZero;   # Zero values greater than this
@@ -901,7 +903,7 @@ safe func walCleanupHash(pWal: Wal): void {
 
     # Zero the entries in the aPgno array that correspond to frames with frame numbers greater than pWal->hdr.mxFrame.
     let iOff = sLoc.iPgno + 4 * iLimit;
-    fill(edits: p, iOff, WALINDEX_HASH - iOff, 0);
+    shmClear(edits: p, iOff, WALINDEX_HASH - iOff);
 }
 
 # Set an entry in the wal-index that will map database page number pPage into WAL frame iFrame.
@@ -912,18 +914,18 @@ safe func walIndexAppend(pWal: Wal, iFrame: int, iPage: int): int {
 
     # Assuming the wal-index file was successfully mapped, populate the page number array and hash table entry.
     if (rc == SQLITE_OK) {
-        let p = sLoc.page.buf.unwrap();
+        let p = sLoc.page.page.unwrap();
         let idx = iFrame - sLoc.iZero;   # Value to write to hash-table slot
 
         # If this is the first entry to be added to this hash-table, zero the entire hash table and aPgno[] array before
         # proceeding.
-        if (idx == 1) { fill(edits: p, sLoc.iPgno, WALINDEX_PGSZ - sLoc.iPgno, 0); }
+        if (idx == 1) { shmClear(edits: p, sLoc.iPgno, WALINDEX_PGSZ - sLoc.iPgno); }
 
         # If the entry in aPgno[] is already set, then the previous writer must have exited unexpectedly in the middle
         # of a transaction (after writing one or more dirty pages to the WAL to free up memory). Remove the remnants of
         # that writers uncommitted transaction from the hash-table before writing any new entries.
         let iOff = sLoc.iPgno + 4 * (idx - 1);
-        if (get4le(p, iOff) != 0) { walCleanupHash(pWal); }
+        if (shmGet4(p, iOff) != 0) { walCleanupHash(pWal); }
 
         # Write the aPgno[] array entry and the hash-table slot.
         var nCollide = idx;        # Number of hash collisions
@@ -933,7 +935,7 @@ safe func walIndexAppend(pWal: Wal, iFrame: int, iPage: int): int {
             nCollide -= 1;
             iKey = walNextHash(iKey);
         }
-        put4le(edits: p, iOff, iPage);
+        shmPut4(edits: p, iOff, iPage);
         setHashSlot(edits: p, iKey, idx);
     }
     return rc;
@@ -1011,7 +1013,7 @@ safe func walRecoverFrames(pWal0: Wal, aFrameCksum0: WalSavepointData): int {
     let nCharge = memCharge(szFrame + WALINDEX_PGSZ);
     if (nCharge == 0) { return SQLITE_NOMEM; }
     let aFrame = ByteBuf(szFrame);              # Buffer to load entire frame
-    let aPrivate = ByteBuf(WALINDEX_PGSZ);      # Heap copy of *-shm hash being populated
+    let aPrivate = ShmPage(ByteBuf(WALINDEX_PGSZ));   # Heap copy of *-shm hash being populated
 
     # Read all frames from the log file.
     let iLastFrame = (nSize.v - WAL_HDRSIZE) // szFrame;   # Last frame in wal, based on nSize alone
@@ -1020,9 +1022,9 @@ safe func walRecoverFrames(pWal0: Wal, aFrameCksum0: WalSavepointData): int {
         let iMax = HASHTABLE_NPAGE_ONE + iPg * HASHTABLE_NPAGE;
         let iLast = if (iLastFrame < iMax) { iLastFrame } else { iMax };
         let iFirst = 1 + (if (iPg == 0) { 0 } else { HASHTABLE_NPAGE_ONE + (iPg - 1) * HASHTABLE_NPAGE });
-        let pp = BufOut();   # aShare; it keeps the page while apWiData holds aPrivate
+        let pp = ShmOut();   # aShare; it keeps the page while apWiData holds aPrivate
         rc = walIndexPage(pWal, iPg, pp);
-        if (pp.buf == None) { break; }
+        if (pp.page == None) { break; }
         pWal.apWiData[iPg] = Some(aPrivate);
 
         var iFrame = iFirst;   # Index of last frame read
@@ -1045,11 +1047,11 @@ safe func walRecoverFrames(pWal0: Wal, aFrameCksum0: WalSavepointData): int {
             }
             iFrame += 1;
         }
-        match (pp.buf) {
+        match (pp.page) {
             Some(aShare) => {
                 pWal.apWiData[iPg] = Some(aShare);
                 let nHdr = if (iPg == 0) { WALINDEX_HDR_SIZE } else { 0 };
-                copy(edits: aShare, nHdr, aPrivate, nHdr, WALINDEX_PGSZ - nHdr);
+                shmWrite(edits: aShare, nHdr, aPrivate.buf, nHdr, WALINDEX_PGSZ - nHdr);
             }
             None => {}
         }
@@ -1072,8 +1074,8 @@ safe func walRecoverFinish(pWal: Wal, aFrameCksum: WalSavepointData): int {
     # writers and checkpointers. Then set the values of read-mark slots 1 through N.
     let mxFrame = pWal.mxFrame();
     let pInfo = walIndexPage0(pWal);
-    put4le(edits: pInfo, CKPT_NBACKFILL, 0);
-    put4le(edits: pInfo, CKPT_NBACKFILLATTEMPTED, mxFrame);
+    shmPut4(edits: pInfo, CKPT_NBACKFILL, 0);
+    shmPut4(edits: pInfo, CKPT_NBACKFILLATTEMPTED, mxFrame);
     setReadMark(edits: pInfo, 0, 0);
     var i = 1;
     while (i < WAL_NREADER) {
@@ -1180,7 +1182,7 @@ safe func walIteratorNext(p0: WalIterator): (int, int) {
         let pSegment = p.aSegment[i];
         while (pSegment.iNext < pSegment.nEntry) {
             let idx = pSegment.aIndex.a[pSegment.iNext];
-            let iPg = get4le(pSegment.pPage.unwrap(), pSegment.iPgno + 4 * idx);
+            let iPg = shmGet4(pSegment.pPage.unwrap(), pSegment.iPgno + 4 * idx);
             if (iPg > iMin) {
                 if (iPg < iRet) {
                     iRet = iPg;
@@ -1217,7 +1219,7 @@ safe func walIteratorNext(p0: WalIterator): (int, int) {
 # Here both lists are in a: aLeft at iLeft0 and aRight at iRight0. aContent[x] is the number at iPgno+4*x of page p. The
 # result replaces aLeft, and its length is returned.
 # C: walMerge
-safe func walMerge(p: ByteBuf, iPgno: int, a0: SlotBuf, iLeft0: int, nLeft: int, iRight0: int, nRight: int,
+safe func walMerge(p: ShmPage, iPgno: int, a0: SlotBuf, iLeft0: int, nLeft: int, iRight0: int, nRight: int,
                    aTmp0: SlotBuf): int {
     let a = a0;
     let aTmp = aTmp0;
@@ -1226,19 +1228,19 @@ safe func walMerge(p: ByteBuf, iPgno: int, a0: SlotBuf, iLeft0: int, nLeft: int,
     var iOut = 0;     # Current index in output buffer
     while (iRight < nRight || iLeft < nLeft) {
         var logpage = 0;
-        if (iLeft < nLeft && (iRight >= nRight || get4le(p, iPgno + 4 * a.a[iLeft0 + iLeft])
-                                                  < get4le(p, iPgno + 4 * a.a[iRight0 + iRight]))) {
+        if (iLeft < nLeft && (iRight >= nRight || shmGet4(p, iPgno + 4 * a.a[iLeft0 + iLeft])
+                                                  < shmGet4(p, iPgno + 4 * a.a[iRight0 + iRight]))) {
             logpage = a.a[iLeft0 + iLeft];
             iLeft += 1;
         } else {
             logpage = a.a[iRight0 + iRight];
             iRight += 1;
         }
-        let dbpage = get4le(p, iPgno + 4 * logpage);
+        let dbpage = shmGet4(p, iPgno + 4 * logpage);
 
         aTmp.a[iOut] = logpage;
         iOut += 1;
-        if (iLeft < nLeft && get4le(p, iPgno + 4 * a.a[iLeft0 + iLeft]) == dbpage) { iLeft += 1; }
+        if (iLeft < nLeft && shmGet4(p, iPgno + 4 * a.a[iLeft0 + iLeft]) == dbpage) { iLeft += 1; }
     }
     var i = 0;
     while (i < iOut) {
@@ -1263,7 +1265,7 @@ safe func walMerge(p: ByteBuf, iPgno: int, a0: SlotBuf, iLeft0: int, nLeft: int,
 #
 # Returns the number of elements left.
 # C: walMergesort
-safe func walMergesort(p: ByteBuf, iPgno: int, aBuffer: SlotBuf, aList: SlotBuf, nList: int): int {
+safe func walMergesort(p: ShmPage, iPgno: int, aBuffer: SlotBuf, aList: SlotBuf, nList: int): int {
     var nMerge = 0;                 # Number of elements in list aMerge
     var iMerge = 0;                 # List to be merged: its start in aList
     var iSub = 0;                   # Index into aSub array
@@ -1348,7 +1350,7 @@ safe func walIteratorInit(pWal: Wal, nBackfill: int): (int, Option[WalIterator])
                 j += 1;
             }
             let pSegment = p.aSegment[i];
-            match (sLoc.page.buf) {
+            match (sLoc.page.page) {
                 Some(b) => {
                     pSegment.nEntry = walMergesort(b, sLoc.iPgno, aTmp, aIndex, nEntry);
                     pSegment.pPage = Some(b);
@@ -1415,8 +1417,8 @@ safe func walRestartHdr(pWal0: Wal, salt1: list[uint8]): void {
     put4(edits: hdr, HDR_ASALT, 1 + get4(hdr, HDR_ASALT));   # Big-endian salt values
     putList(edits: hdr, HDR_ASALT + 4, salt1);
     walIndexWriteHdr(pWal);
-    put4le(edits: pInfo, CKPT_NBACKFILL, 0);
-    put4le(edits: pInfo, CKPT_NBACKFILLATTEMPTED, 0);
+    shmPut4(edits: pInfo, CKPT_NBACKFILL, 0);
+    shmPut4(edits: pInfo, CKPT_NBACKFILLATTEMPTED, 0);
     setReadMark(edits: pInfo, 1, 0);
     var i = 2;
     while (i < WAL_NREADER) {
@@ -1454,7 +1456,7 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
     let szPage = walPagesize(pWal);     # Database page-size
     let mxFrame = pWal.mxFrame();
     let pInfo = walIndexPage0(pWal);    # The checkpoint status information
-    if (get4le(pInfo, CKPT_NBACKFILL) < mxFrame) {
+    if (shmGet4(pInfo, CKPT_NBACKFILL) < mxFrame) {
         # Compute in mxSafeFrame the index of the last frame of the WAL that is safe to write into the database.  Frames
         # beyond mxSafeFrame might overwrite database pages that are in use by active readers and thus cannot be
         # backfilled from the WAL.
@@ -1479,8 +1481,8 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
 
         # Allocate the iterator
         var pIter: Option[WalIterator] = None;
-        if (get4le(pInfo, CKPT_NBACKFILL) < mxSafeFrame) {
-            let (rc2, it) = walIteratorInit(pWal, get4le(pInfo, CKPT_NBACKFILL));
+        if (shmGet4(pInfo, CKPT_NBACKFILL) < mxSafeFrame) {
+            let (rc2, it) = walIteratorInit(pWal, shmGet4(pInfo, CKPT_NBACKFILL));
             rc = rc2;
             pIter = it;
         }
@@ -1506,7 +1508,7 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
     # database file, then block until all readers have finished using the wal file. This ensures that the next process
     # to write to the database restarts the wal file.
     if (rc == SQLITE_OK && eMode != SQLITE_CHECKPOINT_PASSIVE) {
-        if (get4le(pInfo, CKPT_NBACKFILL) < pWal.mxFrame()) {
+        if (shmGet4(pInfo, CKPT_NBACKFILL) < pWal.mxFrame()) {
             rc = SQLITE_BUSY;
         } else if (eMode >= SQLITE_CHECKPOINT_RESTART) {
             let salt1 = randomness(4);
@@ -1538,8 +1540,8 @@ safe func walBackfill(pWal: Wal, db: Option[Sqlite3], pIter: WalIterator, mxSafe
                       sync_flags: int, zBuf: ByteBuf): int {
     let pInfo = walIndexPage0(pWal);
     let mxPage = pWal.nPage();   # Max database page to write
-    let nBackfill = get4le(pInfo, CKPT_NBACKFILL);
-    put4le(edits: pInfo, CKPT_NBACKFILLATTEMPTED, mxSafeFrame);
+    let nBackfill = shmGet4(pInfo, CKPT_NBACKFILL);
+    shmPut4(edits: pInfo, CKPT_NBACKFILLATTEMPTED, mxSafeFrame);
 
     # Sync the WAL to disk
     var rc = osSync(pWal.pWalFd, CKPT_SYNC_FLAGS(sync_flags));
@@ -1585,11 +1587,11 @@ safe func walBackfill(pWal: Wal, db: Option[Sqlite3], pIter: WalIterator, mxSafe
 
     # If work was actually accomplished...
     if (rc == SQLITE_OK) {
-        if (mxSafeFrame == get4le(pInfo, HDR_MXFRAME)) {
+        if (mxSafeFrame == shmGet4(pInfo, HDR_MXFRAME)) {
             rc = osTruncate(pWal.pDbFd, pWal.nPage() * szPage);
             if (rc == SQLITE_OK) { rc = osSync(pWal.pDbFd, CKPT_SYNC_FLAGS(sync_flags)); }
         }
-        if (rc == SQLITE_OK) { put4le(edits: pInfo, CKPT_NBACKFILL, mxSafeFrame); }
+        if (rc == SQLITE_OK) { shmPut4(edits: pInfo, CKPT_NBACKFILL, mxSafeFrame); }
     }
     return rc;
 }
@@ -1689,9 +1691,9 @@ safe func walIndexTryHdr(pWal0: Wal, pChanged0: IntOut): bool {
     let aHdr = walIndexPage0(pWal);
     let h1 = ByteBuf(SIZEOF_WALINDEXHDR);   # Two copies of the header content
     let h2 = ByteBuf(SIZEOF_WALINDEXHDR);
-    copy(edits: h1, 0, aHdr, 0, SIZEOF_WALINDEXHDR);
+    shmRead(edits: h1, 0, aHdr, 0, SIZEOF_WALINDEXHDR);
     walShmBarrier(pWal);
-    copy(edits: h2, 0, aHdr, SIZEOF_WALINDEXHDR, SIZEOF_WALINDEXHDR);
+    shmRead(edits: h2, 0, aHdr, SIZEOF_WALINDEXHDR, SIZEOF_WALINDEXHDR);
 
     if (compare(h1, 0, h2, 0, SIZEOF_WALINDEXHDR) != 0) {
         return false;   # Dirty read
@@ -1732,7 +1734,7 @@ safe func walIndexReadHdr(pWal0: Wal, pChanged0: IntOut): int {
 
     # Ensure that page 0 of the wal-index (the page that contains the wal-index header) is mapped. Return early if an
     # error occurs here.
-    let page0 = BufOut();   # Chunk of wal-index containing header
+    let page0 = ShmOut();   # Chunk of wal-index containing header
     var rc = walIndexPage(pWal, 0, page0);
     if (rc != SQLITE_OK) {
         # READONLY changed to OK in walIndexPage
@@ -1754,7 +1756,7 @@ safe func walIndexReadHdr(pWal0: Wal, pChanged0: IntOut): int {
     # If the first page of the wal-index has been mapped, try to read the wal-index header immediately, without holding
     # any lock. This usually works, but may fail if the wal-index header is corrupt or currently being modified by
     # another thread or process.
-    var badHdr = if (page0.buf != None) { !walIndexTryHdr(pWal, pChanged) } else { true };
+    var badHdr = if (page0.page != None) { !walIndexTryHdr(pWal, pChanged) } else { true };
 
     # If the first attempt failed, it might have been due to a race with a writer.  So get a WRITE lock and try again.
     if (badHdr) {
@@ -1866,13 +1868,13 @@ safe func walCheckShmUnreliable(pWal0: Wal, pChanged0: IntOut): int {
     # return only SQLITE_READONLY or SQLITE_READONLY_CANTINIT or some error for all subsequent invocations, even if some
     # external agent does a "chmod" to make the shared-memory writable by us, until sqlite3OsShmUnmap() has been called.
     # This is a requirement on the VFS implementation.
-    rc = osShmMap(pWal.pDbFd, 0, WALINDEX_PGSZ, 0, BufOut());
+    rc = osShmMap(pWal.pDbFd, 0, WALINDEX_PGSZ, 0, ShmOut());
     if (rc != SQLITE_READONLY_CANTINIT) { return if (rc == SQLITE_READONLY) { WAL_RETRY } else { rc }; }
 
     # We reach this point only if the real shared-memory is still unreliable. Assume the in-memory WAL-index substitute
     # is correct and load it into pWal->hdr.
     let hdr = pWal.hdr;
-    copy(edits: hdr, 0, walIndexPage0(pWal), 0, SIZEOF_WALINDEXHDR);
+    shmRead(edits: hdr, 0, walIndexPage0(pWal), 0, SIZEOF_WALINDEXHDR);
 
     # Make sure some writer hasn't come in and changed the WAL file out from under us, then disconnected, while we were
     # not looking.
@@ -2023,7 +2025,7 @@ safe func walTryBeginRead(pWal0: Wal, pChanged: IntOut, useWal: bool, pCnt0: Int
 
     let pInfo = walIndexPage0(pWal);   # Checkpoint information in wal-index
     let mxFrame = pWal.mxFrame();      # Wal frame to lock to
-    if (!useWal && get4le(pInfo, CKPT_NBACKFILL) == mxFrame) {
+    if (!useWal && shmGet4(pInfo, CKPT_NBACKFILL) == mxFrame) {
         # The WAL has been completely backfilled (or it is empty). and can be safely ignored.
         rc = walLockShared(pWal, WAL_READ_LOCK(0));
         walShmBarrier(pWal);
@@ -2104,7 +2106,7 @@ safe func walTryBeginRead(pWal0: Wal, pChanged: IntOut, useWal: bool, pCnt0: Int
     # version B happens to like past frame pWal->hdr.mxFrame - then the client would incorrectly assume that it can read
     # version A from the database file. However, since we can guarantee that the checkpointer that set nBackfill could
     # not see any pages past pWal->hdr.mxFrame, this problem does not come up.
-    pWal.minFrame = get4le(pInfo, CKPT_NBACKFILL) + 1;
+    pWal.minFrame = shmGet4(pInfo, CKPT_NBACKFILL) + 1;
     walShmBarrier(pWal);
     if (readMark(pInfo, mxI) != mxReadMark || walHdrDiffers(pWal)) {
         walUnlockShared(pWal, WAL_READ_LOCK(mxI));
@@ -2182,13 +2184,13 @@ pub safe func walFindFrame(pWal: Wal, pgno: int, piRead0: IntOut): int {
     while (iHash >= iMinHash) {
         let rc = walHashGet(pWal, iHash, sLoc);
         if (rc != SQLITE_OK) { return rc; }
-        let p = sLoc.page.buf.unwrap();
+        let p = sLoc.page.page.unwrap();
         var nCollide = HASHTABLE_NSLOT;   # Number of hash collisions remaining
         var iKey = walHash(pgno);         # Hash slot index
         var iH = hashSlot(p, iKey);
         while (iH != 0) {
             let iFrame = iH + sLoc.iZero;
-            if (iFrame <= iLast && iFrame >= pWal.minFrame && get4le(p, sLoc.iPgno + 4 * (iH - 1)) == pgno) {
+            if (iFrame <= iLast && iFrame >= pWal.minFrame && shmGet4(p, sLoc.iPgno + 4 * (iH - 1)) == pgno) {
                 iRead = iFrame;
             }
             if (nCollide == 0) { return SQLITE_CORRUPT; }
@@ -2283,7 +2285,7 @@ pub safe func walUndo(pWal: Wal, xUndo: fn(int): int): int {
         # Restore the clients cache of the wal-index header to the state it was in before the client began writing to
         # the database.
         let hdr = pWal.hdr;
-        copy(edits: hdr, 0, walIndexPage0(pWal), 0, SIZEOF_WALINDEXHDR);
+        shmRead(edits: hdr, 0, walIndexPage0(pWal), 0, SIZEOF_WALINDEXHDR);
 
         var iFrame = pWal.mxFrame() + 1;
         while (rc == SQLITE_OK && iFrame <= iMax) {
@@ -2348,7 +2350,7 @@ safe func walRestartLog(pWal0: Wal): int {
     var rc = SQLITE_OK;
     if (pWal.readLock == 0) {
         let pInfo = walIndexPage0(pWal);
-        if (get4le(pInfo, CKPT_NBACKFILL) > 0) {
+        if (shmGet4(pInfo, CKPT_NBACKFILL) > 0) {
             let salt1 = randomness(4);
             rc = walLockExclusive(pWal, WAL_READ_LOCK(1), WAL_NREADER - 1);
             if (rc == SQLITE_OK) {
@@ -2477,7 +2479,7 @@ pub safe func walFrames(pWal0: Wal, szPage: int, pList: Option[PgHdr], nTruncate
     var nExtra = 0;                    # Number of extra copies of last page
     var iFirst = 0;                    # First frame that may be overwritten
 
-    if (walHdrDiffers(pWal)) { iFirst = get4le(walIndexPage0(pWal), HDR_MXFRAME) + 1; }
+    if (walHdrDiffers(pWal)) { iFirst = shmGet4(walIndexPage0(pWal), HDR_MXFRAME) + 1; }
 
     # See if it is possible to write these frames into the start of the log file, instead of appending to it at
     # pWal->hdr.mxFrame.
@@ -2702,7 +2704,7 @@ pub safe func walCheckpoint(pWal0: Wal, db: Option[Sqlite3], eMode: int, xBusy: 
             match (pnCkpt) {
                 Some(p0) => {
                     let p = p0;
-                    p.v = get4le(walIndexPage0(pWal), CKPT_NBACKFILL);
+                    p.v = shmGet4(walIndexPage0(pWal), CKPT_NBACKFILL);
                 }
                 None => {}
             }

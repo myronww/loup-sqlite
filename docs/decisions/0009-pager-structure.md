@@ -34,9 +34,9 @@ the mapping instead of a buffer of its own.
    (`sqlite.api.backup`) implements; `sqlite3PagerBackupPtr` becomes a getter and a setter. Its `reveal` gives
    that module its own class back, as decision 0010 does for the b-tree.
 5. **The WAL:** the pager's WAL code calls `sqlite.pager.wal`, the port of wal.c (E07; it was a stub before). The
-   pages of the wal-index are `ByteBuf`s of 32768 bytes that `xShmMap` hands out, each from its first byte, and
-   hold C's bytes: little-endian integers at the offsets of `WalIndexHdr` and `WalCkptInfo`. `Wal.hdr` is a
-   buffer with one `WalIndexHdr`. Loads and stores of shared memory are plain until E04 brings threads.
+   pages of the wal-index are `ShmPage`s of 32768 bytes that `xShmMap` hands out (decision 0013: shared memory, or
+   a `ByteBuf`), and hold C's bytes: little-endian integers at the offsets of `WalIndexHdr` and `WalCkptInfo`.
+   `Wal.hdr` is a buffer with one `WalIndexHdr`.
 6. **Memory-mapped pages are not ported.** A page is a `ByteBuf` (decision 0002) and cannot alias a mapping, and
    loup has no `mmap`. `getPageMMap`, `pagerAcquireMapPage`, `pagerReleaseMapPage` and `pagerFreeMapHdrs` are
    left out; `bUseFetch` is never set, so the pager behaves as C does with `mmap_size` 0 (its default). The pager

@@ -1,0 +1,2589 @@
+@mode(host.native)
+
+# Port of os_unix.c (SQLite 3.46.0 amalgamation): the VFSes unix (the default), unix-none, unix-dotfile and unix-excl,
+# whose databases are files of the operating system. Other processes may use them at the same time, C SQLite included:
+# the locks, the -shm files and the file names are C's.
+#
+# The system calls are in sqlite.os.unixsys (decision 0013). A program registers the VFSes with osInit() before it
+# opens a database: C's sqlite3_initialize calls sqlite3_os_init, which the application may also supply. Native builds
+# only: the interpreter cannot make the calls.
+#
+# Differences from C:
+# - unixFile is UnixFile, which has a locking style in place of a table of methods (C: posixIoMethods, nolockIoMethods,
+#   dotlockIoMethods). The style a VFS gives its databases is its method object's (C: the finder in pAppData).
+# - The lists of inodes and of unused file descriptors are lists. The connections of a unixShmNode are only counted: C
+#   goes through its list of them (pFirst) in assertions.
+# - No memory mapping of database files: xFetch returns no page, as in C when nothing is mapped, and
+#   SQLITE_FCNTL_MMAP_SIZE sets and returns the limit only. The -shm file is mapped.
+# - A page of the system is at most 32 KiB, so that a region of the wal-index is a mapping of its own.
+# Left out: what the oracle's build on Linux leaves out (SQLITE_ENABLE_LOCKING_STYLE and so flock, named semaphores,
+# AFP, NFS and proxy locking, VxWorks, F2FS's atomic writes, SQLITE_ENABLE_SETLK_TIMEOUT, SQLITE_UNLINK_AFTER_CLOSE),
+# dynamic loading and xSetSystemCall and its kin (decision 0008), and sqlite3_log (E24): unixLogError only returns its
+# code. The mutexes come with E04; those that C allocates are charged.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_PERM, SQLITE_BUSY, SQLITE_NOMEM, SQLITE_READONLY,
+                           SQLITE_READONLY_CANTINIT, SQLITE_READONLY_DIRECTORY, SQLITE_IOERR, SQLITE_IOERR_READ,
+                           SQLITE_IOERR_SHORT_READ, SQLITE_IOERR_WRITE, SQLITE_IOERR_FSYNC, SQLITE_IOERR_DIR_FSYNC,
+                           SQLITE_IOERR_TRUNCATE, SQLITE_IOERR_FSTAT, SQLITE_IOERR_UNLOCK, SQLITE_IOERR_RDLOCK,
+                           SQLITE_IOERR_DELETE, SQLITE_IOERR_DELETE_NOENT, SQLITE_IOERR_NOMEM, SQLITE_IOERR_LOCK,
+                           SQLITE_IOERR_CHECKRESERVEDLOCK, SQLITE_IOERR_CLOSE, SQLITE_IOERR_SHMOPEN,
+                           SQLITE_IOERR_SHMSIZE, SQLITE_IOERR_SHMLOCK, SQLITE_IOERR_SHMMAP, SQLITE_IOERR_GETTEMPPATH,
+                           SQLITE_IOERR_CORRUPTFS, SQLITE_FULL, SQLITE_CANTOPEN, SQLITE_NOTFOUND, SQLITE_OK_SYMLINK,
+                           SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE,
+                           SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_URI, SQLITE_OPEN_MAIN_DB,
+                           SQLITE_OPEN_MAIN_JOURNAL, SQLITE_OPEN_SUPER_JOURNAL, SQLITE_OPEN_WAL,
+                           SQLITE_IOCAP_POWERSAFE_OVERWRITE, SQLITE_FCNTL_LOCKSTATE, SQLITE_FCNTL_LAST_ERRNO,
+                           SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_CHUNK_SIZE, SQLITE_FCNTL_PERSIST_WAL,
+                           SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_POWERSAFE_OVERWRITE, SQLITE_FCNTL_TEMPFILENAME,
+                           SQLITE_FCNTL_MMAP_SIZE, SQLITE_FCNTL_HAS_MOVED, SQLITE_FCNTL_EXTERNAL_READER,
+                           SQLITE_ACCESS_EXISTS, SQLITE_SHM_UNLOCK, SQLITE_SHM_SHARED, SQLITE_SHM_NLOCK);
+from sqlite.mem.malloc import (memCharge, memRelease, memRecharge);
+from sqlite.os.os import (OsFile, Sqlite3File, Sqlite3Vfs, VfsMethods, IntOut, FloatOut, TextOut, BufOut, ShmOut,
+                          FcntlArg, SQLITE_DEFAULT_SECTOR_SIZE, pendingByte, tempDirectory, vfsFind,
+                          vfsRegister, osRandomness);
+from sqlite.os.unixsys import (EPERM, ENOENT, EINTR, EIO, ENXIO, EAGAIN, EACCES, EBUSY, EEXIST, EISDIR, ENOSPC,
+                               ERANGE, ENOLCK, ETIMEDOUT, O_RDONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_CLOEXEC,
+                               F_GETLK, F_SETLK, F_RDLCK, F_WRLCK, F_UNLCK, F_OK, X_OK, W_OK, R_OK, Stat, Flock, errno,
+                               sysInit, sysOpen, sysClose, sysAccess, sysGetcwd, sysStat, sysFstat, sysLstat, isReg,
+                               isDir, isLnk, sysFtruncate, sysFcntlLock, sysRead, sysPread, sysPwrite, sysFchmod,
+                               sysFchown, sysGeteuid, sysGetpid, sysUnlink, sysMkdir, sysRmdir, sysUtimes, sysFsync,
+                               sysReadlink, sysMmapShared, sysMunmap, sysNanosleep, sysTimeMs, sysGetenv);
+from sqlite.util.bytes import (ByteBuf, textBytes, fill, putByte);
+from sqlite.util.random import (randomness, reset, setOsRandomness);
+from sqlite.util.rawmem import (ShmPage, mappedPage, memoryBarrier);
+from sqlite.util.uri import (uriParameterOf, uriBoolean);
+from sqlite.util.util import (strlen30);
+
+# The locking levels (os.h).
+const NO_LOCK: int = 0;
+const SHARED_LOCK: int = 1;
+const RESERVED_LOCK: int = 2;
+const PENDING_LOCK: int = 3;
+const EXCLUSIVE_LOCK: int = 4;
+
+# C: SHARED_SIZE. SHARED_FIRST is pendingByte()+2, and RESERVED_BYTE is pendingByte()+1.
+const SHARED_SIZE: int = 510;
+
+# Default permissions when creating a new file: 0644
+# C: SQLITE_DEFAULT_FILE_PERMISSIONS
+const SQLITE_DEFAULT_FILE_PERMISSIONS: int = 0x1a4;
+
+# The permission bits of st_mode: 0777
+const MODE_PERMISSIONS: int = 0x1ff;
+
+# Maximum supported path-length.
+# C: MAX_PATHNAME
+const MAX_PATHNAME: int = 512;
+
+# C: SQLITE_MAX_PATHLEN, which is FILENAME_MAX, and SQLITE_MAX_SYMLINK
+const SQLITE_MAX_PATHLEN: int = 4096;
+const SQLITE_MAX_SYMLINK: int = 200;
+
+# C: SQLITE_TEMP_FILE_PREFIX
+const SQLITE_TEMP_FILE_PREFIX: string = "etilqs_";
+
+# C: SQLITE_MAX_MMAP_SIZE, sqlite3GlobalConfig.mxMmap
+const MX_MMAP: int = 0x7fff0000;
+
+# What C allocates, for the accounting of memory (decision 0005).
+# C: sizeof(unixFile), sizeof(unixInodeInfo), sizeof(UnixUnusedFd), sizeof(unixShm), sizeof(unixShmNode),
+#    sizeof(sqlite3_mutex), sizeof(char*)
+const SIZEOF_UNIXFILE: int = 120;
+const SIZEOF_INODEINFO: int = 80;
+const SIZEOF_UNUSEDFD: int = 16;
+const SIZEOF_SHM: int = 24;
+const SIZEOF_SHMNODE: int = 96;
+const SIZEOF_MUTEX: int = 40;
+const SIZEOF_PTR: int = 8;
+
+# How the databases of a VFS are locked.
+# C: posixIoFinder, nolockIoFinder, dotlockIoFinder, and the methods they return
+const STYLE_POSIX: int = 0;
+const STYLE_NOLOCK: int = 1;
+const STYLE_DOTLOCK: int = 2;
+
+# Sometimes, after a file handle is closed by SQLite, the file descriptor cannot be closed immediately. In these cases,
+# instances of the following structure are used to store the file descriptor while waiting for an opportunity to either
+# close or reuse it.
+# C: struct UnixUnusedFd
+class UnixUnusedFd {
+    pub var fd: int = -1;    # File descriptor to close
+    pub var flags: int = 0;  # Flags this file descriptor was opened with
+    pub var charge: int = 0;
+
+    new(charge: int) { this.charge = charge; }
+}
+
+# An instance of the following structure is allocated for each open inode.
+#
+# A single inode can have multiple file descriptors, so each unixFile structure contains a pointer to an instance of
+# this object and this object keeps a count of the number of unixFile pointing to it.
+#
+# Mutex rules:
+#
+#  (1) Only the pLockMutex mutex must be held in order to read or write
+#      any of the locking fields:
+#          nShared, nLock, eFileLock, bProcessLock, pUnused
+#
+#  (2) When nRef>0, then the following fields are unchanging and can
+#      be read (but not written) without holding any mutex:
+#          fileId, pLockMutex
+#
+#  (3) With the exceptions above, all the fields may only be read
+#      or written while holding the global unixBigLock mutex.
+#
+# Deadlock prevention:  The global unixBigLock mutex may not be acquired while holding the pLockMutex mutex.  If both
+# unixBigLock and pLockMutex are needed, then unixBigLock must be acquired first.
+# C: struct unixInodeInfo
+class UnixInodeInfo {
+    pub var dev: int = 0;                       # The lookup key: device number
+    pub var ino: int = 0;                       #    and inode number
+    pub var nShared: int = 0;                   # Number of SHARED locks held
+    pub var nLock: int = 0;                     # Number of outstanding file locks
+    pub var eFileLock: int = 0;                 # One of SHARED_LOCK, RESERVED_LOCK etc.
+    pub var bProcessLock: bool = false;         # An exclusive process lock is held
+    pub var aUnused: list[UnixUnusedFd] = [];   # Unused file descriptors to close, the newest last (C: pUnused)
+    pub var nRef: int = 1;                      # Number of pointers to this structure
+    pub var pShmNode: Option[UnixShmNode] = None;   # Shared memory associated with this inode
+    pub var charge: int = 0;                    # What it and its mutex are charged
+    pub var mutexCharge: int = 0;
+
+    new(dev: int, ino: int) {
+        this.dev = dev;
+        this.ino = ino;
+    }
+}
+
+# Object used to represent an shared memory buffer.
+#
+# When multiple threads all reference the same wal-index, each thread has its own unixShm object, but they all point to
+# a single instance of this unixShmNode object.  In other words, each wal-index is opened only once per process.
+#
+# Each unixShmNode object is connected to a single unixInodeInfo object. We could coalesce this object into
+# unixInodeInfo, but that would mean every open file that does not use shared memory (in other words, most open files)
+# would have to carry around this extra information.  So the unixInodeInfo object contains a pointer to this unixShmNode
+# object and the unixShmNode object is created only when needed.
+#
+# unixMutexHeld() must be true when creating or destroying this object or while reading or writing the following fields:
+#
+#      nRef
+#
+# The following fields are read-only after the object is created:
+#
+#      hShm
+#      zFilename
+#
+# Either unixShmNode.pShmMutex must be held or unixShmNode.nRef==0 and unixMutexHeld() is true when reading or writing
+# any other field in this structure.
+#
+# aLock[SQLITE_SHM_NLOCK]:
+#   This array records the various locks held by clients on each of the
+#   SQLITE_SHM_NLOCK slots. If the aLock[] entry is set to 0, then no
+#   locks are held by the process on this slot. If it is set to -1, then
+#   some client holds an EXCLUSIVE lock on the locking slot. If the aLock[]
+#   value is set to a positive value, then it is the number of shared
+#   locks currently held on the slot.
+#
+# aMutex[SQLITE_SHM_NLOCK]:
+#   Normally, when SQLITE_ENABLE_SETLK_TIMEOUT is not defined, mutex
+#   pShmMutex is used to protect the aLock[] array and the right to
+#   call fcntl() on unixShmNode.hShm to obtain or release locks.
+#
+#   If SQLITE_ENABLE_SETLK_TIMEOUT is defined though, we use an array
+#   of mutexes - one for each locking slot. To read or write locking
+#   slot aLock[iSlot], the caller must hold the corresponding mutex
+#   aMutex[iSlot]. Similarly, to call fcntl() to obtain or release a
+#   lock corresponding to slot iSlot, mutex aMutex[iSlot] must be held.
+# C: struct unixShmNode
+class UnixShmNode {
+    pub var pInode: UnixInodeInfo;          # unixInodeInfo that owns this SHM node
+    pub var zFilename: list[uint8] = [];    # Name of the mmapped file
+    pub var hShm: int = -1;                 # Open file descriptor
+    pub var szRegion: int = 0;              # Size of shared-memory regions
+    pub var isReadonly: bool = false;       # True if read-only
+    pub var isUnlocked: bool = false;       # True if no DMS lock held
+    pub var apRegion: list[ShmPage] = [];   # Array of mapped shared-memory regions
+    pub var aCharge: list[int] = [];        # What each is charged, if it is heap memory
+    pub var arrayCharge: int = 0;           # What apRegion is charged
+    pub var nRef: int = 0;                  # Number of unixShm objects pointing to this
+    pub var aLock: list[int] = [0, 0, 0, 0, 0, 0, 0, 0];   # # shared locks on slot, -1==excl lock
+    pub var charge: int = 0;
+    pub var mutexCharge: int = 0;
+
+    new(pInode: UnixInodeInfo) { this.pInode = pInode; }
+}
+
+# Structure used internally by this VFS to record the state of an open shared memory connection.
+# C: struct unixShm
+class UnixShm {
+    pub var pShmNode: UnixShmNode;   # The underlying unixShmNode object
+    pub var sharedMask: int = 0;     # Mask of shared locks held
+    pub var exclMask: int = 0;       # Mask of exclusive locks held
+    pub var charge: int = 0;
+
+    new(pShmNode: UnixShmNode, charge: int) {
+        this.pShmNode = pShmNode;
+        this.charge = charge;
+    }
+}
+
+# Constants used for locking: the first lock byte, and the deadman switch
+# C: UNIX_SHM_BASE, UNIX_SHM_DMS
+const UNIX_SHM_BASE: int = 120;
+const UNIX_SHM_DMS: int = 128;
+
+# This variable holds the process id (pid) from when the xRandomness() method was called.  If xOpen() is called from a
+# different process id, indicating that a fork() has occurred, the PRNG will be reset.
+# C: randomnessPid
+var gRandomnessPid: int = 0;
+
+# Allowed values for the unixFile.ctrlFlags bitmask:
+const UNIXFILE_EXCL: int = 0x01;          # Connections from one process only
+const UNIXFILE_RDONLY: int = 0x02;        # Connection is read only
+const UNIXFILE_PERSIST_WAL: int = 0x04;   # Persistent WAL mode
+const UNIXFILE_DIRSYNC: int = 0x08;       # Directory sync needed
+const UNIXFILE_PSOW: int = 0x10;          # SQLITE_IOCAP_POWERSAFE_OVERWRITE
+const UNIXFILE_DELETE: int = 0x20;        # Delete on close
+const UNIXFILE_URI: int = 0x40;           # Filename might have query parameters
+const UNIXFILE_NOLOCK: int = 0x80;        # Do no file locking
+
+# A list of all unixInodeInfo objects.
+# C: inodeList
+var gInodes: list[UnixInodeInfo] = [];
+
+# An open file.
+#
+# C: struct unixFile
+pub class UnixFile implements OsFile {
+    pub var pVfs: Sqlite3Vfs;                       # The VFS that created this unixFile
+    pub var eStyle: int = 1;                        # How it is locked (C: pMethod)
+    pub var pInode: Option[UnixInodeInfo] = None;   # Info about locks on this inode
+    pub var h: int = -1;                            # The file descriptor
+    pub var eFileLock: int = 0;                     # The type of lock held on this fd
+    pub var ctrlFlags: int = 0;                     # Behavioral bits.  UNIXFILE_* flags
+    pub var lastErrno: int = 0;                     # The unix errno from last I/O error
+    pub var zLockFile: list[uint8] = [];            # The lock file of dot-file locking (C: lockingContext)
+    pub var lockFileCharge: int = 0;
+    pub var pPreallocatedUnused: Option[UnixUnusedFd] = None;   # Pre-allocated UnixUnusedFd
+    pub var zPath: Option[list[uint8]] = None;      # Name of the file
+    pub var pShm: Option[UnixShm] = None;           # Shared memory segment information
+    pub var szChunk: int = 0;                       # Configured by FCNTL_CHUNK_SIZE
+    pub var mmapSizeMax: int = 0;                   # Configured FCNTL_MMAP_SIZE value
+    pub var sectorSizeSet: int = 0;                 # Device sector size
+    pub var devChar: int = 0;                       # Precomputed device characteristics
+
+    pub new(pVfs: Sqlite3Vfs) { this.pVfs = pVfs; }
+
+    # C: iVersion: shared memory is disabled with dot-file locking
+    pub modifier func version(): int {
+        return if (this.eStyle == STYLE_DOTLOCK) { 1 } else { 3 };
+    }
+
+    pub modifier func close(): int {
+        var r: int = 0;
+        safe {
+            if (this.eStyle == STYLE_POSIX) {
+                r = unixClose(this);
+            } else if (this.eStyle == STYLE_DOTLOCK) {
+                r = dotlockClose(this);
+            } else {
+                r = nolockClose(this);
+            }
+        }
+        return r;
+    }
+
+    pub modifier func read(pBuf0: ByteBuf, off: int, amt: int, offset: int): int {
+        var r: int = 0;
+        safe { r = unixRead(this, pBuf0, off, amt, offset); }
+        return r;
+    }
+
+    pub modifier func write(pBuf: ByteBuf, off: int, amt: int, offset: int): int {
+        var r: int = 0;
+        safe { r = unixWrite(this, pBuf, off, amt, offset); }
+        return r;
+    }
+
+    pub modifier func truncate(nByte: int): int {
+        var r: int = 0;
+        safe { r = unixTruncate(this, nByte); }
+        return r;
+    }
+
+    pub modifier func sync(flags: int): int {
+        var r: int = 0;
+        safe { r = unixSync(this, flags); }
+        return r;
+    }
+
+    pub modifier func fileSize(pSize0: IntOut): int {
+        var r: int = 0;
+        safe { r = unixFileSize(this, pSize0); }
+        return r;
+    }
+
+    pub modifier func lock(eFileLock: int): int {
+        var r: int = SQLITE_OK;
+        safe {
+            if (this.eStyle == STYLE_POSIX) {
+                r = unixLock(this, eFileLock);
+            } else if (this.eStyle == STYLE_DOTLOCK) {
+                r = dotlockLock(this, eFileLock);
+            }
+        }
+        return r;
+    }
+
+    pub modifier func unlock(eFileLock: int): int {
+        var r: int = SQLITE_OK;
+        safe {
+            if (this.eStyle == STYLE_POSIX) {
+                r = unixUnlock(this, eFileLock);
+            } else if (this.eStyle == STYLE_DOTLOCK) {
+                r = dotlockUnlock(this, eFileLock);
+            }
+        }
+        return r;
+    }
+
+    pub modifier func checkReservedLock(pResOut0: IntOut): int {
+        var r: int = SQLITE_OK;
+        safe {
+            let pResOut = pResOut0;
+            if (this.eStyle == STYLE_POSIX) {
+                r = unixCheckReservedLock(this, pResOut);
+            } else if (this.eStyle == STYLE_DOTLOCK) {
+                pResOut.v = if (sysAccess(this.zLockFile, F_OK) == 0) { 1 } else { 0 };   # C: dotlockCheckReservedLock
+            } else {
+                pResOut.v = 0;   # C: nolockCheckReservedLock
+            }
+        }
+        return r;
+    }
+
+    pub modifier func fileControl(op: int, pArg0: FcntlArg): int {
+        var r: int = 0;
+        safe { r = unixFileControl(this, op, pArg0); }
+        return r;
+    }
+
+    # Return the sector size in bytes of the underlying block device for the specified file. This is almost always 512
+    # bytes, but may be larger for some devices.
+    #
+    # SQLite code assumes this function cannot fail. It also assumes that if two files are created in the same
+    # file-system directory (i.e. a database and its journal file) that the sector size will be the same for both.
+    # C: unixSectorSize
+    pub modifier func sectorSize(): int {
+        safe { setDeviceCharacteristics(this); }
+        return this.sectorSizeSet;
+    }
+
+    # Return the device characteristics for the file.
+    #
+    # This VFS is set up to return SQLITE_IOCAP_POWERSAFE_OVERWRITE by default. However, that choice is controversial
+    # since technically the underlying file system does not always provide powersafe overwrites.  (In other words, after
+    # a power-loss event, parts of the file that were never written might end up being altered.)  However, non-PSOW
+    # behavior is very, very rare.  And asserting PSOW makes a large reduction in the amount of required I/O for
+    # journaling, since a lot of padding is eliminated.
+    #  Hence, while POWERSAFE_OVERWRITE is on by default, there is a file-control
+    # available to turn it off and URI query parameter available to turn it off.
+    # C: unixDeviceCharacteristics
+    pub modifier func deviceCharacteristics(): int {
+        safe { setDeviceCharacteristics(this); }
+        return this.devChar;
+    }
+
+    pub modifier func hasShm(): bool {
+        return this.eStyle == STYLE_POSIX;
+    }
+
+    pub modifier func shmMap(iRegion: int, szRegion: int, bExtend: int, pp0: ShmOut): int {
+        var r: int = 0;
+        safe { r = unixShmMap(this, iRegion, szRegion, bExtend, pp0); }
+        return r;
+    }
+
+    pub modifier func shmLock(ofst: int, n: int, flags: int): int {
+        var r: int = 0;
+        safe { r = unixShmLock(this, ofst, n, flags); }
+        return r;
+    }
+
+    # Implement a memory barrier or memory fence on shared memory.
+    #
+    # All loads and stores begun before the barrier must complete before any load or store begun after the barrier.
+    # C: unixShmBarrier
+    pub modifier func shmBarrier(): void {
+        safe { memoryBarrier(); }
+    }
+
+    pub modifier func shmUnmap(deleteFlag: int): int {
+        var r: int = 0;
+        safe { r = unixShmUnmap(this, deleteFlag); }
+        return r;
+    }
+
+    # C: unixFetch, for a file that is not mapped
+    pub modifier func fetch(iOff: int, nAmt: int, pp0: BufOut): int {
+        safe {
+            let pp = pp0;
+            pp.buf = None;
+        }
+        return SQLITE_OK;
+    }
+
+    # C: unixUnfetch
+    pub modifier func unfetch(iOff: int, p: Option[ByteBuf]): int {
+        return SQLITE_OK;
+    }
+
+    pub modifier func isMemJournal(): bool {
+        return false;
+    }
+}
+
+# The name z up to its terminator. (A name from the core may have URI parameters after it.)
+func nameOf(z: list[uint8]): list[uint8] {
+    return z[0 : strlen30(z)];
+}
+
+# The name of an open file. Only files without one lack it: temporary files, which are never locked, shared or synced
+# with their directory.
+safe func pathOf(pFile: UnixFile): list[uint8] {
+    match (pFile.zPath) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+safe func inodeOf(pFile: UnixFile): UnixInodeInfo {
+    match (pFile.pInode) {
+        Some(p) => { return p; }
+        None => { panic("sqlite.os.unix: a lock on a file that has no unixInodeInfo"); }
+    }
+}
+
+# On some systems, calls to fchown() will trigger a message in a security log if they come from non-root processes.  So
+# avoid calling fchown() if we are not running as root.
+# C: robustFchown
+safe func robustFchown(fd: int, uid: int, gid: int): int {
+    return if (sysGeteuid() != 0) { 0 } else { sysFchown(fd, uid, gid) };
+}
+
+# Do not accept any file descriptor less than this value, in order to avoid opening database file using file descriptors
+# that are commonly used for standard input, output, and error.
+# C: SQLITE_MINIMUM_FILE_DESCRIPTOR
+const SQLITE_MINIMUM_FILE_DESCRIPTOR: int = 3;
+
+# Invoke open().  Do so multiple times, until it either succeeds or fails for some reason other than EINTR.
+#
+# If the file creation mode "m" is 0 then set it to the default for SQLite.  The default is
+# SQLITE_DEFAULT_FILE_PERMISSIONS (normally 0644) as modified by the system umask.  If m is not 0, then make the file
+# creation mode be exactly m ignoring the umask.
+#
+# The m parameter will be non-zero only when creating -wal, -journal, and -shm files.  We want those files to have
+# *exactly* the same permissions as their original database, unadulterated by the umask. In that way, if a database file
+# is -rw-rw-rw or -rw-rw-r-, and a transaction crashes and leaves behind hot journals, then any process that is able to
+# write to the database will also be able to recover the hot journals.
+# C: robust_open
+safe func robustOpen(z: list[uint8], f: int, m: int): int {
+    var fd = -1;
+    let m2 = if (m != 0) { m } else { SQLITE_DEFAULT_FILE_PERMISSIONS };
+    while (true) {
+        fd = sysOpen(z, f | O_CLOEXEC, m2);
+        if (fd < 0) {
+            if (errno() == EINTR) { continue; }
+            break;
+        }
+        if (fd >= SQLITE_MINIMUM_FILE_DESCRIPTOR) { break; }
+        if ((f & (O_EXCL | O_CREAT)) == (O_EXCL | O_CREAT)) { sysUnlink(z); }
+        sysClose(fd);
+        fd = -1;
+        if (sysOpen(textBytes("/dev/null"), O_RDONLY, m) < 0) { break; }
+    }
+    if (fd >= 0 && m != 0) {
+        let statbuf = Stat();
+        if (sysFstat(fd, statbuf) == 0 && statbuf.st_size == 0 && (statbuf.st_mode & MODE_PERMISSIONS) != m) {
+            sysFchmod(fd, m);
+        }
+    }
+    return fd;
+}
+
+# Retry ftruncate() calls that fail due to EINTR
+#
+# All calls to ftruncate() within this file should be made through this wrapper.  On the Android platform, bypassing the
+# logic below could lead to a corrupt database.
+# C: robust_ftruncate
+safe func robustFtruncate(h: int, sz: int): int {
+    while (true) {
+        let rc = sysFtruncate(h, sz);
+        if (rc >= 0 || errno() != EINTR) { return rc; }
+    }
+    return 0;
+}
+
+# This routine translates a standard POSIX errno code into something useful to the clients of the sqlite3 functions.
+# Specifically, it is intended to translate a variety of "try again" errors into SQLITE_BUSY and a variety of "please
+# close the file descriptor NOW" errors into SQLITE_IOERR
+#
+# Errors during initialization of locks, or file system support for locks, should handle ENOLCK, ENOTSUP, EOPNOTSUPP
+# separately.
+# C: sqliteErrorFromPosixError
+func sqliteErrorFromPosixError(posixError: int, sqliteIOErr: int): int {
+    if (posixError == EACCES || posixError == EAGAIN || posixError == ETIMEDOUT || posixError == EBUSY
+        || posixError == EINTR || posixError == ENOLCK) {
+        # random NFS retry error, unless during file system support introspection, in which it actually means what it
+        # says
+        return SQLITE_BUSY;
+    }
+    return if (posixError == EPERM) { SQLITE_PERM } else { sqliteIOErr };
+}
+
+# ---- Posix Advisory Locking
+
+# POSIX advisory locks are broken by design.  ANSI STD 1003.1 (1996) section 6.5.2.2 lines 483 through 490 specify that
+# when a process sets or clears a lock, that operation overrides any prior locks set by the same process.  It does not
+# explicitly say so, but this implies that it overrides locks set by the same process using a different file descriptor.
+# Consider this test case:
+#
+#       int fd1 = open("./file1", O_RDWR|O_CREAT, 0644);
+#       int fd2 = open("./file2", O_RDWR|O_CREAT, 0644);
+#
+# Suppose ./file1 and ./file2 are really the same file (because one is a hard or symbolic link to the other) then if you
+# set an exclusive lock on fd1, then try to get an exclusive lock on fd2, it works.  I would have expected the second
+# lock to fail since there was already a lock on the file due to fd1. But not so.  Since both locks came from the same
+# process, the second overrides the first, even though they were on different file descriptors opened on different file
+# names.
+#
+# This means that we cannot use POSIX locks to synchronize file access among competing threads of the same process.
+# POSIX locks will work fine to synchronize access for threads in separate processes, but not threads within the same
+# process.
+#
+# To work around the problem, SQLite has to manage file locks internally on its own.  Whenever a new database is opened,
+# we have to find the specific inode of the database file (the inode is determined by the st_dev and st_ino fields of
+# the stat structure that fstat() fills in) and check for locks already existing on that inode.  When locks are created
+# or removed, we have to look at our own internal record of the locks to see if another thread has previously set a lock
+# on that same inode.
+#
+# (Aside: The use of inode numbers as unique IDs does not work on VxWorks. For VxWorks, we have to use the alternative
+# unique ID system based on canonical filename and implemented in the previous division.)
+#
+# The sqlite3_file structure for POSIX is no longer just an integer file descriptor.  It is now a structure that holds
+# the integer file descriptor and a pointer to a structure that describes the internal locks on the corresponding inode.
+# There is one locking structure per inode, so if the same inode is opened twice, both unixFile structures point to the
+# same locking structure.  The locking structure keeps a reference count (so we will know when to delete it) and a "cnt"
+# field that tells us its internal lock status.  cnt==0 means the file is unlocked.  cnt==-1 means the file has an
+# exclusive lock. cnt>0 means there are cnt shared locks on the file.
+#
+# Any attempt to lock or unlock a file first checks the locking structure.  The fcntl() system call is only invoked to
+# set a POSIX lock if the internal lock structure transitions between a locked and an unlocked state.
+#
+# But wait:  there are yet more problems with POSIX advisory locks.
+#
+# If you close a file descriptor that points to a file that has locks, all locks on that file that are owned by the
+# current process are released.  To work around this problem, each unixInodeInfo object maintains a count of the number
+# of pending locks on the inode. When an attempt is made to close an unixFile, if there are other unixFile open on the
+# same inode that are holding locks, the call to close() the file descriptor is deferred until all of the locks clear.
+# The unixInodeInfo structure keeps a list of file descriptors that need to be closed and that list is walked (and
+# cleared) when the last lock clears.
+#
+# Yet another problem:  LinuxThreads do not play well with posix locks.
+#
+# Many older versions of linux use the LinuxThreads library which is not posix compliant.  Under LinuxThreads, a lock
+# created by thread A cannot be modified or overridden by a different thread B. Only thread A can modify the lock.
+# Locking behavior is correct if the application uses the newer Native Posix Thread Library (NPTL) on linux - with NPTL
+# a lock created by thread A can override locks in thread B.  But there is no way to know at compile-time which
+# threading library is being used.  So there is no way to know at compile-time whether or not thread A can override
+# locks on thread B. One has to do a run-time check to discover the behavior of the current process.
+#
+# SQLite used to support LinuxThreads.  But support for LinuxThreads was dropped beginning with version 3.7.0.  SQLite
+# will still work with LinuxThreads provided that (1) there is no more than one connection per database file in the same
+# process and (2) database connections do not move across threads.
+
+# Close a file descriptor.
+#
+# We assume that close() almost always works, since it is only in a very sick application or on a very sick platform
+# that it might fail. If it does fail, simply leak the file descriptor (C logs the error too).
+#
+# Note that it is not safe to retry close() after EINTR since the file descriptor might have already been reused by
+# another thread.
+# C: robust_close
+safe func robustClose(h: int): void {
+    sysClose(h);
+}
+
+# Close all file descriptors accumulated in the unixInodeInfo->pUnused list.
+# C: closePendingFds
+safe func closePendingFds(pInode0: UnixInodeInfo): void {
+    let pInode = pInode0;
+    var i = pInode.aUnused.len() - 1;
+    while (i >= 0) {
+        robustClose(pInode.aUnused[i].fd);
+        memRelease(pInode.aUnused[i].charge);
+        i -= 1;
+    }
+    pInode.aUnused = [];
+}
+
+# Release a unixInodeInfo structure previously allocated by findInodeInfo().
+#
+# The global mutex must be held when this routine is called, but the mutex on the inode being deleted must NOT be held.
+# C: releaseInodeInfo
+safe func releaseInodeInfo(pInode0: UnixInodeInfo): void {
+    let pInode = pInode0;
+    pInode.nRef -= 1;
+    if (pInode.nRef == 0) {
+        closePendingFds(pInode);
+        var i = 0;
+        while (i < gInodes.len()) {
+            if (gInodes[i] == pInode) {
+                let nLast = gInodes.len() - 1;
+                gInodes[i] = gInodes[nLast];
+                gInodes.pop();
+                break;
+            }
+            i += 1;
+        }
+        memRelease(pInode.mutexCharge);
+        memRelease(pInode.charge);
+    }
+}
+
+# The unixInodeInfo of the file dev, ino.
+safe func lookupInode(dev: int, ino: int): Option[UnixInodeInfo] {
+    for (p in gInodes) {
+        if (p.dev == dev && p.ino == ino) { return Some(p); }
+    }
+    return None;
+}
+
+# Given a file descriptor, locate the unixInodeInfo object that describes that file descriptor.  Create a new one if
+# necessary.  The return value might be uninitialized if an error occurs.
+#
+# The global mutex must held when calling this routine.
+#
+# Return an appropriate error code.
+# C: findInodeInfo
+safe func findInodeInfo(pFile0: UnixFile): int {
+    let pFile = pFile0;
+
+    # Get low-level information about the file that we can used to create a unique name for the file.
+    let statbuf = Stat();   # Low-level file information
+    if (sysFstat(pFile.h, statbuf) != 0) {
+        pFile.lastErrno = errno();
+        return SQLITE_IOERR;
+    }
+
+    match (lookupInode(statbuf.st_dev, statbuf.st_ino)) {
+        Some(pInode) => {
+            pInode.nRef += 1;
+            pFile.pInode = Some(pInode);
+        }
+        None => {
+            let nCharge = memCharge(SIZEOF_INODEINFO);
+            if (nCharge == 0) { return SQLITE_NOMEM; }
+            let nMutex = memCharge(SIZEOF_MUTEX);
+            if (nMutex == 0) {
+                memRelease(nCharge);
+                return SQLITE_NOMEM;
+            }
+            let pInode = UnixInodeInfo(statbuf.st_dev, statbuf.st_ino);
+            pInode.charge = nCharge;
+            pInode.mutexCharge = nMutex;
+            gInodes.push(pInode);
+            pFile.pInode = Some(pInode);
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Return TRUE if pFile has been renamed or unlinked since it was first opened.
+# C: fileHasMoved
+safe func fileHasMoved(pFile: UnixFile): bool {
+    match (pFile.pInode) {
+        None => { return false; }
+        Some(pInode) => {
+            let buf = Stat();
+            return sysStat(pathOf(pFile), buf) != 0 || buf.st_ino != pInode.ino;
+        }
+    }
+}
+
+# Check a unixFile that is a database.  Verify the following:
+#
+# (1) There is exactly one hard link on the file (2) The file is not a symbolic link (3) The file has not been renamed
+# or unlinked
+#
+# Issue sqlite3_log(SQLITE_WARNING,...) messages if anything is not right.
+#
+# (The messages come with sqlite3_log, E24. Until then this has no effect.)
+# C: verifyDbFile
+safe func verifyDbFile(pFile: UnixFile): void {
+    # These verifications occurs for the main database only
+    if ((pFile.ctrlFlags & UNIXFILE_NOLOCK) != 0) { return; }
+    let buf = Stat();
+    if (sysFstat(pFile.h, buf) != 0) { return; }   # C: "cannot fstat db file %s"
+    if (buf.st_nlink == 0) { return; }             # C: "file unlinked while open: %s"
+    if (buf.st_nlink > 1) { return; }              # C: "multiple links to file: %s"
+    fileHasMoved(pFile);                           # C: "file renamed while open: %s"
+}
+
+# This routine checks if there is a RESERVED lock held on the specified file by this or any other process. If such a
+# lock is held, set *pResOut to a non-zero value otherwise *pResOut is set to zero.  The return value is set to
+# SQLITE_OK unless an I/O error occurs during lock checking.
+# C: unixCheckReservedLock
+safe func unixCheckReservedLock(pFile0: UnixFile, pResOut0: IntOut): int {
+    let pFile = pFile0;
+    let pResOut = pResOut0;
+    let pInode = inodeOf(pFile);
+    var rc = SQLITE_OK;
+
+    # Check if a thread in this process holds such a lock
+    var reserved = pInode.eFileLock > SHARED_LOCK;
+
+    # Otherwise see if some other process holds it.
+    if (!reserved && !pInode.bProcessLock) {
+        let lock = Flock();
+        lock.l_start = pendingByte() + 1;
+        lock.l_len = 1;
+        lock.l_type = F_WRLCK;
+        if (sysFcntlLock(pFile.h, F_GETLK, lock) != 0) {
+            rc = SQLITE_IOERR_CHECKRESERVEDLOCK;
+            pFile.lastErrno = errno();
+        } else if (lock.l_type != F_UNLCK) {
+            reserved = true;
+        }
+    }
+
+    pResOut.v = if (reserved) { 1 } else { 0 };
+    return rc;
+}
+
+# Attempt to set a system-lock on the file pFile.  The lock is described by pLock.
+#
+# If the pFile was opened read/write from unix-excl, then the only lock ever obtained is an exclusive lock, and it is
+# obtained exactly once the first time any lock is attempted.  All subsequent system locking operations become no-ops.
+# Locking operations still happen internally, in order to coordinate access between separate database connections within
+# this process, but all of that is handled in memory and the operating system does not participate.
+#
+# This function is a pass-through to fcntl(F_SETLK) if pFile is using any VFS other than "unix-excl" or if pFile is
+# opened on "unix-excl" and is read-only.
+#
+# Zero is returned if the call completes successfully, or -1 if a call to fcntl() fails. In this case, errno is set
+# appropriately (by fcntl()).
+# C: unixFileLock
+safe func unixFileLock(pFile: UnixFile, eType: int, iStart: int, nLen: int): int {
+    let pLock = Flock();
+    let pInode = inodeOf(pFile);
+    if ((pFile.ctrlFlags & (UNIXFILE_EXCL | UNIXFILE_RDONLY)) == UNIXFILE_EXCL) {
+        if (!pInode.bProcessLock) {
+            pLock.l_start = pendingByte() + 2;
+            pLock.l_len = SHARED_SIZE;
+            pLock.l_type = F_WRLCK;
+            let rc = sysFcntlLock(pFile.h, F_SETLK, pLock);
+            if (rc < 0) { return rc; }
+            pInode.bProcessLock = true;
+            pInode.nLock += 1;
+        }
+        return 0;
+    }
+    pLock.l_type = eType;
+    pLock.l_start = iStart;
+    pLock.l_len = nLen;
+    return sysFcntlLock(pFile.h, F_SETLK, pLock);
+}
+
+# Lock the file with the lock specified by parameter eFileLock - one of the following:
+#
+#     (1) SHARED_LOCK
+#     (2) RESERVED_LOCK
+#     (3) PENDING_LOCK
+#     (4) EXCLUSIVE_LOCK
+#
+# Sometimes when requesting one lock state, additional lock states are inserted in between.  The locking might fail on
+# one of the later transitions leaving the lock state different from what it started but still short of its goal.  The
+# following chart shows the allowed transitions and the inserted intermediate states:
+#
+#    UNLOCKED -> SHARED
+#    SHARED -> RESERVED
+#    SHARED -> EXCLUSIVE
+#    RESERVED -> (PENDING) -> EXCLUSIVE
+#    PENDING -> EXCLUSIVE
+#
+# This routine will only increase a lock.  Use the sqlite3OsUnlock() routine to lower a locking level.
+#
+# The following describes the implementation of the various locks and lock transitions in terms of the POSIX advisory
+# shared and exclusive lock primitives (called read-locks and write-locks below, to avoid confusion with SQLite lock
+# names). The algorithms are complicated slightly in order to be compatible with Windows95 systems simultaneously
+# accessing the same database file, in case that is ever required.
+#
+# Symbols defined in os.h identify the 'pending byte' and the 'reserved byte', each single bytes at well known offsets,
+# and the 'shared byte range', a range of 510 bytes at a well known offset.
+#
+# To obtain a SHARED lock, a read-lock is obtained on the 'pending byte'.  If this is successful, 'shared byte range' is
+# read-locked and the lock on the 'pending byte' released.  (Legacy note:  When SQLite was first developed, Windows95
+# systems were still very common, and Windows95 lacks a shared-lock capability.  So on Windows95, a single randomly
+# selected by from the 'shared byte range' is locked. Windows95 is now pretty much extinct, but this work-around for the
+# lack of shared-locks on Windows95 lives on, for backwards compatibility.)
+#
+# A process may only obtain a RESERVED lock after it has a SHARED lock. A RESERVED lock is implemented by grabbing a
+# write-lock on the 'reserved byte'.
+#
+# An EXCLUSIVE lock may only be requested after either a SHARED or RESERVED lock is held. An EXCLUSIVE lock is
+# implemented by obtaining a write-lock on the entire 'shared byte range'. Since all other locks require a read-lock on
+# one of the bytes within this range, this ensures that no other locks are held on the database.
+#
+# If a process that holds a RESERVED lock requests an EXCLUSIVE, then a PENDING lock is obtained first. A PENDING lock
+# is implemented by obtaining a write-lock on the 'pending byte'. This ensures that no new SHARED locks can be obtained,
+# but existing SHARED locks are allowed to persist. If the call to this function fails to obtain the EXCLUSIVE lock in
+# this case, it holds the PENDING lock instead. The client may then re-attempt the EXCLUSIVE lock later on, after
+# existing SHARED locks have cleared.
+# C: unixLock
+safe func unixLock(pFile0: UnixFile, eFileLock: int): int {
+    let pFile = pFile0;
+    var rc = SQLITE_OK;
+    var tErrno = 0;
+
+    # If there is already a lock of this type or more restrictive on the unixFile, do nothing.
+    if (pFile.eFileLock >= eFileLock) { return SQLITE_OK; }
+
+    let pInode = inodeOf(pFile);
+
+    # If some thread using this PID has a lock via a different unixFile* handle that precludes the requested lock,
+    # return BUSY.
+    if (pFile.eFileLock != pInode.eFileLock && (pInode.eFileLock >= PENDING_LOCK || eFileLock > SHARED_LOCK)) {
+        return SQLITE_BUSY;
+    }
+
+    # If a SHARED lock is requested, and some thread using this PID already has a SHARED or RESERVED lock, then
+    # increment reference counts and return SQLITE_OK.
+    if (eFileLock == SHARED_LOCK && (pInode.eFileLock == SHARED_LOCK || pInode.eFileLock == RESERVED_LOCK)) {
+        pFile.eFileLock = SHARED_LOCK;
+        pInode.nShared += 1;
+        pInode.nLock += 1;
+        return SQLITE_OK;
+    }
+
+    # A PENDING lock is needed before acquiring a SHARED lock and before acquiring an EXCLUSIVE lock.  For the SHARED
+    # lock, the PENDING will be released.
+    if (eFileLock == SHARED_LOCK || (eFileLock == EXCLUSIVE_LOCK && pFile.eFileLock == RESERVED_LOCK)) {
+        if (unixFileLock(pFile, if (eFileLock == SHARED_LOCK) { F_RDLCK } else { F_WRLCK }, pendingByte(), 1) != 0) {
+            tErrno = errno();
+            rc = sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK);
+            if (rc != SQLITE_BUSY) { pFile.lastErrno = tErrno; }
+            return rc;
+        } else if (eFileLock == EXCLUSIVE_LOCK) {
+            pFile.eFileLock = PENDING_LOCK;
+            pInode.eFileLock = PENDING_LOCK;
+        }
+    }
+
+    # If control gets to this point, then actually go ahead and make operating system calls for the specified lock.
+    if (eFileLock == SHARED_LOCK) {
+        # Now get the read-lock
+        if (unixFileLock(pFile, F_RDLCK, pendingByte() + 2, SHARED_SIZE) != 0) {
+            tErrno = errno();
+            rc = sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK);
+        }
+
+        # Drop the temporary PENDING lock
+        if (unixFileLock(pFile, F_UNLCK, pendingByte(), 1) != 0 && rc == SQLITE_OK) {
+            # This could happen with a network mount
+            tErrno = errno();
+            rc = SQLITE_IOERR_UNLOCK;
+        }
+
+        if (rc != SQLITE_OK) {
+            if (rc != SQLITE_BUSY) { pFile.lastErrno = tErrno; }
+            return rc;
+        }
+        pFile.eFileLock = SHARED_LOCK;
+        pInode.nLock += 1;
+        pInode.nShared = 1;
+    } else if (eFileLock == EXCLUSIVE_LOCK && pInode.nShared > 1) {
+        # We are trying for an exclusive lock but another thread in this same process is still holding a shared lock.
+        rc = SQLITE_BUSY;
+    } else {
+        # The request was for a RESERVED or EXCLUSIVE lock.  It is assumed that there is a SHARED or greater lock on the
+        # file already.
+        var iStart = pendingByte() + 2;
+        var nLen = SHARED_SIZE;
+        if (eFileLock == RESERVED_LOCK) {
+            iStart = pendingByte() + 1;
+            nLen = 1;
+        }
+        if (unixFileLock(pFile, F_WRLCK, iStart, nLen) != 0) {
+            tErrno = errno();
+            rc = sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK);
+            if (rc != SQLITE_BUSY) { pFile.lastErrno = tErrno; }
+        }
+    }
+
+    if (rc == SQLITE_OK) {
+        pFile.eFileLock = eFileLock;
+        pInode.eFileLock = eFileLock;
+    }
+    return rc;
+}
+
+# Add the file descriptor used by file handle pFile to the corresponding pUnused list.
+# C: setPendingFd
+safe func setPendingFd(pFile0: UnixFile, pInode0: UnixInodeInfo): void {
+    let pFile = pFile0;
+    let pInode = pInode0;
+    match (pFile.pPreallocatedUnused) {
+        Some(p) => { pInode.aUnused.push(p); }
+        None => {}
+    }
+    pFile.h = -1;
+    pFile.pPreallocatedUnused = None;
+}
+
+# Lower the locking level on file descriptor pFile to eFileLock.  eFileLock must be either NO_LOCK or SHARED_LOCK.
+#
+# If the locking level of the file descriptor is already at or below the requested locking level, this routine is a
+# no-op.
+#
+# (C's posixUnlock can also downgrade in the way NFS needs on macOS.)
+# C: posixUnlock, unixUnlock
+safe func unixUnlock(pFile0: UnixFile, eFileLock: int): int {
+    let pFile = pFile0;
+    if (pFile.eFileLock <= eFileLock) { return SQLITE_OK; }
+    let pInode = inodeOf(pFile);
+    var rc = SQLITE_OK;
+    if (pFile.eFileLock > SHARED_LOCK) {
+        if (eFileLock == SHARED_LOCK) {
+            if (unixFileLock(pFile, F_RDLCK, pendingByte() + 2, SHARED_SIZE) != 0) {
+                # In theory, the call to unixFileLock() cannot fail because another process is holding an incompatible
+                # lock. If it does, this indicates that the other process is not following the locking protocol. If this
+                # happens, return SQLITE_IOERR_RDLOCK. Returning SQLITE_BUSY would confuse the upper layer (in practice
+                # it causes an assert to fail).
+                pFile.lastErrno = errno();
+                return SQLITE_IOERR_RDLOCK;
+            }
+        }
+        if (unixFileLock(pFile, F_UNLCK, pendingByte(), 2) == 0) {
+            pInode.eFileLock = SHARED_LOCK;
+        } else {
+            pFile.lastErrno = errno();
+            return SQLITE_IOERR_UNLOCK;
+        }
+    }
+    if (eFileLock == NO_LOCK) {
+        # Decrement the shared lock counter.  Release the lock using an OS call only when all threads in this same
+        # process have released the lock.
+        pInode.nShared -= 1;
+        if (pInode.nShared == 0) {
+            if (unixFileLock(pFile, F_UNLCK, 0, 0) == 0) {
+                pInode.eFileLock = NO_LOCK;
+            } else {
+                rc = SQLITE_IOERR_UNLOCK;
+                pFile.lastErrno = errno();
+                pInode.eFileLock = NO_LOCK;
+                pFile.eFileLock = NO_LOCK;
+            }
+        }
+
+        # Decrement the count of locks against this same file.  When the count reaches zero, close any other file
+        # descriptors whose close was deferred because of outstanding locks.
+        pInode.nLock -= 1;
+        if (pInode.nLock == 0) { closePendingFds(pInode); }
+    }
+    if (rc == SQLITE_OK) { pFile.eFileLock = eFileLock; }
+    return rc;
+}
+
+# This function performs the parts of the "close file" operation common to all locking schemes. It closes the directory
+# and file handles, if they are valid, and sets all fields of the unixFile structure to 0.
+# C: closeUnixFile
+safe func closeUnixFile(pFile0: UnixFile): int {
+    let pFile = pFile0;
+    if (pFile.h >= 0) {
+        robustClose(pFile.h);
+        pFile.h = -1;
+    }
+    freeUnused(pFile);
+    pFile.zPath = None;
+    return SQLITE_OK;
+}
+
+# C: sqlite3_free(pFile->pPreallocatedUnused)
+safe func freeUnused(pFile0: UnixFile): void {
+    let pFile = pFile0;
+    match (pFile.pPreallocatedUnused) {
+        Some(p) => { memRelease(p.charge); }
+        None => {}
+    }
+    pFile.pPreallocatedUnused = None;
+}
+
+# Close a file.
+# C: unixClose
+safe func unixClose(pFile0: UnixFile): int {
+    let pFile = pFile0;
+    let pInode = inodeOf(pFile);
+    verifyDbFile(pFile);
+    unixUnlock(pFile, NO_LOCK);
+    if (pInode.nLock != 0) {
+        # If there are outstanding locks, do not actually close the file just yet because that would clear those locks.
+        # Instead, add the file descriptor to pInode->pUnused list.  It will be automatically closed when the last lock
+        # is cleared.
+        setPendingFd(pFile, pInode);
+    }
+    releaseInodeInfo(pInode);
+    pFile.pInode = None;
+    return closeUnixFile(pFile);
+}
+
+# ---- No-op Locking
+
+# Of the various locking implementations available, this is by far the simplest:  locking is ignored.  No attempt is
+# made to lock the database file for reading or writing.
+#
+# This locking mode is appropriate for use on read-only databases (ex: databases that are burned into CD-ROM, for
+# example.)  It can also be used if the application employs some external mechanism to prevent simultaneous access of
+# the same database by two or more database connections.  But there is a serious risk of database corruption if this
+# locking mode is used in situations where multiple database connections are accessing the same database file at the
+# same time and one or more of those connections are writing.
+# C: nolockLock, nolockUnlock, nolockCheckReservedLock (in the methods of UnixFile), nolockClose
+safe func nolockClose(pFile: UnixFile): int {
+    return closeUnixFile(pFile);
+}
+
+# ---- Dot-file Locking
+
+# The dotfile locking implementation uses the existence of separate lock files (really a directory) to control access to
+# the database.  This works on just about every filesystem imaginable.  But there are serious downsides:
+#
+#    (1)  There is zero concurrency.  A single reader blocks all other
+#         connections from reading or writing the database.
+#
+#    (2)  An application crash or power loss can leave stale lock files
+#         sitting around that need to be cleared manually.
+#
+# Nevertheless, a dotlock is an appropriate locking mode for use if no other locking strategy is available.
+#
+# Dotfile locking works by creating a subdirectory in the same directory as the database and with the same name but with
+# a ".lock" extension added. The existence of a lock directory implies an EXCLUSIVE lock.  All other lock types (SHARED,
+# RESERVED, PENDING) are mapped into EXCLUSIVE.
+
+# The file suffix added to the data base filename in order to create the lock directory.
+# C: DOTLOCK_SUFFIX
+const DOTLOCK_SUFFIX: string = ".lock";
+
+# With dotfile locking, we really only support state (4): EXCLUSIVE. But we track the other locking levels internally.
+# C: dotlockLock
+safe func dotlockLock(pFile0: UnixFile, eFileLock: int): int {
+    let pFile = pFile0;
+
+    # If we have any lock, then the lock file already exists.  All we have to do is adjust our internal record of the
+    # lock level.
+    if (pFile.eFileLock > NO_LOCK) {
+        pFile.eFileLock = eFileLock;
+        # Always update the timestamp on the old file
+        sysUtimes(pFile.zLockFile);
+        return SQLITE_OK;
+    }
+
+    # grab an exclusive lock
+    if (sysMkdir(pFile.zLockFile, MODE_PERMISSIONS) < 0) {
+        # failed to open/create the lock directory
+        let tErrno = errno();
+        if (tErrno == EEXIST) { return SQLITE_BUSY; }
+        let rc = sqliteErrorFromPosixError(tErrno, SQLITE_IOERR_LOCK);
+        if (rc != SQLITE_BUSY) { pFile.lastErrno = tErrno; }
+        return rc;
+    }
+
+    # got it, set the type and return ok
+    pFile.eFileLock = eFileLock;
+    return SQLITE_OK;
+}
+
+# Lower the locking level on file descriptor pFile to eFileLock.  eFileLock must be either NO_LOCK or SHARED_LOCK.
+#
+# If the locking level of the file descriptor is already at or below the requested locking level, this routine is a
+# no-op.
+#
+# When the locking level reaches NO_LOCK, delete the lock file.
+# C: dotlockUnlock
+safe func dotlockUnlock(pFile0: UnixFile, eFileLock: int): int {
+    let pFile = pFile0;
+
+    # no-op if possible
+    if (pFile.eFileLock == eFileLock) { return SQLITE_OK; }
+
+    # To downgrade to shared, simply update our internal notion of the lock state.  No need to mess with the file on
+    # disk.
+    if (eFileLock == SHARED_LOCK) {
+        pFile.eFileLock = SHARED_LOCK;
+        return SQLITE_OK;
+    }
+
+    # To fully unlock the database, delete the lock file
+    if (sysRmdir(pFile.zLockFile) < 0) {
+        let tErrno = errno();
+        if (tErrno == ENOENT) { return SQLITE_OK; }
+        pFile.lastErrno = tErrno;
+        return SQLITE_IOERR_UNLOCK;
+    }
+    pFile.eFileLock = NO_LOCK;
+    return SQLITE_OK;
+}
+
+# Close a file.  Make sure the lock has been released before closing.
+# C: dotlockClose
+safe func dotlockClose(pFile0: UnixFile): int {
+    let pFile = pFile0;
+    dotlockUnlock(pFile, NO_LOCK);
+    memRelease(pFile.lockFileCharge);
+    pFile.lockFileCharge = 0;
+    return closeUnixFile(pFile);
+}
+
+# ---- Non-locking sqlite3_file methods
+
+# Seek to the offset passed as the second argument, then read cnt bytes into pBuf. Return the number of bytes actually
+# read.
+#
+# To avoid stomping the errno value on a failed read the lastErrno value is set before returning.
+# C: seekAndRead
+safe func seekAndRead(id0: UnixFile, offset0: int, pBuf0: ByteBuf, off0: int, cnt0: int): int {
+    let id = id0;
+    let pBuf = pBuf0;
+    var offset = offset0;
+    var off = off0;
+    var cnt = cnt0;
+    var prior = 0;
+    while (true) {
+        let got = sysPread(id.h, pBuf, off, cnt, offset);
+        if (got == cnt) { return got + prior; }
+        if (got < 0) {
+            if (errno() == EINTR) { continue; }
+            id.lastErrno = errno();
+            return got;
+        }
+        if (got == 0) { return prior; }
+        cnt -= got;
+        offset += got;
+        prior += got;
+        off += got;
+    }
+    return 0;
+}
+
+# Read data from a file into a buffer.  Return SQLITE_OK if all bytes were read successfully and SQLITE_IOERR if
+# anything goes wrong.
+# C: unixRead
+safe func unixRead(pFile0: UnixFile, pBuf0: ByteBuf, off: int, amt: int, offset: int): int {
+    let pFile = pFile0;
+    let pBuf = pBuf0;
+    let got = seekAndRead(pFile, offset, pBuf, off, amt);
+    if (got == amt) { return SQLITE_OK; }
+    if (got < 0) {
+        # pFile->lastErrno has been set by seekAndRead(). Usually we return SQLITE_IOERR_READ here, though for some
+        # kinds of errors we return SQLITE_IOERR_CORRUPTFS.  The SQLITE_IOERR_CORRUPTFS will be converted into
+        # SQLITE_CORRUPT prior to returning to the application by the sqlite3ApiExit() routine.
+        if (pFile.lastErrno == ERANGE || pFile.lastErrno == EIO || pFile.lastErrno == ENXIO) {
+            return SQLITE_IOERR_CORRUPTFS;
+        }
+        return SQLITE_IOERR_READ;
+    }
+    pFile.lastErrno = 0;   # not a system error
+    # Unread parts of the buffer must be zero-filled
+    fill(edits: pBuf, off + got, amt - got, 0);
+    return SQLITE_IOERR_SHORT_READ;
+}
+
+# Attempt to seek the file-descriptor passed as the first argument to absolute offset iOff, then attempt to write nBuf
+# bytes of data from pBuf to it. If an error occurs, return -1 and set *piErrno. Otherwise, return the actual number of
+# bytes written (which may be less than nBuf).
+# C: seekAndWriteFd
+safe func seekAndWriteFd(fd: int, iOff: int, pBuf: ByteBuf, off: int, nBuf: int, piErrno0: IntOut): int {
+    let piErrno = piErrno0;
+    while (true) {
+        let rc = sysPwrite(fd, pBuf, off, nBuf & 0x1ffff, iOff);
+        if (rc < 0) {
+            if (errno() == EINTR) { continue; }
+            piErrno.v = errno();
+        }
+        return rc;
+    }
+    return 0;
+}
+
+# Writes cnt bytes at pBuf[off] to the file, and returns the number of bytes actually written. A negative return sets
+# lastErrno.
+# C: seekAndWrite
+safe func seekAndWrite(id0: UnixFile, offset: int, pBuf: ByteBuf, off: int, cnt: int): int {
+    let id = id0;
+    let e = IntOut();
+    let rc = seekAndWriteFd(id.h, offset, pBuf, off, cnt, e);
+    if (rc < 0) { id.lastErrno = e.v; }
+    return rc;
+}
+
+# Write data from a buffer into a file.  Return SQLITE_OK on success or some other error code on failure.
+# C: unixWrite
+safe func unixWrite(pFile0: UnixFile, pBuf: ByteBuf, off0: int, amt0: int, offset0: int): int {
+    let pFile = pFile0;
+    var off = off0;
+    var amt = amt0;
+    var offset = offset0;
+    var wrote = seekAndWrite(pFile, offset, pBuf, off, amt);
+    while (wrote < amt && wrote > 0) {
+        amt -= wrote;
+        offset += wrote;
+        off += wrote;
+        wrote = seekAndWrite(pFile, offset, pBuf, off, amt);
+    }
+    if (amt > wrote) {
+        if (wrote < 0 && pFile.lastErrno != ENOSPC) {
+            # lastErrno set by seekAndWrite
+            return SQLITE_IOERR_WRITE;
+        }
+        pFile.lastErrno = 0;   # not a system error
+        return SQLITE_FULL;
+    }
+    return SQLITE_OK;
+}
+
+# The fsync() system call does not work as advertised on many unix systems.  The following procedure is an attempt to
+# make it work better.
+#
+# The SQLITE_NO_SYNC macro disables all fsync()s.  This is useful for testing when we want to run through the test suite
+# quickly. You are strongly advised *not* to deploy with SQLITE_NO_SYNC enabled, however, since with SQLITE_NO_SYNC
+# enabled, an OS crash or power failure will likely corrupt the database file.
+#
+# SQLite sets the dataOnly flag if the size of the file is unchanged. The idea behind dataOnly is that it should only
+# write the file content to disk, not the inode.  We only set dataOnly if the file size is unchanged since the file size
+# is part of the inode.  However, Ted Ts'o tells us that fdatasync() will also write the inode if the file size has
+# changed.  The only real difference between fdatasync() and fsync(), Ted tells us, is that fdatasync() will not flush
+# the inode if the mtime or owner or other inode attributes have changed. We only care about the file size, not the
+# other file attributes, so as far as SQLite is concerned, an fdatasync() is always adequate. So, we always use
+# fdatasync() if it is available, regardless of the value of the dataOnly flag.
+#
+# (fullSync and dataOnly change nothing on Linux: C uses fsync() where HAVE_FDATASYNC is not defined, as in the oracle.)
+# C: full_fsync
+safe func fullFsync(fd: int): int {
+    return sysFsync(fd);
+}
+
+# Open a file descriptor to the directory containing file zFilename. If successful, *pFd is set to the opened file
+# descriptor and SQLITE_OK is returned. If an error occurs, either SQLITE_NOMEM or SQLITE_CANTOPEN is returned and *pFd
+# is set to an undefined value.
+#
+# The directory file descriptor is used for only one thing - to fsync() a directory to make sure file creation and
+# deletion events are flushed to disk.  Such fsyncs are not needed on newer journaling filesystems, but are required on
+# older filesystems.
+#
+# This routine can be overridden using the xSetSysCall interface. The ability to override this routine was added in
+# support of the chromium sandbox.  Opening a directory is a security risk (we are told) so making it overrideable
+# allows the chromium sandbox to replace this routine with a harmless no-op.  To make this routine a no-op, replace it
+# with a stub that returns SQLITE_OK but leaves *pFd set to a negative number.
+#
+# If SQLITE_OK is returned, the caller is responsible for closing the file descriptor *pFd using close().
+#
+# (The descriptor is returned here, or -1.)
+# C: openDirectory
+safe func openDirectory(zFilename: list[uint8]): int {
+    var zDirname = nameOf(zFilename);
+    if (zDirname.len() > MAX_PATHNAME - 1) { zDirname = zDirname[0 : MAX_PATHNAME - 1]; }
+    var ii = zDirname.len();
+    while (ii > 0 && !(ii < zDirname.len() && zDirname[ii] == 0x2f as uint8)) { ii -= 1; }
+    if (ii > 0) {
+        zDirname = zDirname[0 : ii];
+    } else {
+        let isRoot = zDirname.len() > 0 && zDirname[0] == 0x2f as uint8;
+        zDirname = textBytes(if (isRoot) { "/" } else { "." });
+    }
+    return robustOpen(zDirname, O_RDONLY, 0);
+}
+
+# Make sure all writes to a particular file are committed to disk.
+#
+# If dataOnly==0 then both the file itself and its metadata (file size, access time, etc) are synced.  If dataOnly!=0
+# then only the file data is synced.
+#
+# Under Unix, also make sure that the directory entry for the file has been created by fsync-ing the directory that
+# contains the file. If we do not do this and we encounter a power failure, the directory entry for the journal might
+# not exist after we reboot.  The next SQLite to access the file will not know that the journal exists (because the
+# directory entry for the journal was never created) and the transaction will not roll back - possibly leading to
+# database corruption.
+# C: unixSync
+safe func unixSync(pFile0: UnixFile, flags: int): int {
+    let pFile = pFile0;
+    if (fullFsync(pFile.h) != 0) {
+        pFile.lastErrno = errno();
+        return SQLITE_IOERR_FSYNC;
+    }
+
+    # Also fsync the directory containing the file if the DIRSYNC flag is set.  This is a one-time occurrence.  Many
+    # systems (examples: AIX) are unable to fsync a directory, so ignore errors on the fsync.
+    if ((pFile.ctrlFlags & UNIXFILE_DIRSYNC) != 0) {
+        let dirfd = openDirectory(pathOf(pFile));
+        if (dirfd >= 0) {
+            fullFsync(dirfd);
+            robustClose(dirfd);
+        }
+        pFile.ctrlFlags = pFile.ctrlFlags & (bnot UNIXFILE_DIRSYNC);
+    }
+    return SQLITE_OK;
+}
+
+# Truncate an open file to a specified size
+# C: unixTruncate
+safe func unixTruncate(pFile0: UnixFile, nByte0: int): int {
+    let pFile = pFile0;
+    var nByte = nByte0;
+
+    # If the user has configured a chunk-size for this file, truncate the file so that it consists of an integer number
+    # of chunks (i.e. the actual file size after the operation may be larger than the requested size).
+    if (pFile.szChunk > 0) { nByte = (nByte + pFile.szChunk - 1) // pFile.szChunk * pFile.szChunk; }
+
+    if (robustFtruncate(pFile.h, nByte) != 0) {
+        pFile.lastErrno = errno();
+        return SQLITE_IOERR_TRUNCATE;
+    }
+    return SQLITE_OK;
+}
+
+# Determine the current size of a file in bytes
+# C: unixFileSize
+safe func unixFileSize(pFile0: UnixFile, pSize0: IntOut): int {
+    let pFile = pFile0;
+    let pSize = pSize0;
+    let buf = Stat();
+    if (sysFstat(pFile.h, buf) != 0) {
+        pFile.lastErrno = errno();
+        return SQLITE_IOERR_FSTAT;
+    }
+
+    # When opening a zero-size database, the findInodeInfo() procedure writes a single byte into that file in order to
+    # work around a bug in the OS-X msdos filesystem.  In order to avoid problems with upper layers, we need to report
+    # this file size as zero even though it is really 1.   Ticket #3260.
+    pSize.v = if (buf.st_size == 1) { 0 } else { buf.st_size };
+    return SQLITE_OK;
+}
+
+# This function is called to handle the SQLITE_FCNTL_SIZE_HINT file-control operation.  Enlarge the database to nBytes
+# in size (rounded up to the next chunk-size).  If the database is already nBytes or larger, this routine is a no-op.
+# C: fcntlSizeHint
+safe func fcntlSizeHint(pFile: UnixFile, nByte: int): int {
+    if (pFile.szChunk > 0) {
+        let buf = Stat();   # Used to hold return values of fstat()
+        if (sysFstat(pFile.h, buf) != 0) { return SQLITE_IOERR_FSTAT; }
+
+        let nSize = (nByte + pFile.szChunk - 1) // pFile.szChunk * pFile.szChunk;   # Required file size
+        if (nSize > buf.st_size) {
+            # If the OS does not have posix_fallocate(), fake it. Write a single byte to the last byte in each block
+            # that falls entirely within the extended region. Then, if required, a single byte at offset (nSize-1), to
+            # set the size of the file correctly. This is a similar technique to that used by glibc on systems that do
+            # not have a real fallocate() call.
+            let nBlk = buf.st_blksize;   # File-system block size
+            let zero = ByteBuf(1);
+            var iWrite = buf.st_size // nBlk * nBlk + nBlk - 1;   # Next offset to write to
+            while (iWrite < nSize + nBlk - 1) {
+                if (iWrite >= nSize) { iWrite = nSize - 1; }
+                if (seekAndWrite(pFile, iWrite, zero, 0, 1) != 1) { return SQLITE_IOERR_WRITE; }
+                iWrite += nBlk;
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# If *pArg is initially negative then this is a query.  Set *pArg to 1 or 0 depending on whether or not bit mask of
+# pFile->ctrlFlags is set.
+#
+# If *pArg is 0 or 1, then clear or set the mask bit of pFile->ctrlFlags.
+# C: unixModeBit
+safe func unixModeBit(pFile0: UnixFile, mask: int, pArg0: FcntlArg): void {
+    let pFile = pFile0;
+    let pArg = pArg0;
+    if (pArg.i < 0) {
+        pArg.i = if ((pFile.ctrlFlags & mask) != 0) { 1 } else { 0 };
+    } else if (pArg.i == 0) {
+        pFile.ctrlFlags = pFile.ctrlFlags & (bnot mask);
+    } else {
+        pFile.ctrlFlags = pFile.ctrlFlags | mask;
+    }
+}
+
+# Information and control of an open file handle.
+# C: unixFileControl
+safe func unixFileControl(pFile0: UnixFile, op: int, pArg0: FcntlArg): int {
+    let pFile = pFile0;
+    let pArg = pArg0;
+    if (op == SQLITE_FCNTL_LOCKSTATE) {
+        pArg.i = pFile.eFileLock;
+    } else if (op == SQLITE_FCNTL_LAST_ERRNO) {
+        pArg.i = pFile.lastErrno;
+    } else if (op == SQLITE_FCNTL_CHUNK_SIZE) {
+        pFile.szChunk = pArg.i;
+    } else if (op == SQLITE_FCNTL_SIZE_HINT) {
+        return fcntlSizeHint(pFile, pArg.i);
+    } else if (op == SQLITE_FCNTL_PERSIST_WAL) {
+        unixModeBit(pFile, UNIXFILE_PERSIST_WAL, pArg);
+    } else if (op == SQLITE_FCNTL_POWERSAFE_OVERWRITE) {
+        unixModeBit(pFile, UNIXFILE_PSOW, pArg);
+    } else if (op == SQLITE_FCNTL_VFSNAME) {
+        pArg.z = Some(pFile.pVfs.zName);
+    } else if (op == SQLITE_FCNTL_TEMPFILENAME) {
+        let zTFile = TextOut();
+        unixGetTempname(pFile.pVfs.mxPathname, zTFile);
+        pArg.z = match (zTFile.z) {
+            Some(z) => Some(z),
+            None => Some([])
+        };
+    } else if (op == SQLITE_FCNTL_HAS_MOVED) {
+        pArg.i = if (fileHasMoved(pFile)) { 1 } else { 0 };
+    } else if (op == SQLITE_FCNTL_MMAP_SIZE) {
+        let newLimit = if (pArg.i > MX_MMAP) { MX_MMAP } else { pArg.i };
+        pArg.i = pFile.mmapSizeMax;
+        if (newLimit >= 0) { pFile.mmapSizeMax = newLimit; }
+    } else if (op == SQLITE_FCNTL_EXTERNAL_READER) {
+        return unixFcntlExternalReader(pFile, pArg);
+    } else {
+        return SQLITE_NOTFOUND;
+    }
+    return SQLITE_OK;
+}
+
+# If pFd->sectorSize is non-zero when this function is called, it is a no-op. Otherwise, the values of pFd->sectorSize
+# and pFd->deviceCharacteristics are set according to the file-system characteristics.
+#
+# There are two versions of this function. One for QNX and one for all other systems.
+# C: setDeviceCharacteristics
+safe func setDeviceCharacteristics(pFd0: UnixFile): void {
+    let pFd = pFd0;
+    if (pFd.sectorSizeSet == 0) {
+        # Set the POWERSAFE_OVERWRITE flag if requested.
+        if ((pFd.ctrlFlags & UNIXFILE_PSOW) != 0) {
+            pFd.devChar = pFd.devChar | SQLITE_IOCAP_POWERSAFE_OVERWRITE;
+        }
+        pFd.sectorSizeSet = SQLITE_DEFAULT_SECTOR_SIZE;
+    }
+}
+
+# ---- Shared memory
+
+# Use F_GETLK to check whether or not there are any readers with open wal-mode transactions in other processes on
+# database file pFile. If no error occurs, return SQLITE_OK and set (*piOut) to 1 if there are such transactions, or 0
+# otherwise. If an error occurs, return an SQLite error code. The final value of *piOut is undefined in this case.
+# C: unixFcntlExternalReader
+safe func unixFcntlExternalReader(pFile: UnixFile, piOut0: FcntlArg): int {
+    let piOut = piOut0;
+    piOut.i = 0;
+    match (pFile.pShm) {
+        Some(pShm) => {
+            let f = Flock();
+            f.l_type = F_WRLCK;
+            f.l_start = UNIX_SHM_BASE + 3;
+            f.l_len = SQLITE_SHM_NLOCK - 3;
+            if (sysFcntlLock(pShm.pShmNode.hShm, F_GETLK, f) < 0) { return SQLITE_IOERR_LOCK; }
+            piOut.i = if (f.l_type != F_UNLCK) { 1 } else { 0 };
+        }
+        None => {}
+    }
+    return SQLITE_OK;
+}
+
+# Apply posix advisory locks for all bytes from ofst through ofst+n-1.
+#
+# Locks block if the mask is exactly UNIX_SHM_C and are non-blocking otherwise.
+# C: unixShmSystemLock
+safe func unixShmSystemLock(pShmNode: UnixShmNode, lockType: int, ofst: int, n: int): int {
+    if (pShmNode.hShm >= 0) {
+        let f = Flock();   # The posix advisory locking structure
+        f.l_type = lockType;
+        f.l_start = ofst;
+        f.l_len = n;
+        if (sysFcntlLock(pShmNode.hShm, F_SETLK, f) == -1) { return SQLITE_BUSY; }
+    }
+    return SQLITE_OK;
+}
+
+# Frees the unixShmNode of an inode, if it has one that no connection uses.
+# C: unixShmPurge
+safe func unixShmPurge(pInode0: UnixInodeInfo): void {
+    let pInode = pInode0;
+    match (pInode.pShmNode) {
+        Some(p) => {
+            if (p.nRef == 0) {
+                memRelease(p.mutexCharge);
+                var i = 0;
+                while (i < p.apRegion.len()) {
+                    if (p.hShm >= 0) {
+                        sysMunmap(p.apRegion[i].addr, p.szRegion);
+                    } else {
+                        memRelease(p.aCharge[i]);
+                    }
+                    i += 1;
+                }
+                p.apRegion = [];
+                memRelease(p.arrayCharge);
+                if (p.hShm >= 0) {
+                    robustClose(p.hShm);
+                    p.hShm = -1;
+                }
+                memRelease(p.charge);
+                pInode.pShmNode = None;
+            }
+        }
+        None => {}
+    }
+}
+
+# The DMS lock has not yet been taken on shm file pShmNode. Attempt to take it now. Return SQLITE_OK if successful, or
+# an SQLite error code otherwise.
+#
+# If the DMS cannot be locked because this is a readonly_shm=1 connection and no other process already holds a lock,
+# return SQLITE_READONLY_CANTINIT and set pShmNode->isUnlocked=1.
+# C: unixLockSharedMemory
+safe func unixLockSharedMemory(pShmNode0: UnixShmNode): int {
+    let pShmNode = pShmNode0;
+    var rc = SQLITE_OK;
+
+    # Use F_GETLK to determine the locks other processes are holding on the DMS byte. If it indicates that another
+    # process is holding a SHARED lock, then this process may also take a SHARED lock and proceed with opening the *-shm
+    # file.
+    #
+    # Or, if no other process is holding any lock, then this process is the first to open it. In this case take an
+    # EXCLUSIVE lock on the DMS byte and truncate the *-shm file to zero bytes in size. Then downgrade to a SHARED lock
+    # on the DMS byte.
+    #
+    # If another process is holding an EXCLUSIVE lock on the DMS byte, return SQLITE_BUSY to the caller (it will try
+    # again). An earlier version of this code attempted the SHARED lock at this point. But this introduced a subtle race
+    # condition: if the process holding EXCLUSIVE failed just before truncating the *-shm file, then this process might
+    # open and use the *-shm file without truncating it. And if the *-shm file has been corrupted by a power failure or
+    # system crash, the database itself may also become corrupt.
+    let lock = Flock();
+    lock.l_start = UNIX_SHM_DMS;
+    lock.l_len = 1;
+    lock.l_type = F_WRLCK;
+    if (sysFcntlLock(pShmNode.hShm, F_GETLK, lock) != 0) {
+        rc = SQLITE_IOERR_LOCK;
+    } else if (lock.l_type == F_UNLCK) {
+        if (pShmNode.isReadonly) {
+            pShmNode.isUnlocked = true;
+            rc = SQLITE_READONLY_CANTINIT;
+        } else {
+            rc = unixShmSystemLock(pShmNode, F_WRLCK, UNIX_SHM_DMS, 1);
+            # The first connection to attach must truncate the -shm file.  We truncate to 3 bytes (an arbitrary small
+            # number, less than the -shm header size) rather than 0 as a system debugging aid, to help detect if a -shm
+            # file truncation is legitimate or is the work or a rogue process.
+            if (rc == SQLITE_OK && robustFtruncate(pShmNode.hShm, 3) != 0) { rc = SQLITE_IOERR_SHMOPEN; }
+        }
+    } else if (lock.l_type == F_WRLCK) {
+        rc = SQLITE_BUSY;
+    }
+
+    if (rc == SQLITE_OK) { rc = unixShmSystemLock(pShmNode, F_RDLCK, UNIX_SHM_DMS, 1); }
+    return rc;
+}
+
+# Open a shared-memory area associated with open database file pDbFd. This particular implementation uses mmapped files.
+#
+# The file used to implement shared-memory is in the same directory as the open database file and has the same name as
+# the open database file with the "-shm" suffix added.  For example, if the database file is "/home/user1/config.db"
+# then the file that is created and mmapped for shared memory will be called "/home/user1/config.db-shm".
+#
+# Another approach to is to use files in /dev/shm or /dev/tmp or an some other tmpfs mount. But if a file in a different
+# directory from the database file is used, then differing access permissions or a chroot() might cause two different
+# processes on the same database to end up using different files for shared memory - meaning that their memory would not
+# really be shared - resulting in database corruption.  Nevertheless, this tmpfs file usage can be enabled at
+# compile-time using -DSQLITE_SHM_DIRECTORY="/dev/shm" or the equivalent.  The use of the SQLITE_SHM_DIRECTORY
+# compile-time option results in an incompatible build of SQLite;  builds of SQLite that with differing
+# SQLITE_SHM_DIRECTORY settings attempt to use the same database file at the same time, database corruption will likely
+# result. The SQLITE_SHM_DIRECTORY compile-time option is considered "unsupported" and may go away in a future SQLite
+# release.
+#
+# When opening a new shared-memory file, if no other instances of that file are currently open, in this process or in
+# other processes, then the file must be truncated to zero length or have its header cleared.
+#
+# If the original database file (pDbFd) is using the "unix-excl" VFS that means that an exclusive lock is held on the
+# database file and that no other processes are able to read or write the database.  In that case, we do not really need
+# shared memory.  No shared memory file is created.  The shared memory will be simulated with heap memory.
+# C: unixOpenSharedMemory
+safe func unixOpenSharedMemory(pDbFd0: UnixFile): int {
+    let pDbFd = pDbFd0;
+    let pInode = inodeOf(pDbFd);
+
+    # Allocate space for the new unixShm object.
+    let nShm = memCharge(SIZEOF_SHM);
+    if (nShm == 0) { return SQLITE_NOMEM; }
+
+    # Check to see if a unixShmNode object already exists. Reuse an existing one if present. Create a new one if
+    # necessary.
+    var rc = SQLITE_OK;
+    if (pInode.pShmNode == None) {
+        rc = unixOpenShmNode(pDbFd, pInode);
+        if (rc != SQLITE_OK && rc != SQLITE_READONLY_CANTINIT) {
+            # C: shm_open_err
+            unixShmPurge(pInode);   # This call frees pShmNode if required
+            memRelease(nShm);
+            return rc;
+        }
+    }
+
+    # Make the new connection a child of the unixShmNode
+    match (pInode.pShmNode) {
+        Some(pShmNode) => {
+            pShmNode.nRef += 1;
+            pDbFd.pShm = Some(UnixShm(pShmNode, nShm));
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Makes the unixShmNode of pInode.
+# C: unixOpenSharedMemory, where pShmNode==0
+safe func unixOpenShmNode(pDbFd: UnixFile, pInode0: UnixInodeInfo): int {
+    let pInode = pInode0;
+    let zBasePath = nameOf(pathOf(pDbFd));
+
+    # Call fstat() to figure out the permissions on the database file. If a new *-shm file is created, an attempt will
+    # be made to create it with the same permissions.
+    let sStat = Stat();   # fstat() info for database file
+    if (sysFstat(pDbFd.h, sStat) != 0) { return SQLITE_IOERR_FSTAT; }
+
+    let nCharge = memCharge(SIZEOF_SHMNODE + 6 + zBasePath.len());
+    if (nCharge == 0) { return SQLITE_NOMEM; }
+    let pShmNode = UnixShmNode(pInode);
+    let zShm = zBasePath + textBytes("-shm");   # Name of the file used for SHM
+    pShmNode.charge = nCharge;
+    pShmNode.zFilename = zShm;
+    pInode.pShmNode = Some(pShmNode);
+    pShmNode.mutexCharge = memCharge(SIZEOF_MUTEX);
+    if (pShmNode.mutexCharge == 0) { return SQLITE_NOMEM; }
+
+    if (!pInode.bProcessLock) {
+        let mode = sStat.st_mode & MODE_PERMISSIONS;
+        if (!uriBoolean(pDbFd.zPath, textBytes("readonly_shm"), false)) {
+            pShmNode.hShm = robustOpen(zShm, O_RDWR | O_CREAT | O_NOFOLLOW, mode);
+        }
+        if (pShmNode.hShm < 0) {
+            pShmNode.hShm = robustOpen(zShm, O_RDONLY | O_NOFOLLOW, mode);
+            if (pShmNode.hShm < 0) { return SQLITE_CANTOPEN; }
+            pShmNode.isReadonly = true;
+        }
+
+        # If this process is running as root, make sure that the SHM file is owned by the same user that owns the
+        # original database.  Otherwise, the original owner will not be able to connect.
+        robustFchown(pShmNode.hShm, sStat.st_uid, sStat.st_gid);
+
+        return unixLockSharedMemory(pShmNode);
+    }
+    return SQLITE_OK;
+}
+
+# This function is called to obtain a pointer to region iRegion of the shared-memory associated with the database file
+# fd. Shared-memory regions are numbered starting from zero. Each shared-memory region is szRegion bytes in size.
+#
+# If an error occurs, an error code is returned and *pp is set to NULL.
+#
+# Otherwise, if the bExtend parameter is 0 and the requested shared-memory region has not been allocated (by any client,
+# including one running in a separate process), then *pp is set to NULL and SQLITE_OK returned. If bExtend is non-zero
+# and the requested shared-memory region has not yet been allocated, it is allocated by this function.
+#
+# If the shared-memory region has already been allocated or is allocated by this call as described above, then it is
+# mapped into this processes address space (if it is not already), *pp is set to point to the mapped memory and
+# SQLITE_OK returned.
+# C: unixShmMap
+safe func unixShmMap(pDbFd: UnixFile, iRegion: int, szRegion: int, bExtend: int, pp0: ShmOut): int {
+    let pp = pp0;
+    var rc = SQLITE_OK;
+
+    # If the shared-memory file has not yet been opened, open it now.
+    if (pDbFd.pShm == None) {
+        rc = unixOpenSharedMemory(pDbFd);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+
+    pp.page = None;
+    match (pDbFd.pShm) {
+        Some(p) => {
+            let pShmNode = p.pShmNode;
+            rc = unixShmGrow(pShmNode, iRegion, szRegion, bExtend);
+            # C: shmpage_out
+            if (pShmNode.apRegion.len() > iRegion) { pp.page = Some(pShmNode.apRegion[iRegion]); }
+            if (pShmNode.isReadonly && rc == SQLITE_OK) { rc = SQLITE_READONLY; }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Maps the regions of the shared memory up to iRegion, if the file has them or bExtend is set.
+# C: unixShmMap, up to shmpage_out
+safe func unixShmGrow(pShmNode0: UnixShmNode, iRegion: int, szRegion: int, bExtend: int): int {
+    let pShmNode = pShmNode0;
+    if (pShmNode.isUnlocked) {
+        let rc = unixLockSharedMemory(pShmNode);
+        if (rc != SQLITE_OK) { return rc; }
+        pShmNode.isUnlocked = false;
+    }
+
+    # Minimum number of regions required to be mapped.
+    let nReqRegion = iRegion + 1;
+
+    if (pShmNode.apRegion.len() < nReqRegion) {
+        let nByte = nReqRegion * szRegion;   # Minimum required file size
+        pShmNode.szRegion = szRegion;
+
+        if (pShmNode.hShm >= 0) {
+            # The requested region is not mapped into this processes address space. Check to see if it has been
+            # allocated (i.e. if the wal-index file is large enough to contain the requested region).
+            let sStat = Stat();
+            if (sysFstat(pShmNode.hShm, sStat) != 0) { return SQLITE_IOERR_SHMSIZE; }
+
+            if (sStat.st_size < nByte) {
+                # The requested memory region does not exist. If bExtend is set to false, exit early. *pp will be set to
+                # NULL and SQLITE_OK returned.
+                if (bExtend == 0) { return SQLITE_OK; }
+
+                # Alternatively, if bExtend is true, extend the file. Do this by writing a single byte to the end of
+                # each (OS) page being allocated or extended. Technically, we need only write to the last page in order
+                # to extend the file. But writing to all new pages forces the OS to allocate them immediately, which
+                # reduces the chances of SIGBUS while accessing the mapped region later on.
+                let pgsz = 4096;
+                let zero = ByteBuf(1);
+                # Write to the last byte of each newly allocated or extended page
+                var iPg = sStat.st_size // pgsz;
+                while (iPg < nByte // pgsz) {
+                    if (seekAndWriteFd(pShmNode.hShm, iPg * pgsz + pgsz - 1, zero, 0, 1, IntOut()) != 1) {
+                        return SQLITE_IOERR_SHMSIZE;
+                    }
+                    iPg += 1;
+                }
+            }
+        }
+
+        # Map the requested memory region into this processes address space.
+        match (memRecharge(pShmNode.arrayCharge, nReqRegion * SIZEOF_PTR)) {
+            None => { return SQLITE_IOERR_NOMEM; }
+            Some(n) => { pShmNode.arrayCharge = n; }
+        }
+        while (pShmNode.apRegion.len() < nReqRegion) {
+            if (pShmNode.hShm >= 0) {
+                let iOfst = szRegion * pShmNode.apRegion.len();
+                let pMem = sysMmapShared(szRegion, !pShmNode.isReadonly, pShmNode.hShm, iOfst);
+                if (pMem == -1) { return SQLITE_IOERR_SHMMAP; }
+                pShmNode.apRegion.push(mappedPage(pMem));
+                pShmNode.aCharge.push(0);
+            } else {
+                let n = memCharge(szRegion);
+                if (n == 0) { return SQLITE_NOMEM; }
+                pShmNode.apRegion.push(ShmPage(ByteBuf(szRegion)));
+                pShmNode.aCharge.push(n);
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Change the lock state for a shared-memory segment.
+#
+# Note that the relationship between SHARED and EXCLUSIVE locks is a little different here than in posix.  In
+# xShmLock(), one can go from unlocked to shared and back or from unlocked to exclusive and back.  But one may not go
+# from shared to exclusive or from exclusive to shared.
+# C: unixShmLock
+safe func unixShmLock(pDbFd: UnixFile, ofst: int, n: int, flags: int): int {
+    match (pDbFd.pShm) {
+        None => { return SQLITE_IOERR_SHMLOCK; }
+        Some(p) => { return unixShmLockOf(p, ofst, n, flags); }
+    }
+}
+
+# C: unixShmLock, with p==pDbFd->pShm
+safe func unixShmLockOf(p0: UnixShm, ofst: int, n: int, flags: int): int {
+    let p = p0;                   # The shared memory being locked
+    let pShmNode = p.pShmNode;    # The underlying file iNode
+    let mask = (1 << (ofst + n)) - (1 << ofst);   # Mask of locks to take or release
+    var rc = SQLITE_OK;
+
+    # Check if there is any work to do. There are three cases:
+    #
+    #    a) An unlock operation where there are locks to unlock,
+    #    b) An shared lock where the requested lock is not already held
+    #    c) An exclusive lock where the requested lock is not already held
+    #
+    # The SQLite core never requests an exclusive lock that it already holds. This is assert()ed below.
+    if ((flags & SQLITE_SHM_UNLOCK) != 0) {
+        if (((p.exclMask | p.sharedMask) & mask) == 0) { return SQLITE_OK; }
+
+        # Case (a) - unlock.
+        #
+        # If this is a SHARED lock being unlocked, it is possible that other clients within this process are holding the
+        # same SHARED lock. In this case the posix lock is not removed from the file-descriptor below.
+        if ((flags & SQLITE_SHM_SHARED) != 0 && pShmNode.aLock[ofst] > 1) {
+            pShmNode.aLock[ofst] -= 1;
+            p.sharedMask = p.sharedMask & (bnot mask);
+            return SQLITE_OK;
+        }
+        rc = unixShmSystemLock(pShmNode, F_UNLCK, ofst + UNIX_SHM_BASE, n);
+        if (rc == SQLITE_OK) {
+            for (ii in ofst..ofst + n) { pShmNode.aLock[ii] = 0; }
+            p.sharedMask = p.sharedMask & (bnot mask);
+            p.exclMask = p.exclMask & (bnot mask);
+        }
+    } else if ((flags & SQLITE_SHM_SHARED) != 0) {
+        if ((p.sharedMask & mask) != 0) { return SQLITE_OK; }
+
+        # Case (b) - a shared lock.
+        if (pShmNode.aLock[ofst] < 0) {
+            # An exclusive lock is held by some other connection. BUSY.
+            rc = SQLITE_BUSY;
+        } else if (pShmNode.aLock[ofst] == 0) {
+            rc = unixShmSystemLock(pShmNode, F_RDLCK, ofst + UNIX_SHM_BASE, n);
+        }
+
+        # Get the local shared locks
+        if (rc == SQLITE_OK) {
+            p.sharedMask = p.sharedMask | mask;
+            pShmNode.aLock[ofst] += 1;
+        }
+    } else {
+        # Case (c) - an exclusive lock.
+        #
+        # Make sure no sibling connections hold locks that will block this lock.  If any do, return SQLITE_BUSY right
+        # away.
+        for (ii in ofst..ofst + n) {
+            if (pShmNode.aLock[ii] != 0) { return SQLITE_BUSY; }
+        }
+
+        # Get the exclusive locks at the system level. Then if successful also update the in-memory values.
+        rc = unixShmSystemLock(pShmNode, F_WRLCK, ofst + UNIX_SHM_BASE, n);
+        if (rc == SQLITE_OK) {
+            p.exclMask = p.exclMask | mask;
+            for (ii in ofst..ofst + n) { pShmNode.aLock[ii] = -1; }
+        }
+    }
+    return rc;
+}
+
+# Close a connection to shared-memory.  Delete the underlying storage if deleteFlag is true.
+#
+# If there is no shared memory associated with the connection then this routine is a harmless no-op.
+# C: unixShmUnmap
+safe func unixShmUnmap(pDbFd0: UnixFile, deleteFlag: int): int {
+    let pDbFd = pDbFd0;
+    match (pDbFd.pShm) {
+        None => { return SQLITE_OK; }
+        Some(p) => {
+            let pShmNode = p.pShmNode;
+
+            # Free the connection p
+            memRelease(p.charge);
+            pDbFd.pShm = None;
+
+            # If pShmNode->nRef has reached 0, then close the underlying shared-memory file, too
+            pShmNode.nRef -= 1;
+            if (pShmNode.nRef == 0) {
+                if (deleteFlag != 0 && pShmNode.hShm >= 0) { sysUnlink(pShmNode.zFilename); }
+                unixShmPurge(pShmNode.pInode);
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# ---- sqlite3_vfs methods
+
+# This division contains the implementation of methods on the sqlite3_vfs object.
+
+# The methods of a VFS of this module. eStyle is how its databases are locked.
+# C: the methods and the pAppData of UNIXVFS
+class UnixVfs implements VfsMethods {
+    pub var eStyle: int = 0;
+
+    new(eStyle: int) { this.eStyle = eStyle; }
+
+    pub modifier func open(pVfs: Sqlite3Vfs, zPath: Option[list[uint8]], pFile: Sqlite3File, flags: int,
+                           pOutFlags: IntOut): int {
+        var r: int = 0;
+        safe { r = unixOpen(pVfs, this.eStyle, zPath, pFile, flags, pOutFlags); }
+        return r;
+    }
+
+    pub modifier func delete(pVfs: Sqlite3Vfs, zPath: list[uint8], dirSync: int): int {
+        var r: int = 0;
+        safe { r = unixDelete(zPath, dirSync); }
+        return r;
+    }
+
+    pub modifier func access(pVfs: Sqlite3Vfs, zPath: list[uint8], flags: int, pResOut: IntOut): int {
+        var r: int = 0;
+        safe { r = unixAccess(zPath, flags, pResOut); }
+        return r;
+    }
+
+    pub modifier func fullPathname(pVfs: Sqlite3Vfs, zPath: list[uint8], nOut: int, zOut: TextOut): int {
+        var r: int = 0;
+        safe { r = unixFullPathname(zPath, nOut, zOut); }
+        return r;
+    }
+
+    pub modifier func randomness(pVfs: Sqlite3Vfs, nBuf: int, zBuf: ByteBuf): int {
+        var r: int = 0;
+        safe { r = unixRandomness(nBuf, zBuf); }
+        return r;
+    }
+
+    # Sleep for a little while.  Return the amount of time slept. The argument is the number of microseconds we want to
+    # sleep. The return value is the number of microseconds of sleep actually requested from the underlying operating
+    # system, a number which might be greater than or equal to the argument, but not less than the argument.
+    # C: unixSleep
+    pub modifier func sleep(pVfs: Sqlite3Vfs, microseconds: int): int {
+        safe { sysNanosleep(microseconds // 1000000, microseconds % 1000000 * 1000); }
+        return microseconds;
+    }
+
+    # Find the current time (in Universal Coordinated Time).  Write the current time and date as a Julian Day number
+    # into *prNow and return 0.  Return 1 if the time and date cannot be found.
+    # C: unixCurrentTime
+    pub modifier func currentTime(pVfs: Sqlite3Vfs, prNow0: FloatOut): int {
+        safe {
+            let prNow = prNow0;
+            prNow.v = ((UNIX_EPOCH + sysTimeMs()) as float) / 86400000.0;
+        }
+        return SQLITE_OK;
+    }
+
+    # The xGetLastError() method is designed to return a better low-level error message when operating-system problems
+    # come up during SQLite operation.  Only the integer return code is currently used.
+    # C: unixGetLastError
+    pub modifier func getLastError(pVfs: Sqlite3Vfs): int {
+        var r: int = 0;
+        safe { r = errno(); }
+        return r;
+    }
+
+    # Find the current time (in Universal Coordinated Time).  Write into *piNow the current time and date as a Julian
+    # Day number times 86_400_000.  In other words, write into *piNow the number of milliseconds since the Julian epoch
+    # of noon in Greenwich on November 24, 4714 B.C according to the proleptic Gregorian calendar.
+    #
+    # On success, return SQLITE_OK.  Return SQLITE_ERROR if the time and date cannot be found.
+    # C: unixCurrentTimeInt64
+    pub modifier func currentTimeInt64(pVfs: Sqlite3Vfs, piNow0: IntOut): int {
+        safe {
+            let piNow = piNow0;
+            piNow.v = UNIX_EPOCH + sysTimeMs();
+        }
+        return SQLITE_OK;
+    }
+}
+
+# 1970-01-01 as a Julian Day number times 86_400_000.
+# C: unixEpoch
+const UNIX_EPOCH: int = 210866760000000;
+
+# Fills in pFile, the file that is open as h. ctrlFlags is zero or more UNIXFILE_* values.
+# C: fillInUnixFile
+safe func fillInUnixFile(p0: UnixFile, eStyle: int, h: int, pId0: Sqlite3File, zFilename: Option[list[uint8]],
+                         ctrlFlags: int): int {
+    let pNew = p0;
+    let pId = pId0;
+    var rc = SQLITE_OK;
+    pNew.h = h;
+    pNew.zPath = match (zFilename) {
+        Some(z) => Some(z),
+        None => None
+    };
+    pNew.ctrlFlags = ctrlFlags;
+    if ((ctrlFlags & UNIXFILE_URI) == 0 || uriBoolean(zFilename, textBytes("psow"), true)) {
+        pNew.ctrlFlags = pNew.ctrlFlags | UNIXFILE_PSOW;
+    }
+    if (pNew.pVfs.zName == textBytes("unix-excl")) { pNew.ctrlFlags = pNew.ctrlFlags | UNIXFILE_EXCL; }
+
+    # No locking occurs in temporary files
+    pNew.eStyle = if ((ctrlFlags & UNIXFILE_NOLOCK) != 0) { STYLE_NOLOCK } else { eStyle };
+
+    if (pNew.eStyle == STYLE_POSIX) {
+        rc = findInodeInfo(pNew);
+        if (rc != SQLITE_OK) {
+            # If an error occurred in findInodeInfo(), close the file descriptor immediately, before releasing the
+            # mutex. findInodeInfo() may fail in two scenarios:
+            #
+            #   (a) A call to fstat() failed.
+            #   (b) A malloc failed.
+            #
+            # Scenario (b) may only occur if the process is holding no other file descriptors open on the same file. If
+            # there were other file descriptors on this file, then no malloc would be required by findInodeInfo(). If
+            # this is the case, it is quite safe to close handle h - as it is guaranteed that no posix locks will be
+            # released by doing so.
+            #
+            # If scenario (a) caused the error then things are not so safe. The implicit assumption here is that if
+            # fstat() fails, things are in such bad shape that dropping a lock or two doesn't matter much.
+            robustClose(h);
+        }
+    } else if (pNew.eStyle == STYLE_DOTLOCK) {
+        # Dotfile locking uses the file path so it needs to be included in the dotlockLockingContext
+        let z = nameOf(pathOf(pNew));
+        pNew.lockFileCharge = memCharge(z.len() + 6);
+        if (pNew.lockFileCharge == 0) {
+            robustClose(h);
+            rc = SQLITE_NOMEM;
+        } else {
+            pNew.zLockFile = z + textBytes(DOTLOCK_SUFFIX);
+        }
+    }
+
+    pNew.lastErrno = 0;
+    if (rc == SQLITE_OK) {
+        pId.pMethods = Some(pNew);
+        verifyDbFile(pNew);
+    }
+    return rc;
+}
+
+# Directories to consider for temp files. The first two are the environment variables SQLITE_TMPDIR and TMPDIR.
+# C: azTempDirs, unixTempFileInit
+var gTempDirs: list[Option[list[uint8]]] = [];
+
+safe func unixTempFileInit(): void {
+    gTempDirs = [
+        sysGetenv("SQLITE_TMPDIR"),
+        sysGetenv("TMPDIR"),
+        Some(textBytes("/var/tmp")),
+        Some(textBytes("/usr/tmp")),
+        Some(textBytes("/tmp")),
+        Some(textBytes("."))
+    ];
+}
+
+# Return the name of a directory in which to put temporary files. If no suitable temporary file directory can be found,
+# return NULL.
+# C: unixTempFileDir
+safe func unixTempFileDir(): Option[list[uint8]] {
+    var i = 0;
+    var zDir = tempDirectory();
+    while (true) {
+        match (zDir) {
+            Some(z) => {
+                let buf = Stat();
+                if (sysStat(z, buf) == 0 && isDir(buf.st_mode) && sysAccess(z, W_OK | X_OK) == 0) { return Some(z); }
+            }
+            None => {}
+        }
+        if (i >= gTempDirs.len()) { break; }
+        zDir = gTempDirs[i];
+        i += 1;
+    }
+    return None;
+}
+
+# r in hexadecimal.
+# C: %llx
+func hex64(r: uint64): list[uint8] {
+    let digits = textBytes("0123456789abcdef");
+    var z: list[uint8] = [];
+    var i = 60;
+    while (i >= 0) {
+        let d = ((r >> i) & 15) as int;
+        if (d != 0 || z.len() > 0 || i == 0) { z.push(digits[d]); }
+        i -= 4;
+    }
+    return z;
+}
+
+# Create a temporary file name in zBuf.  zBuf must be allocated by the calling process and must be big enough to hold at
+# least pVfs->mxPathname bytes.
+# C: unixGetTempname
+safe func unixGetTempname(nBuf: int, zBuf0: TextOut): int {
+    let zBuf = zBuf0;
+    zBuf.z = Some([]);
+    match (unixTempFileDir()) {
+        None => { return SQLITE_IOERR_GETTEMPPATH; }
+        Some(zDir) => {
+            var iLimit = 0;
+            while (true) {
+                let a = randomness(8);
+                var r: uint64 = 0;
+                for (k in 0..8) { r = r | ((a[k] as uint64) << (8 * k)); }
+                let z = nameOf(zDir) + textBytes("/" + SQLITE_TEMP_FILE_PREFIX) + hex64(r);
+                zBuf.z = Some(z);
+                if (z.len() > nBuf - 2 || iLimit > 10) { return SQLITE_ERROR; }
+                iLimit += 1;
+                if (sysAccess(z, F_OK) != 0) { break; }
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Search for an unused file descriptor that was opened on the database file (not a journal or super-journal file)
+# identified by pathname zPath with SQLITE_OPEN_XXX flags matching those passed as the second argument to this function.
+#
+# Such a file descriptor may exist if a database connection was closed but the associated file descriptor could not be
+# closed because some other file descriptor open on the same file is holding a file-lock. Refer to comments in the
+# unixClose() function and the lengthy comment describing "Posix Advisory Locking" at the start of this file for further
+# details. Also, ticket #4018.
+#
+# If a suitable file descriptor is found, then it is returned. If no such file descriptor is located, -1 is returned.
+# C: findReusableFd
+safe func findReusableFd(zPath: list[uint8], flags0: int): Option[UnixUnusedFd] {
+    # A stat() call may fail for various reasons. If this happens, it is almost certain that an open() call on the same
+    # path will also fail. For this reason, if an error occurs in the stat() call here, it is ignored and -1 is
+    # returned. The caller will try to open a new file descriptor on the same path, fail, and return an error to SQLite.
+    #
+    # Even if a subsequent open() call does succeed, the consequences of not searching for a reusable file descriptor
+    # are not dire.
+    let sStat = Stat();
+    if (gInodes.len() == 0 || sysStat(zPath, sStat) != 0) { return None; }
+    match (lookupInode(sStat.st_dev, sStat.st_ino)) {
+        Some(pInode) => {
+            let flags = flags0 & (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE);
+            var i = pInode.aUnused.len() - 1;
+            while (i >= 0) {
+                let p = pInode.aUnused[i];
+                if (p.flags == flags) {
+                    var aRest: list[UnixUnusedFd] = [];
+                    for (j in 0..pInode.aUnused.len()) {
+                        if (j != i) { aRest.push(pInode.aUnused[j]); }
+                    }
+                    pInode.aUnused = aRest;
+                    return Some(p);
+                }
+                i -= 1;
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+# The mode, uid and gid that a new file is given.
+# C: *pMode, *pUid, *pGid
+class FileMode {
+    pub var mode: int = 0;
+    pub var uid: int = 0;
+    pub var gid: int = 0;
+    new() {}
+}
+
+# Find the mode, uid and gid of file zFile.
+# C: getFileMode
+safe func getFileMode(zFile: list[uint8], pOut0: FileMode): int {
+    let pOut = pOut0;
+    let sStat = Stat();
+    if (sysStat(zFile, sStat) != 0) { return SQLITE_IOERR_FSTAT; }
+    pOut.mode = sStat.st_mode & MODE_PERMISSIONS;
+    pOut.uid = sStat.st_uid;
+    pOut.gid = sStat.st_gid;
+    return SQLITE_OK;
+}
+
+# This function is called by unixOpen() to determine the unix permissions to create new files with. If no error occurs,
+# then SQLITE_OK is returned and a value suitable for passing as the third argument to open(2) is written to *pMode. If
+# an IO error occurs, an SQLite error code is returned and the value of *pMode is not modified.
+#
+# In most cases, this routine sets *pMode to 0, which will become an indication to robust_open() to create the file
+# using SQLITE_DEFAULT_FILE_PERMISSIONS adjusted by the umask. But if the file being opened is a WAL or regular journal
+# file, then this function queries the file-system for the permissions on the corresponding database file and sets
+# *pMode to this value. Whenever possible, WAL and journal files are created using the same permissions as the
+# associated database file.
+#
+# If the SQLITE_ENABLE_8_3_NAMES option is enabled, then the original filename is unavailable.  But 8_3_NAMES is only
+# used for FAT filesystems and permissions do not matter there, so just use the default permissions.  In 8_3_NAMES mode,
+# leave *pMode set to zero.
+# C: findCreateFileMode
+safe func findCreateFileMode(zPath: list[uint8], flags: int, pOut0: FileMode): int {
+    let pOut = pOut0;
+    if ((flags & (SQLITE_OPEN_WAL | SQLITE_OPEN_MAIN_JOURNAL)) != 0) {
+        # zPath is a path to a WAL or journal file. The following block derives the path to the associated database file
+        # from zPath. This block handles the following naming conventions:
+        #
+        #   "<path to db>-journal"
+        #   "<path to db>-wal"
+        #   "<path to db>-journalNN"
+        #   "<path to db>-walNN"
+        #
+        # where NN is a decimal number. The NN naming schemes are used by the test_multiplex.c module.
+        #
+        # In normal operation, the journal file name will always contain a '-' character.  However in 8+3 filename mode,
+        # or if a corrupt rollback journal specifies a super-journal with a goofy name, then the '-' might be missing or
+        # the '-' might be the first character in the filename.  In that case, just return SQLITE_OK with *pMode==0.
+        var nDb = strlen30(zPath) - 1;
+        while (nDb > 0 && zPath[nDb] != 0x2e as uint8) {
+            if (zPath[nDb] == 0x2d as uint8) { return getFileMode(zPath[0 : nDb], pOut); }
+            nDb -= 1;
+        }
+    } else if ((flags & SQLITE_OPEN_DELETEONCLOSE) != 0) {
+        pOut.mode = 0x180;   # 0600
+    } else if ((flags & SQLITE_OPEN_URI) != 0) {
+        # If this is a main database file and the file was opened using a URI filename, check for the "modeof"
+        # parameter. If present, interpret its value as a filename and try to copy the mode, uid and gid from that file.
+        match (uriParameterOf(Some(zPath), Some(textBytes("modeof")))) {
+            Some(z) => { return getFileMode(z, pOut); }
+            None => {}
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Open the file zPath.
+#
+# Previously, the SQLite OS layer used three functions in place of this one:
+#
+#     sqlite3OsOpenReadWrite();
+#     sqlite3OsOpenReadOnly();
+#     sqlite3OsOpenExclusive();
+#
+# These calls correspond to the following combinations of flags:
+#
+#     ReadWrite() ->     (READWRITE | CREATE)
+#     ReadOnly()  ->     (READONLY)
+#     OpenExclusive() -> (READWRITE | CREATE | EXCLUSIVE)
+#
+# The old OpenExclusive() accepted a boolean argument - "delFlag". If true, the file was configured to be automatically
+# deleted when the file handle closed. To achieve the same effect using this new interface, add the DELETEONCLOSE flag
+# to those specified above for OpenExclusive().
+# C: unixOpen
+safe func unixOpen(pVfs: Sqlite3Vfs, eStyle: int, zPath: Option[list[uint8]], pFile: Sqlite3File, flags0: int,
+                   pOutFlags0: IntOut): int {
+    let pOutFlags = pOutFlags0;
+    var flags = flags0;
+    let p = UnixFile(pVfs);
+    var fd = -1;                       # File descriptor returned by open()
+    let eType = flags & 0x0FFF00;      # Type of file to open
+    let isExclusive = (flags & SQLITE_OPEN_EXCLUSIVE) != 0;
+    let isDelete = (flags & SQLITE_OPEN_DELETEONCLOSE) != 0;
+    let isCreate = (flags & SQLITE_OPEN_CREATE) != 0;
+    var isReadonly = (flags & SQLITE_OPEN_READONLY) != 0;
+    let isReadWrite = (flags & SQLITE_OPEN_READWRITE) != 0;
+
+    # If creating a super- or main-file journal, this function will open a file-descriptor on the directory too. The
+    # first time unixSync() is called the directory file descriptor will be fsync()ed and close()d.
+    let isNewJrnl = isCreate && (eType == SQLITE_OPEN_SUPER_JOURNAL || eType == SQLITE_OPEN_MAIN_JOURNAL
+                                 || eType == SQLITE_OPEN_WAL);
+
+    # Detect a pid change and reset the PRNG.  There is a race condition here such that two or more threads all trying
+    # to open databases at the same instant might all reset the PRNG.  But multiple resets are harmless.
+    let pid = sysGetpid();
+    if (gRandomnessPid != pid) {
+        gRandomnessPid = pid;
+        reset();
+    }
+
+    var zName: list[uint8] = [];
+    match (zPath) {
+        Some(z) => { zName = z; }
+        None => {
+            # If zName is NULL, the upper layer is requesting a temp file.
+            if (eType != SQLITE_OPEN_MAIN_DB) {
+                let zTmpname = TextOut();
+                let rc = unixGetTempname(pVfs.mxPathname, zTmpname);
+                if (rc != SQLITE_OK) { return rc; }
+                zName = zTmpname.z.unwrap();
+            }
+        }
+    }
+    if (eType == SQLITE_OPEN_MAIN_DB) {
+        match (findReusableFd(zName, flags)) {
+            Some(pUnused) => {
+                fd = pUnused.fd;
+                p.pPreallocatedUnused = Some(pUnused);
+            }
+            None => {
+                let nCharge = memCharge(SIZEOF_UNUSEDFD);
+                if (nCharge == 0) { return SQLITE_NOMEM; }
+                p.pPreallocatedUnused = Some(UnixUnusedFd(nCharge));
+            }
+        }
+    }
+
+    # Determine the value of the flags parameter passed to POSIX function open(). (O_RDONLY is 0.)
+    var openFlags = O_NOFOLLOW;
+    if (isReadWrite) { openFlags = openFlags | O_RDWR; }
+    if (isCreate) { openFlags = openFlags | O_CREAT; }
+    if (isExclusive) { openFlags = openFlags | O_EXCL; }
+
+    if (fd < 0) {
+        let m = FileMode();   # Permissions to create file with, and its user and group
+        var rc = findCreateFileMode(zName, flags, m);
+        if (rc != SQLITE_OK) {
+            # (C returns with p->pPreallocatedUnused allocated, which it leaks: only a URI's modeof can lead here with
+            # one.)
+            return rc;
+        }
+        fd = robustOpen(zName, openFlags, m.mode);
+        if (fd < 0) {
+            if (isNewJrnl && errno() == EACCES && sysAccess(zName, F_OK) != 0) {
+                # If unable to create a journal because the directory is not writable, change the error code to indicate
+                # that.
+                rc = SQLITE_READONLY_DIRECTORY;
+            } else if (errno() != EISDIR && isReadWrite) {
+                # Failed to open the file for read/write access. Try read-only.
+                flags = (flags & (bnot (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE))) | SQLITE_OPEN_READONLY;
+                openFlags = openFlags & (bnot (O_RDWR | O_CREAT));
+                isReadonly = true;
+                match (findReusableFd(zName, flags)) {
+                    Some(pReadonly) => {
+                        fd = pReadonly.fd;
+                        memRelease(pReadonly.charge);
+                    }
+                    None => { fd = robustOpen(zName, openFlags, m.mode); }
+                }
+            }
+        }
+        if (fd < 0) {
+            freeUnused(p);
+            return if (rc == SQLITE_OK) { SQLITE_CANTOPEN } else { rc };
+        }
+
+        # The owner of the rollback journal or WAL file should always be the same as the owner of the database file.
+        # Try to ensure that this is the case.  The chown() system call will be a no-op if the current process lacks
+        # root privileges, be we should at least try.  Without this step, if a root process opens a database file, it
+        # can leave behinds a journal/WAL that is owned by root and hence make the database inaccessible to unprivileged
+        # processes.
+        #
+        # If openMode==0, then that means uid and gid are not set correctly (probably because SQLite is configured to
+        # use 8+3 filename mode) and in that case we do not want to attempt the chown().
+        if (m.mode != 0 && (flags & (SQLITE_OPEN_WAL | SQLITE_OPEN_MAIN_JOURNAL)) != 0) {
+            robustFchown(fd, m.uid, m.gid);
+        }
+    }
+    pOutFlags.v = flags;
+
+    match (p.pPreallocatedUnused) {
+        Some(pUnused) => {
+            pUnused.fd = fd;
+            pUnused.flags = flags & (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE);
+        }
+        None => {}
+    }
+
+    if (isDelete) { sysUnlink(zName); }
+
+    # Set up appropriate ctrlFlags
+    var ctrlFlags = 0;
+    if (isDelete) { ctrlFlags = ctrlFlags | UNIXFILE_DELETE; }
+    if (isReadonly) { ctrlFlags = ctrlFlags | UNIXFILE_RDONLY; }
+    if (eType != SQLITE_OPEN_MAIN_DB) { ctrlFlags = ctrlFlags | UNIXFILE_NOLOCK; }
+    if (isNewJrnl) { ctrlFlags = ctrlFlags | UNIXFILE_DIRSYNC; }
+    if ((flags & SQLITE_OPEN_URI) != 0) { ctrlFlags = ctrlFlags | UNIXFILE_URI; }
+
+    let rc = fillInUnixFile(p, eStyle, fd, pFile, zPath, ctrlFlags);
+    if (rc != SQLITE_OK) { freeUnused(p); }
+    return rc;
+}
+
+# Delete the file at zPath. If the dirSync argument is true, fsync() the directory after deleting the file.
+# C: unixDelete
+safe func unixDelete(zPath: list[uint8], dirSync: int): int {
+    if (sysUnlink(zPath) == -1) {
+        return if (errno() == ENOENT) { SQLITE_IOERR_DELETE_NOENT } else { SQLITE_IOERR_DELETE };
+    }
+    if ((dirSync & 1) != 0) {
+        let fd = openDirectory(zPath);
+        if (fd >= 0) {
+            let rc = if (fullFsync(fd) != 0) { SQLITE_IOERR_DIR_FSYNC } else { SQLITE_OK };
+            robustClose(fd);
+            return rc;
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Test the existence of or access permissions of file zPath. The test performed depends on the value of flags:
+#
+#     SQLITE_ACCESS_EXISTS: Return 1 if the file exists
+#     SQLITE_ACCESS_READWRITE: Return 1 if the file is read and writable.
+#     SQLITE_ACCESS_READONLY: Return 1 if the file is readable.
+#
+# Otherwise return 0.
+# C: unixAccess
+safe func unixAccess(zPath: list[uint8], flags: int, pResOut0: IntOut): int {
+    let pResOut = pResOut0;
+    var ok = false;
+    if (flags == SQLITE_ACCESS_EXISTS) {
+        let buf = Stat();
+        ok = sysStat(zPath, buf) == 0 && (!isReg(buf.st_mode) || buf.st_size > 0);
+    } else {
+        ok = sysAccess(zPath, W_OK | R_OK) == 0;
+    }
+    pResOut.v = if (ok) { 1 } else { 0 };
+    return SQLITE_OK;
+}
+
+# A pathname under construction
+# C: struct DbPath
+class DbPath {
+    pub var rc: int = 0;               # Non-zero following any error
+    pub var nSymlink: int = 0;         # Number of symlinks resolved
+    pub var zOut: list[uint8] = [];    # Write the pathname here (its length is nUsed)
+    pub var nOut: int = 0;             # Bytes of space available to zOut[]
+
+    new(nOut: int) { this.nOut = nOut; }
+}
+
+# Append a single path element to the DbPath under construction
+# C: appendOnePathElement
+safe func appendOnePathElement(pPath0: DbPath, zName: list[uint8]): void {
+    let pPath = pPath0;
+    let nName = zName.len();
+    if (zName[0] == 0x2e as uint8) {
+        if (nName == 1) { return; }
+        if (nName == 2 && zName[1] == 0x2e as uint8) {
+            if (pPath.zOut.len() > 1) {
+                var n = pPath.zOut.len() - 1;
+                while (pPath.zOut[n] != 0x2f as uint8) { n -= 1; }
+                pPath.zOut = pPath.zOut[0 : n];
+            }
+            return;
+        }
+    }
+    let nUsed = pPath.zOut.len();
+    if (nUsed + nName + 2 >= pPath.nOut) {
+        pPath.rc = SQLITE_ERROR;
+        return;
+    }
+    pPath.zOut.push(0x2f as uint8);
+    for (c in zName) { pPath.zOut.push(c); }
+    if (pPath.rc == SQLITE_OK) {
+        let zIn = pPath.zOut;
+        let buf = Stat();
+        if (sysLstat(zIn, buf) != 0) {
+            if (errno() != ENOENT) { pPath.rc = SQLITE_CANTOPEN; }
+        } else if (isLnk(buf.st_mode)) {
+            pPath.nSymlink += 1;
+            if (pPath.nSymlink > SQLITE_MAX_SYMLINK + 1) {
+                pPath.rc = SQLITE_CANTOPEN;
+                return;
+            }
+            match (sysReadlink(zIn, SQLITE_MAX_PATHLEN)) {
+                Some(zLnk) => {
+                    let got = zLnk.len();
+                    if (got == 0 || got >= SQLITE_MAX_PATHLEN) {
+                        pPath.rc = SQLITE_CANTOPEN;
+                        return;
+                    }
+                    pPath.zOut = if (zLnk[0] == 0x2f as uint8) { [] } else { zIn[0 : nUsed] };
+                    appendAllPathElements(pPath, zLnk);
+                }
+                None => { pPath.rc = SQLITE_CANTOPEN; }
+            }
+        }
+    }
+}
+
+# Append all path elements in zPath to the DbPath under construction.
+# C: appendAllPathElements
+safe func appendAllPathElements(pPath: DbPath, zPath: list[uint8]): void {
+    let n = strlen30(zPath);
+    var i = 0;
+    var j = 0;
+    while (i <= n) {
+        while (i < n && zPath[i] != 0x2f as uint8) { i += 1; }
+        if (i > j) { appendOnePathElement(pPath, zPath[j : i]); }
+        i += 1;
+        j = i;
+    }
+}
+
+# Turn a relative pathname into a full pathname. The relative path is stored as a nul-terminated string in the buffer
+# pointed to by zPath.
+#
+# zOut points to a buffer of at least sqlite3_vfs.mxPathname bytes (in this case, MAX_PATHNAME bytes). The full-path is
+# written to this buffer before returning.
+# C: unixFullPathname
+safe func unixFullPathname(zPath: list[uint8], nOut: int, zOut0: TextOut): int {
+    let zOut = zOut0;
+    let path = DbPath(nOut);
+    if (zPath.len() == 0 || zPath[0] != 0x2f as uint8) {
+        match (sysGetcwd()) {
+            Some(zPwd) => { appendAllPathElements(path, zPwd); }
+            None => { return SQLITE_CANTOPEN; }
+        }
+    }
+    appendAllPathElements(path, zPath);
+    zOut.z = Some(path.zOut);
+    if (path.rc != SQLITE_OK || path.zOut.len() < 2) { return SQLITE_CANTOPEN; }
+    if (path.nSymlink != 0) { return SQLITE_OK_SYMLINK; }
+    return SQLITE_OK;
+}
+
+# Write nBuf bytes of random data to the supplied buffer zBuf.
+# C: unixRandomness
+safe func unixRandomness(nBuf: int, zBuf0: ByteBuf): int {
+    let zBuf = zBuf0;
+    fill(edits: zBuf, 0, nBuf, 0);
+    gRandomnessPid = sysGetpid();
+    let fd = robustOpen(textBytes("/dev/urandom"), O_RDONLY, 0);
+    if (fd < 0) {
+        let t = sysTimeMs() // 1000;
+        for (i in 0..12) {
+            if (i >= nBuf) { break; }
+            let b = if (i < 8) { (t >> (8 * i)) & 0xff } else { (gRandomnessPid >> (8 * (i - 8))) & 0xff };
+            putByte(edits: zBuf, i, b);
+        }
+        return 12;
+    }
+    while (sysRead(fd, zBuf, 0, nBuf) < 0 && errno() == EINTR) {}
+    robustClose(fd);
+    return nBuf;
+}
+
+# nByte bytes from the default VFS, for seeding the generator of random numbers.
+# C: sqlite3_randomness, where it calls sqlite3OsRandomness
+safe func vfsRandomness(nByte: int): list[uint8] {
+    let z = ByteBuf(nByte);
+    match (vfsFind(None)) {
+        Some(pVfs) => { osRandomness(pVfs, nByte, z); }
+        None => {}
+    }
+    return z.d;
+}
+
+# The VFSes of this module, once osInit has made them.
+# C: aVfs
+var gVfs: list[Sqlite3Vfs] = [];
+
+# C: UNIXVFS
+safe func unixVfs(zName: string, eStyle: int): Sqlite3Vfs {
+    let v = Sqlite3Vfs(UnixVfs(eStyle));
+    v.iVersion = 3;
+    v.szOsFile = SIZEOF_UNIXFILE;
+    v.mxPathname = MAX_PATHNAME;
+    v.zName = textBytes(zName);
+    v.hasCurrentTimeInt64 = true;
+    return v;
+}
+
+# Initialize the operating system interface.
+#
+# This routine registers all VFS implementations for unix-like operating systems.  This routine, and the
+# sqlite3_os_end() routine that follows, should be the only routines in this file that are visible from other files.
+#
+# This routine is called once during SQLite initialization and by a single thread.  The memory allocation and mutex
+# subsystems have not necessarily been initialized when this routine is called, and so they should not be used.
+#
+# A program calls it before it opens its first database. SQLITE_NOMEM is returned if there is no memory for what passes
+# between the program and the system.
+# C: sqlite3_os_init
+pub safe func osInit(): int {
+    if (!sysInit()) { return SQLITE_NOMEM; }
+    if (gVfs.len() == 0) {
+        gVfs = [
+            unixVfs("unix", STYLE_POSIX),
+            unixVfs("unix-none", STYLE_NOLOCK),
+            unixVfs("unix-dotfile", STYLE_DOTLOCK),
+            unixVfs("unix-excl", STYLE_POSIX)
+        ];
+    }
+
+    # Register all VFSes defined in the aVfs[] array
+    for (i in 0..gVfs.len()) { vfsRegister(gVfs[i], i == 0); }
+
+    # Initialize temp file dir array.
+    unixTempFileInit();
+
+    # C: sqlite3_randomness asks the default VFS (random.c)
+    setOsRandomness(vfsRandomness);
+    return SQLITE_OK;
+}

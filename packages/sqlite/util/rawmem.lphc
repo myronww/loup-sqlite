@@ -1,0 +1,231 @@
+@mode(host.native)
+
+# sqlite.util.rawmem: memory at an address, and the pages of the wal-index, which may be such memory.
+#
+# The port keeps its data in lists (decision 0002). Two things are not lists: what a system call reads or writes
+# (sqlite.os.unixsys), and the wal-index that processes share, which is a file mapped into each of them
+# (sqlite.os.unix). Loup's hosted modes have no pointers, so the loads and stores are inline assembly (decision 0013),
+# for x86-64. A native build runs them; the interpreter imports this module, and stops at the first of them it reaches.
+#
+# A page of the wal-index is a ShmPage: memory at an address if the VFS maps a file, or a ByteBuf if the VFS keeps
+# databases in memory, or if the wal-index is in heap memory (locking_mode=EXCLUSIVE). wal.c's port reads and writes
+# pages through the functions below, whose integers are little-endian, as the machine's are.
+
+from sqlite.util.bytes import (ByteBuf, copy, fill, compare, get2le, put2le, get4le, put4le);
+
+@unsafe("asm: loads one byte of mapped memory")
+pub func load1(p: int): int {
+    var v: int = 0;
+    asm {
+        "movzx eax, byte ptr [rdi]"
+        out: v = "rax"
+        in: "rdi" = p
+        clobbers: ["memory"]
+    }
+    return v;
+}
+
+@unsafe("asm: stores one byte of mapped memory")
+pub func store1(p: int, v: int): void {
+    asm {
+        "mov byte ptr [rdi], sil"
+        in: "rdi" = p, "rsi" = v
+        clobbers: ["memory"]
+    }
+}
+
+# An unsigned 32-bit integer. The load is one instruction, as a load through a volatile u32 * is.
+@unsafe("asm: loads four bytes of mapped memory")
+pub func load4(p: int): int {
+    var v: int = 0;
+    asm {
+        "mov eax, [rdi]"
+        out: v = "rax"
+        in: "rdi" = p
+        clobbers: ["memory"]
+    }
+    return v;
+}
+
+@unsafe("asm: stores four bytes of mapped memory")
+pub func store4(p: int, v: int): void {
+    asm {
+        "mov [rdi], esi"
+        in: "rdi" = p, "rsi" = v
+        clobbers: ["memory"]
+    }
+}
+
+@unsafe("asm: loads eight bytes of mapped memory")
+pub func load8(p: int): int {
+    var v: int = 0;
+    asm {
+        "mov rax, [rdi]"
+        out: v = "rax"
+        in: "rdi" = p
+        clobbers: ["memory"]
+    }
+    return v;
+}
+
+@unsafe("asm: stores eight bytes of mapped memory")
+pub func store8(p: int, v: int): void {
+    asm {
+        "mov [rdi], rsi"
+        in: "rdi" = p, "rsi" = v
+        clobbers: ["memory"]
+    }
+}
+
+# All loads and stores begun before the barrier complete before any load or store begun after it.
+# C: sqlite3MemoryBarrier
+@unsafe("asm: a full memory fence")
+pub func memoryBarrier(): void {
+    asm {
+        "mfence"
+        clobbers: ["memory"]
+    }
+}
+
+# n bytes at address p into b[off].
+# C: memcpy
+pub func loadBytes(edits b: ByteBuf, off: int, p: int, n: int): void {
+    var i = 0;
+    safe {
+        while (i + 8 <= n) {
+            let w = load8(p + i);
+            let j = off + i;
+            b.d[j] = (w & 0xFF) as uint8;
+            b.d[j + 1] = ((w >> 8) & 0xFF) as uint8;
+            b.d[j + 2] = ((w >> 16) & 0xFF) as uint8;
+            b.d[j + 3] = ((w >> 24) & 0xFF) as uint8;
+            b.d[j + 4] = ((w >> 32) & 0xFF) as uint8;
+            b.d[j + 5] = ((w >> 40) & 0xFF) as uint8;
+            b.d[j + 6] = ((w >> 48) & 0xFF) as uint8;
+            b.d[j + 7] = ((w >> 56) & 0xFF) as uint8;
+            i += 8;
+        }
+        while (i < n) {
+            b.d[off + i] = load1(p + i) as uint8;
+            i += 1;
+        }
+    }
+}
+
+# n bytes at b[off] to address p.
+# C: memcpy
+pub func storeBytes(p: int, b: ByteBuf, off: int, n: int): void {
+    var i = 0;
+    while (i + 8 <= n) {
+        let j = off + i;
+        let w = (b.d[j] as int) | ((b.d[j + 1] as int) << 8) | ((b.d[j + 2] as int) << 16)
+                | ((b.d[j + 3] as int) << 24) | ((b.d[j + 4] as int) << 32) | ((b.d[j + 5] as int) << 40)
+                | ((b.d[j + 6] as int) << 48) | ((b.d[j + 7] as int) << 56);
+        store8(p + i, w);
+        i += 8;
+    }
+    while (i < n) {
+        store1(p + i, b.d[off + i] as int);
+        i += 1;
+    }
+}
+
+# ---- The pages of the wal-index
+
+# A page of the wal-index: the memory at addr, or, if addr is 0, buf.
+# C: a volatile u32 *, an element of Wal.apWiData
+pub class ShmPage {
+    pub var addr: int = 0;
+    pub var buf: ByteBuf;
+
+    pub new(buf: ByteBuf) {
+        this.buf = buf;
+    }
+}
+
+# The page of mapped memory at addr.
+pub func mappedPage(addr: int): ShmPage {
+    let p = ShmPage(ByteBuf(0));
+    safe { p.addr = addr; }
+    return p;
+}
+
+# C: a u32 read through a pointer, AtomicLoad
+pub func shmGet4(p: ShmPage, off: int): int {
+    return if (p.addr != 0) { load4(p.addr + off) } else { get4le(p.buf, off) };
+}
+
+# C: a u32 written through a pointer, AtomicStore
+pub func shmPut4(edits p: ShmPage, off: int, v: int): void {
+    if (p.addr != 0) {
+        store4(p.addr + off, v);
+    } else {
+        safe { put4le(edits: p.buf, off, v); }
+    }
+}
+
+# C: a ht_slot read through a pointer
+pub func shmGet2(p: ShmPage, off: int): int {
+    if (p.addr != 0) { return load1(p.addr + off) | (load1(p.addr + off + 1) << 8); }
+    return get2le(p.buf, off);
+}
+
+# C: a ht_slot written through a pointer
+pub func shmPut2(edits p: ShmPage, off: int, v: int): void {
+    if (p.addr != 0) {
+        store1(p.addr + off, v & 0xFF);
+        store1(p.addr + off + 1, (v >> 8) & 0xFF);
+    } else {
+        safe { put2le(edits: p.buf, off, v); }
+    }
+}
+
+# Clears n bytes of p.
+# C: memset(..., 0, n)
+pub func shmClear(edits p: ShmPage, off: int, n: int): void {
+    if (p.addr != 0) {
+        var i = 0;
+        while (i + 8 <= n) {
+            store8(p.addr + off + i, 0);
+            i += 8;
+        }
+        while (i < n) {
+            store1(p.addr + off + i, 0);
+            i += 1;
+        }
+    } else {
+        safe { fill(edits: p.buf, off, n, 0); }
+    }
+}
+
+# n bytes of p into b[at].
+# C: memcpy
+pub func shmRead(edits b: ByteBuf, at: int, p: ShmPage, off: int, n: int): void {
+    if (p.addr != 0) {
+        loadBytes(edits: b, at, p.addr + off, n);
+    } else {
+        copy(edits: b, at, p.buf, off, n);
+    }
+}
+
+# n bytes at b[at] into p.
+# C: memcpy
+pub func shmWrite(edits p: ShmPage, off: int, b: ByteBuf, at: int, n: int): void {
+    if (p.addr != 0) {
+        storeBytes(p.addr + off, b, at, n);
+    } else {
+        safe { copy(edits: p.buf, off, b, at, n); }
+    }
+}
+
+# Whether n bytes of p are those at b[at].
+# C: memcmp
+pub func shmEquals(p: ShmPage, off: int, b: ByteBuf, at: int, n: int): bool {
+    if (p.addr != 0) {
+        for (i in 0..n) {
+            if (load1(p.addr + off + i) != b.d[at + i] as int) { return false; }
+        }
+        return true;
+    }
+    return compare(p.buf, off, b, at, n) == 0;
+}

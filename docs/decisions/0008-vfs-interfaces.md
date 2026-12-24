@@ -34,8 +34,8 @@ table of function pointers to an `interface` with one class per C implementation
    `pNext`, `zName`, `pAppData`), the methods as a `VfsMethods` interface, and a `has` flag for each method C
    allows to be NULL. The registered VFSes are a list linked by `pNext`, as in C.
 4. **Out-parameters are small classes:** `IntOut` (`int *`, `sqlite3_int64 *`), `FloatOut` (`double *`),
-   `TextOut` (a `char *` buffer filled in, or a `char **` set), and `BufOut` (`void **` into a byte buffer: the
-   `ByteBuf` and the offset). Tuples are not used for them, so a class value never passes through tuple
+   `TextOut` (a `char *` buffer filled in, or a `char **` set), `BufOut` (`void **` into a byte buffer: the
+   `ByteBuf` and the offset) and `ShmOut` (a page of shared memory, decision 0013). Tuples are not used for them, so a class value never passes through tuple
    destructuring (loup bug B6).
 5. **File controls** take an `FcntlArg`, which holds what the `void *` points to for each operation: an integer
    (`sqlite3_int64 *`, `int *`), text in or out, or a list of texts (`SQLITE_FCNTL_PRAGMA`). An operation the
@@ -52,8 +52,7 @@ table of function pointers to an `interface` with one class per C implementation
   memjournal.c's `MemJournal` implements `OsFile` only. A journal spills to disk by opening the real file into
   the `Sqlite3File` that holds it (C opens it over the same memory), so a `MemJournal` keeps a link to that
   holder until it closes or spills. The pager and the WAL call only the `sqlite3Os*` wrappers of `sqlite.os.os`.
-- The pager and the b-tree are ported and tested against the memdb VFS before a file-backed VFS exists. The
-  default VFS (`unix`) comes with E03 s2, when loup's file handle is available; until then nothing is
-  registered under that name.
+- The pager and the b-tree were ported and tested against the memdb VFS before a file-backed VFS existed. The
+  default VFS (`unix`) came with E03 s2, on system calls of its own (decision 0013).
 - The mutexes C takes in memdb.c and os.c come with the mutex epic (E04); until then the port is single-threaded,
   and the calls are marked where they go.

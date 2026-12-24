@@ -38,6 +38,11 @@ for f in sql funcs window frames pragma pragmafile pragmaschema pragmacheck prag
     "$BIN" sql "$DIR/$f.cases" > "$OUT/$f.kat"
     echo "wrote tests/data/$f.kat ($(wc -l < "$OUT/$f.kat") lines)"
 done
+# The same on files of the operating system, in /tmp/loup-sqlite-kat.
+for f in unix unixwal unixlink unixlock unixfault; do
+    "$BIN" unix "$DIR/$f.cases" > "$OUT/$f.kat"
+    echo "wrote tests/data/$f.kat ($(wc -l < "$OUT/$f.kat") lines)"
+done
 # The AST oracle (decision 0006): its own amalgamation, patched so that the grammar's actions call the hooks of
 # ast-hooks.h in place of the code generators, built with SQLITE_DEBUG for sqlite3TreeView.
 AST_SRC="$ORACLE/build/sqlite3-ast.c"

@@ -77,3 +77,11 @@ connection closes, `run.py` appends `file size=<n> sha256=<hash>`, and lists any
 `kat/kat.c` includes the amalgamation, so it can call SQLite's internal functions directly. `kat/gen.sh` builds it
 (`build/kat`, about 1.5 minutes) and writes one known-answer file per subcommand to `packages/sqlite/tests/data/`.
 Those files are committed; tests and CI do not need the generator.
+
+`kat unix SCRIPT` runs a script on files of the operating system. `procs.py` runs random scripts in two processes that
+share a database, each of them C or the port, and compares the answers and the files with those of two C processes:
+
+```sh
+(cd oracle/runner && loup build)
+oracle/procs.py oracle/runner/sqlrun
+```

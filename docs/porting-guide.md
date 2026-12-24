@@ -153,10 +153,11 @@ one mutex implementation (decision 0001).
 The VFS is two interfaces of `sqlite.os.os` (decision 0008): `VfsMethods`, the methods of an `Sqlite3Vfs`, and
 `OsFile`, what an open file can do, held by the caller's `Sqlite3File` (`pMethods` is `None` while it is not open).
 Code above the VFS calls only the `os*` wrappers (`osRead`, `osLock`, `osFileControl`, ...), and gets results
-that C returns through pointers in `IntOut`, `FloatOut`, `TextOut` and `BufOut`. Until loup's file handle arrives,
-the pager and the b-tree are tested on the memdb VFS (`sqlite.os.memdb`), and the pager also on `kv`
-(`sqlite.tests.kvfs`, decision 0009), a VFS of named in-memory files that has what memdb lacks: journal files,
-locks that exclude other pagers, and failures on request. `kv` logs every call, and the oracle has the same VFS
+that C returns through pointers in `IntOut`, `FloatOut`, `TextOut`, `BufOut` and `ShmOut`. Files of the operating
+system are the unix VFS's (`sqlite.os.unix`, decision 0013), which runs in native builds only and which a program
+registers with `osInit()`. The pager and the b-tree are tested on the memdb VFS (`sqlite.os.memdb`), and the pager
+also on `kv` (`sqlite.tests.kvfs`, decision 0009), a VFS of named in-memory files that has what memdb lacks: journal
+files, locks that exclude other pagers, and failures on request. `kv` logs every call, and the oracle has the same VFS
 in C, so the pager's tests compare the port's file operations with C's, bytes included.
 
 A function of main.c or pragma.c that a lower layer needs (the pager reads URI parameters) goes in a module that

@@ -1,0 +1,521 @@
+@mode(host.native)
+
+# sqlite.os.unixsys: the system calls of the unix VFS (sqlite.os.unix), for Linux on x86-64.
+#
+# This is what os_unix.c calls the C library for. Loup's standard library has no positioned writes, no fsync, no
+# byte-range locks and no shared memory, so the calls are made to the kernel directly, with inline assembly (decision
+# 0013). They need no C library, and work on both of Loup's native runtimes. The interpreter cannot run them.
+#
+# As in C, a call that fails returns -1 and leaves the reason in errno(). Data cross through a block of mapped memory,
+# as the kernel cannot reach into a list. A call transfers at most IO_MAX bytes: callers loop, as they must after any
+# short read or write. A name ends at its first zero byte.
+#
+# Another processor or another kernel needs its own version of this module and of sqlite.util.rawmem: the numbers of
+# the calls, the values of the flags and the layouts of struct stat and struct flock are those of Linux on x86-64.
+#
+# setSysFault makes a call fail, for tests: C's tests replace system calls through xSetSystemCall.
+
+from sqlite.util.bytes import (ByteBuf, textBytes);
+from sqlite.util.rawmem import (load1, load4, load8, store1, store4, store8, loadBytes, storeBytes);
+
+pub const EPERM: int = 1;
+pub const ENOENT: int = 2;
+pub const EINTR: int = 4;
+pub const EIO: int = 5;
+pub const ENXIO: int = 6;
+pub const EAGAIN: int = 11;
+pub const ENOMEM: int = 12;
+pub const EACCES: int = 13;
+pub const EBUSY: int = 16;
+pub const EEXIST: int = 17;
+pub const EISDIR: int = 21;
+pub const ENOSPC: int = 28;
+pub const ERANGE: int = 34;
+pub const ENOLCK: int = 37;
+pub const ETIMEDOUT: int = 110;
+
+pub const O_RDONLY: int = 0;
+pub const O_RDWR: int = 2;
+pub const O_CREAT: int = 0x40;
+pub const O_EXCL: int = 0x80;
+pub const O_NOFOLLOW: int = 0x20000;
+pub const O_CLOEXEC: int = 0x80000;
+
+pub const F_GETLK: int = 5;
+pub const F_SETLK: int = 6;
+pub const F_OFD_GETLK: int = 36;
+pub const F_OFD_SETLK: int = 37;
+pub const F_RDLCK: int = 0;
+pub const F_WRLCK: int = 1;
+pub const F_UNLCK: int = 2;
+
+pub const F_OK: int = 0;
+pub const X_OK: int = 1;
+pub const W_OK: int = 2;
+pub const R_OK: int = 4;
+
+const PROT_READ: int = 1;
+const PROT_WRITE: int = 2;
+const MAP_SHARED: int = 1;
+const MAP_PRIVATE_ANONYMOUS: int = 0x22;
+
+const SYS_READ: int = 0;
+const SYS_OPEN: int = 2;
+const SYS_CLOSE: int = 3;
+const SYS_STAT: int = 4;
+const SYS_FSTAT: int = 5;
+const SYS_LSTAT: int = 6;
+const SYS_MMAP: int = 9;
+const SYS_MUNMAP: int = 11;
+const SYS_PREAD64: int = 17;
+const SYS_PWRITE64: int = 18;
+const SYS_ACCESS: int = 21;
+const SYS_NANOSLEEP: int = 35;
+const SYS_GETPID: int = 39;
+const SYS_FCNTL: int = 72;
+const SYS_FSYNC: int = 74;
+const SYS_FTRUNCATE: int = 77;
+const SYS_GETCWD: int = 79;
+const SYS_MKDIR: int = 83;
+const SYS_RMDIR: int = 84;
+const SYS_UNLINK: int = 87;
+const SYS_CHDIR: int = 80;
+const SYS_SYMLINK: int = 88;
+const SYS_READLINK: int = 89;
+const SYS_CHMOD: int = 90;
+const SYS_FCHMOD: int = 91;
+const SYS_FCHOWN: int = 93;
+const SYS_UMASK: int = 95;
+const SYS_GETTIMEOFDAY: int = 96;
+const SYS_GETEUID: int = 107;
+const SYS_UTIMES: int = 235;
+
+# The most bytes one call reads or writes.
+pub const IO_MAX: int = 0x20000;
+
+# The block of memory: IO_MAX bytes of data, a name, and a struct.
+const OFF_NAME: int = 0x20000;
+const NAME_MAX: int = 0x2000;
+const OFF_STRUCT: int = 0x22000;
+const BLOCK_SIZE: int = 0x23000;
+
+var gBlock: int = 0;
+var gErrno: int = 0;
+
+# The system call nr. A result from -4095 to -1 is an error.
+@unsafe("asm: a Linux system call, whose pointers are into memory this module maps")
+func syscall(nr: int, a: int, b: int, c: int, d: int, e: int, f: int): int {
+    var r: int = 0;
+    asm {
+        "mov rax, rcx"
+        "syscall"
+        out: r = "rax"
+        in: "rcx" = nr, "rdi" = a, "rsi" = b, "rdx" = c, "r10" = d, "r8" = e, "r9" = f
+        clobbers: ["rcx", "r11", "memory"]
+    }
+    return r;
+}
+
+# The error of the last call that failed.
+# C: errno
+pub safe func errno(): int {
+    return gErrno;
+}
+
+pub safe func setErrno(e: int): void {
+    gErrno = e;
+}
+
+# The result r of a system call as C's library gives it.
+safe func ret(r: int): int {
+    if (r < 0 && r > -4096) {
+        gErrno = -r;
+        return -1;
+    }
+    return r;
+}
+
+# The address of the block, or 0 if there is no memory for it.
+safe func block(): int {
+    if (gBlock == 0) {
+        let p = syscall(SYS_MMAP, 0, BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+        if (p > 0) { gBlock = p; }
+    }
+    return gBlock;
+}
+
+# Maps the block, without which no other call may be made. False if there is no memory for it.
+pub safe func sysInit(): bool {
+    return block() != 0;
+}
+
+# ---- Faults, for tests
+
+var gFaultName: string = "";
+var gFaultAt: int = 0;
+var gFaultCount: int = 0;
+var gFaultErrno: int = 0;
+var gFaultSeen: int = 0;
+
+# Makes calls of zName fail with error e: count of them, the first being the nAt-th from now. nAt 0 ends it.
+# C: xSetSystemCall
+pub safe func setSysFault(zName: string, nAt: int, count: int, e: int): void {
+    gFaultName = zName;
+    gFaultAt = nAt;
+    gFaultCount = count;
+    gFaultErrno = e;
+    gFaultSeen = 0;
+}
+
+# How many calls of the name setSysFault was given were made since.
+pub safe func sysFaultSeen(): int {
+    return gFaultSeen;
+}
+
+var gNoSleep: bool = false;
+
+# Makes sysNanosleep return at once, for tests of what SQLite does while it waits for a lock.
+pub safe func setSysNoSleep(on: bool): void { gNoSleep = on; }
+
+safe func faulty(zName: string): bool {
+    if (gFaultAt == 0 || zName != gFaultName) { return false; }
+    gFaultSeen += 1;
+    if (gFaultSeen >= gFaultAt && gFaultSeen < gFaultAt + gFaultCount) {
+        gErrno = gFaultErrno;
+        return true;
+    }
+    return false;
+}
+
+# ---- The calls
+
+# Puts the name z, up to its terminator, into the block, and returns its address. A name that is too long stays so
+# when it is cut: the kernel's limit is lower.
+safe func nameArg(z: list[uint8]): int {
+    let p = block() + OFF_NAME;
+    var i = 0;
+    while (i < z.len() && i < NAME_MAX - 1 && z[i] != 0 as uint8) {
+        store1(p + i, z[i] as int);
+        i += 1;
+    }
+    store1(p + i, 0);
+    return p;
+}
+
+# C: open
+pub safe func sysOpen(z: list[uint8], flags: int, mode: int): int {
+    if (faulty("open")) { return -1; }
+    return ret(syscall(SYS_OPEN, nameArg(z), flags, mode, 0, 0, 0));
+}
+
+# C: close
+pub safe func sysClose(fd: int): int {
+    if (faulty("close")) { return -1; }
+    return ret(syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0));
+}
+
+# C: access
+pub safe func sysAccess(z: list[uint8], mode: int): int {
+    if (faulty("access")) { return -1; }
+    return ret(syscall(SYS_ACCESS, nameArg(z), mode, 0, 0, 0, 0));
+}
+
+# The current directory, None if it has no name.
+# C: getcwd
+pub safe func sysGetcwd(): Option[list[uint8]] {
+    if (faulty("getcwd")) { return None; }
+    let p = block();
+    let n = ret(syscall(SYS_GETCWD, p, 4096, 0, 0, 0, 0));
+    if (n < 0) { return None; }
+    # Linux gives a directory that cannot be reached from the root a name that does not begin with '/'.
+    if (load1(p) != 0x2f) {
+        gErrno = ENOENT;
+        return None;
+    }
+    return Some(textAtAddr(p, n));
+}
+
+# The bytes at address p, up to a zero byte, at most n of them.
+safe func textAtAddr(p: int, n: int): list[uint8] {
+    var z: list[uint8] = [];
+    var i = 0;
+    while (i < n) {
+        let c = load1(p + i);
+        if (c == 0) { break; }
+        z.push(c as uint8);
+        i += 1;
+    }
+    return z;
+}
+
+# What stat says of a file.
+# C: struct stat
+pub class Stat {
+    pub var st_dev: int = 0;
+    pub var st_ino: int = 0;
+    pub var st_nlink: int = 0;
+    pub var st_mode: int = 0;
+    pub var st_uid: int = 0;
+    pub var st_gid: int = 0;
+    pub var st_size: int = 0;
+    pub var st_blksize: int = 0;
+    pub new() {}
+}
+
+safe func loadStat(rc: int, buf0: Stat): int {
+    let buf = buf0;
+    if (rc == 0) {
+        let p = block() + OFF_STRUCT;
+        buf.st_dev = load8(p);
+        buf.st_ino = load8(p + 8);
+        buf.st_nlink = load8(p + 16);
+        buf.st_mode = load4(p + 24);
+        buf.st_uid = load4(p + 28);
+        buf.st_gid = load4(p + 32);
+        buf.st_size = load8(p + 48);
+        buf.st_blksize = load8(p + 56);
+    }
+    return rc;
+}
+
+# C: stat
+pub safe func sysStat(z: list[uint8], buf: Stat): int {
+    if (faulty("stat")) { return -1; }
+    return loadStat(ret(syscall(SYS_STAT, nameArg(z), block() + OFF_STRUCT, 0, 0, 0, 0)), buf);
+}
+
+# C: fstat
+pub safe func sysFstat(fd: int, buf: Stat): int {
+    if (faulty("fstat")) { return -1; }
+    return loadStat(ret(syscall(SYS_FSTAT, fd, block() + OFF_STRUCT, 0, 0, 0, 0)), buf);
+}
+
+# C: lstat
+pub safe func sysLstat(z: list[uint8], buf: Stat): int {
+    if (faulty("lstat")) { return -1; }
+    return loadStat(ret(syscall(SYS_LSTAT, nameArg(z), block() + OFF_STRUCT, 0, 0, 0, 0)), buf);
+}
+
+# C: S_ISREG, S_ISDIR, S_ISLNK
+pub func isReg(mode: int): bool {
+    return (mode & 0xf000) == 0x8000;
+}
+
+pub func isDir(mode: int): bool {
+    return (mode & 0xf000) == 0x4000;
+}
+
+pub func isLnk(mode: int): bool {
+    return (mode & 0xf000) == 0xa000;
+}
+
+# C: ftruncate
+pub safe func sysFtruncate(fd: int, n: int): int {
+    if (faulty("ftruncate")) { return -1; }
+    return ret(syscall(SYS_FTRUNCATE, fd, n, 0, 0, 0, 0));
+}
+
+# A lock on bytes of a file, from the file's start (l_whence is SEEK_SET). l_len 0 is to the end of the file.
+# C: struct flock
+pub class Flock {
+    pub var l_type: int = 0;
+    pub var l_start: int = 0;
+    pub var l_len: int = 0;
+    pub new() {}
+}
+
+# F_GETLK or F_SETLK. F_GETLK sets l_type to that of a lock in the way of the one asked for, or to F_UNLCK.
+# C: fcntl
+pub safe func sysFcntlLock(fd: int, cmd: int, lock: Flock): int {
+    if (faulty("fcntl")) { return -1; }
+    return fcntlLock(fd, cmd, lock);
+}
+
+# The same, which setSysFault does not make fail: the tests' own locks need that.
+pub safe func fcntlLock(fd: int, cmd: int, lock0: Flock): int {
+    let lock = lock0;
+    let p = block() + OFF_STRUCT;
+    store8(p, lock.l_type & 0xffff);
+    store8(p + 8, lock.l_start);
+    store8(p + 16, lock.l_len);
+    store8(p + 24, 0);
+    let rc = ret(syscall(SYS_FCNTL, fd, cmd, p, 0, 0, 0));
+    if (rc >= 0 && (cmd == F_GETLK || cmd == F_OFD_GETLK)) { lock.l_type = load4(p) & 0xffff; }
+    return rc;
+}
+
+# Reads at most n bytes from where fd is into b[off].
+# C: read
+pub safe func sysRead(fd: int, b0: ByteBuf, off: int, n: int): int {
+    let b = b0;
+    if (faulty("read")) { return -1; }
+    let p = block();
+    let got = ret(syscall(SYS_READ, fd, p, if (n > IO_MAX) { IO_MAX } else { n }, 0, 0, 0));
+    if (got > 0) { loadBytes(edits: b, off, p, got); }
+    return got;
+}
+
+# C: pread
+pub safe func sysPread(fd: int, b0: ByteBuf, off: int, n: int, iOfst: int): int {
+    let b = b0;
+    if (faulty("pread")) { return -1; }
+    let p = block();
+    let got = ret(syscall(SYS_PREAD64, fd, p, if (n > IO_MAX) { IO_MAX } else { n }, iOfst, 0, 0));
+    if (got > 0) { loadBytes(edits: b, off, p, got); }
+    return got;
+}
+
+# C: pwrite
+pub safe func sysPwrite(fd: int, b: ByteBuf, off: int, n0: int, iOfst: int): int {
+    if (faulty("pwrite")) { return -1; }
+    let n = if (n0 > IO_MAX) { IO_MAX } else { n0 };
+    let p = block();
+    storeBytes(p, b, off, n);
+    return ret(syscall(SYS_PWRITE64, fd, p, n, iOfst, 0, 0));
+}
+
+# C: fchmod
+pub safe func sysFchmod(fd: int, mode: int): int {
+    if (faulty("fchmod")) { return -1; }
+    return ret(syscall(SYS_FCHMOD, fd, mode, 0, 0, 0, 0));
+}
+
+# C: fchown
+pub safe func sysFchown(fd: int, uid: int, gid: int): int {
+    if (faulty("fchown")) { return -1; }
+    return ret(syscall(SYS_FCHOWN, fd, uid, gid, 0, 0, 0));
+}
+
+# C: geteuid
+pub safe func sysGeteuid(): int {
+    return syscall(SYS_GETEUID, 0, 0, 0, 0, 0, 0);
+}
+
+# C: getpid
+pub safe func sysGetpid(): int {
+    return syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0);
+}
+
+# C: unlink
+pub safe func sysUnlink(z: list[uint8]): int {
+    if (faulty("unlink")) { return -1; }
+    return ret(syscall(SYS_UNLINK, nameArg(z), 0, 0, 0, 0, 0));
+}
+
+# C: mkdir
+pub safe func sysMkdir(z: list[uint8], mode: int): int {
+    if (faulty("mkdir")) { return -1; }
+    return ret(syscall(SYS_MKDIR, nameArg(z), mode, 0, 0, 0, 0));
+}
+
+# C: rmdir
+pub safe func sysRmdir(z: list[uint8]): int {
+    if (faulty("rmdir")) { return -1; }
+    return ret(syscall(SYS_RMDIR, nameArg(z), 0, 0, 0, 0, 0));
+}
+
+# Sets the times of a file to now.
+# C: utimes(z, NULL)
+pub safe func sysUtimes(z: list[uint8]): int {
+    return ret(syscall(SYS_UTIMES, nameArg(z), 0, 0, 0, 0, 0));
+}
+
+# C: fsync
+pub safe func sysFsync(fd: int): int {
+    if (faulty("fsync")) { return -1; }
+    return ret(syscall(SYS_FSYNC, fd, 0, 0, 0, 0, 0));
+}
+
+# What the symbolic link z holds, at most n bytes of it. None on an error.
+# C: readlink
+pub safe func sysReadlink(z: list[uint8], n: int): Option[list[uint8]] {
+    if (faulty("readlink")) { return None; }
+    let p = block();
+    let got = ret(syscall(SYS_READLINK, nameArg(z), p, n, 0, 0, 0));
+    if (got < 0) { return None; }
+    return Some(textAtAddr(p, got));
+}
+
+# Maps n bytes of the file fd at iOfst, shared with the other processes that map them. -1 on an error.
+# C: mmap
+pub safe func sysMmapShared(n: int, bWrite: bool, fd: int, iOfst: int): int {
+    if (faulty("mmap")) { return -1; }
+    let prot = if (bWrite) { PROT_READ | PROT_WRITE } else { PROT_READ };
+    return ret(syscall(SYS_MMAP, 0, n, prot, MAP_SHARED, fd, iOfst));
+}
+
+# C: munmap
+pub safe func sysMunmap(p: int, n: int): int {
+    return ret(syscall(SYS_MUNMAP, p, n, 0, 0, 0, 0));
+}
+
+# Sleeps, less if a signal comes.
+# C: nanosleep
+pub safe func sysNanosleep(sec: int, nsec: int): int {
+    if (gNoSleep) { return 0; }
+    let p = block() + OFF_STRUCT;
+    store8(p, sec);
+    store8(p + 8, nsec);
+    return ret(syscall(SYS_NANOSLEEP, p, 0, 0, 0, 0, 0));
+}
+
+# The milliseconds since 1970-01-01 00:00:00 UTC.
+# C: gettimeofday
+pub safe func sysTimeMs(): int {
+    let p = block() + OFF_STRUCT;
+    syscall(SYS_GETTIMEOFDAY, p, 0, 0, 0, 0, 0);
+    return 1000 * load8(p) + load8(p + 8) // 1000;
+}
+
+# The value of an environment variable when the process began.
+# C: getenv (Loup's system.env is not there in native builds)
+pub safe func sysGetenv(zName: string): Option[list[uint8]] {
+    let fd = ret(syscall(SYS_OPEN, nameArg(textBytes("/proc/self/environ")), O_RDONLY | O_CLOEXEC, 0, 0, 0, 0));
+    if (fd < 0) { return None; }
+    let key = textBytes(zName + "=");
+    let p = block();
+    var rOut: Option[list[uint8]] = None;
+    var line: list[uint8] = [];
+    while (rOut == None) {
+        let got = ret(syscall(SYS_READ, fd, p, IO_MAX, 0, 0, 0));
+        if (got <= 0) { break; }
+        for (i in 0..got) {
+            let c = load1(p + i);
+            if (c != 0) {
+                line.push(c as uint8);
+                continue;
+            }
+            if (rOut == None && line.len() >= key.len() && line[0 : key.len()] == key) {
+                rOut = Some(line[key.len() : line.len()]);
+            }
+            line = [];
+        }
+    }
+    syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0);
+    return rOut;
+}
+
+# ---- What only the tests need
+
+# C: chdir
+pub safe func sysChdir(z: list[uint8]): int {
+    return ret(syscall(SYS_CHDIR, nameArg(z), 0, 0, 0, 0, 0));
+}
+
+# C: symlink
+pub safe func sysSymlink(zTarget: list[uint8], z: list[uint8]): int {
+    let p = block();
+    for (i in 0..zTarget.len()) { store1(p + i, zTarget[i] as int); }
+    store1(p + zTarget.len(), 0);
+    return ret(syscall(SYS_SYMLINK, p, nameArg(z), 0, 0, 0, 0));
+}
+
+# C: chmod
+pub safe func sysChmod(z: list[uint8], mode: int): int {
+    return ret(syscall(SYS_CHMOD, nameArg(z), mode, 0, 0, 0, 0));
+}
+
+# C: umask
+pub safe func sysUmask(mode: int): int {
+    return syscall(SYS_UMASK, mode, 0, 0, 0, 0, 0);
+}

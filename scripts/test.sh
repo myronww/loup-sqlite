@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run every loup-sqlite gate: type-check the package, run its tests (interpreted and native), rerun the platform
-# probes, and check the oracle's goldens against reference SQLite (when oracle/build.sh has run).
+# probes, check the oracle's goldens against reference SQLite (when oracle/build.sh has run), and run C SQLite and the
+# port on one database (when oracle/kat/gen.sh has run).
 #
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
@@ -69,6 +70,15 @@ if [[ "${1:-}" != "--unit" ]]; then
         python3 "$ROOT/oracle/run.py" check || fail=1
     else
         echo "skipped: oracle not built (run oracle/build.sh)"
+    fi
+fi
+
+if [[ "${1:-}" != "--unit" ]]; then
+    step "C SQLite and the port on one database (oracle/procs.py)"
+    if [[ -x "$ROOT/oracle/build/kat" ]]; then
+        (cd "$ROOT/oracle/runner" && "$LOUP" build >/dev/null) && python3 "$ROOT/oracle/procs.py" "$ROOT/oracle/runner/sqlrun" || fail=1
+    else
+        echo "skipped: no known-answer program (run oracle/kat/gen.sh)"
     fi
 fi
 

@@ -6,6 +6,9 @@ separate compilers. This script copies each packages/sqlite/tests/*_test.lpscr i
 host.dual module with public test functions, generates a native main that calls every test_* function, builds it
 with `loup build`, and runs it from packages/sqlite (tests read tests/data/ relative to it).
 
+The tests of packages/sqlite/tests/native/ run here only: they need what the interpreter lacks, the system calls of
+the unix VFS.
+
 Test files must therefore also be valid host.dual: declarations only at module scope.
 
     python3 scripts/native-tests.py         # exit 0 when every test passes natively
@@ -29,7 +32,7 @@ def main() -> int:
         shutil.rmtree(WORK)
     MODS.mkdir(parents=True)
     tests = []  # (module, function)
-    for src in sorted((PKG / "tests").glob("*_test.lpscr")):
+    for src in sorted((PKG / "tests").glob("*_test.lpscr")) + sorted((PKG / "tests" / "native").glob("*_test.lpscr")):
         text = src.read_text()
         text = re.sub(r"^@mode\(host\.scripted\)", "@mode(host.dual)", text, count=1, flags=re.M)
         text = re.sub(r"^func (test_\w+)\(\): void", r"pub func \1(): void", text, flags=re.M)
