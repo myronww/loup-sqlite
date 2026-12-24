@@ -20,8 +20,8 @@ byte lists and reference counting.
 3. **A pointer that SQLite only keeps is an object** that implements `DataPtr` (`sqlite.db`): client data, pointer
    values, auxiliary data. Its `reveal()` hands the object to the module that knows its class, as Loup has no
    downcast.
-4. **Bytes given to SQLite** come in two forms. The simple functions (`bindText`, `resultBlob`, ...) take a list, which is
-   C's `SQLITE_TRANSIENT`. The `64` functions take a `ByteBuf`, an offset, a length and an `Xdel`: static, transient or
+4. **Bytes given to SQLite** come in two forms. `bindText`, `bindText16` and `bindBlob` take a list, which is
+   C's `SQLITE_TRANSIENT`. The `64` and result functions take a `ByteBuf`, an offset, a length and an `Xdel`: static, transient or
    a function, with C's meanings.
 5. **Bytes that SQLite gives** are a list. It has no terminator, and its length replaces the `*_bytes` call, which
    exists all the same because it converts the value. UTF-16 is a list of bytes, little-endian, the machine's order.
