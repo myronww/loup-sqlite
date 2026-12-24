@@ -1,0 +1,195 @@
+@mode(host.native)
+
+# SQL functions and collations written in Loup, in the idiomatic layer (E24 s3, decision 0015).
+
+from sqlite.consts import (SQLITE_UTF8, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY);
+from sqlite.api.extend import (FunctionImpl, createFunction, createCollationV2);
+from sqlite.client.core import (Core, check, callbackThrew);
+from sqlite.client.value import (Value, valueOfMem, decodeText);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes, get4, put4);
+from sqlite.vdbe.vdbeapi import (resultNull, resultInt64, resultDouble, resultText, resultBlob, resultError,
+                                 resultErrorNomem, aggregateContext);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem, xdelTransient);
+
+safe func setResult(pCtx: Sqlite3Context, x: Value): void {
+    match x {
+        Value.Null => { resultNull(pCtx); }
+        Value.Integer(v) => { resultInt64(pCtx, v); }
+        Value.Real(v) => { resultDouble(pCtx, v); }
+        Value.Text(v) => {
+            let z = textBytes(v);
+            resultText(pCtx, Some(fromList(z)), 0, z.len(), xdelTransient());
+        }
+        Value.Blob(v) => { resultBlob(pCtx, Some(fromList(v)), 0, v.len(), xdelTransient()); }
+    }
+}
+
+safe func setThrown(c: Core, pCtx: Sqlite3Context, e: Exception): void {
+    callbackThrew(c, e);
+    let z = textBytes(e.message);
+    resultError(pCtx, Some(fromList(z)), 0, z.len());
+}
+
+safe func valuesOf(argc: int, argv: list[Mem]): list[Value] {
+    var a: list[Value] = [];
+    for (i in 0..argc) { a.push(valueOfMem(argv[i])); }
+    return a;
+}
+
+func functionFlags(deterministic: bool, directOnly: bool): int {
+    var flags = SQLITE_UTF8;
+    if (deterministic) { flags = flags | SQLITE_DETERMINISTIC; }
+    if (directOnly) { flags = flags | SQLITE_DIRECTONLY; }
+    return flags;
+}
+
+pub func defineFunction(c0: Core, name: string, nArg: int, f0: fn(list[Value]): Value, deterministic: bool,
+                        directOnly: bool): void {
+    let c = c0;
+    let f = f0;
+    let impl = FunctionImpl();
+    safe {
+        impl.setFunc(func(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+            safe {
+                try {
+                    setResult(pCtx, f(valuesOf(argc, argv)));
+                } catch (Exception as e) {
+                    setThrown(c, pCtx, e);
+                }
+            }
+        });
+        check(c, createFunction(c.handle(), textBytes(name), nArg, functionFlags(deterministic, directOnly), impl));
+    }
+}
+
+pub func dropFunction(c: Core, name: string, nArg: int): void {
+    safe { check(c, createFunction(c.handle(), textBytes(name), nArg, SQLITE_UTF8, FunctionImpl())); }
+}
+
+# The states of the groups that an aggregate is working on. SQLite keeps four bytes for each group, which hold the
+# state's key here: 0 before the group's first row.
+class Groups[S] {
+    pub var states: dict[int, S] = {};
+    pub var lastKey: int = 0;
+
+    pub new() {}
+}
+
+# The state of the group of pCtx, that of `initial` if it has none yet. None if there is no memory.
+safe func groupKey[S](g0: Groups[S], pCtx: Sqlite3Context, initial: fn(): S): Option[int] {
+    let g = g0;
+    match (aggregateContext(pCtx, 4)) {
+        Some(z0) => {
+            let z = z0;
+            var key = get4(z, 0);
+            if (key == 0) {
+                let first = initial();
+                g.lastKey += 1;
+                key = g.lastKey;
+                g.states[key] = first;
+                put4(edits: z, 0, key);
+            }
+            return Some(key);
+        }
+        None => { return None; }
+    }
+}
+
+# One of the callbacks that take a row: `step` adds it to the state of its group, `inverse` takes it out.
+func rowCallback[S](c0: Core, g0: Groups[S], initial0: fn(): S, f0: fn(S, list[Value]): S):
+        fn(Sqlite3Context, int, list[Mem]): void {
+    let c = c0;
+    let g = g0;
+    let initial = initial0;
+    let f = f0;
+    return func(pCtx: Sqlite3Context, argc: int, argv: list[Mem]): void {
+        safe {
+            try {
+                match (groupKey(g, pCtx, initial)) {
+                    Some(key) => { g.states[key] = f(g.states[key], valuesOf(argc, argv)); }
+                    None => { resultErrorNomem(pCtx); }
+                }
+            } catch (Exception as e) {
+                setThrown(c, pCtx, e);
+            }
+        }
+    };
+}
+
+# One of the callbacks that give a result: that of the group, after which its state goes, or that of the rows now in a
+# window.
+func resultCallback[S](c0: Core, g0: Groups[S], initial0: fn(): S, f0: fn(S): Value, last: bool):
+        fn(Sqlite3Context): void {
+    let c = c0;
+    let g = g0;
+    let initial = initial0;
+    let f = f0;
+    return func(pCtx: Sqlite3Context): void {
+        safe {
+            try {
+                # Asking for no bytes makes none: a group without rows has no state
+                var key = 0;
+                match (aggregateContext(pCtx, 0)) {
+                    Some(z) => { key = get4(z, 0); }
+                    None => {}
+                }
+                if (key == 0) {
+                    setResult(pCtx, f(initial()));
+                } else {
+                    let state = g.states[key];
+                    if (last) { g.states.remove(key); }
+                    setResult(pCtx, f(state));
+                }
+            } catch (Exception as e) {
+                setThrown(c, pCtx, e);
+            }
+        }
+    };
+}
+
+pub func defineAggregate[S](c: Core, name: string, nArg: int, initial: fn(): S, step: fn(S, list[Value]): S,
+                            finish: fn(S): Value, inverse: Option[fn(S, list[Value]): S], deterministic: bool,
+                            directOnly: bool): void {
+    let g = Groups[S]();
+    let impl = FunctionImpl();
+    safe {
+        impl.setStep(rowCallback(c, g, initial, step));
+        impl.setFinal(resultCallback(c, g, initial, finish, true));
+        match (inverse) {
+            Some(f) => {
+                impl.setInverse(rowCallback(c, g, initial, f));
+                impl.setValue(resultCallback(c, g, initial, finish, false));
+            }
+            None => {}
+        }
+        check(c, createFunction(c.handle(), textBytes(name), nArg, functionFlags(deterministic, directOnly), impl));
+    }
+}
+
+func noDestroy(): void {}
+
+func compareNothing(n1: int, z1: ByteBuf, i1: int, n2: int, z2: ByteBuf, i2: int): int {
+    return 0;
+}
+
+pub func defineCollation(c0: Core, name: string, compare0: fn(string, string): int): void {
+    let c = c0;
+    let compare = compare0;
+    let xCompare = func(n1: int, z1: ByteBuf, i1: int, n2: int, z2: ByteBuf, i2: int): int {
+        try {
+            return compare(decodeText(z1.d[i1 : i1 + n1]), decodeText(z2.d[i2 : i2 + n2]));
+        } catch (Exception as e) {
+            # A comparison cannot fail in SQLite: the call throws this when the statement has given its next row
+            safe { callbackThrew(c, e); }
+            return 0;
+        }
+    };
+    safe { check(c, createCollationV2(c.handle(), textBytes(name), SQLITE_UTF8, xCompare, true, noDestroy, false)); }
+}
+
+pub func dropCollation(c: Core, name: string): void {
+    safe {
+        check(c, createCollationV2(c.handle(), textBytes(name), SQLITE_UTF8, compareNothing, false, noDestroy, false));
+    }
+}

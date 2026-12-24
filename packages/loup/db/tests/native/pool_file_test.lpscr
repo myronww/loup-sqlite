@@ -1,0 +1,129 @@
+@mode(host.scripted)
+
+# The pool of loup.db with several connections to one SQLite database, a file in /tmp. These tests are run by
+# scripts/native-tests.py only: the interpreter cannot make system calls, and it runs a task to its end where the task is
+# spawned.
+
+from core.time import (Duration, Instant, sleep);
+from debug.assert import (expectEq);
+from loup.db import (Pool, Transaction, DbError, DbErrorKind);
+from loup.db.sqlite import (registerSqlite);
+from sqlite.client.database import (Database);
+from sqlite.os.os import (vfsFind, osDelete);
+from sqlite.util.bytes import (textBytes);
+
+func removeFiles(path: string): void {
+    # Opening any database registers the VFS
+    Database.memory().close();
+    safe {
+        let p = vfsFind(None).unwrap();
+        for (end in ["", "-wal", "-shm", "-journal"]) { osDelete(p, textBytes(path + end), 0); }
+    }
+}
+
+async func table(path: string, params: string, maxSize: int): Task[Pool] {
+    registerSqlite();
+    removeFiles(path);
+    let pool = await Pool.connect("sqlite://" + path + params, maxSize);
+    await pool.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n)");
+    await pool.execute("INSERT INTO t VALUES (1, 0)");
+    return pool;
+}
+
+async func number(pool: Pool, sql: string): Task[int] {
+    return (await pool.query(sql))[0].at(0).asInt();
+}
+
+# Reads, waits so that other tasks can run, and writes what it read plus one: an update is lost if two of these overlap.
+async func addOne(pool: Pool, ms: int): Task[int] {
+    return await pool.transaction(async func(tx: Transaction): int {
+        let n = (await tx.query("SELECT n FROM t WHERE id = 1"))[0]["n"].asInt();
+        await sleep(Duration.ofMillis(ms));
+        await tx.execute("UPDATE t SET n = $1 WHERE id = 1", [n + 1]);
+        return n;
+    });
+}
+
+async func test_pool_transactions_side_by_side(): Task[void] {
+    let pool = await table("/tmp/loup-db-pool-a.db", "", 4);
+    expectEq(pool.maxSize(), 4, "size");
+    await group {
+        for (_ in 0..10) { spawn addOne(pool, 3); }
+    }
+    expectEq(await number(pool, "SELECT n FROM t"), 10, "no update was lost");
+    await pool.close();
+    removeFiles("/tmp/loup-db-pool-a.db");
+}
+
+# A task that waits for a lock lets others run: here, the one that holds it.
+async func test_pool_busy(): Task[void] {
+    let pool = await table("/tmp/loup-db-pool-b.db", "?busy_timeout=60", 2);
+    var told = "nothing";
+    await pool.transaction(async func(tx: Transaction): int {
+        nonlocal told;
+        await tx.execute("UPDATE t SET n = 5");
+        let started = Instant.now();
+        try {
+            await pool.execute("UPDATE t SET n = 6");
+        } catch (DbError as e) {
+            told = if (e.kind == DbErrorKind.Busy) { e.message } else { "another error" };
+        }
+        let took = (Instant.now() - started).toMillis();
+        expectEq(took >= 20 && took < 5000, true, "it waited");
+        return 0;
+    });
+    expectEq(told, "database is locked", "busy");
+    expectEq(await number(pool, "SELECT n FROM t"), 5, "one of them");
+    await pool.close();
+    removeFiles("/tmp/loup-db-pool-b.db");
+}
+
+async func failSoon(): Task[int] {
+    await sleep(Duration.ofMillis(10));
+    throw ValueError("a sibling failed");
+}
+
+# A transaction whose task is cancelled is rolled back, and its connection goes back to the pool.
+async func test_pool_cancelled(): Task[void] {
+    let pool = await table("/tmp/loup-db-pool-c.db", "", 1);
+    var told = "nothing";
+    try {
+        await group {
+            spawn addOne(pool, 5000);
+            spawn failSoon();
+        }
+    } catch (ValueError as e) {
+        told = e.message;
+    }
+    expectEq(told, "a sibling failed", "the group failed");
+    expectEq(await number(pool, "SELECT n FROM t"), 0, "nothing was written");
+    expectEq(await addOne(pool, 0), 0, "and it can go on");
+    await pool.close();
+    removeFiles("/tmp/loup-db-pool-c.db");
+}
+
+async func test_pool_urls(): Task[void] {
+    let pool = await table("/tmp/loup db pool.db", "", 2);
+    await pool.close();
+    let ro = await Pool.connect("sqlite:///tmp/loup%20db%20pool.db?mode=ro");
+    expectEq(await number(ro, "SELECT count(*) FROM t"), 1, "a name with spaces");
+    expectEq(await ro.transaction(async func(tx: Transaction): int {
+        return (await tx.query("SELECT 7"))[0].at(0).asInt();
+    }), 7, "a transaction that only reads");
+    var kind = "nothing";
+    try {
+        await ro.execute("DELETE FROM t");
+    } catch (DbError as e) {
+        kind = e.message;
+    }
+    expectEq(kind, "attempt to write a readonly database", "readonly");
+    await ro.close();
+    removeFiles("/tmp/loup db pool.db");
+    kind = "nothing";
+    try {
+        await Pool.connect("sqlite:/tmp/loup-db-nope.db?mode=rw");
+    } catch (DbError as e) {
+        kind = if (e.kind == DbErrorKind.Connection) { e.message } else { "another error" };
+    }
+    expectEq(kind, "unable to open database file", "no file");
+}

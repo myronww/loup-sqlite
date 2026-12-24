@@ -1,0 +1,153 @@
+@mode(host.scripted)
+
+# The pool of loup.db with the SQLite driver, on databases in memory: one connection. tests/native/pool_file_test.lpscr
+# has several.
+
+from debug.assert import (expectEq);
+from loup.db import (Pool, Transaction, DbValue, DbError, DbErrorKind);
+from loup.db.sqlite import (registerSqlite);
+
+func kindName(k: DbErrorKind): string {
+    return match k {
+        DbErrorKind.Busy => "busy",
+        DbErrorKind.Constraint => "constraint",
+        DbErrorKind.Connection => "connection",
+        DbErrorKind.Type => "type",
+        DbErrorKind.Usage => "usage",
+        DbErrorKind.Database => "database",
+    };
+}
+
+async func thrown(f: func(): Task[int]): Task[string] {
+    try {
+        await f();
+    } catch (DbError as e) {
+        return kindName(e.kind) + " " + str(e.code) + ": " + e.message;
+    } catch (Exception as e) {
+        return "other: " + e.message;
+    }
+    return "nothing";
+}
+
+async func users(): Task[Pool] {
+    registerSqlite();
+    let pool = await Pool.connect("sqlite::memory:");
+    await pool.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, active)");
+    await pool.execute("INSERT INTO users(name, active) VALUES ('Ada', 1), ('Bob', 0), ('Cy', 1)");
+    return pool;
+}
+
+async func test_query(): Task[void] {
+    let pool = await users();
+    expectEq(pool.maxSize(), 1, "a database in memory has one connection");
+    let rows = await pool.query("SELECT id, name FROM users WHERE active = $1 ORDER BY id", [true]);
+    expectEq(rows.len(), 2, "rows");
+    var s = "";
+    for (row in rows) { s = s + i"{$ row.get("id") $}={$ row["name"] $};"; }
+    expectEq(s, "1=Ada;3=Cy;", "values");
+    expectEq(rows[0].at(1).asText() + rows[0].columns()[1] + str(rows[0].len()), "Adaname2", "by position");
+    let z = await pool.query("SELECT $1 a, $2 b, $3 c, $4 d, $5 e", [1.5, None, DbValue.Blob([1, 2]), "x", Some(7)]);
+    expectEq(z[0]["a"].asFloat(), 1.5, "real");
+    expectEq(z[0]["b"].isNull(), true, "null");
+    expectEq(z[0]["c"].asBlob().len(), 2, "blob");
+    expectEq(z[0]["d"].asText(), "x", "text");
+    expectEq(z[0]["e"].asInt(), 7, "option");
+    expectEq(await pool.execute("UPDATE users SET active = 0"), 3, "changes");
+    await pool.close();
+}
+
+# For SQLite `$2` is a name: its number is that of its first use.
+async func test_parameters_by_number(): Task[void] {
+    let pool = await users();
+    let r = (await pool.query("SELECT $2 a, $1 b, $2 c", ["one", "two"]))[0];
+    expectEq(r["a"].asText() + r["b"].asText() + r["c"].asText(), "twoonetwo", "order");
+    expectEq((await pool.query("SELECT ? || ?", ["a", "b"]))[0].at(0).asText(), "ab", "without numbers");
+    expectEq(await thrown(async func(): int { return await pool.execute("SELECT $1, $3", [1, 2]); }),
+             "usage 0: parameter 3 has no value: 2 given", "too few");
+    expectEq(await thrown(async func(): int { return await pool.execute("SELECT $1", [1, 2]); }),
+             "usage 0: the statement has no parameter $2", "too many");
+    expectEq(await thrown(async func(): int { return await pool.execute("SELECT :x", [1]); }),
+             "usage 0: the parameters of loup.db are $1, $2, ...: not :x", "another name");
+    let words: list[string] = ["x"];
+    expectEq(await thrown(async func(): int { return await pool.execute("SELECT $1", [words]); }),
+             "type 0: a parameter is an integer, a float, a bool, a string, None or a DbValue (DbValue.Blob for bytes)",
+             "a list");
+    await pool.close();
+}
+
+async func test_errors(): Task[void] {
+    let pool = await users();
+    expectEq(await thrown(async func(): int { return await pool.execute("INSERT INTO users(name) VALUES ('Ada')"); }),
+             "constraint 2067: UNIQUE constraint failed: users.name", "constraint");
+    expectEq(await thrown(async func(): int { return await pool.execute("SELEC 1"); }),
+             "database 1: near \"SELEC\": syntax error", "syntax");
+    expectEq(await thrown(async func(): int { return (await pool.query("SELECT 'x'"))[0].at(0).asInt(); }),
+             "type 0: the value is text, not an integer", "type");
+    expectEq(await thrown(async func(): int { return (await pool.query("SELECT 'x' a"))[0]["b"].asInt(); }),
+             "other: no such column: b", "column");
+    # The connection was given back each time
+    expectEq((await pool.query("SELECT 5"))[0].at(0).asInt(), 5, "still works");
+    await pool.close();
+    await pool.close();
+    expectEq(await thrown(async func(): int { return await pool.execute("SELECT 1"); }),
+             "usage 0: the pool is closed", "closed");
+}
+
+async func test_transaction(): Task[void] {
+    let pool = await users();
+    let n = await pool.transaction(async func(tx: Transaction): int {
+        await tx.execute("INSERT INTO users(name) VALUES ($1)", ["Di"]);
+        return (await tx.query("SELECT count(*) FROM users"))[0].at(0).asInt();
+    });
+    expectEq(n, 4, "in the transaction");
+    expectEq(await thrown(async func(): int {
+        return await pool.transaction(async func(tx: Transaction): int {
+            await tx.execute("DELETE FROM users");
+            throw ValueError("undo");
+        });
+    }), "other: undo", "rethrown");
+    expectEq((await pool.query("SELECT count(*) FROM users"))[0].at(0).asInt(), 4, "rolled back");
+    # A commit that fails
+    await pool.execute("PRAGMA foreign_keys = ON");
+    await pool.execute("CREATE TABLE c(a REFERENCES users DEFERRABLE INITIALLY DEFERRED)");
+    expectEq(await thrown(async func(): int {
+        return await pool.transaction(async func(tx: Transaction): int {
+            return await tx.execute("INSERT INTO c VALUES (99)");
+        });
+    }), "constraint 787: FOREIGN KEY constraint failed", "commit");
+    expectEq((await pool.query("SELECT count(*) FROM c"))[0].at(0).asInt(), 0, "undone");
+    # It ends with its function
+    var kept: list[Transaction] = [];
+    await pool.transaction(async func(tx: Transaction): int {
+        kept.push(tx);
+        return 0;
+    });
+    expectEq(await thrown(async func(): int { return await kept[0].execute("DELETE FROM users"); }),
+             "usage 0: the transaction has ended", "ended");
+    await pool.close();
+}
+
+async func test_urls(): Task[void] {
+    registerSqlite();
+    let connect = async func(url: string): string {
+        return await thrown(async func(): int {
+            let pool = await Pool.connect(url);
+            await pool.close();
+            return 0;
+        });
+    };
+    expectEq(await connect("sqlite::memory:"), "nothing", "memory");
+    expectEq(await connect("sqlite::memory:?busy_timeout=10&mode=rwc"), "nothing", "parameters");
+    expectEq(await connect("nosuch://x"), "usage 0: no driver is registered for the URL scheme \"nosuch\"", "scheme");
+    expectEq(await connect("x"), "usage 0: no driver is registered for the URL scheme \"\"", "no scheme");
+    expectEq(await connect("sqlite:x?mode=w"), "usage 0: mode is ro, rw or rwc, not w", "mode");
+    expectEq(await connect("sqlite:x?busy_timeout=-1"),
+             "usage 0: busy_timeout is a number of milliseconds, not -1", "timeout");
+    expectEq(await connect("sqlite:x?cache=shared"), "usage 0: a sqlite: URL has no parameter cache", "unknown");
+    expectEq(await connect("sqlite:x?mode"), "usage 0: a parameter of the URL has no value: mode", "no value");
+    expectEq(await connect("sqlite:x?vfs=nope"), "database 1: no such vfs: nope", "vfs");
+    expectEq(await thrown(async func(): int {
+        await Pool.connect("sqlite::memory:", maxSize = 0);
+        return 0;
+    }), "usage 0: a pool has at least one connection", "size");
+}

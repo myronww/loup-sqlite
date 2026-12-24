@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every loup-sqlite gate: type-check the package, run its tests (interpreted and native), rerun the platform
+# Run every loup-sqlite gate: type-check the packages, run their tests (interpreted and native), rerun the platform
 # probes, check the oracle's goldens against reference SQLite (when oracle/build.sh has run), and run C SQLite and the
 # port on one database (when oracle/kat/gen.sh has run).
 #
@@ -13,23 +13,26 @@ LOUP="${LOUP:-loup}"
 export LOUPPATH="$ROOT/packages${LOUPPATH:+:$LOUPPATH}"
 command -v "$LOUP" >/dev/null || { echo "test.sh: loup not found (install: docs/platform/loup-1.36-findings.md)"; exit 2; }
 
+PACKAGES="sqlite loup/db"
 fail=0
 step() { printf '\n== %s\n' "$1"; }
 
-step "loup check (packages/sqlite)"
-# Each module on its own: `loup check` of the package checks only its entry module, and with several files it can
-# print nothing for errors it finds. Four at a time.
-bad="$(cd "$ROOT/packages/sqlite" && find . -name '*.lphc' | sort | xargs -P 4 -I{} sh -c \
-        '"$1" check --no-color --format short "$2" >/dev/null 2>&1 || echo "$2"' _ "$LOUP" {} | sort)"
-if [[ -z "$bad" ]]; then echo "ok"
-else
-    # A module that fails fails every module importing it: the errors are those of the first.
-    echo "failing modules:" $bad
-    (cd "$ROOT/packages/sqlite" && "$LOUP" check --no-color --format short "$(head -1 <<<"$bad")" 2>&1 | head -30)
-    fail=1
-fi
+for pkg in $PACKAGES; do
+    step "loup check (packages/$pkg)"
+    # Each module on its own: `loup check` of the package checks only its entry module, and with several files it can
+    # print nothing for errors it finds. Four at a time.
+    bad="$(cd "$ROOT/packages/$pkg" && find . -name '*.lphc' | sort | xargs -P 4 -I{} sh -c \
+            '"$1" check --no-color --format short "$2" >/dev/null 2>&1 || echo "$2"' _ "$LOUP" {} | sort)"
+    if [[ -z "$bad" ]]; then echo "ok"
+    else
+        # A module that fails fails every module importing it: the errors are those of the first.
+        echo "failing modules:" $bad
+        (cd "$ROOT/packages/$pkg" && "$LOUP" check --no-color --format short "$(head -1 <<<"$bad")" 2>&1 | head -30)
+        fail=1
+    fi
+done
 
-step "lint (packages/sqlite)"
+step "lint (packages)"
 # Destructuring assignment to existing variables is a silent no-op in Loup 1.36.1 (ask ak_KK43KH59X70D).
 if grep -rnE '^\s*\([A-Za-z_][A-Za-z0-9_]*\s*,[^)]*\)\s*=[^=]' "$ROOT/packages" --include='*.lphc' --include='*.lpscr' --include='*.loup'; then
     echo "destructuring assignment found: write let (a, b) = ...; x = a; y = b; instead"; fail=1
@@ -43,10 +46,13 @@ else
     echo "skipped: no amalgamation (run oracle/fetch.sh)"
 fi
 
-step "loup test (packages/sqlite)"
-(cd "$ROOT/packages/sqlite" && "$LOUP" test) || fail=1
+for pkg in $PACKAGES; do
+    step "loup test (packages/$pkg)"
+    # Not tests/native, whose tests need system calls. Four files at a time.
+    (cd "$ROOT/packages/$pkg" && "$LOUP" test --timeout 360 --jobs 4 tests/*_test.lpscr) || fail=1
+done
 
-step "native tests (packages/sqlite)"
+step "native tests (packages)"
 # The same tests, built natively: the port ships as native code, and the interpreter is a separate lane.
 LOUP="$LOUP" python3 "$ROOT/scripts/native-tests.py" | grep -v "^PASS " || fail=1
 

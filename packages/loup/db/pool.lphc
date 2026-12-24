@@ -1,0 +1,171 @@
+@mode(host.native)
+
+# The pool of connections of loup.db.
+
+from sync.semaphore import (Semaphore);
+from loup.db.driver import (Connection, DataSource, driverFor);
+from loup.db.types import (DbValue, DbRow, DbError, DbErrorKind, toDbValue);
+
+func toDbValues(params: list[Any]): list[DbValue] {
+    var a: list[DbValue] = [];
+    for (p in params) { a.push(toDbValue(p)); }
+    return a;
+}
+
+func usage(message: string): DbError {
+    return DbError(DbErrorKind.Usage, message);
+}
+
+class PoolState {
+    pub var idle: list[Connection] = [];
+    pub var closed: bool = false;
+
+    pub new() {}
+}
+
+# Up to maxSize connections to one database, opened as they are needed. A call takes one for as long as it runs, and
+# waits if there is none; a transaction keeps one, so a task must not call the pool inside its own transaction.
+pub class Pool {
+    let source: DataSource;
+    let size: int;
+    let free: Semaphore;                 # A permit for each connection that no call has
+    let state: PoolState = PoolState();
+
+    new(source: DataSource, size: int) {
+        this.source = source;
+        this.size = size;
+        this.free = Semaphore(size);
+    }
+
+    # Opens the database that `url` names: its scheme is that of a registered driver. The first connection is made now,
+    # so that a database that cannot be reached is an error here.
+    pub static async func connect(url: string, maxSize: int = 10): Task[Pool] {
+        if (maxSize < 1) { throw usage("a pool has at least one connection"); }
+        let source = driverFor(url).open(url);
+        let size = match (source.maxConnections()) {
+            Some(n) => if (n < maxSize) { n } else { maxSize },
+            None => maxSize,
+        };
+        let pool = Pool(source, size);
+        let c = await pool.take();
+        pool.give(c);
+        return pool;
+    }
+
+    # The number of connections it can have: maxSize, or fewer if the database cannot have so many.
+    pub func maxSize(): int {
+        return this.size;
+    }
+
+    async func take(): Task[Connection] {
+        await this.free.acquireAsync();
+        let st = this.state;
+        if (st.closed) {
+            this.free.release();
+            throw usage("the pool is closed");
+        }
+        if (st.idle.len() > 0) {
+            safe { return st.idle.pop(); }
+        }
+        try {
+            return await this.source.connect();
+        } catch (Exception as e) {
+            this.free.release();
+            throw e;
+        }
+    }
+
+    func give(c: Connection): void {
+        let st = this.state;
+        if (c.reset()) {
+            safe { st.idle.push(c); }
+        }
+        this.free.release();
+    }
+
+    # Runs a statement and gives all of its rows. The i-th of params is the value of $i.
+    pub async func query(sql: string, params: list[Any] = []): Task[list[DbRow]] {
+        let values = toDbValues(params);
+        let c = await this.take();
+        try {
+            return await c.query(sql, values);
+        } finally {
+            this.give(c);
+        }
+    }
+
+    # Runs a statement and gives the number of rows that it inserted, updated or deleted.
+    pub async func execute(sql: string, params: list[Any] = []): Task[int] {
+        let values = toDbValues(params);
+        let c = await this.take();
+        try {
+            return await c.execute(sql, values);
+        } finally {
+            this.give(c);
+        }
+    }
+
+    # Calls f with a transaction, which is committed when f returns, and rolled back when it throws, when its task is
+    # cancelled or when the commit fails.
+    pub async func transaction[T](f: func(Transaction): Task[T]): Task[T] {
+        let c = await this.take();
+        let tx = Transaction(c);
+        try {
+            await c.begin();
+            let r = await f(tx);
+            tx.end();
+            await c.commit();
+            return r;
+        } finally {
+            tx.end();
+            # After an error the transaction is still open: this rolls it back
+            this.give(c);
+        }
+    }
+
+    # Waits for the calls that are running, then closes the connections. Later calls throw. Nothing happens if the pool
+    # is closed already.
+    pub async func close(): Task[void] {
+        let st = this.state;
+        if (st.closed) { return; }
+        safe { st.closed = true; }
+        for (_ in 0..this.size) { await this.free.acquireAsync(); }
+        for (c in st.idle) { await c.close(); }
+        safe { st.idle = []; }
+        for (_ in 0..this.size) { this.free.release(); }
+    }
+}
+
+class Ended {
+    pub var ended: bool = false;
+
+    pub new() {}
+}
+
+# An open transaction: it has the calls of the pool, on one connection.
+pub class Transaction {
+    let c: Connection;
+    let st: Ended = Ended();
+
+    pub new(c: Connection) {
+        this.c = c;
+    }
+
+    func connection(): Connection {
+        if (this.st.ended) { throw usage("the transaction has ended"); }
+        return this.c;
+    }
+
+    pub func end(): void {
+        let st = this.st;
+        safe { st.ended = true; }
+    }
+
+    pub async func query(sql: string, params: list[Any] = []): Task[list[DbRow]] {
+        return await this.connection().query(sql, toDbValues(params));
+    }
+
+    pub async func execute(sql: string, params: list[Any] = []): Task[int] {
+        return await this.connection().execute(sql, toDbValues(params));
+    }
+}

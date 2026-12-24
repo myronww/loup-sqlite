@@ -142,8 +142,9 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 - **Out of memory.** The libOS heap is fatal when it cannot grow, so most `mallocFailed` paths cannot happen.
   Keep the flags where the C behaviour after OOM is observable (`SQLITE_NOMEM` from limits such as
   `SQLITE_MAX_LENGTH`); drop pure allocation-failure branches, with a `# C: OOM path dropped` note.
-- **The public API (E24)** has C's functions, with result codes (decision 0014). The idiomatic layer above it (E24 s3) maps
-  them to Loup `Result` and exceptions for callers, in one place.
+- **The public API (E24)** has C's functions, with result codes (decision 0014). The idiomatic layer above it
+  (`sqlite.client`, decision 0015) maps them to exceptions, and those to `Result`, for callers, in one place: `check` of
+  `sqlite.client.core`. An exception never passes through SQLite's code: a callback's is caught where SQLite calls it.
 
 ## 7. Platform
 

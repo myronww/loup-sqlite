@@ -1,0 +1,579 @@
+@mode(host.native)
+
+# The idiomatic interface of the port (E24 s3, decision 0015): a Database, whose calls take and give Loup values and
+# throw SqliteError. `sqlite` (index.lphc) exports it with its companions. Below it is the C-shaped API (sqlite.api,
+# decision 0014); `Database.handle` gives the connection to a program that needs both.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_DONE, SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OPEN_READONLY,
+                           SQLITE_OPEN_READWRITE, SQLITE_OPEN_CREATE, SQLITE_OPEN_URI, SQLITE_OPEN_EXRESCODE,
+                           SQLITE_INSERT, SQLITE_DELETE, SQLITE_TRACE_STMT,
+                           SQLITE_CHECKPOINT_PASSIVE, SQLITE_CHECKPOINT_FULL, SQLITE_CHECKPOINT_RESTART,
+                           SQLITE_CHECKPOINT_TRUNCATE, SQLITE_DESERIALIZE_FREEONCLOSE,
+                           SQLITE_DESERIALIZE_RESIZEABLE, SQLITE_DESERIALIZE_READONLY);
+from sqlite.db import (Sqlite3);
+from sqlite.api.backup import (backupInit, backupStep, backupFinish, backupRemaining, backupPagecount);
+from sqlite.api.connection import (getAutocommit, lastInsertRowid, totalChanges64, dbFilename, dbReadonly);
+from sqlite.api.hooks import (commitHook, rollbackHook, updateHook, traceV2);
+from sqlite.api.main import (dbErrCode, busyTimeout, setBusyHandler, progressHandler, interrupt, walCheckpointV2);
+from sqlite.api.open import (openV2);
+from sqlite.api.serialize import (serialize, deserialize);
+from sqlite.client.blob import (Blob, openBlobIn);
+from sqlite.client.core import (Core, check, closeCore, failure, callbackThrew);
+from sqlite.client.errors import (SqliteError, misuse);
+from sqlite.client.functions import (defineFunction, dropFunction, defineAggregate, defineCollation, dropCollation);
+from sqlite.client.statement import (Changes, Rows, Statement, prepareStatement, executeOnce, iterateOnce, queryOnce,
+                                     queryOneOnce);
+from sqlite.client.value import (Value, Row, decodeText);
+from sqlite.compile.prepare import (exec, cText);
+from sqlite.os.os import (IntOut, vfsFind);
+from sqlite.os.unix import (osInit);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# How a database file is opened.
+pub enum OpenMode {
+    Readonly,            # It must exist
+    ReadWrite,           # It must exist
+    ReadWriteCreate,     # It is created if it does not exist
+}
+
+# When a transaction takes its locks (BEGIN DEFERRED, IMMEDIATE and EXCLUSIVE).
+pub enum TransactionMode {
+    Deferred,            # As its statements need them
+    Immediate,           # The write lock at once: it cannot fail later because another connection writes
+    Exclusive,           # Without WAL, others cannot read either
+}
+
+# What happened to a row.
+pub enum ChangeKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+# How far a checkpoint goes.
+pub enum CheckpointMode {
+    Passive,
+    Full,
+    Restart,
+    Truncate,
+}
+
+# What a checkpoint did.
+pub class CheckpointResult {
+    pub let logFrames: int;              # The frames in the log, -1 if the database is not in WAL mode
+    pub let checkpointedFrames: int;     # Those of them that are in the database file now
+
+    pub new(logFrames: int, checkpointedFrames: int) {
+        this.logFrames = logFrames;
+        this.checkpointedFrames = checkpointedFrames;
+    }
+}
+
+func isMemdb(zVfs: Option[string]): bool {
+    match (zVfs) {
+        Some(z) => { return z == "memdb"; }
+        None => {}
+    }
+    safe {
+        match (vfsFind(None)) {
+            Some(v) => { return decodeText(v.zName) == "memdb"; }
+            None => { return true; }
+        }
+    }
+}
+
+# Registers the VFS of the operating system unless the program has a default VFS already. The interpreter has no system
+# calls: there this leaves only memdb, for databases in memory.
+func startOs(): void {
+    if (!isMemdb(None)) { return; }
+    var rc = SQLITE_OK;
+    try {
+        safe { rc = osInit(); }
+    } catch (TypeError as _) {
+        rc = SQLITE_OK;
+    }
+    if (rc != SQLITE_OK) { throw SqliteError("out of memory", rc); }
+}
+
+func noProgress(): int { return 0; }
+
+func noUpdate(op: int, zDb: list[uint8], zTable: list[uint8], rowid: int): void {}
+
+func noRollback(): void {}
+
+func noTrace(t: int, v: Option[Vdbe], z: list[uint8], n: int): int { return 0; }
+
+func noBusy(n: int): int { return 0; }
+
+func noRow(a: list[Option[list[uint8]]], b: list[list[uint8]]): int { return 0; }
+
+# A connection to a database. It is not for more than one thread (E04).
+#
+#     with (db = Database.open("app.db")) {
+#         db.execute("INSERT INTO users(name, age) VALUES (?, ?)", ["Ada", 36]);
+#         for (row in db.query("SELECT name FROM users WHERE age > :min", named = {"min": 30})) {
+#             println(row["name"].asText());
+#         }
+#     }
+#
+# Parameters are integers, floats, bools, strings, None, or a Value: Value.Blob(z) for bytes.
+pub class Database implements Closeable {
+    let core: Core;
+
+    pub new(core: Core) {
+        this.core = core;
+    }
+
+    # Opens the database in the file `path`: ":memory:" for a new one in memory, "" for a temporary one. With uri, a
+    # path that starts with "file:" is a URI, with parameters. For busyTimeout milliseconds a call waits for the locks
+    # of other connections before it throws BusyError; C SQLite does not wait unless told to.
+    # C: sqlite3_open_v2
+    pub static func open(path: string, mode: OpenMode = OpenMode.ReadWriteCreate, vfs: Option[string] = None,
+                         busyTimeout: int = 5000, uri: bool = false): Database {
+        let z = textBytes(path);
+        if (z.contains(0)) { throw misuse("the path has a NUL character"); }
+        startOs();
+        if (isMemdb(vfs) && vfs == None && path != "" && path != ":memory:" && !uri) {
+            # memdb would open a new database in memory instead
+            throw SqliteError("there is no file system here: only databases in memory can be opened", SQLITE_CANTOPEN);
+        }
+        var flags = match mode {
+            OpenMode.Readonly => SQLITE_OPEN_READONLY,
+            OpenMode.ReadWrite => SQLITE_OPEN_READWRITE,
+            OpenMode.ReadWriteCreate => SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        };
+        flags = flags | SQLITE_OPEN_EXRESCODE;
+        if (uri) { flags = flags | SQLITE_OPEN_URI; }
+        var zVfs: Option[list[uint8]] = None;
+        match (vfs) {
+            Some(v) => { zVfs = Some(textBytes(v)); }
+            None => {}
+        }
+        safe {
+            let (rc, pDb) = openV2(z, flags, zVfs);
+            match (pDb) {
+                Some(h) => {
+                    let c = Core(h);
+                    if (rc != SQLITE_OK) {
+                        let e = failure(c, rc);
+                        closeCore(c);
+                        throw e;
+                    }
+                    let db = Database(c);
+                    db.setBusyTimeout(busyTimeout);
+                    return db;
+                }
+                None => { throw SqliteError("out of memory", SQLITE_NOMEM); }
+            }
+        }
+    }
+
+    # A new database in memory.
+    pub static func memory(): Database {
+        return Database.open(":memory:");
+    }
+
+    # A database in memory with the content that `serialize` gave, or that of a database file.
+    # C: sqlite3_deserialize
+    pub static func deserialize(data: list[uint8], readonly: bool = false): Database {
+        let db = Database.memory();
+        let flags = SQLITE_DESERIALIZE_FREEONCLOSE
+                    | (if (readonly) { SQLITE_DESERIALIZE_READONLY } else { SQLITE_DESERIALIZE_RESIZEABLE });
+        safe {
+            let rc = deserialize(db.handle(), Some(textBytes("main")), fromList(data), data.len(), data.len(), flags);
+            if (rc != SQLITE_OK) {
+                let e = failure(db.core, rc);
+                db.close();
+                throw e;
+            }
+        }
+        return db;
+    }
+
+    # Closes the database, its statements and its blobs; a transaction that is open is rolled back. Nothing happens if
+    # it is closed already.
+    # C: sqlite3_close_v2
+    pub func close(): void {
+        safe { closeCore(this.core); }
+    }
+
+    pub func isClosed(): bool {
+        return this.core.db == None;
+    }
+
+    # The connection of the C-shaped API, for what this interface lacks. Closing it is up to this object.
+    pub func handle(): Sqlite3 {
+        return this.core.handle();
+    }
+
+    # ---- Statements
+
+    # Runs one statement; rows that it has are discarded.
+    pub func execute(sql: string, params: list[Any] = [], named: dict[string, Any] = {}): Changes {
+        return executeOnce(this.core, sql, params, named);
+    }
+
+    # Runs any number of statements, up to the first that fails; the offset of its error counts from its own start. They
+    # are not one transaction unless the script says so.
+    # C: sqlite3_exec
+    pub func executeScript(sql: string): void {
+        let z = textBytes(sql);
+        if (z.contains(0)) { throw misuse("the SQL has a NUL character"); }
+        safe {
+            let (rc, _) = exec(this.core.handle(), z, noRow, false);
+            check(this.core, rc);
+        }
+    }
+
+    # All rows of a query.
+    pub func query(sql: string, params: list[Any] = [], named: dict[string, Any] = {}): list[Row] {
+        return queryOnce(this.core, sql, params, named);
+    }
+
+    # The first row of a query, None if there is none.
+    pub func queryOne(sql: string, params: list[Any] = [], named: dict[string, Any] = {}): Option[Row] {
+        return queryOneOnce(this.core, sql, params, named);
+    }
+
+    # The rows of a query, one at a time.
+    pub func iterate(sql: string, params: list[Any] = [], named: dict[string, Any] = {}): Rows {
+        return iterateOnce(this.core, sql, params, named);
+    }
+
+    # Compiles a statement that runs more than once.
+    pub func prepare(sql: string): Statement {
+        return prepareStatement(this.core, sql);
+    }
+
+    # ---- Transactions
+
+    # Calls f in a transaction, which is committed when f returns, and rolled back when it throws or when the commit
+    # fails. Inside another transaction it is a savepoint: what it throws undoes only what f did, and mode has no
+    # effect.
+    pub func transaction[T](f: fn(Database): T, mode: TransactionMode = TransactionMode.Deferred): T {
+        let c = this.core;
+        let nested = !getAutocommit(c.handle());
+        var zBegin = match mode {
+            TransactionMode.Deferred => "BEGIN DEFERRED",
+            TransactionMode.Immediate => "BEGIN IMMEDIATE",
+            TransactionMode.Exclusive => "BEGIN EXCLUSIVE",
+        };
+        var zCommit = "COMMIT";
+        var zUndo = "ROLLBACK";
+        if (nested) {
+            let zName = "loup_transaction_" + str(c.nSavepoint + 1);
+            zBegin = "SAVEPOINT " + zName;
+            zCommit = "RELEASE " + zName;
+            zUndo = "ROLLBACK TO " + zName + "; RELEASE " + zName;
+        }
+        this.executeScript(zBegin);
+        safe { c.nSavepoint += 1; }
+        defer { safe { c.nSavepoint -= 1; } }
+        try {
+            let r = f(this);
+            this.executeScript(zCommit);
+            return r;
+        } catch (Exception as e) {
+            this.undo(zUndo);
+            throw e;
+        }
+    }
+
+    # Rolls back after an error. SQLite can have done so itself, and what went wrong first is what matters.
+    func undo(zUndo: string): void {
+        if (this.isClosed() || getAutocommit(this.handle())) { return; }
+        try {
+            this.executeScript(zUndo);
+        } catch (SqliteError as _) {
+            return;
+        }
+    }
+
+    # C: sqlite3_get_autocommit
+    pub func inTransaction(): bool {
+        return !getAutocommit(this.handle());
+    }
+
+    # ---- The connection
+
+    pub func lastInsertRowid(): int {
+        return lastInsertRowid(this.handle());
+    }
+
+    # The rows inserted, updated or deleted since the database was opened, triggers' included.
+    pub func totalChanges(): int {
+        return totalChanges64(this.handle());
+    }
+
+    # The full path of the file of a database of this connection, "" for one without a file.
+    pub func path(schema: string = "main"): string {
+        safe {
+            match (dbFilename(this.handle(), Some(textBytes(schema)))) {
+                # The parameters of its URI follow the name
+                Some(z) => { return decodeText(cText(z)); }
+                None => { throw noSuchDatabase(schema); }
+            }
+        }
+    }
+
+    pub func isReadonly(schema: string = "main"): bool {
+        safe {
+            let r = dbReadonly(this.handle(), Some(textBytes(schema)));
+            if (r < 0) { throw noSuchDatabase(schema); }
+            return r != 0;
+        }
+    }
+
+    # How long a call waits for the locks of other connections, in milliseconds. It replaces a busy handler.
+    pub func setBusyTimeout(ms: int): void {
+        safe { check(this.core, busyTimeout(this.handle(), ms)); }
+    }
+
+    # Calls f when a lock is held, with the number of times it was called for this lock; the call tries again if f
+    # returns true and throws BusyError if not. It replaces the busy timeout; None removes it.
+    pub func onBusy(f: Option[fn(int): bool]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => {
+                    let xBusy = func(n: int): int { return callBool(c, func(): bool { return g(n); }); };
+                    check(c, setBusyHandler(c.handle(), xBusy, true));
+                }
+                None => { check(c, setBusyHandler(c.handle(), noBusy, false)); }
+            }
+        }
+    }
+
+    # Stops the statements that are running, which throw InterruptedError: to be called from one of their callbacks.
+    pub func interrupt(): void {
+        safe { interrupt(this.handle()); }
+    }
+
+    # ---- Callbacks. What one throws, the call during which it ran throws.
+
+    # Calls f about every `instructions` instructions of a running statement, which goes on if f returns true and throws
+    # InterruptedError if not. None removes it.
+    pub func onProgress(instructions: int, f: Option[fn(): bool]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => {
+                    let xProgress = func(): int { return 1 - callBool(c, g); };
+                    progressHandler(c.handle(), instructions, xProgress, true);
+                }
+                None => { progressHandler(c.handle(), 0, noProgress, false); }
+            }
+        }
+    }
+
+    # Calls f before each commit, which becomes a rollback and throws ConstraintError if f returns false.
+    pub func onCommit(f: Option[fn(): bool]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => { commitHook(c.handle(), func(): int { return 1 - callBool(c, g); }, true); }
+                None => { commitHook(c.handle(), noProgress, false); }
+            }
+        }
+    }
+
+    pub func onRollback(f: Option[fn(): void]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => { rollbackHook(c.handle(), func(): void { callVoid(c, g); }, true); }
+                None => { rollbackHook(c.handle(), noRollback, false); }
+            }
+        }
+    }
+
+    # Calls f for each row that is inserted, updated or deleted, with the database, the table and the rowid. f must not
+    # use this connection.
+    pub func onUpdate(f: Option[fn(ChangeKind, string, string, int): void]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => {
+                    let xUpdate = func(op: int, zDb: list[uint8], zTable: list[uint8], rowid: int): void {
+                        let kind = changeKind(op);
+                        callVoid(c, func(): void { g(kind, decodeText(zDb), decodeText(zTable), rowid); });
+                    };
+                    updateHook(c.handle(), xUpdate, true);
+                }
+                None => { updateHook(c.handle(), noUpdate, false); }
+            }
+        }
+    }
+
+    # Calls f with the SQL of each statement that starts, without the values of its parameters. A statement in a trigger
+    # comes as a comment.
+    pub func onTrace(f: Option[fn(string): void]): void {
+        let c = this.core;
+        safe {
+            match (f) {
+                Some(g) => {
+                    let xTrace = func(t: int, v: Option[Vdbe], z: list[uint8], n: int): int {
+                        callVoid(c, func(): void { g(decodeText(z)); });
+                        return 0;
+                    };
+                    traceV2(c.handle(), SQLITE_TRACE_STMT, xTrace, true);
+                }
+                None => { traceV2(c.handle(), 0, noTrace, false); }
+            }
+        }
+    }
+
+    # ---- Functions of SQL
+
+    # Defines the SQL function `name` with nArg arguments, -1 for any number. A deterministic one gives the same result
+    # for the same arguments: only it can be used in an index or a CHECK. With directOnly, triggers and views cannot
+    # call it, which is right for one that has side effects.
+    pub func createFunction(name: string, nArg: int, f: fn(list[Value]): Value, deterministic: bool = false,
+                            directOnly: bool = false): void {
+        defineFunction(this.core, name, nArg, f, deterministic, directOnly);
+    }
+
+    # Defines an aggregate function. The state of a group starts as initial(), step gives the state after one more row,
+    # and finish gives the result:
+    #
+    #     db.createAggregate("product", 1, func(): int { return 1; },
+    #                        func(s: int, a: list[Value]): int { return s * a[0].asInt(); },
+    #                        func(s: int): Value { return Value.Integer(s); });
+    #
+    pub func createAggregate[S](name: string, nArg: int, initial: fn(): S, step: fn(S, list[Value]): S,
+                                finish: fn(S): Value, deterministic: bool = false,
+                                directOnly: bool = false): void {
+        defineAggregate(this.core, name, nArg, initial, step, finish, None, deterministic, directOnly);
+    }
+
+    # Defines an aggregate that is a window function too: inverse gives the state without a row that step added. In a
+    # window finish runs once for each row, and must leave the state as it is.
+    pub func createWindowFunction[S](name: string, nArg: int, initial: fn(): S, step: fn(S, list[Value]): S,
+                                     inverse: fn(S, list[Value]): S, finish: fn(S): Value,
+                                     deterministic: bool = false, directOnly: bool = false): void {
+        defineAggregate(this.core, name, nArg, initial, step, finish, Some(inverse), deterministic, directOnly);
+    }
+
+    # Removes a function or an aggregate of the program: a built-in one that it replaced does not come back.
+    pub func removeFunction(name: string, nArg: int): void {
+        dropFunction(this.core, name, nArg);
+    }
+
+    # Defines a collation: compare gives a negative number, 0 or a positive one. It must always order the same strings
+    # in the same way, or indexes that use it are corrupt.
+    pub func createCollation(name: string, compare: fn(string, string): int): void {
+        defineCollation(this.core, name, compare);
+    }
+
+    pub func removeCollation(name: string): void {
+        dropCollation(this.core, name);
+    }
+
+    # ---- Blobs, copies and maintenance
+
+    # Opens the blob or the text in one column of the row with that rowid.
+    pub func openBlob(table: string, column: string, rowid: int, writable: bool = false,
+                      schema: string = "main"): Blob {
+        return openBlobIn(this.core, schema, table, column, rowid, writable);
+    }
+
+    # Copies this database over the content of dest, pagesPerStep pages at a time, or all at once if it is negative.
+    # Between steps other connections can use this database. After each, progress is told how many pages are left and
+    # how many there are; the copy stops, and is undone, if it returns false: this returns false then. BusyError is
+    # thrown if a lock is held for longer than the busy timeout.
+    pub func backupTo(dest: Database, pagesPerStep: int = -1, progress: Option[fn(int, int): bool] = None,
+                      schema: string = "main", destSchema: string = "main"): bool {
+        let src = this.handle();
+        let d = dest.handle();
+        if (pagesPerStep == 0) { throw misuse("a step of no pages copies nothing"); }
+        safe {
+            match (backupInit(d, Some(textBytes(destSchema)), src, Some(textBytes(schema)))) {
+                Some(p) => {
+                    var rc = SQLITE_OK;
+                    var goOn = true;
+                    try {
+                        while (goOn && rc == SQLITE_OK) {
+                            rc = backupStep(p, pagesPerStep);
+                            match (progress) {
+                                Some(f) => {
+                                    if (rc == SQLITE_OK) { goOn = f(backupRemaining(p), backupPagecount(p)); }
+                                }
+                                None => {}
+                            }
+                        }
+                    } catch (Exception as e) {
+                        backupFinish(Some(p));
+                        throw e;
+                    }
+                    let rcFinish = backupFinish(Some(p));
+                    check(dest.core, if (rcFinish != SQLITE_OK || rc == SQLITE_DONE) { rcFinish } else { rc });
+                    return goOn;
+                }
+                None => { throw failure(dest.core, dbErrCode(d)); }
+            }
+        }
+    }
+
+    # The content of a database as the bytes of its file.
+    # C: sqlite3_serialize
+    pub func serialize(schema: string = "main"): list[uint8] {
+        safe {
+            let (n, pOut) = serialize(this.handle(), Some(textBytes(schema)), 0);
+            if (n < 0) { throw noSuchDatabase(schema); }
+            match (pOut) {
+                Some(z) => { return z.d[0 : n]; }
+                None => { throw SqliteError("out of memory", SQLITE_NOMEM); }
+            }
+        }
+    }
+
+    # Copies the frames of the write-ahead log into the database file. Without a schema, those of every database.
+    # C: sqlite3_wal_checkpoint_v2
+    pub func checkpoint(mode: CheckpointMode = CheckpointMode.Passive,
+                        schema: Option[string] = None): CheckpointResult {
+        let eMode = match mode {
+            CheckpointMode.Passive => SQLITE_CHECKPOINT_PASSIVE,
+            CheckpointMode.Full => SQLITE_CHECKPOINT_FULL,
+            CheckpointMode.Restart => SQLITE_CHECKPOINT_RESTART,
+            CheckpointMode.Truncate => SQLITE_CHECKPOINT_TRUNCATE,
+        };
+        var zDb: Option[list[uint8]] = None;
+        match (schema) {
+            Some(s) => { zDb = Some(textBytes(s)); }
+            None => {}
+        }
+        let nLog = IntOut();
+        let nCkpt = IntOut();
+        safe { check(this.core, walCheckpointV2(this.handle(), zDb, eMode, Some(nLog), Some(nCkpt))); }
+        return CheckpointResult(nLog.v, nCkpt.v);
+    }
+}
+
+func noSuchDatabase(schema: string): SqliteError {
+    return SqliteError("no such database: " + schema, SQLITE_ERROR);
+}
+
+func changeKind(op: int): ChangeKind {
+    if (op == SQLITE_INSERT) { return ChangeKind.Insert; }
+    if (op == SQLITE_DELETE) { return ChangeKind.Delete; }
+    return ChangeKind.Update;
+}
+
+# 1 if f returns true; 0 if it returns false or throws.
+func callBool(c: Core, f: fn(): bool): int {
+    try {
+        return if (f()) { 1 } else { 0 };
+    } catch (Exception as e) {
+        safe { callbackThrew(c, e); }
+        return 0;
+    }
+}
+
+func callVoid(c: Core, f: fn(): void): void {
+    try {
+        f();
+    } catch (Exception as e) {
+        safe { callbackThrew(c, e); }
+    }
+}

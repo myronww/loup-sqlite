@@ -1,0 +1,273 @@
+@mode(host.native)
+
+# The driver of loup.db for SQLite databases, over the port's own interface (packages/sqlite, sqlite.client).
+#
+# URLs:
+#
+#     sqlite:app.db, sqlite://app.db        the file app.db in the current directory
+#     sqlite:///var/app.db                  the file /var/app.db
+#     sqlite::memory:                       a new database in memory, which has one connection
+#
+# with these parameters after a `?`, separated by `&`:
+#
+#     mode=ro | rw | rwc                    the file must exist and is only read, must exist, or is created (the
+#     default) busy_timeout=MS                       how long to wait for locks of other connections, 5000 by default
+#     vfs=NAME                              the VFS that opens the file
+#
+# `%HH` in the path or in a parameter is the character with that code.
+
+from core.time import (Duration, Instant, sleep);
+from data.query import (decodeComponent);
+from system.text import (parseInt, split);
+# Not `from sqlite import`: seen from this directory, that is this module
+from sqlite.client.database import (Database, OpenMode);
+from sqlite.client.errors import (SqliteError, BusyError, ConstraintError);
+from sqlite.client.statement import (Statement);
+from sqlite.client.value import (Value);
+from sqlite.consts import (SQLITE_CANTOPEN, SQLITE_NOTADB, SQLITE_MISUSE, SQLITE_MISMATCH);
+from loup.db.driver import (Connection, DataSource, Driver, registerDriver);
+from loup.db.types import (DbValue, DbRow, DbError, DbErrorKind);
+
+const DEFAULT_BUSY_TIMEOUT: int = 5000;
+
+func usage(message: string): DbError {
+    return DbError(DbErrorKind.Usage, message);
+}
+
+func dbErrorOf(e: SqliteError): DbError {
+    var kind = DbErrorKind.Database;
+    if (e is BusyError) { kind = DbErrorKind.Busy; }
+    if (e is ConstraintError) { kind = DbErrorKind.Constraint; }
+    if (e.code == SQLITE_CANTOPEN || e.code == SQLITE_NOTADB) { kind = DbErrorKind.Connection; }
+    if (e.code == SQLITE_MISUSE) { kind = DbErrorKind.Usage; }
+    if (e.code == SQLITE_MISMATCH) { kind = DbErrorKind.Type; }
+    return DbError(kind, e.message, e.extendedCode, Some(e));
+}
+
+func toSqlite(v: DbValue): Value {
+    return match v {
+        DbValue.Null => Value.Null,
+        DbValue.Boolean(b) => Value.Integer(if (b) { 1 } else { 0 }),
+        DbValue.Integer(n) => Value.Integer(n),
+        DbValue.Real(r) => Value.Real(r),
+        DbValue.Text(s) => Value.Text(s),
+        DbValue.Blob(z) => Value.Blob(z),
+    };
+}
+
+func fromSqlite(v: Value): DbValue {
+    return match v {
+        Value.Null => DbValue.Null,
+        Value.Integer(n) => DbValue.Integer(n),
+        Value.Real(r) => DbValue.Real(r),
+        Value.Text(s) => DbValue.Text(s),
+        Value.Blob(z) => DbValue.Blob(z),
+    };
+}
+
+# The values in the order of the statement's parameters. For SQLite `$1` is a name like any other, whose number is that
+# of its first use: `$2, $1` would give the second value to `$1`.
+func orderParams(st: Statement, params: list[DbValue]): list[Any] {
+    let names = st.parameterNames();
+    var used: list[bool] = [];
+    for (_ in params) { used.push(false); }
+    var out: list[Any] = [];
+    for (i in 0..names.len()) {
+        var k = i + 1;
+        match (names[i]) {
+            Some(name) => {
+                match (parseInt(name[1 : name.len()])) {
+                    Ok(n) => { k = n; }
+                    Err(_) => { throw usage("the parameters of loup.db are $1, $2, ...: not " + name); }
+                }
+            }
+            None => {}
+        }
+        if (k < 1 || k > params.len()) {
+            throw usage("parameter " + str(k) + " has no value: " + str(params.len()) + " given");
+        }
+        used[k - 1] = true;
+        out.push(toSqlite(params[k - 1]));
+    }
+    for (k in 0..used.len()) {
+        if (!used[k]) { throw usage("the statement has no parameter $" + str(k + 1)); }
+    }
+    return out;
+}
+
+class SqliteConnection implements Connection {
+    let db: Database;
+    let timeout: int;
+
+    pub new(db: Database, timeout: int) {
+        this.db = db;
+        this.timeout = timeout;
+    }
+
+    # Runs f, again while another connection holds a lock, until the busy timeout is over. SQLite's own busy handler
+    # would sleep without letting other tasks run, and one of them can be what holds the lock.
+    async func retry[T](f: fn(): T): Task[T] {
+        let started = Instant.now();
+        var wait = 1;
+        while (true) {
+            try {
+                return f();
+            } catch (BusyError as e) {
+                if ((Instant.now() - started).toMillis() + wait > this.timeout) { throw dbErrorOf(e); }
+            } catch (SqliteError as e) {
+                throw dbErrorOf(e);
+            }
+            await sleep(Duration.ofMillis(wait));
+            if (wait < 50) { wait = wait * 2; }
+        }
+    }
+
+    pub async func query(sql: string, params: list[DbValue]): Task[list[DbRow]] {
+        let db = this.db;
+        return await this.retry(func(): list[DbRow] {
+            let st = db.prepare(sql);
+            defer st.close();
+            var a: list[DbRow] = [];
+            for (row in st.query(orderParams(st, params))) {
+                var cells: list[DbValue] = [];
+                for (v in row.values()) { cells.push(fromSqlite(v)); }
+                a.push(DbRow(row.columns(), cells));
+            }
+            return a;
+        });
+    }
+
+    pub async func execute(sql: string, params: list[DbValue]): Task[int] {
+        let db = this.db;
+        return await this.retry(func(): int {
+            let st = db.prepare(sql);
+            defer st.close();
+            return st.execute(orderParams(st, params)).changes;
+        });
+    }
+
+    async func run(sql: string): Task[void] {
+        let db = this.db;
+        await this.retry(func(): int { return db.execute(sql).changes; });
+    }
+
+    # Takes the write lock at once: a transaction that reads first and writes later can find that another connection has
+    # written since, and then waiting does not help.
+    pub async func begin(): Task[void] {
+        await this.run(if (this.db.isReadonly()) { "BEGIN" } else { "BEGIN IMMEDIATE" });
+    }
+
+    pub async func commit(): Task[void] {
+        await this.run("COMMIT");
+    }
+
+    pub async func rollback(): Task[void] {
+        await this.run("ROLLBACK");
+    }
+
+    pub func reset(): bool {
+        if (this.db.isClosed()) { return false; }
+        if (!this.db.inTransaction()) { return true; }
+        try {
+            this.db.execute("ROLLBACK");
+            return true;
+        } catch (SqliteError as _) {
+            this.db.close();
+            return false;
+        }
+    }
+
+    pub async func close(): Task[void] {
+        this.db.close();
+    }
+}
+
+# What a URL says.
+class SqliteSource implements DataSource {
+    pub var path: string = "";
+    pub var mode: OpenMode = OpenMode.ReadWriteCreate;
+    pub var busyTimeout: int = DEFAULT_BUSY_TIMEOUT;
+    pub var vfs: Option[string] = None;
+
+    pub new() {}
+
+    pub async func connect(): Task[Connection] {
+        try {
+            # The connection itself waits for locks, not SQLite
+            let db = Database.open(this.path, this.mode, this.vfs, 0);
+            let c: Connection = SqliteConnection(db, this.busyTimeout);
+            return c;
+        } catch (SqliteError as e) {
+            throw dbErrorOf(e);
+        }
+    }
+
+    # Each connection to ":memory:" has a database of its own.
+    pub func maxConnections(): Option[int] {
+        if (this.path == ":memory:" || this.path == "") { return Some(1); }
+        return None;
+    }
+}
+
+func openMode(value: string): OpenMode {
+    if (value == "ro") { return OpenMode.Readonly; }
+    if (value == "rw") { return OpenMode.ReadWrite; }
+    if (value == "rwc") { return OpenMode.ReadWriteCreate; }
+    throw usage("mode is ro, rw or rwc, not " + value);
+}
+
+func milliseconds(value: string): int {
+    match (parseInt(value)) {
+        Ok(n) => {
+            if (n >= 0) { return n; }
+        }
+        Err(_) => {}
+    }
+    throw usage("busy_timeout is a number of milliseconds, not " + value);
+}
+
+pub class SqliteDriver implements Driver {
+    pub new() {}
+
+    pub func scheme(): string {
+        return "sqlite";
+    }
+
+    pub func open(url: string): DataSource {
+        var rest = url["sqlite:".len() : url.len()];
+        var query = "";
+        let iQuery = rest.indexOf("?");
+        if (iQuery >= 0) {
+            query = rest[iQuery + 1 : rest.len()];
+            rest = rest[0 : iQuery];
+        }
+        if (rest.startsWith("//")) { rest = rest[2 : rest.len()]; }
+        let s = SqliteSource();
+        safe {
+            s.path = decodeComponent(rest);
+            if (query != "") {
+                for (item in split(query, "&")) {
+                    let iEq = item.indexOf("=");
+                    if (iEq < 0) { throw usage("a parameter of the URL has no value: " + item); }
+                    let name = item[0 : iEq];
+                    let value = decodeComponent(item[iEq + 1 : item.len()]);
+                    if (name == "mode") {
+                        s.mode = openMode(value);
+                    } else if (name == "busy_timeout") {
+                        s.busyTimeout = milliseconds(value);
+                    } else if (name == "vfs") {
+                        s.vfs = Some(value);
+                    } else {
+                        throw usage("a sqlite: URL has no parameter " + name);
+                    }
+                }
+            }
+        }
+        return s;
+    }
+}
+
+# Makes `sqlite:` URLs work in Pool.connect.
+pub func registerSqlite(): void {
+    registerDriver(SqliteDriver());
+}

@@ -1,0 +1,395 @@
+@mode(host.native)
+
+# Statements and their results in the idiomatic layer (E24 s3, decision 0015).
+
+from sqlite.consts import (SQLITE_OK, SQLITE_NOMEM, SQLITE_ROW, SQLITE_DONE, SQLITE_PREPARE_PERSISTENT);
+from sqlite.api.connection import (changes64, totalChanges64, lastInsertRowid);
+from sqlite.client.core import (Core, check, failure);
+from sqlite.client.errors import (SqliteError, misuse);
+from sqlite.client.value import (Value, Row, Columns, toValue, valueOfMem, decodeText);
+from sqlite.compile.prepare import (PrepareOut, prepareV3);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.vdbe.vdbe import (step, reset, finalize, expandedSql);
+from sqlite.vdbe.vdbeapi import (sql, stmtReadonly, bindParameterCount, bindParameterName, bindParameterIndex,
+                                 clearBindings, bindInt64, bindDouble, bindText, bindBlob, bindNull, columnCount,
+                                 columnName, columnValue);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# What a statement that changes the database did.
+pub class Changes {
+    pub let changes: int;             # The rows it inserted, updated or deleted, without those of triggers
+    pub let lastInsertRowid: int;     # The rowid of the connection's last INSERT, by this statement or an earlier one
+
+    pub new(changes: int, lastInsertRowid: int) {
+        this.changes = changes;
+        this.lastInsertRowid = lastInsertRowid;
+    }
+}
+
+# A compiled statement, shared by a Statement and its Rows.
+class Prepared {
+    pub let core: Core;
+    pub var v: Option[Vdbe];          # None when it is closed
+    pub var run: int = 0;             # How many times it was started: Rows of an earlier run have ended
+
+    pub new(core: Core, v: Vdbe) {
+        this.core = core;
+        this.v = Some(v);
+    }
+
+    pub func handle(): Vdbe {
+        # Closing the connection finalizes its statements
+        this.core.handle();
+        match (this.v) {
+            Some(v) => { return v; }
+            None => { throw misuse("the statement is closed"); }
+        }
+    }
+}
+
+# Compiles the only statement of zText.
+safe func compile(c: Core, zText: string, prepFlags: int): Prepared {
+    let db = c.handle();
+    let z = textBytes(zText);
+    if (z.contains(0)) { throw misuse("the SQL has a NUL character"); }
+    let zSql = fromList(z);
+    let pOut = PrepareOut();
+    check(c, prepareV3(db, zSql, 0, -1, prepFlags, pOut));
+    match (pOut.pStmt) {
+        Some(v) => {
+            if (hasStatement(c, zSql, pOut.zTail)) {
+                finalize(Some(v));
+                throw misuse("the SQL has more than one statement: executeScript runs those");
+            }
+            return Prepared(c, v);
+        }
+        None => { throw misuse("the SQL has no statement"); }
+    }
+}
+
+# True if there is more than white space and comments in zSql from iSql on. A statement that does not compile counts: it
+# may need what the first one creates.
+safe func hasStatement(c: Core, zSql: ByteBuf, iSql: int): bool {
+    if (iSql >= zSql.len()) { return false; }
+    let pOut = PrepareOut();
+    if (prepareV3(c.handle(), zSql, iSql, -1, 0, pOut) != SQLITE_OK) { return true; }
+    if (pOut.pStmt == None) { return false; }
+    finalize(pOut.pStmt);
+    return true;
+}
+
+safe func bindOne(c: Core, v: Vdbe, i: int, x: Value): void {
+    let rc = match x {
+        Value.Null => bindNull(v, i),
+        Value.Integer(n) => bindInt64(v, i, n),
+        Value.Real(r) => bindDouble(v, i, r),
+        Value.Text(s) => bindText(v, i, textBytes(s)),
+        Value.Blob(z) => bindBlob(v, i, z),
+    };
+    check(c, rc);
+}
+
+# The index of the parameter called zName, which may leave out the sign that starts it in the SQL.
+func parameterIndex(v: Vdbe, zName: string): int {
+    var i = bindParameterIndex(Some(v), textBytes(zName));
+    for (sign in [":", "@", "$"]) {
+        if (i == 0) { i = bindParameterIndex(Some(v), textBytes(sign + zName)); }
+    }
+    return i;
+}
+
+func parameterLabel(v: Vdbe, i: int): string {
+    match (bindParameterName(Some(v), i)) {
+        Some(z) => { return decodeText(z); }
+        None => { return str(i); }
+    }
+}
+
+func count(n: int, zWhat: string): string {
+    return str(n) + " " + zWhat + (if (n == 1) { "" } else { "s" });
+}
+
+# Gives every parameter of the statement its value: the i-th of params to parameter i, and those of named by name. One
+# without a value is an error, as is a value without a parameter: C's silent NULL hides mistakes.
+safe func bindAll(p: Prepared, params: list[Any], named: dict[string, Any]): void {
+    let c = p.core;
+    let v = p.handle();
+    let n = bindParameterCount(Some(v));
+    if (params.len() > n || (named.len() == 0 && params.len() < n)) {
+        throw misuse("the statement has " + count(n, "parameter") + ", but " + count(params.len(), "value") + " given");
+    }
+    check(c, clearBindings(v));
+    for (i in 0..params.len()) { bindOne(c, v, i + 1, toValue(params[i])); }
+    if (named.len() == 0) { return; }
+    var bound: list[bool] = [];
+    for (i in 0..n) { bound.push(i < params.len()); }
+    for (name in named.keys()) {
+        let i = parameterIndex(v, name);
+        if (i == 0) { throw misuse("the statement has no parameter " + name); }
+        if (bound[i - 1]) { throw misuse("parameter " + parameterLabel(v, i) + " has two values"); }
+        bound[i - 1] = true;
+        bindOne(c, v, i, toValue(named[name]));
+    }
+    for (i in 0..n) {
+        if (!bound[i]) { throw misuse("parameter " + parameterLabel(v, i + 1) + " has no value"); }
+    }
+}
+
+# Starts the statement again with these parameters.
+safe func start(p0: Prepared, params: list[Any], named: dict[string, Any]): void {
+    let p = p0;
+    let v = p.handle();
+    p.run += 1;
+    # The result code is that of the run before, which was reported then
+    reset(Some(v));
+    bindAll(p, params, named);
+}
+
+# Goes to the next row: false after the last one. The statement is reset at its end, which releases its locks.
+safe func advance(p: Prepared): bool {
+    let c = p.core;
+    let v = p.handle();
+    let rc = step(v);
+    if (rc != SQLITE_ROW) {
+        if (rc != SQLITE_DONE) {
+            let e = failure(c, rc);
+            reset(Some(v));
+            throw e;
+        }
+        # A callback can throw as the statement ends
+        check(c, reset(Some(v)));
+        return false;
+    }
+    try {
+        check(c, rc);
+    } catch (Exception as e) {
+        reset(Some(v));
+        throw e;
+    }
+    return true;
+}
+
+safe func closePrepared(p0: Prepared): void {
+    let p = p0;
+    # After the connection is closed there is nothing left to finalize
+    if (p.core.db != None) { finalize(p.v); }
+    p.v = None;
+}
+
+func columnNames(p: Prepared): list[string] {
+    let v = p.handle();
+    var a: list[string] = [];
+    for (i in 0..columnCount(Some(v))) {
+        safe {
+            match (columnName(v, i)) {
+                Some(z) => { a.push(decodeText(z)); }
+                None => { throw failure(p.core, SQLITE_NOMEM); }
+            }
+        }
+    }
+    return a;
+}
+
+class RowsState {
+    pub var header: Option[Columns] = None;
+    pub var ended: bool = false;
+
+    pub new() {}
+}
+
+# The rows of a query, one at a time: the statement runs only as far as the rows that were taken. Until the last row was
+# taken it holds its locks. A `for` loop that ends early closes it; so does `with`, for a caller of `next`.
+pub class Rows implements Iterable[Row], Iterator[Row], Closeable {
+    let p: Prepared;
+    let run: int;
+    let owned: bool;                           # Its statement is closed with it
+    let st: RowsState = RowsState();
+
+    pub new(p: Prepared, owned: bool) {
+        this.p = p;
+        this.run = p.run;
+        this.owned = owned;
+    }
+
+    pub func iter(): Iterator[Row] {
+        return this;
+    }
+
+    pub func next(): Option[Row] {
+        let st = this.st;
+        if (st.ended) { return None; }
+        let p = this.p;
+        if (p.run != this.run) { throw misuse("the statement was run again: these rows have ended"); }
+        var more = false;
+        try {
+            safe { more = advance(p); }
+        } catch (Exception as e) {
+            this.close();
+            throw e;
+        }
+        if (!more) {
+            this.close();
+            return None;
+        }
+        # Only now: a statement that is compiled again, as the schema changed, can have other columns
+        if (st.header == None) {
+            safe { st.header = Some(Columns(columnNames(p))); }
+        }
+        let h = st.header.unwrap();
+        let v = p.handle();
+        var cells: list[Value] = [];
+        for (i in 0..h.names.len()) {
+            safe { cells.push(valueOfMem(columnValue(v, i))); }
+        }
+        return Some(Row(h, cells));
+    }
+
+    # Ends the query. Nothing happens if it has ended.
+    pub func close(): void {
+        let st = this.st;
+        if (st.ended) { return; }
+        let p = this.p;
+        safe {
+            st.ended = true;
+            if (this.owned) {
+                closePrepared(p);
+            } else if (p.run == this.run && p.core.db != None) {
+                reset(p.v);
+            }
+        }
+    }
+}
+
+safe func runToEnd(p: Prepared): Changes {
+    let db = p.core.handle();
+    let before = totalChanges64(db);
+    while (advance(p)) {}
+    # Only INSERT, UPDATE and DELETE set the connection's count: for others it is that of an earlier statement
+    let n = if (totalChanges64(db) == before) { 0 } else { changes64(db) };
+    return Changes(n, lastInsertRowid(db));
+}
+
+func allRows(rows: Rows): list[Row] {
+    var a: list[Row] = [];
+    for (r in rows) { a.push(r); }
+    return a;
+}
+
+func firstRow(rows: Rows): Option[Row] {
+    let r = rows.next();
+    rows.close();
+    return r;
+}
+
+# A statement that is compiled once and can run many times, each time with other parameters. It runs one query at a
+# time: starting it again ends the Rows of the run before.
+pub class Statement implements Closeable {
+    let p: Prepared;
+
+    pub new(p: Prepared) {
+        this.p = p;
+    }
+
+    # Runs it to its end; rows are discarded.
+    pub func execute(params: list[Any] = [], named: dict[string, Any] = {}): Changes {
+        safe {
+            start(this.p, params, named);
+            return runToEnd(this.p);
+        }
+    }
+
+    pub func query(params: list[Any] = [], named: dict[string, Any] = {}): list[Row] {
+        return allRows(this.iterate(params, named));
+    }
+
+    # The first row, None if there is none.
+    pub func queryOne(params: list[Any] = [], named: dict[string, Any] = {}): Option[Row] {
+        return firstRow(this.iterate(params, named));
+    }
+
+    pub func iterate(params: list[Any] = [], named: dict[string, Any] = {}): Rows {
+        safe { start(this.p, params, named); }
+        return Rows(this.p, false);
+    }
+
+    # The names of the columns of its result: none for a statement that has no result.
+    pub func columns(): list[string] {
+        return columnNames(this.p);
+    }
+
+    pub func parameterCount(): int {
+        return bindParameterCount(Some(this.p.handle()));
+    }
+
+    # The names of its parameters, with their signs; None for a `?`.
+    pub func parameterNames(): list[Option[string]] {
+        let v = this.p.handle();
+        var a: list[Option[string]] = [];
+        for (i in 1..bindParameterCount(Some(v)) + 1) {
+            match (bindParameterName(Some(v), i)) {
+                Some(z) => { a.push(Some(decodeText(z))); }
+                None => { a.push(None); }
+            }
+        }
+        return a;
+    }
+
+    # True if it cannot change the database.
+    pub func isReadonly(): bool {
+        return stmtReadonly(Some(this.p.handle()));
+    }
+
+    pub func sql(): string {
+        return decodeText(sql(Some(this.p.handle())).unwrap());
+    }
+
+    # Its SQL with the values of its parameters in it.
+    pub func expandedSql(): string {
+        safe {
+            match (expandedSql(Some(this.p.handle()))) {
+                Some(z) => { return decodeText(z); }
+                None => { throw SqliteError("out of memory", SQLITE_NOMEM); }
+            }
+        }
+    }
+
+    # Frees it. Closing the database does too. Nothing happens if it is closed already.
+    pub func close(): void {
+        safe { closePrepared(this.p); }
+    }
+}
+
+pub func prepareStatement(c: Core, zSql: string): Statement {
+    safe { return Statement(compile(c, zSql, SQLITE_PREPARE_PERSISTENT)); }
+}
+
+# Compiles zSql, runs it to its end and frees it.
+pub func executeOnce(c: Core, zSql: string, params: list[Any], named: dict[string, Any]): Changes {
+    safe {
+        let p = compile(c, zSql, 0);
+        defer closePrepared(p);
+        bindAll(p, params, named);
+        return runToEnd(p);
+    }
+}
+
+pub func iterateOnce(c: Core, zSql: string, params: list[Any], named: dict[string, Any]): Rows {
+    safe {
+        let p = compile(c, zSql, 0);
+        try {
+            bindAll(p, params, named);
+        } catch (Exception as e) {
+            closePrepared(p);
+            throw e;
+        }
+        return Rows(p, true);
+    }
+}
+
+pub func queryOnce(c: Core, zSql: string, params: list[Any], named: dict[string, Any]): list[Row] {
+    return allRows(iterateOnce(c, zSql, params, named));
+}
+
+pub func queryOneOnce(c: Core, zSql: string, params: list[Any], named: dict[string, Any]): Option[Row] {
+    return firstRow(iterateOnce(c, zSql, params, named));
+}
