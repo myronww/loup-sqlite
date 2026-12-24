@@ -1,0 +1,284 @@
+@mode(host.native)
+
+# Port of fts5_buffer.c and fts5_varint.c (SQLite 3.46.0): buffers, varints and position lists.
+#
+# Not as in C: a varint that a corrupt record cuts short is read as if zeros followed, whatever the buffer holds; C
+# reads the padding that it leaves after its buffers.
+#
+# Left out: the first argument of the functions that append, for the error code: there is no failure to allocate.
+# sqlite3Fts5GetVarintLen is varintLen of sqlite.util.bytes, and sqlite3Fts5PutVarint its putVarint.
+
+from sqlite.util.bytes import (ByteBuf, compare, copy, getByte, putByte, putVarint, resize);
+
+# The bytes of a varint, and the value of one, which the callers use as a signed number.
+pub func varintBits(v: uint64): int { return ((v as wrapping uint64) as wrapping int64) as int; }
+pub func varintValue(v: int): uint64 { return ((v as wrapping int64) as wrapping uint64) as uint64; }
+
+# Read a 64-bit variable-length integer from memory starting at b[off]: (the number of bytes read, the value).
+# C: sqlite3Fts5GetVarint
+pub func getVarint64(b: ByteBuf, off: int): (int, int) {
+    var v: uint64 = 0;
+    var i = 0;
+    while (i < 8) {
+        let x: uint8 = if (off + i < b.d.len()) { b.d[off + i] } else { 0 as uint8 };
+        v = (v << 7) | ((x & 0x7F) as uint64);
+        if (x < 0x80) { return (i + 1, varintBits(v)); }
+        i += 1;
+    }
+    let y: uint8 = if (off + 8 < b.d.len()) { b.d[off + 8] } else { 0 as uint8 };
+    v = (v << 8) | (y as uint64);
+    return (9, varintBits(v));
+}
+
+# This is a copy of the sqlite3GetVarint32() routine from the SQLite core, whose values have 31 bits.
+# C: sqlite3Fts5GetVarint32, fts5FastGetVarint32
+pub func getVarint32(b: ByteBuf, off: int): (int, int) {
+    if (off + 2 < b.d.len()) {
+        let p0 = b.d[off] as int;
+        if (p0 < 0x80) { return (1, p0); }
+        let p1 = b.d[off + 1] as int;
+        if (p1 < 0x80) { return (2, ((p0 & 0x7F) << 7) | p1); }
+        let p2 = b.d[off + 2] as int;
+        if (p2 < 0x80) { return (3, ((p0 & 0x7F) << 14) | ((p1 & 0x7F) << 7) | p2); }
+    }
+    let r = getVarint64(b, off);
+    return (r.0, r.1 & 0x7FFFFFFF);
+}
+
+# Write a 64-bit variable-length integer to b[off]. The number of bytes written, 1 to 9, is returned.
+# C: sqlite3Fts5PutVarint
+pub func putVarint64(edits b: ByteBuf, off: int, v: int): int {
+    return putVarint(edits: b, off, varintValue(v));
+}
+
+# Buffer object for the incremental building of string data: p[0, n) are the bytes, and what follows them is room for
+# more.
+# C: struct Fts5Buffer
+pub class Fts5Buffer {
+    pub var p: ByteBuf;
+    pub var n: int = 0;
+
+    pub new() { this.p = ByteBuf(0); }
+
+    # Makes room for nByte bytes in all. As in C, the size is a power of two times 64.
+    # C: sqlite3Fts5BufferSize
+    pub safe modifier func size(nByte: int): void {
+        if (this.p.len() < nByte) {
+            var nNew = if (this.p.len() > 0) { this.p.len() } else { 64 };
+            while (nNew < nByte) { nNew = nNew * 2; }
+            resize(edits: this.p, nNew);
+        }
+    }
+
+    # Makes room for nn more bytes.
+    # C: fts5BufferGrow
+    pub safe modifier func grow(nn: int): void {
+        if (this.n + nn > this.p.len()) { this.size(this.n + nn); }
+    }
+
+    # Appends one byte, for which there is room.
+    # C: pBuf->p[pBuf->n++] = v
+    pub safe modifier func put(v: int): void {
+        putByte(edits: this.p, this.n, v);
+        this.n += 1;
+    }
+
+    # Encode value iVal as an SQLite varint and append it to the buffer.
+    # C: sqlite3Fts5BufferAppendVarint
+    pub safe modifier func appendVarint(iVal: int): void {
+        this.grow(9);
+        this.n += putVarint64(edits: this.p, this.n, iVal);
+    }
+
+    # Append a[off, off+nData) to the buffer.
+    # C: sqlite3Fts5BufferAppendBlob
+    pub safe modifier func appendBlob(nData: int, a: ByteBuf, off: int): void {
+        if (nData > 0) {
+            this.grow(nData);
+            copy(edits: this.p, this.n, a, off, nData);
+            this.n += nData;
+        }
+    }
+
+    # Zero the contents of the buffer object. But do not free the associated memory allocation.
+    # C: sqlite3Fts5BufferZero
+    pub safe modifier func zero(): void { this.n = 0; }
+
+    # Set the buffer to contain a[off, off+nData).
+    # C: sqlite3Fts5BufferSet
+    pub safe modifier func setTo(nData: int, a: ByteBuf, off: int): void {
+        this.n = 0;
+        this.appendBlob(nData, a, off);
+    }
+
+    # Free any buffer allocated by pBuf.
+    # C: sqlite3Fts5BufferFree
+    pub safe modifier func free(): void {
+        this.p = ByteBuf(0);
+        this.n = 0;
+    }
+
+    # Exchange the contents of two buffers.
+    # C: fts5BufferSwap (fts5_index.c)
+    pub safe modifier func swap(p2: Fts5Buffer): void {
+        let q = p2;
+        let p = q.p;
+        let n = q.n;
+        q.p = this.p;
+        q.n = this.n;
+        this.p = p;
+        this.n = n;
+    }
+
+    # Append position iPos to the position list being accumulated in the buffer, which must be already be large enough
+    # to hold the new data. The previous position written to this list is iPrev. The result is what it is after that.
+    # C: sqlite3Fts5PoslistSafeAppend
+    pub safe modifier func poslistSafeAppend(iPrev0: int, iPos: int): int {
+        var iPrev = iPrev0;
+        if (iPos >= iPrev) {
+            let colmask = 0x7FFFFFFF << 32;
+            if ((iPos & colmask) != (iPrev & colmask)) {
+                this.put(1);
+                this.n += putVarint64(edits: this.p, this.n, iPos >> 32);
+                iPrev = iPos & colmask;
+            }
+            this.n += putVarint64(edits: this.p, this.n, (iPos - iPrev) + 2);
+            iPrev = iPos;
+        }
+        return iPrev;
+    }
+}
+
+# Append iPos to the position list in pBuf, whose last position is iPrev. Returns the new last position.
+# C: sqlite3Fts5PoslistWriterAppend
+pub safe func poslistWriterAppend(pBuf0: Fts5Buffer, iPrev: int, iPos: int): int {
+    let pBuf = pBuf0;
+    pBuf.grow(5 + 5 + 5);
+    return pBuf.poslistSafeAppend(iPrev, iPos);
+}
+
+# The position after iOff in the position list a[, n), whose rest starts at i: (end of the list, the new i, the
+# position, -1 at the end).
+# C: sqlite3Fts5PoslistNext64
+pub func poslistNext64(a: ByteBuf, n: int, i0: int, iOff0: int): (bool, int, int) {
+    var i = i0;
+    if (i >= n) { return (true, i, -1); }
+    var iOff = iOff0;
+    var r = getVarint32(a, i);
+    i += r.0;
+    if (r.1 <= 1) {
+        if (r.1 == 0) { return (false, i, iOff); }
+        r = getVarint32(a, i);
+        i += r.0;
+        iOff = r.1 << 32;
+        r = getVarint32(a, i);
+        i += r.0;
+        if (r.1 < 2) {
+            # This is a corrupt record. So stop parsing it here. (As in C, the offset stays where it was.)
+            return (true, i0, -1);
+        }
+        iOff = iOff + ((r.1 - 2) & 0x7FFFFFFF);
+    } else {
+        iOff = (iOff & (0x7FFFFFFF << 32)) + ((iOff + (r.1 - 2)) & 0x7FFFFFFF);
+    }
+    return (false, i, iOff);
+}
+
+# Iterates through a position list a[iStart, n).
+# C: struct Fts5PoslistReader
+pub class Fts5PoslistReader {
+    # Variables used only by the methods.
+    var a: ByteBuf;                       # Position list to iterate through
+    var n: int;                           # The end of it in a[]
+    var i: int;                           # Current offset in a[]
+
+    pub var bFlag: bool = false;          # For client use (any custom purpose)
+
+    # Output variables
+    pub var bEof: bool = false;           # Set to true at EOF
+    pub var iPos: int = 0;                # (iCol<<32) + iPos
+
+    # C: sqlite3Fts5PoslistReaderInit, whose result is bEof
+    pub new(a: ByteBuf, iStart: int, n: int) {
+        this.a = a;
+        this.i = iStart;
+        this.n = iStart + n;
+        let r = poslistNext64(a, iStart + n, iStart, 0);
+        this.i = r.1;
+        this.iPos = r.2;
+        this.bEof = r.0;
+    }
+
+    # Advance the iterator object passed as the only argument. Return true if the iterator reaches EOF, or false
+    # otherwise.
+    # C: sqlite3Fts5PoslistReaderNext
+    pub safe modifier func next(): bool {
+        let r = poslistNext64(this.a, this.n, this.i, this.iPos);
+        this.i = r.1;
+        this.iPos = r.2;
+        if (r.0) { this.bEof = true; }
+        return this.bEof;
+    }
+}
+
+# Return true if character 't' may be part of an FTS5 bareword, or false otherwise. Characters that may be part of
+# barewords:
+#
+#   * All non-ASCII characters,
+#   * The 52 upper and lower case ASCII characters, and
+#   * The 10 integer ASCII characters.
+#   * The underscore character "_" (0x5F).
+#   * The unicode "subsitute" character (0x1A).
+# C: sqlite3Fts5IsBareword
+pub func isBareword(t: int): bool {
+    return (t & 0x80) != 0 || (t >= 0x30 && t <= 0x39) || (t >= 0x41 && t <= 0x5A) || (t >= 0x61 && t <= 0x7A)
+        || t == 0x5F || t == 0x1A;
+}
+
+# C: struct Fts5TermsetEntry
+class Fts5TermsetEntry {
+    pub var pTerm: ByteBuf;
+    pub var iIdx: int;                    # Index (main or aPrefix[] entry)
+
+    pub new(pTerm: ByteBuf, iIdx: int) {
+        this.pTerm = pTerm;
+        this.iIdx = iIdx;
+    }
+}
+
+# Bucket of terms object used by the integrity-check in offsets=0 mode.
+# C: struct Fts5Termset
+pub class Fts5Termset {
+    var apHash: list[list[Fts5TermsetEntry]] = [];
+
+    # C: sqlite3Fts5TermsetNew
+    pub new() {
+        for (i in 0..512) { this.apHash.push([]); }
+    }
+
+    # Adds the term pTerm[off, off+nTerm) of index iIdx. True if it is there already.
+    # C: sqlite3Fts5TermsetAdd
+    pub safe modifier func add(iIdx: int, pTerm: ByteBuf, off: int, nTerm: int): bool {
+        # Calculate a hash value for this term. This is the same hash checksum used by the hash module. This is not
+        # important for correct operation of the module, but is necessary to ensure that some tests designed to produce
+        # hash table collisions really do work.
+        var hash = 13;
+        var i = nTerm - 1;
+        while (i >= 0) {
+            hash = ((hash << 3) ^ hash ^ getByte(pTerm, off + i)) & 0xFFFFFFFF;
+            i -= 1;
+        }
+        hash = ((hash << 3) ^ hash ^ iIdx) & 0xFFFFFFFF;
+        hash = hash % 512;
+        for (pEntry in this.apHash[hash]) {
+            if (pEntry.iIdx == iIdx && pEntry.pTerm.len() == nTerm
+                && compare(pEntry.pTerm, 0, pTerm, off, nTerm) == 0) {
+                return true;
+            }
+        }
+        let z = ByteBuf(nTerm);
+        copy(edits: z, 0, pTerm, off, nTerm);
+        this.apHash[hash].push(Fts5TermsetEntry(z, iIdx));
+        return false;
+    }
+}

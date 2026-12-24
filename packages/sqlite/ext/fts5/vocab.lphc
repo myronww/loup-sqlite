@@ -1,0 +1,585 @@
+@mode(host.native)
+
+# Port of fts5_vocab.c (SQLite 3.46.0): the virtual table module "fts5vocab".
+#
+# This is an SQLite virtual table module implementing direct access to an existing FTS5 index. The module may create
+# several different types of tables:
+#
+# col:
+#     CREATE TABLE vocab(term, col, doc, cnt, PRIMARY KEY(term, col));
+#
+#   One row for each term/column combination. The value of $doc is set to the number of fts5 rows that contain at least
+#   one instance of term $term within column $col. Field $cnt is set to the total number of instances of term $term in
+#   column $col (in any row of the fts5 table).
+#
+# row:
+#     CREATE TABLE vocab(term, doc, cnt, PRIMARY KEY(term));
+#
+#   One row for each term in the database. The value of $doc is set to the number of fts5 rows that contain at least one
+#   instance of term $term. Field $cnt is set to the total number of instances of term $term in the database.
+#
+# instance:
+#     CREATE TABLE vocab(term, doc, col, offset, PRIMARY KEY(<all-fields>));
+#
+#   One row for each term instance in the database.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_GE,
+                           SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LT,
+                           SQLITE_OK, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, poslistNext64);
+from sqlite.ext.fts5.config import (fts5Dequote);
+from sqlite.ext.fts5.fts5int import (Fts5Global, FTS5_CORRUPT, FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL,
+                                     FTS5_DETAIL_NONE, FTS5INDEX_QUERY_NOTOKENDATA, FTS5INDEX_QUERY_SCAN, fts5Mprintf,
+                                     pos2column, pos2offset);
+from sqlite.ext.fts5.index import (indexQuery);
+from sqlite.ext.fts5.main import (Fts5FullTable, tableFromCsrid);
+from sqlite.ext.fts5.multiiter import (Fts5Iter, iterClose);
+from sqlite.ext.fts5.storage import (valueForTokenizer);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, compare, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnInt64, resultInt, resultInt64);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem);
+
+const FTS5_VOCAB_COL: int = 0;
+const FTS5_VOCAB_ROW: int = 1;
+const FTS5_VOCAB_INSTANCE: int = 2;
+
+# C: azSchema
+const AZ_SCHEMA: list[string] = [
+    "CREATE TABlE vocab(term, col, doc, cnt)",
+    "CREATE TABlE vocab(term, doc, cnt)",
+    "CREATE TABlE vocab(term, doc, col, offset)"
+];
+
+# Bits for the mask used as the idxNum value by xBestIndex/xFilter.
+const FTS5_VOCAB_TERM_EQ: int = 0x01;
+const FTS5_VOCAB_TERM_GE: int = 0x02;
+const FTS5_VOCAB_TERM_LE: int = 0x04;
+
+# C: struct Fts5VocabTable
+class Fts5VocabTable : VtabBase {
+    var zFts5Tbl: list[uint8];            # Name of fts5 table
+    var zFts5Db: list[uint8];             # Db containing fts5 table
+    var db: Sqlite3;                      # Database handle
+    var pGlobal: Fts5Global;              # FTS5 global object for this database
+    pub var eType: int;                   # FTS5_VOCAB_COL, ROW or INSTANCE
+    var bBusy: bool = false;              # True if busy
+
+    pub new(zFts5Tbl: list[uint8], zFts5Db: list[uint8], db: Sqlite3, pGlobal: Fts5Global, eType: int) {
+        super();
+        this.zFts5Tbl = zFts5Tbl;
+        this.zFts5Db = zFts5Db;
+        this.db = db;
+        this.pGlobal = pGlobal;
+        this.eType = eType;
+    }
+
+    # The xDisconnect() virtual table method.
+    # C: fts5VocabDisconnectMethod
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # The xDestroy() virtual table method.
+    # C: fts5VocabDestroyMethod
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # Implementation of the xBestIndex method.
+    #
+    # Only constraints of the form:
+    #
+    #     term <= ?
+    #     term == ?
+    #     term >= ?
+    #
+    # are interpreted. Less-than and less-than-or-equal are treated identically, as are greater-than and
+    # greater-than-or-equal.
+    # C: fts5VocabBestIndexMethod
+    pub override safe modifier func bestIndex(pUnused: Sqlite3Vtab, pI0: IndexInfo): int {
+        let pInfo = pI0;
+        var iTermEq = -1;
+        var iTermGe = -1;
+        var iTermLe = -1;
+        var idxNum = 0;
+        var nArg = 0;
+
+        for (i in 0..pInfo.aConstraint.len()) {
+            let p = pInfo.aConstraint[i];
+            if (!p.usable || p.iColumn != 0) { continue; }   # Not the term column
+            if (p.op == SQLITE_INDEX_CONSTRAINT_EQ) { iTermEq = i; }
+            if (p.op == SQLITE_INDEX_CONSTRAINT_LE) { iTermLe = i; }
+            if (p.op == SQLITE_INDEX_CONSTRAINT_LT) { iTermLe = i; }
+            if (p.op == SQLITE_INDEX_CONSTRAINT_GE) { iTermGe = i; }
+            if (p.op == SQLITE_INDEX_CONSTRAINT_GT) { iTermGe = i; }
+        }
+
+        if (iTermEq >= 0) {
+            let pUse = pInfo.aConstraintUsage[iTermEq];
+            idxNum = FTS5_VOCAB_TERM_EQ;
+            pUse.argvIndex = 1;
+            pInfo.estimatedCost = 100.0;
+        } else {
+            pInfo.estimatedCost = 1000000.0;
+            if (iTermGe >= 0) {
+                let pUse = pInfo.aConstraintUsage[iTermGe];
+                idxNum = idxNum | FTS5_VOCAB_TERM_GE;
+                nArg += 1;
+                pUse.argvIndex = nArg;
+                pInfo.estimatedCost = pInfo.estimatedCost / 2.0;
+            }
+            if (iTermLe >= 0) {
+                let pUse = pInfo.aConstraintUsage[iTermLe];
+                idxNum = idxNum | FTS5_VOCAB_TERM_LE;
+                nArg += 1;
+                pUse.argvIndex = nArg;
+                pInfo.estimatedCost = pInfo.estimatedCost / 2.0;
+            }
+        }
+
+        # This virtual table always delivers results in ascending order of the "term" column (column 0). So if the user
+        # has requested this specifically - "ORDER BY term" or "ORDER BY term ASC" - set the IndexInfo.orderByConsumed
+        # flag to tell the core the results are already in sorted order.
+        if (pInfo.aOrderBy.len() == 1 && pInfo.aOrderBy[0].iColumn == 0 && !pInfo.aOrderBy[0].desc) {
+            pInfo.orderByConsumed = true;
+        }
+
+        pInfo.idxNum = idxNum;
+        return SQLITE_OK;
+    }
+
+    # Implementation of xOpen method.
+    # C: fts5VocabOpenMethod
+    pub override safe modifier func open(pV0: Sqlite3Vtab, pO0: VtabCursorOut): int {
+        let pVtab = pV0;
+        let pCsrOut = pO0;
+        let zDb = PrintfArg.Text(this.zFts5Db);
+        let zTbl = PrintfArg.Text(this.zFts5Tbl);
+        if (this.bBusy) {
+            pVtab.zErrMsg = Some(fts5Mprintf("recursive definition for %s.%s", [zDb, zTbl]));
+            return SQLITE_ERROR;
+        }
+        let zSql = fts5Mprintf("SELECT t.%Q FROM %Q.%Q AS t WHERE t.%Q MATCH '*id'", [zTbl, zDb, zTbl, zTbl]);
+        let pOut = PrepareOut();
+        var rc = prepareV2(this.db, fromList(zSql), 0, zSql.len(), pOut);
+        if (rc == SQLITE_ERROR) { rc = SQLITE_OK; }
+
+        var pFts5: Option[Fts5FullTable] = None;
+        this.bBusy = true;
+        match (pOut.pStmt) {
+            Some(pStmt) => {
+                if (step(pStmt) == SQLITE_ROW) { pFts5 = tableFromCsrid(this.pGlobal, columnInt64(pStmt, 0)); }
+            }
+            None => {}
+        }
+        this.bBusy = false;
+
+        if (rc == SQLITE_OK) {
+            match (pFts5) {
+                None => {
+                    rc = finalize(pOut.pStmt);
+                    pOut.pStmt = None;
+                    if (rc == SQLITE_OK) {
+                        pVtab.zErrMsg = Some(fts5Mprintf("no such fts5 table: %s.%s", [zDb, zTbl]));
+                        rc = SQLITE_ERROR;
+                    }
+                }
+                Some(p0) => {
+                    let p = p0;
+                    rc = p.flushToDisk();
+                    if (rc == SQLITE_OK) {
+                        pCsrOut.pCursor = Some(Sqlite3VtabCursor(pVtab, Fts5VocabCursor(this.eType, p, pOut.pStmt)));
+                    }
+                }
+            }
+        }
+        if (rc != SQLITE_OK) { finalize(pOut.pStmt); }
+        return rc;
+    }
+}
+
+# C: struct Fts5VocabCursor
+class Fts5VocabCursor implements VtabCursorMethods {
+    var eType: int;                       # Fts5VocabTable.eType
+    var pStmt: Option[Vdbe];              # Statement holding lock on pIndex
+    var pFts5: Fts5FullTable;             # Associated FTS5 table
+
+    var bEof: bool = false;               # True if this cursor is at EOF
+    var pIter: Option[Fts5Iter] = None;   # Term/rowid iterator object
+    var idStruct: int = 0;                # From structureId()  (C: pStruct)
+
+    var zLeTerm: Option[ByteBuf] = None;  # (term <= $zLeTerm) paramater, or NULL
+    var nLeTerm: int = -1;                # Size of zLeTerm in bytes
+
+    # These are used by 'col' tables only
+    var iCol: int = 0;
+    var aCnt: list[int] = [];
+    var aDoc: list[int] = [];
+
+    # Output values used by all tables.
+    var iRowid: int = 0;                  # This table's current rowid value
+    var term: Fts5Buffer;                 # Current value of 'term' column
+
+    # Output values Used by 'instance' tables only
+    var iInstPos: int = 0;
+    var iInstOff: int = 0;
+
+    pub new(eType: int, pFts5: Fts5FullTable, pStmt: Option[Vdbe]) {
+        this.eType = eType;
+        this.pFts5 = pFts5;
+        this.pStmt = pStmt;
+        this.term = Fts5Buffer();
+        this.zeroCounts();
+    }
+
+    modifier func zeroCounts(): void {
+        this.aCnt = [];
+        this.aDoc = [];
+        for (i in 0..this.pFts5.pConfig.nCol) {
+            this.aCnt.push(0);
+            this.aDoc.push(0);
+        }
+    }
+
+    func iter(): Fts5Iter { return this.pIter.unwrap(); }
+
+    # C: fts5VocabResetCursor
+    safe modifier func resetCursor(): void {
+        this.iRowid = 0;
+        iterClose(this.pIter);
+        this.idStruct = 0;
+        this.pIter = None;
+        this.nLeTerm = -1;
+        this.zLeTerm = None;
+        this.bEof = false;
+    }
+
+    # Close the cursor.  For additional information see the documentation on the xClose method of the virtual table
+    # interface.
+    # C: fts5VocabCloseMethod
+    pub safe modifier func close(pCursor: Sqlite3VtabCursor): int {
+        this.resetCursor();
+        finalize(this.pStmt);
+        this.pStmt = None;
+        return SQLITE_OK;
+    }
+
+    # The size of the iterator's current term, whose first byte is that of the index: the term itself is what follows
+    # it.
+    # C: sqlite3Fts5IterTerm
+    func termSize(): int { return this.iter().multiTerm().n - 1; }
+
+    # True if the iterator is past the last term that the query wants.
+    func pastLeTerm(): bool {
+        match (this.zLeTerm) {
+            Some(zLeTerm) => {
+                let nTerm = this.termSize();
+                let nCmp = if (nTerm < this.nLeTerm) { nTerm } else { this.nLeTerm };
+                let bCmp = compare(zLeTerm, 0, this.iter().multiTerm().p, 1, nCmp);
+                return bCmp < 0 || (bCmp == 0 && this.nLeTerm < nTerm);
+            }
+            None => { return false; }
+        }
+    }
+
+    # Sets the current term to the iterator's.
+    safe modifier func setTerm(): void { this.term.setTo(this.termSize(), this.iter().multiTerm().p, 1); }
+
+    # C: fts5VocabInstanceNewTerm
+    safe modifier func instanceNewTerm(): void {
+        if (this.iter().bEof) {
+            this.bEof = true;
+        } else {
+            if (this.pastLeTerm()) { this.bEof = true; }
+            this.setTerm();
+        }
+    }
+
+    # Moves to the next position of the position list. True at its end.
+    # C: sqlite3Fts5PoslistNext64(pIter->pData, pIter->nData, &iInstOff, &iInstPos)
+    safe modifier func nextPos(): bool {
+        let pIter = this.iter();
+        let r = poslistNext64(pIter.pData, pIter.iData + pIter.nData, pIter.iData + this.iInstOff, this.iInstPos);
+        this.iInstOff = r.1 - pIter.iData;
+        this.iInstPos = r.2;
+        return r.0;
+    }
+
+    # C: fts5VocabInstanceNext
+    safe modifier func instanceNext(): int {
+        let eDetail = this.pFts5.pConfig.eDetail;
+        var rc = SQLITE_OK;
+        while (eDetail == FTS5_DETAIL_NONE || this.nextPos()) {
+            this.iInstPos = 0;
+            this.iInstOff = 0;
+
+            rc = this.iter().iterNextScan();
+            if (rc == SQLITE_OK) {
+                this.instanceNewTerm();
+                if (this.bEof || eDetail == FTS5_DETAIL_NONE) { break; }
+            }
+            if (rc != SQLITE_OK) {
+                this.bEof = true;
+                break;
+            }
+        }
+        return rc;
+    }
+
+    # Adds the current row of the iterator to the counts of the term.
+    # C: a part of fts5VocabNextMethod
+    safe modifier func countRow(): int {
+        let nCol = this.pFts5.pConfig.nCol;
+        let eDetail = this.pFts5.pConfig.eDetail;
+        this.iInstPos = 0;                # 64-bit position read from poslist (C: iPos)
+        this.iInstOff = 0;                # Current offset within position list (C: iOff)
+        if (this.eType == FTS5_VOCAB_ROW) {
+            if (eDetail == FTS5_DETAIL_FULL) {
+                while (!this.nextPos()) { this.aCnt[0] += 1; }
+            }
+            this.aDoc[0] += 1;
+        } else if (eDetail == FTS5_DETAIL_FULL) {
+            var iCol = -1;
+            while (!this.nextPos()) {
+                let ii = pos2column(this.iInstPos);
+                if (iCol != ii) {
+                    if (ii >= nCol) { return FTS5_CORRUPT; }
+                    this.aDoc[ii] += 1;
+                    iCol = ii;
+                }
+                this.aCnt[ii] += 1;
+            }
+        } else if (eDetail == FTS5_DETAIL_COLUMNS) {
+            while (!this.nextPos()) {
+                if (this.iInstPos >= nCol) { return FTS5_CORRUPT; }
+                this.aDoc[this.iInstPos] += 1;
+            }
+        } else {
+            this.aDoc[0] += 1;
+        }
+        return SQLITE_OK;
+    }
+
+    # Advance the cursor to the next row in the table.
+    # C: fts5VocabNextMethod
+    pub safe modifier func next(pCursor: Sqlite3VtabCursor): int {
+        let nCol = this.pFts5.pConfig.nCol;
+        var rc = this.pFts5.pIndex.structureTest(this.idStruct);
+        if (rc != SQLITE_OK) { return rc; }
+        this.iRowid += 1;
+
+        if (this.eType == FTS5_VOCAB_INSTANCE) { return this.instanceNext(); }
+
+        if (this.eType == FTS5_VOCAB_COL) {
+            this.iCol += 1;
+            while (this.iCol < nCol && this.aDoc[this.iCol] == 0) { this.iCol += 1; }
+        }
+
+        if (this.eType != FTS5_VOCAB_COL || this.iCol >= nCol) {
+            let pIter = this.iter();
+            if (pIter.bEof) {
+                this.bEof = true;
+            } else {
+                if (this.pastLeTerm()) {
+                    this.bEof = true;
+                    return SQLITE_OK;
+                }
+                this.setTerm();
+                this.zeroCounts();
+                this.iCol = 0;
+
+                while (rc == SQLITE_OK) {
+                    rc = this.countRow();
+                    if (rc == SQLITE_OK) { rc = pIter.iterNextScan(); }
+                    if (rc == SQLITE_OK) {
+                        let nTerm = this.termSize();
+                        if (nTerm != this.term.n) { break; }
+                        if (nTerm > 0 && compare(pIter.multiTerm().p, 1, this.term.p, 0, nTerm) != 0) { break; }
+                        if (pIter.bEof) { break; }
+                    }
+                }
+            }
+        }
+
+        if (rc == SQLITE_OK && !this.bEof && this.eType == FTS5_VOCAB_COL) {
+            while (this.iCol < nCol && this.aDoc[this.iCol] == 0) { this.iCol += 1; }
+            if (this.iCol == nCol) { rc = FTS5_CORRUPT; }
+        }
+        return rc;
+    }
+
+    # This is the xFilter implementation for the virtual table.
+    # C: fts5VocabFilterMethod
+    pub safe modifier func filter(pCursor: Sqlite3VtabCursor, idxNum: int, zUnused: Option[list[uint8]], nUnused: int,
+                                  apVal: list[Mem]): int {
+        var iVal = 0;
+        var f = FTS5INDEX_QUERY_SCAN;
+        var term: (Option[ByteBuf], int) = (None, 0);   # zTerm, nTerm
+
+        this.resetCursor();
+        if ((idxNum & FTS5_VOCAB_TERM_EQ) != 0) {
+            term = valueForTokenizer(apVal[iVal]);
+            f = FTS5INDEX_QUERY_NOTOKENDATA;
+        } else {
+            if ((idxNum & FTS5_VOCAB_TERM_GE) != 0) {
+                term = valueForTokenizer(apVal[iVal]);
+                iVal += 1;
+            }
+            if ((idxNum & FTS5_VOCAB_TERM_LE) != 0) {
+                let (zCopy, nCopy) = valueForTokenizer(apVal[iVal]);
+                this.nLeTerm = nCopy;
+                match (zCopy) {
+                    Some(z) => { this.zLeTerm = Some(fromList(z.d[0 : nCopy])); }
+                    None => { this.zLeTerm = Some(ByteBuf(0)); }
+                }
+            }
+        }
+
+        let pIndex = this.pFts5.pIndex;
+        var zTerm = ByteBuf(0);
+        match (term.0) {
+            Some(z) => { zTerm = z; }
+            None => {}
+        }
+        let r = indexQuery(pIndex, zTerm, term.1, f, None);
+        var rc = r.0;
+        this.pIter = r.1;
+        if (rc != SQLITE_OK) { return rc; }
+        this.idStruct = pIndex.structureId();
+        if (this.eType == FTS5_VOCAB_INSTANCE) { this.instanceNewTerm(); }
+        if (!this.bEof
+            && (this.eType != FTS5_VOCAB_INSTANCE || this.pFts5.pConfig.eDetail != FTS5_DETAIL_NONE)) {
+            rc = this.next(pCursor);
+        }
+        return rc;
+    }
+
+    # This is the xEof method of the virtual table. SQLite calls this routine to find out if it has reached the end of a
+    # result set.
+    # C: fts5VocabEofMethod
+    pub safe modifier func eof(pCursor: Sqlite3VtabCursor): int { return if (this.bEof) { 1 } else { 0 }; }
+
+    # C: fts5VocabColumnMethod
+    pub safe modifier func column(pCursor: Sqlite3VtabCursor, pCtx: Sqlite3Context, iCol: int): int {
+        let pConfig = this.pFts5.pConfig;
+        let eDetail = pConfig.eDetail;
+        var iVal = 0;
+        if (iCol == 0) {
+            # A buffer that never held a term is a NULL pointer in C, which makes an empty first term NULL.
+            if (this.term.p.len() > 0) { resultTextOf(pCtx, this.term.p.d[0 : this.term.n], 0); }
+        } else if (this.eType == FTS5_VOCAB_COL) {
+            if (iCol == 1) {
+                if (eDetail != FTS5_DETAIL_NONE) { resultTextOf(pCtx, pConfig.azCol[this.iCol], 0); }
+            } else if (iCol == 2) {
+                iVal = this.aDoc[this.iCol];
+            } else {
+                iVal = this.aCnt[this.iCol];
+            }
+        } else if (this.eType == FTS5_VOCAB_ROW) {
+            iVal = if (iCol == 1) { this.aDoc[0] } else { this.aCnt[0] };
+        } else if (iCol == 1) {
+            resultInt64(pCtx, this.iter().iRowid);
+        } else if (iCol == 2) {
+            var ii = -1;
+            if (eDetail == FTS5_DETAIL_FULL) {
+                ii = pos2column(this.iInstPos);
+            } else if (eDetail == FTS5_DETAIL_COLUMNS) {
+                ii = this.iInstPos & 0x7FFFFFFF;       # C: (int)
+            }
+            if (ii >= 0 && ii < pConfig.nCol) { resultTextOf(pCtx, pConfig.azCol[ii], 0); }
+        } else if (eDetail == FTS5_DETAIL_FULL) {
+            resultInt(pCtx, pos2offset(this.iInstPos));
+        }
+
+        if (iVal > 0) { resultInt64(pCtx, iVal); }
+        return SQLITE_OK;
+    }
+
+    # This is the xRowid method. The SQLite core calls this routine to retrieve the rowid for the current row of the
+    # result set.
+    # C: fts5VocabRowidMethod
+    pub safe modifier func rowid(pCursor: Sqlite3VtabCursor, pR0: IntOut): int {
+        let pRowid = pR0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+}
+
+# The module "fts5vocab".
+class Fts5VocabModule implements VtabModule {
+    var pGlobal: Fts5Global;
+
+    pub new(pGlobal: Fts5Global) { this.pGlobal = pGlobal; }
+
+    # This function is the implementation of both the xConnect and xCreate methods of the FTS3 virtual table.
+    #
+    # The azArg[] array contains the following:
+    #
+    #   azArg[0]   -> module name  ("fts5vocab")
+    #   azArg[1]   -> database name
+    #   azArg[2]   -> table name
+    #
+    # then:
+    #
+    #   azArg[3]   -> name of fts5 table
+    #   azArg[4]   -> type of fts5vocab table
+    #
+    # or, for tables in the TEMP schema only.
+    #
+    #   azArg[3]   -> name of fts5 tables database
+    #   azArg[4]   -> name of fts5 table
+    #   azArg[5]   -> type of fts5vocab table
+    # C: fts5VocabInitVtab, fts5VocabTableType
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pO0: VtabOut): int {
+        let pOut = pO0;
+        let bDb = azArg.len() == 6 && azArg[1] == textBytes("temp");
+        if (azArg.len() != 5 && !bDb) {
+            pOut.zErr = Some(textBytes("wrong number of vtable arguments"));
+            return SQLITE_ERROR;
+        }
+        let i = if (bDb) { 4 } else { 3 };        # Where the name of the fts5 table is
+        let zType = fts5Dequote(azArg[i + 1]);
+        var eType = FTS5_VOCAB_COL;
+        if (strICmp(zType, textBytes("col")) == 0) {
+            eType = FTS5_VOCAB_COL;
+        } else if (strICmp(zType, textBytes("row")) == 0) {
+            eType = FTS5_VOCAB_ROW;
+        } else if (strICmp(zType, textBytes("instance")) == 0) {
+            eType = FTS5_VOCAB_INSTANCE;
+        } else {
+            pOut.zErr = Some(fts5Mprintf("fts5vocab: unknown table type: %Q", [PrintfArg.Text(zType)]));
+            return SQLITE_ERROR;
+        }
+        let rc = declareVtab(db, textBytes(AZ_SCHEMA[eType]));
+        if (rc != SQLITE_OK) { return rc; }
+        let zDb = fts5Dequote(if (bDb) { azArg[3] } else { azArg[1] });
+        pOut.pVtab = Some(newVtab(Fts5VocabTable(fts5Dequote(azArg[i]), zDb, db, this.pGlobal, eType)));
+        return SQLITE_OK;
+    }
+
+    # C: fts5VocabConnectMethod
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.create(db, azArg, pOut);
+    }
+
+    pub func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+safe func noDestroy(): void {
+}
+
+# C: sqlite3Fts5VocabInit
+pub safe func vocabInit(pGlobal: Fts5Global): int {
+    let m = newVtabModule(Fts5VocabModule(pGlobal));
+    m.iVersion = 2;
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    return createModule(pGlobal.db, textBytes("fts5vocab"), Some(m), noDestroy, false);
+}

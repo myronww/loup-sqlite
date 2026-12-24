@@ -1,0 +1,738 @@
+@mode(host.native)
+
+# Port of the part of fts5_expr.c (SQLite 3.46.0) that makes an expression tree from the text of a MATCH, and of
+# fts5parse.y, its grammar: the engine that lemon puts around the tables, which are in sqlite.ext.fts5.tables, and the
+# actions of the rules.
+#
+# Left out: what is for tracing the parser. Freeing the values of the stack.
+#
+# Not as in C: Fts5Parse has no array of the phrases, as Fts5Expr finds them in the tree, in the same order.
+
+from sqlite.consts import (SQLITE_ERROR, SQLITE_OK);
+from sqlite.ext.fts5.config import (fts5Dequote);
+from sqlite.ext.fts5.buffer import (isBareword);
+from sqlite.ext.fts5.expr import (Fts5Expr, Fts5ExprNearset, Fts5ExprNode, Fts5ExprPhrase, Fts5ExprTerm, Fts5ExprToken,
+                                  TokenCtx, FTS5_AND, FTS5_CARET, FTS5_COLON, FTS5_COMMA, FTS5_EOF, FTS5_LCP, FTS5_LP,
+                                  FTS5_MINUS, FTS5_NOT, FTS5_OR, FTS5_PLUS, FTS5_RCP, FTS5_RP, FTS5_STAR, FTS5_STRING,
+                                  FTS5_TERM, cloneColset);
+from sqlite.ext.fts5.fts5int import (Fts5Colset, Fts5Config, FTS5_DEFAULT_NEARDIST, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE,
+                                     FTS5_TOKENIZE_PREFIX, FTS5_TOKENIZE_QUERY, at, fts5Mprintf);
+from sqlite.ext.fts5.tables import (YYSTACKDEPTH, YY_ACCEPT_ACTION, YY_ACTION, YY_DEFAULT, YY_LOOKAHEAD, YY_MAX_SHIFT,
+                                    YY_MAX_SHIFTREDUCE, YY_MIN_REDUCE, YY_MIN_SHIFTREDUCE, YY_REDUCE_OFST,
+                                    YY_RULE_INFO_LHS, YY_RULE_INFO_NRHS, YY_SHIFT_OFST);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+
+const SQLITE_FTS5_MAX_EXPR_DEPTH: int = 256;
+
+# Parse context.
+# C: struct Fts5Parse
+class Fts5Parse {
+    pub var pConfig: Fts5Config;
+    pub var zErr: Option[list[uint8]] = None;
+    pub var rc: int = SQLITE_OK;
+    pub var pExpr: Option[Fts5ExprNode] = None;   # Result of a successful parse
+    pub var bPhraseToAnd: bool;                   # Convert "a+b" to "a AND b"
+
+    pub new(pConfig: Fts5Config, bPhraseToAnd: bool) {
+        this.pConfig = pConfig;
+        this.bPhraseToAnd = bPhraseToAnd;
+    }
+
+    # C: sqlite3Fts5ParseError
+    pub safe modifier func error(zFmt: string, args: list[PrintfArg]): void {
+        if (this.rc == SQLITE_OK) {
+            this.zErr = Some(fts5Mprintf(zFmt, args));
+            this.rc = SQLITE_ERROR;
+        }
+    }
+}
+
+# C: fts5ExprIsspace
+func isSpace(t: int): bool { return t == 0x20 || t == 0x09 || t == 0x0A || t == 0x0D; }
+
+# Read the first token from z, from i0 on: (its type, where it is, its length).
+# C: fts5ExprGetToken
+safe func getToken(pP0: Fts5Parse, z: list[uint8], i0: int): (int, int, int) {
+    let pParse = pP0;
+    var i = i0;
+
+    # Skip past any whitespace
+    while (isSpace(at(z, i))) { i += 1; }
+
+    match (at(z, i)) {
+        0x28 => { return (FTS5_LP, i, 1); }
+        0x29 => { return (FTS5_RP, i, 1); }
+        0x7B => { return (FTS5_LCP, i, 1); }
+        0x7D => { return (FTS5_RCP, i, 1); }
+        0x3A => { return (FTS5_COLON, i, 1); }
+        0x2C => { return (FTS5_COMMA, i, 1); }
+        0x2B => { return (FTS5_PLUS, i, 1); }
+        0x2A => { return (FTS5_STAR, i, 1); }
+        0x2D => { return (FTS5_MINUS, i, 1); }
+        0x5E => { return (FTS5_CARET, i, 1); }
+        0 => { return (FTS5_EOF, i, 1); }
+        0x22 => {
+            var i2 = i + 1;
+            while (true) {
+                if (at(z, i2) == 0x22) {
+                    i2 += 1;
+                    if (at(z, i2) != 0x22) { break; }
+                }
+                if (at(z, i2) == 0) {
+                    pParse.error("unterminated string", []);
+                    return (FTS5_EOF, i, 1);
+                }
+                i2 += 1;
+            }
+            return (FTS5_STRING, i, i2 - i);
+        }
+        _ => {
+            if (!isBareword(at(z, i))) {
+                pParse.error("fts5: syntax error near \"%.1s\"", [PrintfArg.Text(z[i : z.len()])]);
+                return (FTS5_EOF, i, 1);
+            }
+            var i2 = i + 1;
+            while (isBareword(at(z, i2))) { i2 += 1; }
+            let zTok = z[i : i2];
+            if (zTok == textBytes("OR")) { return (FTS5_OR, i, 2); }
+            if (zTok == textBytes("NOT")) { return (FTS5_NOT, i, 3); }
+            if (zTok == textBytes("AND")) { return (FTS5_AND, i, 3); }
+            return (FTS5_STRING, i, i2 - i);
+        }
+    }
+}
+
+# An expression for the text zExpr, for column iCol only if that is not nCol: (an error code, the expression, an error
+# message).
+# C: sqlite3Fts5ExprNew
+pub safe func exprNew(pConfig: Fts5Config, bPhraseToAnd: bool, iCol: int, zExpr: list[uint8]):
+        (int, Option[Fts5Expr], Option[list[uint8]]) {
+    let sParse = Fts5Parse(pConfig, bPhraseToAnd);
+    let pEngine = Fts5Parser(sParse);
+    var i = 0;
+    while (true) {
+        let (t, off, n) = getToken(sParse, zExpr, i);
+        i = off + n;
+        let zTok = if (off < zExpr.len()) { zExpr[off : off + n] } else { [] };
+        pEngine.parse(t, zTok);
+        if (sParse.rc != SQLITE_OK || t == FTS5_EOF) { break; }
+    }
+
+    # If the LHS of the MATCH expression was a user column, apply the implicit column-filter.
+    if (iCol < pConfig.nCol && sParse.pExpr != None && sParse.rc == SQLITE_OK) {
+        let pColset = Fts5Colset();
+        pColset.aiCol = [iCol];
+        parseSetColset(sParse, sParse.pExpr, pColset);
+    }
+
+    if (sParse.rc != SQLITE_OK) { return (sParse.rc, None, sParse.zErr); }
+    match (sParse.pExpr) {
+        Some(pRoot) => { return (SQLITE_OK, Some(Fts5Expr(pConfig, pRoot)), None); }
+        None => {
+            let pRoot = Fts5ExprNode(FTS5_EOF);
+            pRoot.bEof = true;
+            return (SQLITE_OK, Some(Fts5Expr(pConfig, pRoot)), None);
+        }
+    }
+}
+
+# Return the number of characters in the valid utf-8 string z[iFrom, iTo).
+# C: fts5ExprCountChar
+func countChar(z: list[uint8], iFrom: int, iTo: int): int {
+    var nRet = 0;
+    for (ii in iFrom..iTo) {
+        if ((at(z, ii) & 0xC0) != 0x80) { nRet += 1; }
+    }
+    return nRet;
+}
+
+# This function is only called when using the special 'trigram' tokenizer. Argument zText contains the text of a LIKE or
+# GLOB pattern matched against column iCol. This function creates and compiles an FTS5 MATCH expression that will match
+# a superset of the rows matched by the LIKE or GLOB. There is none if the pattern has no part that is long enough.
+# C: sqlite3Fts5ExprPattern
+pub safe func exprPattern(pConfig: Fts5Config, bGlob: bool, iCol0: int, zText: list[uint8]):
+        (int, Option[Fts5Expr], Option[list[uint8]]) {
+    var iCol = iCol0;
+    let nText = zText.len();
+    var zExpr: list[uint8] = [];
+    let aSpec = if (bGlob) { [0x2A, 0x3F, 0x5B] } else { [0x5F, 0x25, 0] };
+    var i = 0;
+    var iFirst = 0;
+
+    while (i <= nText) {
+        let c = at(zText, i);
+        if (i == nText || c == aSpec[0] || c == aSpec[1] || c == aSpec[2]) {
+            if (countChar(zText, iFirst, i) >= 3) {
+                zExpr.push(0x22);
+                for (jj in iFirst..i) {
+                    zExpr.push(zText[jj]);
+                    if (zText[jj] == 0x22) { zExpr.push(0x22); }
+                }
+                zExpr.push(0x22);
+                zExpr.push(0x20);
+            }
+            if (c == aSpec[2]) {
+                i += 2;
+                if (at(zText, i - 1) == 0x5E) { i += 1; }
+                while (i < nText && at(zText, i) != 0x5D) { i += 1; }
+            }
+            iFirst = i + 1;
+        }
+        i += 1;
+    }
+    if (zExpr.len() > 0) {
+        var bAnd = false;
+        if (pConfig.eDetail != FTS5_DETAIL_FULL) {
+            bAnd = true;
+            if (pConfig.eDetail == FTS5_DETAIL_NONE) { iCol = pConfig.nCol; }
+        }
+        return exprNew(pConfig, bAnd, iCol, zExpr);
+    }
+    return (SQLITE_OK, None, None);
+}
+
+# The expression that matches what both p1 and p2 do.
+# C: sqlite3Fts5ExprAnd
+pub safe func exprAnd(pp1: Option[Fts5Expr], pp2: Option[Fts5Expr]): (int, Option[Fts5Expr]) {
+    match (pp1) {
+        None => { return (SQLITE_OK, pp2); }
+        Some(pE1) => {
+            match (pp2) {
+                None => { return (SQLITE_OK, pp1); }
+                Some(p2) => {
+                    let p1 = pE1;
+                    let sParse = Fts5Parse(p1.pConfig, false);
+                    let pRoot = parseNode(sParse, FTS5_AND, Some(p1.pRoot), Some(p2.pRoot), None);
+                    if (sParse.rc != SQLITE_OK) { return (sParse.rc, None); }
+                    match (pRoot) {
+                        Some(pR) => { p1.pRoot = pR; }
+                        None => {}
+                    }
+                    p1.apExprPhrase = p2.apExprPhrase + p1.apExprPhrase;
+                    p1.aNode = p2.aNode + p1.aNode;
+                    return (SQLITE_OK, pp1);
+                }
+            }
+        }
+    }
+}
+
+# Set the "bFirst" flag on the first token of the phrase passed as the only argument.
+# C: sqlite3Fts5ParseSetCaret
+safe func parseSetCaret(pPhrase: Option[Fts5ExprPhrase]): void {
+    match (pPhrase) {
+        Some(p) => {
+            if (p.aTerm.len() > 0) {
+                let pTerm = p.aTerm[0];
+                pTerm.bFirst = true;
+            }
+        }
+        None => {}
+    }
+}
+
+# If argument pNear is NULL, then a new Fts5ExprNearset object is allocated and populated with pPhrase. Or, if pNear is
+# not NULL, phrase pPhrase is appended to it and the results returned.
+# C: sqlite3Fts5ParseNearset
+safe func parseNearset(pParse: Fts5Parse, pNear: Option[Fts5ExprNearset], pPhrase0: Option[Fts5ExprPhrase]):
+        Option[Fts5ExprNearset] {
+    if (pParse.rc != SQLITE_OK) { return None; }
+    match (pPhrase0) {
+        None => { return pNear; }
+        Some(pPhrase) => {
+            match (pNear) {
+                None => {
+                    let pRet = Fts5ExprNearset();
+                    pRet.apPhrase = [pPhrase];
+                    return Some(pRet);
+                }
+                Some(pN0) => {
+                    let pRet = pN0;
+                    let nPhrase = pRet.apPhrase.len();
+                    if (nPhrase > 0) {
+                        if (pPhrase.aTerm.len() == 0) {
+                            return pNear;
+                        } else if (pRet.apPhrase[nPhrase - 1].aTerm.len() == 0) {
+                            pRet.apPhrase.pop();
+                        }
+                    }
+                    pRet.apPhrase.push(pPhrase);
+                    return pNear;
+                }
+            }
+        }
+    }
+}
+
+# This function is called by the parser to process a string token. The string may or may not be quoted. In any case it
+# is tokenized and a phrase object consisting of all tokens returned.
+# C: sqlite3Fts5ParseTerm
+safe func parseTerm(pP0: Fts5Parse, pAppend: Option[Fts5ExprPhrase], zToken: list[uint8], bPrefix: bool):
+        Option[Fts5ExprPhrase] {
+    let pParse = pP0;
+    let pConfig = pParse.pConfig;
+    let sCtx = TokenCtx(pConfig, pAppend);
+    let flags = FTS5_TOKENIZE_QUERY | (if (bPrefix) { FTS5_TOKENIZE_PREFIX } else { 0 });
+    let z = fts5Dequote(zToken);
+    let rc = pConfig.tokenize(flags, Some(fromList(z)), z.len(), sCtx);
+    if (rc != SQLITE_OK) {
+        pParse.rc = rc;
+        return None;
+    }
+
+    # The phrase has no terms when parsing a token or quoted phrase that contains no token characters at all. (e.g ...
+    # MATCH '""').
+    let pPhrase = sCtx.phrase();
+    if (pPhrase.aTerm.len() > 0) {
+        let pTerm = pPhrase.aTerm[pPhrase.aTerm.len() - 1];
+        pTerm.bPrefix = bPrefix;
+    }
+    return Some(pPhrase);
+}
+
+# Token zTok has appeared in a MATCH expression where the NEAR operator is expected. If token zTok does not contain
+# "NEAR", store an error in the pParse object.
+# C: sqlite3Fts5ParseNear
+safe func parseNear(pP0: Fts5Parse, zTok: list[uint8]): void {
+    let pParse = pP0;
+    if (zTok != textBytes("NEAR")) { pParse.error("fts5: syntax error near \"%s\"", [PrintfArg.Text(zTok)]); }
+}
+
+# C: sqlite3Fts5ParseSetDistance
+safe func parseSetDistance(pP0: Fts5Parse, pNear: Option[Fts5ExprNearset], z: list[uint8]): void {
+    let pParse = pP0;
+    match (pNear) {
+        None => {}
+        Some(pN0) => {
+            let pN = pN0;
+            var nNear = 0;
+            if (z.len() > 0) {
+                for (c in z) {
+                    if (c < 0x30 || c > 0x39) {
+                        pParse.error("expected integer, got \"%s\"", [PrintfArg.Text(z)]);
+                        return;
+                    }
+                    nNear = (nNear * 10 + (c as int) - 0x30) & 0xFFFFFFFF;   # A C int
+                }
+                if (nNear >= 0x80000000) { nNear -= 0x100000000; }
+            } else {
+                nNear = FTS5_DEFAULT_NEARDIST;
+            }
+            pN.nNear = nNear;
+        }
+    }
+}
+
+# Return an Fts5Colset object specifying the inverse of the colset passed as the second argument.
+# C: sqlite3Fts5ParseColsetInvert
+safe func parseColsetInvert(pParse: Fts5Parse, pOpt: Option[Fts5Colset]): Option[Fts5Colset] {
+    match (pOpt) {
+        None => { return None; }
+        Some(p) => {
+            let pRet = Fts5Colset();
+            var iOld = 0;
+            for (i in 0..pParse.pConfig.nCol) {
+                if (iOld >= p.aiCol.len() || p.aiCol[iOld] != i) {
+                    pRet.aiCol.push(i);
+                } else {
+                    iOld += 1;
+                }
+            }
+            return Some(pRet);
+        }
+    }
+}
+
+# Adds the column with the name in zTok to pColset, or to a new one.
+# C: sqlite3Fts5ParseColset, fts5ParseColset
+safe func parseColset(pP0: Fts5Parse, pColset: Option[Fts5Colset], zTok: list[uint8]): Option[Fts5Colset] {
+    let pParse = pP0;
+    if (pParse.rc != SQLITE_OK) { return None; }
+    let pConfig = pParse.pConfig;
+    let z = fts5Dequote(zTok);
+    var iCol = 0;
+    while (iCol < pConfig.nCol && strICmp(pConfig.azCol[iCol], z) != 0) { iCol += 1; }
+    if (iCol == pConfig.nCol) {
+        pParse.error("no such column: %s", [PrintfArg.Text(z)]);
+        return None;
+    }
+
+    # The new object has the columns in order and contains no duplicate entries.
+    let pNew = Fts5Colset();
+    var bDone = false;
+    match (pColset) {
+        Some(p) => {
+            for (i in p.aiCol) {
+                if (!bDone && i >= iCol) {
+                    bDone = true;
+                    if (i > iCol) { pNew.aiCol.push(iCol); }
+                }
+                pNew.aiCol.push(i);
+            }
+        }
+        None => {}
+    }
+    if (!bDone) { pNew.aiCol.push(iCol); }
+    return Some(pNew);
+}
+
+# Remove from colset pColset any columns that are not also in colset pMerge.
+# C: fts5MergeColset
+safe func mergeColset(p0: Fts5Colset, pMerge: Fts5Colset): void {
+    let pColset = p0;
+    var aOut: list[int] = [];
+    var iIn = 0;                          # Next input in pColset
+    var iMerge = 0;                       # Next input in pMerge
+    while (iIn < pColset.aiCol.len() && iMerge < pMerge.aiCol.len()) {
+        let iDiff = pColset.aiCol[iIn] - pMerge.aiCol[iMerge];
+        if (iDiff == 0) {
+            aOut.push(pMerge.aiCol[iMerge]);
+            iMerge += 1;
+            iIn += 1;
+        } else if (iDiff > 0) {
+            iMerge += 1;
+        } else {
+            iIn += 1;
+        }
+    }
+    pColset.aiCol = aOut;
+}
+
+# Recursively apply colset pColset to expression node pNode and all of its decendents.
+# C: fts5ParseSetColset
+safe func setColset(p0: Fts5ExprNode, pColset: Fts5Colset): void {
+    let pNode = p0;
+    if (pNode.isString()) {
+        let pNear = pNode.near();
+        match (pNear.pColset) {
+            Some(pOld) => {
+                mergeColset(pOld, pColset);
+                if (pOld.aiCol.len() == 0) { pNode.eType = FTS5_EOF; }
+            }
+            None => { pNear.pColset = Some(cloneColset(pColset)); }
+        }
+    } else {
+        for (pChild in pNode.apChild) { setColset(pChild, pColset); }
+    }
+}
+
+# Apply colset pColset to expression node pExpr and all of its descendents.
+# C: sqlite3Fts5ParseSetColset
+safe func parseSetColset(pP0: Fts5Parse, pExpr: Option[Fts5ExprNode], pColset: Fts5Colset): void {
+    let pParse = pP0;
+    if (pParse.pConfig.eDetail == FTS5_DETAIL_NONE) {
+        pParse.error("fts5: column queries are not supported (detail=none)", []);
+    } else if (pParse.rc == SQLITE_OK) {
+        match (pExpr) {
+            Some(p) => { setColset(p, pColset); }
+            None => {}
+        }
+    }
+}
+
+# A cluster that is a single phrase of a single term needs less than others.
+# C: fts5ExprAssignXNext
+safe func assignType(p0: Fts5ExprNode): void {
+    let pNode = p0;
+    if (pNode.eType == FTS5_STRING) {
+        let pNear = pNode.near();
+        if (pNear.apPhrase.len() == 1 && pNear.apPhrase[0].aTerm.len() == 1) {
+            let pTerm = pNear.apPhrase[0].aTerm[0];
+            if (!pTerm.hasSynonym() && !pTerm.bFirst) { pNode.eType = FTS5_TERM; }
+        }
+    }
+}
+
+# C: fts5ExprAddChildren
+safe func addChildren(p0: Fts5ExprNode, pSub: Fts5ExprNode): void {
+    let p = p0;
+    var ii = p.apChild.len();
+    if (p.eType != FTS5_NOT && pSub.eType == p.eType) {
+        p.apChild = p.apChild + pSub.apChild;
+    } else {
+        p.apChild.push(pSub);
+    }
+    while (ii < p.apChild.len()) {
+        if (p.apChild[ii].iHeight + 1 > p.iHeight) { p.iHeight = p.apChild[ii].iHeight + 1; }
+        ii += 1;
+    }
+}
+
+# This function is used when parsing LIKE or GLOB patterns against trigram indexes that specify either detail=column or
+# detail=none. It converts a phrase:
+#
+#     abc + def + ghi
+#
+# into an AND tree:
+#
+#     abc AND def AND ghi
+# C: fts5ParsePhraseToAnd
+safe func parsePhraseToAnd(pParse: Fts5Parse, pNear: Fts5ExprNearset): Option[Fts5ExprNode] {
+    let pRet = Fts5ExprNode(FTS5_AND);
+    pRet.iHeight = 1;
+    for (pTerm in pNear.apPhrase[0].aTerm) {
+        let p = pTerm.aTok[0];
+        let pPhrase = Fts5ExprPhrase();
+        pPhrase.aTerm = [Fts5ExprTerm(Fts5ExprToken(p.pTerm, p.nQueryTerm, p.nFullTerm))];
+        match (parseNode(pParse, FTS5_STRING, None, None, parseNearset(pParse, None, Some(pPhrase)))) {
+            Some(pChild) => { pRet.apChild.push(pChild); }
+            None => {}
+        }
+    }
+    return if (pParse.rc != SQLITE_OK) { None } else { Some(pRet) };
+}
+
+# Return a new expression object: eType is FTS5_STRING, AND, OR or NOT, pLeft and pRight are the left and right hand
+# child expressions, and pNear, for STRING expressions, the near cluster. If anything goes wrong, leave an error code in
+# pParse and return NULL.
+# C: sqlite3Fts5ParseNode
+safe func parseNode(pP0: Fts5Parse, eType: int, pLeft: Option[Fts5ExprNode], pRight: Option[Fts5ExprNode],
+                    pNear0: Option[Fts5ExprNearset]): Option[Fts5ExprNode] {
+    let pParse = pP0;
+    if (pParse.rc != SQLITE_OK) { return None; }
+
+    if (eType == FTS5_STRING) {
+        match (pNear0) {
+            None => { return None; }
+            Some(pNear) => {
+                let pPhrase = pNear.apPhrase[0];
+                if (pParse.bPhraseToAnd && pPhrase.aTerm.len() > 1) { return parsePhraseToAnd(pParse, pNear); }
+                let pRet = Fts5ExprNode(FTS5_STRING);
+                pRet.pNear = pNear0;
+                assignType(pRet);
+                for (p in pNear.apPhrase) {
+                    if (p.aTerm.len() == 0) { pRet.eType = FTS5_EOF; }
+                }
+
+                if (pParse.pConfig.eDetail != FTS5_DETAIL_FULL) {
+                    if (pNear.apPhrase.len() != 1 || pPhrase.aTerm.len() > 1
+                        || (pPhrase.aTerm.len() > 0 && pPhrase.aTerm[0].bFirst)) {
+                        let zKind = if (pNear.apPhrase.len() == 1) { "phrase" } else { "NEAR" };
+                        pParse.error("fts5: %s queries are not supported (detail!=full)",
+                                     [PrintfArg.Text(textBytes(zKind))]);
+                        return None;
+                    }
+                }
+                return Some(pRet);
+            }
+        }
+    }
+
+    match (pLeft) {
+        None => { return pRight; }
+        Some(pL) => {
+            match (pRight) {
+                None => { return pLeft; }
+                Some(pR) => {
+                    let pRet = Fts5ExprNode(eType);
+                    addChildren(pRet, pL);
+                    addChildren(pRet, pR);
+                    if (pRet.iHeight > SQLITE_FTS5_MAX_EXPR_DEPTH) {
+                        pParse.error("fts5 expression tree is too large (maximum depth %d)",
+                                     [PrintfArg.Int(SQLITE_FTS5_MAX_EXPR_DEPTH)]);
+                        return None;
+                    }
+                    return Some(pRet);
+                }
+            }
+        }
+    }
+}
+
+# C: sqlite3Fts5ParseImplicitAnd
+safe func parseImplicitAnd(pParse: Fts5Parse, pLeft: Option[Fts5ExprNode], pRight: Option[Fts5ExprNode]):
+        Option[Fts5ExprNode] {
+    if (pParse.rc != SQLITE_OK) { return None; }
+    let pL = pLeft.unwrap();
+    let pR = pRight.unwrap();
+    let nChild = pL.apChild.len();
+    let bAnd = pL.eType == FTS5_AND;
+    let ePrev = if (bAnd) { pL.apChild[nChild - 1].eType } else { pL.eType };
+
+    if (pR.eType == FTS5_EOF) {
+        return pLeft;
+    } else if (ePrev == FTS5_EOF) {
+        if (!bAnd) { return pRight; }
+        pL.apChild[nChild - 1] = pR;
+        return pLeft;
+    }
+    return parseNode(pParse, FTS5_AND, pLeft, pRight, None);
+}
+
+# An entry of the parser's stack: the state, and the value of the symbol.
+# C: fts5yyStackEntry, fts5YYMINORTYPE
+class StackEntry {
+    pub var stateno: int;                 # The state-number, or reduce action in SHIFTREDUCE
+    pub var zTok: list[uint8] = [];       # fts5yy0
+    pub var bStar: bool = false;          # fts5yy4
+    pub var pColset: Option[Fts5Colset] = None;       # fts5yy11
+    pub var pNode: Option[Fts5ExprNode] = None;       # fts5yy24
+    pub var pNear: Option[Fts5ExprNearset] = None;    # fts5yy46
+    pub var pPhrase: Option[Fts5ExprPhrase] = None;   # fts5yy53
+
+    pub new(stateno: int) { this.stateno = stateno; }
+}
+
+# The state of the parser is completely contained in an instance of the following structure
+# C: struct fts5yyParser
+class Fts5Parser {
+    var pParse: Fts5Parse;
+    var aStack: list[StackEntry];         # The parser's stack, the last entry is C's fts5yytos
+
+    # C: sqlite3Fts5ParserAlloc, sqlite3Fts5ParserInit
+    pub new(pParse: Fts5Parse) {
+        this.pParse = pParse;
+        this.aStack = [StackEntry(0)];
+    }
+
+    # The following routine is called if the stack overflows.
+    # C: fts5yyStackOverflow
+    safe modifier func overflow(): void {
+        this.aStack = [StackEntry(0)];
+        this.pParse.error("fts5: parser stack overflow", []);
+    }
+
+    # The stack entry with symbol i of the right hand side, 0 for the last, -1 for the one before, and so on.
+    # C: fts5yymsp[i]
+    func msp(i: int): StackEntry { return this.aStack[this.aStack.len() - 1 + i]; }
+
+    # The values of that entry, each with a copy of the entry in a local, as reading a field of what a call returns
+    # leaks the object natively (ask B19).
+    func node(i: int): Option[Fts5ExprNode] { let p = this.msp(i); return p.pNode; }
+    func colset(i: int): Option[Fts5Colset] { let p = this.msp(i); return p.pColset; }
+    func near(i: int): Option[Fts5ExprNearset] { let p = this.msp(i); return p.pNear; }
+    func phrase(i: int): Option[Fts5ExprPhrase] { let p = this.msp(i); return p.pPhrase; }
+    func tok(i: int): list[uint8] { let p = this.msp(i); return p.zTok; }
+    func star(i: int): bool { let p = this.msp(i); return p.bStar; }
+
+    # The value that the action of a rule makes for the symbol on its left hand side.
+    # C: a part of fts5yy_reduce
+    safe modifier func action(iRule: int): StackEntry {
+        let pParse = this.pParse;
+        let lhs = StackEntry(0);
+        match (iRule) {
+            0 => { pParse.pExpr = this.node(0); }                                           # input ::= expr
+            1 => { lhs.pColset = parseColsetInvert(pParse, this.colset(-1)); }              # colset ::=
+                                                                                            #   MINUS LCP colsetlist RCP
+            2 => { lhs.pColset = this.colset(-1); }                                         # colset ::=
+                                                                                            #   LCP colsetlist RCP
+            3 => { lhs.pColset = parseColset(pParse, None, this.tok(0)); }                  # colset ::= STRING
+            4 => {                                                                          # colset ::= MINUS STRING
+                lhs.pColset = parseColsetInvert(pParse, parseColset(pParse, None, this.tok(0)));
+            }
+            5 => {                                                                 # colsetlist ::= colsetlist STRING
+                lhs.pColset = parseColset(pParse, this.colset(-1), this.tok(0));
+            }
+            6 => { lhs.pColset = parseColset(pParse, None, this.tok(0)); }                  # colsetlist ::= STRING
+            7 => {                                                                          # expr ::= expr AND expr
+                lhs.pNode = parseNode(pParse, FTS5_AND, this.node(-2), this.node(0), None);
+            }
+            8 => {                                                                          # expr ::= expr OR expr
+                lhs.pNode = parseNode(pParse, FTS5_OR, this.node(-2), this.node(0), None);
+            }
+            9 => {                                                                          # expr ::= expr NOT expr
+                lhs.pNode = parseNode(pParse, FTS5_NOT, this.node(-2), this.node(0), None);
+            }
+            10 => {                                                               # expr ::= colset COLON LP expr RP
+                this.applyColset(this.node(-1), this.colset(-4));
+                lhs.pNode = this.node(-1);
+            }
+            11 => { lhs.pNode = this.node(-1); }                                            # expr ::= LP expr RP
+            12 => { lhs.pNode = this.node(0); }                                             # expr ::= exprlist
+            13 => { lhs.pNode = this.node(0); }                                             # exprlist ::= cnearset
+            14 => {                                                                # exprlist ::= exprlist cnearset
+                lhs.pNode = parseImplicitAnd(pParse, this.node(-1), this.node(0));
+            }
+            15 => {                                                                         # cnearset ::= nearset
+                lhs.pNode = parseNode(pParse, FTS5_STRING, None, None, this.near(0));
+            }
+            16 => {                                                             # cnearset ::= colset COLON nearset
+                lhs.pNode = parseNode(pParse, FTS5_STRING, None, None, this.near(0));
+                this.applyColset(lhs.pNode, this.colset(-2));
+            }
+            17 => { lhs.pNear = parseNearset(pParse, None, this.phrase(0)); }               # nearset ::= phrase
+            18 => {                                                                         # nearset ::= CARET phrase
+                parseSetCaret(this.phrase(0));
+                lhs.pNear = parseNearset(pParse, None, this.phrase(0));
+            }
+            19 => {                                              # nearset ::= STRING LP nearphrases neardist_opt RP
+                parseNear(pParse, this.tok(-4));
+                parseSetDistance(pParse, this.near(-2), this.tok(-1));
+                lhs.pNear = this.near(-2);
+            }
+            20 => { lhs.pNear = parseNearset(pParse, None, this.phrase(0)); }               # nearphrases ::= phrase
+            21 => {                                                            # nearphrases ::= nearphrases phrase
+                lhs.pNear = parseNearset(pParse, this.near(-1), this.phrase(0));
+            }
+            23 => { lhs.zTok = this.tok(0); }                                            # neardist_opt ::= COMMA STRING
+            24 => {                                                          # phrase ::= phrase PLUS STRING star_opt
+                lhs.pPhrase = parseTerm(pParse, this.phrase(-3), this.tok(-1), this.star(0));
+            }
+            25 => { lhs.pPhrase = parseTerm(pParse, None, this.tok(-1), this.star(0)); }    # phrase ::=
+                                                                                                     # STRING star_opt
+            26 => { lhs.bStar = true; }                                                     # star_opt ::= STAR
+            _ => {}                                                    # neardist_opt ::= and star_opt ::=, both empty
+        }
+        return lhs;
+    }
+
+    safe modifier func applyColset(pNode: Option[Fts5ExprNode], pColset: Option[Fts5Colset]): void {
+        match (pColset) {
+            Some(p) => { parseSetColset(this.pParse, pNode, p); }
+            None => {}                    # After an error
+        }
+    }
+
+    # Perform a reduce action and the shift that must immediately follow the reduce.
+    # C: fts5yy_reduce
+    safe modifier func reduce(iRule: int): int {
+        let lhs = this.action(iRule);
+        let nPop = -YY_RULE_INFO_NRHS[iRule];
+        for (i in 0..nPop) { this.aStack.pop(); }
+        let act = YY_ACTION[YY_REDUCE_OFST[this.msp(0).stateno] + YY_RULE_INFO_LHS[iRule]];
+        lhs.stateno = act;
+        this.aStack.push(lhs);
+        return act;
+    }
+
+    # The main parser program. The arguments are the major token number and the text of the token.
+    # C: sqlite3Fts5Parser, fts5yy_find_shift_action, fts5yy_shift, fts5yy_syntax_error
+    pub safe modifier func parse(eMajor: int, zTok: list[uint8]): void {
+        var act = this.msp(0).stateno;
+        while (true) {
+            if (act <= YY_MAX_SHIFT) {
+                let i = YY_SHIFT_OFST[act] + eMajor;
+                act = if (YY_LOOKAHEAD[i] != eMajor) { YY_DEFAULT[act] } else { YY_ACTION[i] };
+            }
+            if (act >= YY_MIN_REDUCE) {
+                let iRule = act - YY_MIN_REDUCE;   # Reduce by this rule
+
+                # Check that the stack is large enough to grow by a single entry if the RHS of the rule is empty. This
+                # ensures that there is room enough on the stack to push the LHS value
+                if (YY_RULE_INFO_NRHS[iRule] == 0 && this.aStack.len() >= YYSTACKDEPTH) {
+                    this.overflow();
+                    break;
+                }
+                act = this.reduce(iRule);
+            } else if (act <= YY_MAX_SHIFTREDUCE) {
+                if (this.aStack.len() >= YYSTACKDEPTH) {
+                    this.overflow();
+                    break;
+                }
+                if (act > YY_MAX_SHIFT) { act += YY_MIN_REDUCE - YY_MIN_SHIFTREDUCE; }
+                let pNew = StackEntry(act);
+                pNew.zTok = zTok;
+                this.aStack.push(pNew);
+                break;
+            } else if (act == YY_ACCEPT_ACTION) {
+                this.aStack.pop();
+                return;
+            } else {
+                this.pParse.error("fts5: syntax error near \"%s\"", [PrintfArg.Text(zTok)]);
+                break;
+            }
+        }
+    }
+}

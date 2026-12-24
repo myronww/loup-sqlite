@@ -1,0 +1,524 @@
+@mode(host.native)
+
+# Port of fts5_aux.c (SQLite 3.46.0): the auxiliary functions that FTS5 has: highlight(), snippet() and bm25().
+
+from core.math import (log);
+from sqlite.consts import (SQLITE_OK, SQLITE_RANGE);
+from sqlite.db import (DataPtr);
+from sqlite.ext.fts5.fts5int import (Fts5Context, Fts5Global, Fts5TokenSink, FTS5_CORRUPT, FTS5_TOKEN_COLOCATED, at);
+from sqlite.ext.fts5.global import (createAux);
+from sqlite.funcs.args import (resultErrorS, resultTextOf, resultTextS);
+from sqlite.util.bytes import (ByteBuf, getByte, textBytes);
+from sqlite.vdbe.vdbeapi import (resultDouble, resultErrorCode, valueDouble, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# Object used to iterate through all "coalesced phrase instances" in a single column of the current row. If the phrase
+# instances in the column being considered do not overlap, this object simply iterates through them. Or, if they do
+# overlap (share one or more tokens in common), each set of overlapping instances is treated as a single match. See
+# documentation for the highlight() auxiliary function for details.
+#
+# iStart is negative at the end.
+# C: struct CInstIter
+class CInstIter {
+    var pFts: Fts5Context;                # What to ask for the instances
+    var iCol: int = 0;                    # Column to search
+    var iInst: int = 0;                   # Next phrase instance index
+    var nInst: int = 0;                   # Total number of phrase instances
+
+    # Output variables
+    pub var iStart: int = 0;              # First token in coalesced phrase instance
+    pub var iEnd: int = 0;                # Last token in coalesced phrase instance
+
+    pub new(pFts: Fts5Context) { this.pFts = pFts; }
+
+    # Initialize the iterator object to iterate through coalesced phrase instances in column iCol.
+    # C: fts5CInstIterInit
+    pub safe modifier func init(iCol: int): int {
+        this.iCol = iCol;
+        this.iInst = 0;
+        let r = this.pFts.instCount();
+        this.nInst = r.1;
+        if (r.0 != SQLITE_OK) { return r.0; }
+        return this.next();
+    }
+
+    # Advance the iterator to the next coalesced phrase instance. Return an SQLite error code if an error occurs, or
+    # SQLITE_OK otherwise.
+    # C: fts5CInstIterNext
+    pub safe modifier func next(): int {
+        this.iStart = -1;
+        this.iEnd = -1;
+        while (this.iInst < this.nInst) {
+            let r = this.pFts.inst(this.iInst);
+            if (r.0 != SQLITE_OK) { return r.0; }
+            if (r.2 == this.iCol) {
+                let io = r.3;
+                let iEnd = io - 1 + this.pFts.phraseSize(r.1);
+                if (this.iStart < 0) {
+                    this.iStart = io;
+                    this.iEnd = iEnd;
+                } else if (io <= this.iEnd) {
+                    if (iEnd > this.iEnd) { this.iEnd = iEnd; }
+                } else {
+                    break;
+                }
+            }
+            this.iInst += 1;
+        }
+        return SQLITE_OK;
+    }
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Start of highlight() implementation.
+
+# C: struct HighlightContext
+class HighlightContext implements Fts5TokenSink {
+    # Constant parameters to token()
+    pub var iRangeStart: int = 0;         # First token to include
+    pub var iRangeEnd: int = -1;          # If non-zero, last token to include
+    pub var zOpen: list[uint8] = [];      # Opening highlight
+    pub var zClose: list[uint8] = [];     # Closing highlight
+    pub var zIn: ByteBuf;                 # Input text, all of the buffer (C: also nIn)
+
+    # Variables modified by token()
+    pub var iter: CInstIter;              # Coalesced Instance Iterator
+    var iPos: int = 0;                    # Current token offset in zIn[]
+    pub var iOff: int = 0;                # Have copied up to this offset in zIn[]
+    pub var bOpen: bool = false;          # True if highlight is open
+    pub var zOut: list[uint8] = [];       # Output value
+
+    pub new(pFts: Fts5Context) {
+        this.zIn = ByteBuf(0);
+        this.iter = CInstIter(pFts);
+    }
+
+    # Append text to the output string.
+    # C: fts5HighlightAppend
+    pub safe modifier func append(z: list[uint8]): void {
+        for (c in z) { this.zOut.push(c); }
+    }
+
+    # Append the input from iOff up to iEnd, which is iOff then. As in C, a 0 ends it.
+    # C: fts5HighlightAppend(&rc, p, &p->zIn[p->iOff], iEnd - p->iOff)
+    pub safe modifier func appendUpTo(iEnd: int): void {
+        # Tokenizers may give any offsets. C reads what is there.
+        var i = this.iOff;
+        while (i >= 0 && i < iEnd && i < this.zIn.len() && getByte(this.zIn, i) != 0) {
+            this.zOut.push(this.zIn.d[i]);
+            i += 1;
+        }
+        this.iOff = iEnd;
+    }
+
+    # Tokenizer callback used by implementation of highlight() function.
+    # C: fts5HighlightCb
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken: int, iStartOff: int, iEndOff: int): int {
+        var rc = SQLITE_OK;
+        if ((tflags & FTS5_TOKEN_COLOCATED) != 0) { return SQLITE_OK; }
+        let iPos = this.iPos;
+        this.iPos += 1;
+
+        if (this.iRangeEnd >= 0) {
+            if (iPos < this.iRangeStart || iPos > this.iRangeEnd) { return SQLITE_OK; }
+            if (this.iRangeStart != 0 && iPos == this.iRangeStart) { this.iOff = iStartOff; }
+        }
+
+        # If the parenthesis is open, and this token is not part of the current phrase, and the starting byte offset of
+        # this token is past the point that has currently been copied into the output buffer, close the parenthesis.
+        if (this.bOpen && (iPos <= this.iter.iStart || this.iter.iStart < 0) && iStartOff > this.iOff) {
+            this.append(this.zClose);
+            this.bOpen = false;
+        }
+
+        # If this is the start of a new phrase, and the highlight is not open:
+        #
+        #   * copy text from the input up to the start of the phrase, and
+        #   * open the highlight.
+        if (iPos == this.iter.iStart && !this.bOpen) {
+            this.appendUpTo(iStartOff);
+            this.append(this.zOpen);
+            this.bOpen = true;
+        }
+
+        if (iPos == this.iter.iEnd) {
+            if (!this.bOpen) {
+                this.append(this.zOpen);
+                this.bOpen = true;
+            }
+            this.appendUpTo(iEndOff);
+            rc = this.iter.next();
+        }
+
+        if (iPos == this.iRangeEnd) {
+            if (this.bOpen) {
+                if (this.iter.iStart >= 0 && iPos >= this.iter.iStart) { this.appendUpTo(iEndOff); }
+                this.append(this.zClose);
+                this.bOpen = false;
+            }
+            this.appendUpTo(iEndOff);
+        }
+        return rc;
+    }
+}
+
+# Return the value in pVal interpreted as utf-8 text, up to its first 0. Except, if pVal contains a NULL value, return
+# an empty string.
+# C: fts5ValueToText
+safe func valueToText(pVal: Mem): list[uint8] {
+    match (valueTextBytes(pVal)) {
+        Some(z) => {
+            var n = 0;
+            while (at(z, n) != 0) { n += 1; }
+            return z[0 : n];
+        }
+        None => { return []; }
+    }
+}
+
+# Implementation of highlight() function.
+# C: fts5HighlightFunction
+safe func highlightFunction(pFts: Fts5Context, pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    if (nVal != 3) {
+        resultErrorS(pCtx, "wrong number of arguments to function highlight()");
+        return;
+    }
+    let iCol = valueInt(apVal[0]);
+    let ctx = HighlightContext(pFts);
+    ctx.zOpen = valueToText(apVal[1]);
+    ctx.zClose = valueToText(apVal[2]);
+    let r = pFts.columnText(iCol);
+    var rc = r.0;
+    if (rc == SQLITE_RANGE) {
+        resultTextS(pCtx, "");
+        return;
+    }
+    match (r.1) {
+        Some(zIn) => {
+            ctx.zIn = zIn;
+            if (rc == SQLITE_OK) { rc = ctx.iter.init(iCol); }
+            if (rc == SQLITE_OK) { rc = pFts.tokenize(zIn, zIn.len(), ctx); }
+            if (ctx.bOpen) { ctx.append(ctx.zClose); }
+            ctx.appendUpTo(zIn.len());
+            if (rc == SQLITE_OK) { resultTextOf(pCtx, ctx.zOut, 0); }
+        }
+        None => {}
+    }
+    if (rc != SQLITE_OK) { resultErrorCode(pCtx, rc); }
+}
+
+# End of highlight() implementation.
+# --------------------------------------------------------------------------------------------------------------------
+
+# Finds the tokens that are the first in a sentence.
+# C: struct Fts5SFinder
+class Fts5SFinder implements Fts5TokenSink {
+    pub var iPos: int = 0;                # Current token position
+    pub var aFirst: list[int] = [];       # Array of first token in each sentence (C: also nFirst)
+    pub var zDoc: ByteBuf;                # Document being tokenized
+
+    pub new() { this.zDoc = ByteBuf(0); }
+
+    # This function is an xTokenize() callback used by the auxiliary snippet() function. Its job is to identify tokens
+    # that are the first in a sentence. For each such token, an entry is added to the aFirst[] array.
+    # C: fts5SentenceFinderCb, fts5SentenceFinderAdd
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken: int, iStartOff: int, iEndOff: int): int {
+        if ((tflags & FTS5_TOKEN_COLOCATED) != 0) { return SQLITE_OK; }
+        if (this.iPos > 0) {
+            var i = iStartOff - 1;
+            var c = 0;
+            while (i >= 0) {
+                c = getByte(this.zDoc, i);
+                if (c != 0x20 && c != 0x09 && c != 0x0A && c != 0x0D) { break; }
+                i -= 1;
+            }
+            if (i != iStartOff - 1 && (c == 0x2E || c == 0x3A)) { this.aFirst.push(this.iPos); }
+        } else {
+            this.aFirst.push(0);
+        }
+        this.iPos += 1;
+        return SQLITE_OK;
+    }
+}
+
+# The score of the snippet of nToken tokens from iPos on in column iCol, which has nDocsize: (rc, score, adjusted
+# offset). nPhrase is the number of phrases of the query.
+# C: fts5SnippetScore
+safe func snippetScore(pFts: Fts5Context, nDocsize: int, nPhrase: int, iCol: int, iPos: int, nToken: int):
+        (int, int, int) {
+    var aSeen: list[bool] = [];           # Array with one element per query phrase
+    for (i in 0..nPhrase) { aSeen.push(false); }
+    var iFirst = -1;
+    var nScore = 0;
+    var iLast = 0;
+    let iEnd = iPos + nToken;
+    let rInst = pFts.instCount();
+    var rc = rInst.0;
+    var i = 0;
+    while (i < rInst.1 && rc == SQLITE_OK) {
+        let r = pFts.inst(i);
+        rc = r.0;
+        let iOff = r.3;
+        if (rc == SQLITE_OK && r.2 == iCol && iOff >= iPos && iOff < iEnd) {
+            nScore += if (aSeen[r.1]) { 1 } else { 1000 };
+            aSeen[r.1] = true;
+            if (iFirst < 0) { iFirst = iOff; }
+            iLast = iOff + pFts.phraseSize(r.1);
+        }
+        i += 1;
+    }
+    var iAdj = iFirst - (nToken - (iLast - iFirst)) / 2;
+    if (iAdj + nToken > nDocsize) { iAdj = nDocsize - nToken; }
+    if (iAdj < 0) { iAdj = 0; }
+    return (rc, nScore, iAdj);
+}
+
+# Implementation of snippet() function.
+# C: fts5SnippetFunction
+safe func snippetFunction(pFts: Fts5Context, pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    if (nVal != 5) {
+        resultErrorS(pCtx, "wrong number of arguments to function snippet()");
+        return;
+    }
+    let nCol = pFts.columnCount();
+    let ctx = HighlightContext(pFts);
+    let iCol = valueInt(apVal[0]);        # 1st argument to snippet()
+    ctx.zOpen = valueToText(apVal[1]);
+    ctx.zClose = valueToText(apVal[2]);
+    let zEllips = valueToText(apVal[3]);  # 4th argument to snippet()
+    let nToken = valueInt(apVal[4]);      # 5th argument to snippet()
+
+    var iBestCol = if (iCol >= 0) { iCol } else { 0 };   # Column containing best snippet
+    let nPhrase = pFts.phraseCount();     # Number of phrases in query
+    let rInst = pFts.instCount();
+    var rc = rInst.0;
+    let nInst = rInst.1;                  # Number of instance matches this row
+    let sFinder = Fts5SFinder();          # Used to find the beginnings of sentences
+    var iBestStart = 0;                   # First token of best snippet
+    var nBestScore = 0;                   # Score of best snippet
+    var nColSize = 0;                     # Total size of iBestCol in tokens
+    for (i in 0..nCol) {
+        if (iCol >= 0 && iCol != i) { continue; }
+        sFinder.iPos = 0;
+        sFinder.aFirst = [];
+        let rText = pFts.columnText(i);
+        rc = rText.0;
+        if (rc != SQLITE_OK) { break; }
+        match (rText.1) {
+            Some(zDoc) => {
+                sFinder.zDoc = zDoc;
+                rc = pFts.tokenize(zDoc, zDoc.len(), sFinder);
+            }
+            None => {}
+        }
+        if (rc != SQLITE_OK) { break; }
+        let rSize = pFts.columnSize(i);
+        rc = rSize.0;
+        if (rc != SQLITE_OK) { break; }
+        let nDocsize = rSize.1;
+
+        var ii = 0;
+        while (rc == SQLITE_OK && ii < nInst) {
+            let r = pFts.inst(ii);
+            ii += 1;
+            rc = r.0;
+            if (r.2 != i) { continue; }
+            let io = r.3;
+            if (io > nDocsize) { rc = FTS5_CORRUPT; }
+            if (rc != SQLITE_OK) { continue; }
+            let rScore = snippetScore(pFts, nDocsize, nPhrase, i, io, nToken);
+            rc = rScore.0;
+            if (rc == SQLITE_OK && rScore.1 > nBestScore) {
+                nBestScore = rScore.1;
+                iBestCol = i;
+                iBestStart = rScore.2;
+                nColSize = nDocsize;
+            }
+
+            if (rc == SQLITE_OK && sFinder.aFirst.len() > 0 && nDocsize > nToken) {
+                var jj = 0;
+                while (jj < sFinder.aFirst.len() - 1) {
+                    if (sFinder.aFirst[jj + 1] > io) { break; }
+                    jj += 1;
+                }
+                let iFirst = sFinder.aFirst[jj];
+                if (iFirst < io) {
+                    let r2 = snippetScore(pFts, nDocsize, nPhrase, i, iFirst, nToken);
+                    rc = r2.0;
+                    let nScore = r2.1 + (if (iFirst == 0) { 120 } else { 100 });
+                    if (rc == SQLITE_OK && nScore > nBestScore) {
+                        nBestScore = nScore;
+                        iBestCol = i;
+                        iBestStart = iFirst;
+                        nColSize = nDocsize;
+                    }
+                }
+            }
+        }
+    }
+
+    if (rc == SQLITE_OK) {
+        let rText = pFts.columnText(iBestCol);
+        rc = rText.0;
+        if (rc == SQLITE_OK && nColSize == 0) {
+            let rSize = pFts.columnSize(iBestCol);
+            rc = rSize.0;
+            nColSize = rSize.1;
+        }
+        match (rText.1) {
+            Some(zIn) => {
+                ctx.zIn = zIn;
+                if (rc == SQLITE_OK) { rc = ctx.iter.init(iBestCol); }
+                ctx.iRangeStart = iBestStart;
+                ctx.iRangeEnd = iBestStart + nToken - 1;
+                if (iBestStart > 0) { ctx.append(zEllips); }
+
+                # Advance iterator ctx.iter so that it points to the first coalesced phrase instance at or following
+                # position iBestStart.
+                while (ctx.iter.iStart >= 0 && ctx.iter.iStart < iBestStart && rc == SQLITE_OK) {
+                    rc = ctx.iter.next();
+                }
+                if (rc == SQLITE_OK) { rc = pFts.tokenize(zIn, zIn.len(), ctx); }
+                if (ctx.bOpen) { ctx.append(ctx.zClose); }
+                if (ctx.iRangeEnd >= nColSize - 1) { ctx.appendUpTo(zIn.len()); } else { ctx.append(zEllips); }
+                if (rc == SQLITE_OK) {
+                    resultTextOf(pCtx, ctx.zOut, 0);
+                    return;
+                }
+            }
+            None => {}
+        }
+    }
+    # As in C, there is no result, NULL, for a column without a text.
+    if (rc != SQLITE_OK) { resultErrorCode(pCtx, rc); }
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+
+# The first time the bm25() function is called for a query, an instance of the following structure is allocated and
+# populated.
+# C: struct Fts5Bm25Data
+class Fts5Bm25Data implements DataPtr {
+    pub var nPhrase: int;                 # Number of phrases in query
+    pub var avgdl: float = 0.0;           # Average number of tokens in each row
+    pub var aIDF: list[float] = [];       # IDF for each phrase
+
+    pub new(nPhrase: int) { this.nPhrase = nPhrase; }
+}
+
+# Counts the rows in the table matched by each individual phrase within the query.
+class RowCounter {
+    pub var n: int = 0;
+
+    pub new() {}
+}
+
+# The Fts5Bm25Data object for the current query. If the object has not already been allocated, allocate and populate it
+# now.
+# C: fts5Bm25GetData, fts5CountCb
+safe func bm25GetData(pFts: Fts5Context): (int, Option[Fts5Bm25Data]) {
+    match (pFts.getAuxdata(false)) {
+        Some(pAux) => { return (SQLITE_OK, Some(pAux as Fts5Bm25Data)); }
+        None => {}
+    }
+    let nPhrase = pFts.phraseCount();
+    let p = Fts5Bm25Data(nPhrase);
+
+    # Calculate the average document length for this FTS5 table
+    let rRow = pFts.rowCount();
+    var rc = rRow.0;
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let nRow = rRow.1;                    # Number of rows in table
+    let rToken = pFts.columnTotalSize(-1);
+    rc = rToken.0;
+    if (rc != SQLITE_OK) { return (rc, None); }
+    p.avgdl = (rToken.1 as float) / (nRow as float);
+
+    # Calculate an IDF for each phrase in the query
+    for (i in 0..nPhrase) {
+        let pHit = RowCounter();
+        rc = pFts.queryPhrase(i, func(pApi: Fts5Context): int {
+            pHit.n += 1;
+            return SQLITE_OK;
+        });
+        if (rc != SQLITE_OK) { return (rc, None); }
+        # Calculate the IDF (Inverse Document Frequency) for phrase i. This is done using the standard BM25 formula as
+        # found on wikipedia:
+        #
+        #   IDF = log( (N - nHit + 0.5) / (nHit + 0.5) )
+        #
+        # where "N" is the total number of documents in the set and nHit is the number that contain at least one
+        # instance of the phrase under consideration.
+        #
+        # The problem with this is that if (N < 2*nHit), the IDF is negative. Which is undesirable. So the mimimum
+        # allowable IDF is (1e-6) - roughly the same as a term that appears in just over half of set of 5,000,000
+        # documents.
+        let idf = log(((nRow - pHit.n) as float + 0.5) / (pHit.n as float + 0.5));
+        p.aIDF.push(if (idf <= 0.0) { 0.000001 } else { idf });
+    }
+    rc = pFts.setAuxdata(Some(p));
+    if (rc != SQLITE_OK) { return (rc, None); }
+    return (SQLITE_OK, Some(p));
+}
+
+# Implementation of bm25() function.
+# C: fts5Bm25Function
+safe func bm25Function(pFts: Fts5Context, pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    let k1 = 1.2;                         # Constant "k1" from BM25 formula
+    let b = 0.75;                         # Constant "b" from BM25 formula
+
+    # Calculate the phrase frequency (symbol "f(qi,D)" in the documentation) for each phrase in the query for the
+    # current row.
+    let r = bm25GetData(pFts);
+    var rc = r.0;
+    match (r.1) {
+        None => {}
+        Some(pData) => {
+            var aFreq: list[float] = [];  # Array of phrase freq. for current row
+            for (i in 0..pData.nPhrase) { aFreq.push(0.0); }
+            let rInst = pFts.instCount();
+            rc = rInst.0;
+            var i = 0;
+            while (rc == SQLITE_OK && i < rInst.1) {
+                let q = pFts.inst(i);
+                rc = q.0;
+                if (rc == SQLITE_OK) {
+                    let w = if (nVal > q.2) { valueDouble(apVal[q.2]) } else { 1.0 };
+                    aFreq[q.1] += w;
+                }
+                i += 1;
+            }
+
+            # Figure out the total size of the current row in tokens.
+            var D = 0.0;
+            if (rc == SQLITE_OK) {
+                let rSize = pFts.columnSize(-1);
+                rc = rSize.0;
+                D = rSize.1 as float;
+            }
+
+            # Determine and return the BM25 score for the current row. Or, if an error has occurred, throw an exception.
+            if (rc == SQLITE_OK) {
+                var score = 0.0;
+                for (j in 0..pData.nPhrase) {
+                    score += pData.aIDF[j] * ((aFreq[j] * (k1 + 1.0))
+                                              / (aFreq[j] + k1 * (1.0 - b + b * D / pData.avgdl)));
+                }
+                resultDouble(pCtx, -1.0 * score);
+                return;
+            }
+        }
+    }
+    resultErrorCode(pCtx, rc);
+}
+
+safe func noDestroy(): void {}
+
+# C: sqlite3Fts5AuxInit
+pub safe func auxInit(pGlobal: Fts5Global): int {
+    var rc = createAux(pGlobal, textBytes("snippet"), snippetFunction, noDestroy);
+    if (rc == SQLITE_OK) { rc = createAux(pGlobal, textBytes("highlight"), highlightFunction, noDestroy); }
+    if (rc == SQLITE_OK) { rc = createAux(pGlobal, textBytes("bm25"), bm25Function, noDestroy); }
+    return rc;
+}

@@ -1,0 +1,1419 @@
+@mode(host.native)
+
+# Port of the part of fts5_index.c (SQLite 3.46.0) that iterates through a single segment, or through what is in the
+# hash table: Fts5DlidxIter and Fts5SegIter.
+#
+# Not as in C: the iterators have a reference to their Fts5Index, which C passes to each function. At the end
+# Fts5SegIter.pLeaf is not a null pointer; bLeaf is false. The flag that a new term has been reached is the result of
+# next. The entry of the hash table that a leaf of it has is the whole one, with the term before the doclist.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, getVarint32, getVarint64);
+from sqlite.ext.fts5.data import (Fts5Data, Fts5Index, Fts5StructureSegment, FTS5_CORRUPT, FTS5_DATA_ZERO_PADDING,
+                                  b8, dlidxRowid, segmentRowid);
+from sqlite.ext.fts5.fts5int import (Fts5Colset, FTS5_CURRENT_VERSION, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE,
+                                     FTS5INDEX_QUERY_DESC, FTS5INDEX_QUERY_SCAN, FTS5INDEX_QUERY_SCANONETERM, add64,
+                                     sub64);
+from sqlite.util.bytes import (ByteBuf, copy, fill);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, columnInt, columnInt64);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+
+# What Fts5DlidxLvl.pData and Fts5SegIter.pLeaf are if there is none.
+func noData(): Fts5Data { return Fts5Data(ByteBuf(0), 0, 0); }
+
+# C: struct Fts5DlidxLvl
+class Fts5DlidxLvl {
+    pub var pData: Fts5Data;              # Data for current page of this level
+    pub var bData: bool = false;          # False if there is none (C: pData==0)
+    pub var iOff: int = 0;                # Current offset into pData
+    pub var bEof: bool = false;           # At EOF already
+    pub var iFirstOff: int = 0;           # Used by reverse iterators
+
+    # Output variables
+    pub var iLeafPgno: int = 0;           # Page number of current leaf page
+    pub var iRowid: int = 0;              # First rowid on leaf iLeafPgno
+
+    pub new(pData: Option[Fts5Data]) {
+        match (pData) {
+            Some(p) => {
+                this.pData = p;
+                this.bData = true;
+            }
+            None => { this.pData = noData(); }
+        }
+    }
+
+    # Advance the iterator passed as the only argument. If the end of the doclist-index page is reached, return
+    # non-zero.
+    # C: fts5DlidxLvlNext
+    pub safe modifier func next(): bool {
+        let pData = this.pData;
+        if (this.iOff == 0) {
+            this.iOff = 1;
+            var r = getVarint32(pData.p, 1);
+            this.iOff += r.0;
+            this.iLeafPgno = r.1;
+            r = getVarint64(pData.p, this.iOff);
+            this.iOff += r.0;
+            this.iRowid = r.1;
+            this.iFirstOff = this.iOff;
+        } else {
+            var iOff = this.iOff;
+            while (iOff < pData.nn && b8(pData.p, iOff) == 0) { iOff += 1; }
+            if (iOff < pData.nn) {
+                this.iLeafPgno += (iOff - this.iOff) + 1;
+                let r = getVarint64(pData.p, iOff);
+                iOff += r.0;
+                this.iRowid = add64(this.iRowid, r.1);
+                this.iOff = iOff;
+            } else {
+                this.bEof = true;
+            }
+        }
+        return this.bEof;
+    }
+
+    # Move the iterator passed as the only argument to the previous entry.
+    # C: fts5DlidxLvlPrev
+    pub safe modifier func prev(): bool {
+        let iOff = this.iOff;
+        if (iOff <= this.iFirstOff) {
+            this.bEof = true;
+        } else {
+            let a = this.pData.p;
+            this.iOff = 0;
+            this.next();
+            while (true) {
+                var nZero = 0;
+                var ii = this.iOff;
+                while (ii < iOff && b8(a, ii) == 0) {
+                    nZero += 1;
+                    ii += 1;
+                }
+                let r = getVarint64(a, ii);
+                ii += r.0;
+                if (ii >= iOff) { break; }
+                this.iLeafPgno += nZero + 1;
+                this.iRowid = add64(this.iRowid, r.1);
+                this.iOff = ii;
+            }
+        }
+        return this.bEof;
+    }
+}
+
+# An instance of the following type is used to iterate through the contents of a doclist-index record.
+# C: struct Fts5DlidxIter
+pub class Fts5DlidxIter {
+    var p: Fts5Index;                     # Fts5 Backend to iterate within
+    var iSegid: int;                      # Segment id
+    var aLvl: list[Fts5DlidxLvl] = [];    # C: also nLvl
+
+    # iLeafPg is the leaf page number to load dlidx for. If there is an error, in p.rc, the iterator is at its end.
+    # C: fts5DlidxIterInit
+    pub new(p: Fts5Index, bRev: bool, iSegid: int, iLeafPg: int) {
+        this.p = p;
+        this.iSegid = iSegid;
+        this.load(bRev, iLeafPg);
+    }
+
+    safe modifier func load(bRev: bool, iLeafPg: int): void {
+        var bDone = false;
+        var i = 0;
+        while (this.p.rc == SQLITE_OK && !bDone) {
+            let pLvl = Fts5DlidxLvl(this.p.dataRead(dlidxRowid(this.iSegid, i, iLeafPg)));
+            if (pLvl.bData && (b8(pLvl.pData.p, 0) & 0x0001) == 0) { bDone = true; }
+            this.aLvl.push(pLvl);
+            i += 1;
+        }
+        if (this.p.rc == SQLITE_OK) {
+            if (!bRev) {
+                this.first();
+            } else {
+                this.last();
+            }
+        }
+    }
+
+    # Advance the iterator passed as the only argument.
+    # C: fts5DlidxIterNextR
+    safe modifier func nextR(iLvl: int): void {
+        let pLvl = this.aLvl[iLvl];
+        if (pLvl.next()) {
+            if (iLvl + 1 < this.aLvl.len()) {
+                this.nextR(iLvl + 1);
+                let pUp = this.aLvl[iLvl + 1];
+                if (!pUp.bEof) {
+                    let pNew = Fts5DlidxLvl(this.p.dataRead(dlidxRowid(this.iSegid, iLvl, pUp.iLeafPgno)));
+                    this.aLvl[iLvl] = pNew;
+                    if (pNew.bData) { pNew.next(); }
+                }
+            }
+        }
+    }
+
+    # C: fts5DlidxIterNext
+    pub safe modifier func next(): void { this.nextR(0); }
+
+    # The iterator passed as the first argument has the following fields set as follows. This function sets up the rest
+    # of the iterator so that it points to the first rowid in the doclist-index.
+    #
+    #   pData:
+    #     pointer to doclist-index record,
+    #
+    # When this function is called pIter->iLeafPgno is the page number the doclist is associated with (the one featuring
+    # the term).
+    # C: fts5DlidxIterFirst
+    safe modifier func first(): void {
+        for (pLvl in this.aLvl) { pLvl.next(); }
+    }
+
+    # C: fts5DlidxIterEof
+    pub func eof(): bool { return this.p.rc != SQLITE_OK || this.aLvl[0].bEof; }
+
+    # C: fts5DlidxIterLast
+    safe modifier func last(): void {
+        # Advance each level to the last entry on the last page
+        var i = this.aLvl.len() - 1;
+        while (this.p.rc == SQLITE_OK && i >= 0) {
+            let pLvl = this.aLvl[i];
+            while (!pLvl.next()) {}
+            pLvl.bEof = false;
+            if (i > 0) {
+                this.aLvl[i - 1] = Fts5DlidxLvl(this.p.dataRead(dlidxRowid(this.iSegid, i - 1, pLvl.iLeafPgno)));
+            }
+            i -= 1;
+        }
+    }
+
+    # C: fts5DlidxIterPrevR
+    safe modifier func prevR(iLvl: int): void {
+        let pLvl = this.aLvl[iLvl];
+        if (pLvl.prev()) {
+            if (iLvl + 1 < this.aLvl.len()) {
+                this.prevR(iLvl + 1);
+                let pUp = this.aLvl[iLvl + 1];
+                if (!pUp.bEof) {
+                    let pNew = Fts5DlidxLvl(this.p.dataRead(dlidxRowid(this.iSegid, iLvl, pUp.iLeafPgno)));
+                    this.aLvl[iLvl] = pNew;
+                    if (pNew.bData) {
+                        while (!pNew.next()) {}
+                        pNew.bEof = false;
+                    }
+                }
+            }
+        }
+    }
+
+    # C: fts5DlidxIterPrev
+    pub safe modifier func prev(): void { this.prevR(0); }
+
+    # C: fts5DlidxIterRowid
+    pub func rowid(): int { return this.aLvl[0].iRowid; }
+
+    # C: fts5DlidxIterPgno
+    pub func pgno(): int { return this.aLvl[0].iLeafPgno; }
+}
+
+# Array of tombstone pages.
+# C: struct Fts5TombstoneArray
+pub class Fts5TombstoneArray {
+    pub var apTombstone: list[Option[Fts5Data]] = [];   # Array of tombstone pages (C: also nTombstone)
+
+    pub new(nTomb: int) {
+        for (i in 0..nTomb) { this.apTombstone.push(None); }
+    }
+}
+
+# What a position list is given to, in as many parts as there are pages with it.
+# C: the xChunk callback of fts5ChunkIterate and its context
+pub interface Fts5ChunkSink {
+    safe modifier func chunk(pChunk: ByteBuf, off: int, nChunk: int): void;
+}
+
+const FTS5_SEGITER_ONETERM: int = 0x01;
+pub const FTS5_SEGITER_REVERSE: int = 0x02;
+
+# a + b as C adds two of type int: the offsets in the index at the end of a damaged page can go past the largest, and
+# then the sum is negative.
+func sum32(a: int, b: int): int {
+    let n = (a + b) & 0xFFFFFFFF;
+    return if (n > 0x7FFFFFFF) { n - 0x100000000 } else { n };
+}
+
+# Values of Fts5SegIter.eNext, for the function xNext of C
+const NEXT_FORWARD: int = 0;              # C: fts5SegIterNext
+const NEXT_REVERSE: int = 1;              # C: fts5SegIterNext_Reverse
+const NEXT_NONE: int = 2;                 # C: fts5SegIterNext_None
+
+# Object for iterating through a single segment, visiting each term/rowid pair in the segment.
+#
+# pSeg:
+#   The segment to iterate through.
+#
+# iLeafPgno:
+#   Current leaf page number within segment.
+#
+# iLeafOffset:
+#   Byte offset within the current leaf that is the first byte of the position list data (one byte passed the
+#   position-list size field).
+#
+# pLeaf:
+#   Buffer containing current leaf page data. Set to NULL at EOF.
+#
+# iTermLeafPgno, iTermLeafOffset:
+#   Leaf page number containing the last term read from the segment. And the offset immediately following the term data.
+#
+# flags:
+#   Mask of FTS5_SEGITER_XXX values. Interpreted as follows:
+#
+#   FTS5_SEGITER_ONETERM:
+#     If set, set the iterator to point to EOF after the current doclist has been exhausted. Do not proceed to the next
+#     term in the segment.
+#
+#   FTS5_SEGITER_REVERSE:
+#     This flag is only ever set if FTS5_SEGITER_ONETERM is also set. If it is set, iterate through rowid in descending
+#     order instead of the default ascending order.
+#
+# aRowidOffset:
+#     These are used if the FTS5_SEGITER_REVERSE flag is set.
+#
+#     For each rowid on the page corresponding to the current term, the corresponding aRowidOffset[] entry is set to the
+#     byte offset of the start of the "position-list-size" field within the page.
+#
+# pTombArray:
+#     These are used for contentless_delete=1 tables only. When the cursor is first allocated, the apTombstone[] array
+#     is allocated so that it is large enough for all tombstones hash pages associated with the segment. The pages
+#     themselves are loaded lazily from the database as they are required.
+# C: struct Fts5SegIter
+pub class Fts5SegIter {
+    var p: Fts5Index;
+    pub var pSeg: Option[Fts5StructureSegment] = None;   # Segment to iterate through
+    pub var iSegid: int = 0;              # C: pSeg->iSegid
+    var pgnoLast: int = 0;                # C: pSeg->pgnoLast
+    pub var bHash: bool = true;           # C: pSeg==0
+    pub var flags: int = 0;               # Mask of configuration flags
+    pub var iLeafPgno: int = 0;           # Current leaf page number
+    pub var pLeaf: Fts5Data;              # Current leaf data
+    pub var bLeaf: bool = false;          # False at EOF (C: pLeaf==0)
+    var pNextLeaf: Option[Fts5Data] = None;   # Leaf page (iLeafPgno+1)
+    pub var iLeafOffset: int = 0;         # Byte offset within current leaf
+    pub var pTombArray: Option[Fts5TombstoneArray] = None;   # Array of tombstone pages
+    var eNext: int = NEXT_FORWARD;        # Next method
+
+    # The page and offset from which the current term was read. The offset is the offset of the first rowid in the
+    # current doclist.
+    pub var iTermLeafPgno: int = 0;
+    pub var iTermLeafOffset: int = 0;
+
+    pub var iPgidxOff: int = 0;           # Next offset in pgidx
+    pub var iEndofDoclist: int = 0;
+
+    # The following are only used if the FTS5_SEGITER_REVERSE flag is set.
+    var aRowidOffset: list[int] = [];     # Array of offset to rowid fields (C: also iRowidOffset and nRowidOffset)
+
+    pub var pDlidx: Option[Fts5DlidxIter] = None;   # If there is a doclist-index
+
+    # Variables populated based on current entry.
+    pub var term: Fts5Buffer;             # Current term
+    pub var iRowid: int = 0;              # Current rowid
+    pub var nPos: int = 0;                # Number of bytes in current position list
+    pub var bDel: bool = false;           # True if the delete flag is set
+
+    pub new(p: Fts5Index) {
+        this.p = p;
+        this.pLeaf = noData();
+        this.term = Fts5Buffer();
+    }
+
+    # Sets pLeaf.
+    safe modifier func setLeaf(pLeaf: Option[Fts5Data]): void {
+        match (pLeaf) {
+            Some(p) => {
+                this.pLeaf = p;
+                this.bLeaf = true;
+            }
+            None => { this.setEof(); }
+        }
+    }
+
+    # Ensure the segment-iterator passed as the only argument points to EOF.
+    # C: fts5SegIterSetEOF
+    pub safe modifier func setEof(): void {
+        this.bLeaf = false;
+        this.pLeaf = noData();
+    }
+
+    safe modifier func setSeg(pSeg: Fts5StructureSegment): void {
+        this.pSeg = Some(pSeg);
+        this.iSegid = pSeg.iSegid;
+        this.pgnoLast = pSeg.pgnoLast;
+        this.bHash = false;
+    }
+
+    # Load the next leaf page into the segment iterator.
+    # C: fts5SegIterNextPage
+    safe modifier func nextPage(): void {
+        this.iLeafPgno += 1;
+        if (this.pNextLeaf != None) {
+            this.setLeaf(this.pNextLeaf);
+            this.pNextLeaf = None;
+        } else if (this.iLeafPgno <= this.pgnoLast) {
+            this.setLeaf(this.p.leafRead(segmentRowid(this.iSegid, this.iLeafPgno)));
+        } else {
+            this.setEof();
+        }
+        if (this.bLeaf) {
+            let pLeaf = this.pLeaf;
+            this.iPgidxOff = pLeaf.szLeaf;
+            if (pLeaf.isTermless()) {
+                this.iEndofDoclist = pLeaf.nn + 1;
+            } else {
+                let r = getVarint32(pLeaf.p, this.iPgidxOff);
+                this.iPgidxOff += r.0;
+                this.iEndofDoclist = r.1;
+            }
+        }
+    }
+
+    # iLeafOffset currently points to the first byte of a position-list size field. Read the value of the field and
+    # store it in the following variables:
+    #
+    #   Fts5SegIter.nPos
+    #   Fts5SegIter.bDel
+    #
+    # Leave Fts5SegIter.iLeafOffset pointing to the first byte of the position list content (if any).
+    # C: fts5SegIterLoadNPos
+    safe modifier func loadNPos(): void {
+        if (this.p.rc != SQLITE_OK) { return; }
+        var iOff = this.iLeafOffset;      # Offset to read at
+        let a = this.pLeaf.p;
+        if (this.p.pConfig.eDetail == FTS5_DETAIL_NONE) {
+            let iEod = if (this.iEndofDoclist < this.pLeaf.szLeaf) { this.iEndofDoclist } else { this.pLeaf.szLeaf };
+            this.bDel = false;
+            this.nPos = 1;
+            if (iOff < iEod && b8(a, iOff) == 0) {
+                this.bDel = true;
+                iOff += 1;
+                if (iOff < iEod && b8(a, iOff) == 0) {
+                    this.nPos = 1;
+                    iOff += 1;
+                } else {
+                    this.nPos = 0;
+                }
+            }
+        } else {
+            let r = getVarint32(a, iOff);
+            iOff += r.0;
+            this.bDel = (r.1 & 0x0001) != 0;
+            this.nPos = r.1 >> 1;
+        }
+        this.iLeafOffset = iOff;
+    }
+
+    # C: fts5SegIterLoadRowid
+    safe modifier func loadRowid(): void {
+        var iOff = this.iLeafOffset;
+        while (iOff >= this.pLeaf.szLeaf) {
+            this.nextPage();
+            if (!this.bLeaf) {
+                if (this.p.rc == SQLITE_OK) { this.p.rc = FTS5_CORRUPT; }
+                return;
+            }
+            iOff = 4;
+        }
+        let r = getVarint64(this.pLeaf.p, iOff);
+        this.iRowid = r.1;
+        this.iLeafOffset = iOff + r.0;
+    }
+
+    # iLeafOffset currently points to the first byte of the "nSuffix" field of a term. Function parameter nKeep contains
+    # the value of the "nPrefix" field (if there was one - it is passed 0 if this is the first term in the segment).
+    #
+    # This function populates:
+    #
+    #   Fts5SegIter.term
+    #   Fts5SegIter.rowid
+    #
+    # accordingly and leaves (Fts5SegIter.iLeafOffset) set to the content of the first position list. The position list
+    # belonging to document (Fts5SegIter.iRowid).
+    # C: fts5SegIterLoadTerm
+    safe modifier func loadTerm(nKeep: int): void {
+        let a = this.pLeaf.p;             # Buffer to read data from
+        var iOff = this.iLeafOffset;      # Offset to read at
+        let r = getVarint32(a, iOff);
+        iOff += r.0;
+        let nNew = r.1;                   # Bytes of new data
+        if (iOff + nNew > this.pLeaf.szLeaf || nKeep > this.term.n || nNew == 0) {
+            this.p.rc = FTS5_CORRUPT;
+            return;
+        }
+        this.term.n = nKeep;
+        this.term.appendBlob(nNew, a, iOff);
+        iOff += nNew;
+        this.iTermLeafOffset = iOff;
+        this.iTermLeafPgno = this.iLeafPgno;
+        this.iLeafOffset = iOff;
+
+        if (this.iPgidxOff >= this.pLeaf.nn) {
+            this.iEndofDoclist = this.pLeaf.nn + 1;
+        } else {
+            let rX = getVarint32(a, this.iPgidxOff);
+            this.iPgidxOff += rX.0;
+            this.iEndofDoclist = sum32(this.iEndofDoclist, rX.1);
+        }
+        this.loadRowid();
+    }
+
+    # C: fts5SegIterSetNext
+    pub safe modifier func setNext(): void {
+        if ((this.flags & FTS5_SEGITER_REVERSE) != 0) {
+            this.eNext = NEXT_REVERSE;
+        } else if (this.p.pConfig.eDetail == FTS5_DETAIL_NONE) {
+            this.eNext = NEXT_NONE;
+        } else {
+            this.eNext = NEXT_FORWARD;
+        }
+    }
+
+    # Allocate a tombstone hash page array object (pIter->pTombArray) for the iterator.
+    # C: fts5SegIterAllocTombstone
+    pub safe modifier func allocTombstone(): void {
+        match (this.pSeg) {
+            Some(pSeg) => {
+                if (pSeg.nPgTombstone > 0) { this.pTombArray = Some(Fts5TombstoneArray(pSeg.nPgTombstone)); }
+            }
+            None => {}
+        }
+    }
+
+    # Initialize this new iterator object to iterate through the entries in segment pSeg. The iterator is left pointing
+    # to the first entry when this function returns.
+    #
+    # If an error occurs, Fts5Index.rc is set to an appropriate error code. If an error has already occurred when this
+    # function is called, it is a no-op.
+    # C: fts5SegIterInit
+    pub safe modifier func init(pSeg: Fts5StructureSegment): void {
+        if (pSeg.pgnoFirst == 0) {
+            # This happens if the segment is being used as an input to an incremental merge and all data has already
+            # been "trimmed". See function fts5TrimSegments() for details. In this case leave the iterator empty. The
+            # caller will see the (pIter->pLeaf==0) and assume the iterator is at EOF already.
+            return;
+        }
+        if (this.p.rc == SQLITE_OK) {
+            this.setNext();
+            this.setSeg(pSeg);
+            this.iLeafPgno = pSeg.pgnoFirst - 1;
+            this.nextPage();
+            while (this.p.rc == SQLITE_OK && this.bLeaf && this.pLeaf.nn == 4) { this.nextPage(); }
+        }
+        if (this.p.rc == SQLITE_OK && this.bLeaf) {
+            this.iLeafOffset = 4;
+            this.iPgidxOff = this.pLeaf.szLeaf + 1;
+            this.loadTerm(0);
+            this.loadNPos();
+            this.allocTombstone();
+        }
+    }
+
+    # This function is only ever called on iterators created by calls to Fts5IndexQuery() with the FTS5INDEX_QUERY_DESC
+    # flag set.
+    #
+    # The iterator is in an unusual state when this function is called: the Fts5SegIter.iLeafOffset variable is set to
+    # the offset of the start of the position-list size field for the first relevant rowid on the page.
+    # Fts5SegIter.rowid is set, but nPos and bDel are not.
+    #
+    # This function advances the iterator so that it points to the last relevant rowid on the page and, if necessary,
+    # initializes the aRowidOffset[] and iRowidOffset variables. At this point the iterator is in its regular state -
+    # Fts5SegIter.iLeafOffset points to the first byte of the position list content associated with said rowid.
+    # C: fts5SegIterReverseInitPage
+    safe modifier func reverseInitPage(): void {
+        let eDetail = this.p.pConfig.eDetail;
+        var n = this.pLeaf.szLeaf;
+        var i = this.iLeafOffset;
+        let a = this.pLeaf.p;
+        this.aRowidOffset = [];
+        if (n > this.iEndofDoclist) { n = this.iEndofDoclist; }
+        while (true) {
+            if (eDetail == FTS5_DETAIL_NONE) {
+                # todo
+                if (i < n && b8(a, i) == 0) {
+                    i += 1;
+                    if (i < n && b8(a, i) == 0) { i += 1; }
+                }
+            } else {
+                let r = getVarint32(a, i);
+                i += r.0 + (r.1 >> 1);
+            }
+            if (i >= n) { break; }
+            let r = getVarint64(a, i);
+            i += r.0;
+            this.iRowid = add64(this.iRowid, r.1);
+            this.aRowidOffset.push(this.iLeafOffset);
+            this.iLeafOffset = i;
+        }
+        this.loadNPos();
+    }
+
+    # C: fts5SegIterReverseNewPage
+    safe modifier func reverseNewPage(): void {
+        this.setEof();
+        while (this.p.rc == SQLITE_OK && this.iLeafPgno > this.iTermLeafPgno) {
+            this.iLeafPgno -= 1;
+            match (this.p.dataRead(segmentRowid(this.iSegid, this.iLeafPgno))) {
+                Some(pNew) => {
+                    # iTermLeafOffset may be equal to szLeaf if the term is the last thing on the page - i.e. the first
+                    # rowid is on the following page. In this case leave pIter->pLeaf==0, this iterator is at EOF.
+                    if (this.iLeafPgno == this.iTermLeafPgno) {
+                        if (this.iTermLeafOffset < pNew.szLeaf) {
+                            this.setLeaf(Some(pNew));
+                            this.iLeafOffset = this.iTermLeafOffset;
+                        }
+                    } else {
+                        let iRowidOff = pNew.firstRowidOff();
+                        if (iRowidOff != 0) {
+                            if (iRowidOff >= pNew.szLeaf) {
+                                this.p.rc = FTS5_CORRUPT;
+                            } else {
+                                this.setLeaf(Some(pNew));
+                                this.iLeafOffset = iRowidOff;
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if (this.bLeaf) {
+                let r = getVarint64(this.pLeaf.p, this.iLeafOffset);
+                this.iLeafOffset += r.0;
+                this.iRowid = r.1;
+                break;
+            }
+        }
+        if (this.bLeaf) {
+            this.iEndofDoclist = this.pLeaf.nn + 1;
+            this.reverseInitPage();
+        }
+    }
+
+    # Advance the iterator to the next entry. The result is true if that has a new term.
+    #
+    # If an error occurs, Fts5Index.rc is set to an appropriate error code. It is not considered an error if the
+    # iterator reaches EOF. If an error has already occurred when this function is called, it is a no-op.
+    # C: Fts5SegIter.xNext
+    pub safe modifier func next(): bool {
+        if (this.eNext == NEXT_FORWARD) { return this.nextForward(); }
+        if (this.eNext == NEXT_NONE) { return this.nextNone(); }
+        this.nextReverse();
+        return false;
+    }
+
+    # This version of fts5SegIterNext() is only used by reverse iterators.
+    # C: fts5SegIterNext_Reverse
+    safe modifier func nextReverse(): void {
+        if (this.aRowidOffset.len() > 0) {
+            this.iLeafOffset = this.aRowidOffset.pop();
+            this.loadNPos();
+            var iOff = this.iLeafOffset;
+            if (this.p.pConfig.eDetail != FTS5_DETAIL_NONE) { iOff += this.nPos; }
+            this.iRowid = sub64(this.iRowid, getVarint64(this.pLeaf.p, iOff).1);
+        } else {
+            this.reverseNewPage();
+        }
+    }
+
+    # Goes to the next entry of the hash table. False if there is none.
+    safe modifier func nextInHash(): bool {
+        match (this.p.pHash) {
+            Some(p0) => {
+                let pHash = p0;
+                pHash.scanNext();
+                let (a, nTerm, n) = pHash.scanEntry();
+                if (nTerm == 0) { return false; }
+                this.pLeaf = Fts5Data(a, n, n);
+                this.term.setTo(nTerm, a, 0);
+                let r = getVarint64(a, nTerm);
+                this.iRowid = r.1;
+                this.iLeafOffset = nTerm + r.0;
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    # This version of fts5SegIterNext() is only used if detail=none and the iterator is not a reverse direction
+    # iterator.
+    # C: fts5SegIterNext_None
+    safe modifier func nextNone(): bool {
+        var bNewTerm = false;
+        var iOff = this.iLeafOffset;
+
+        # Next entry is on the next page
+        while (!this.bHash && iOff >= this.pLeaf.szLeaf) {
+            this.nextPage();
+            if (this.p.rc != SQLITE_OK || !this.bLeaf) { return false; }
+            this.iRowid = 0;
+            iOff = 4;
+        }
+
+        if (iOff < this.iEndofDoclist) {
+            # Next entry is on the current page
+            let r = getVarint64(this.pLeaf.p, iOff);
+            this.iLeafOffset = iOff + r.0;
+            this.iRowid = add64(this.iRowid, r.1);
+        } else if ((this.flags & FTS5_SEGITER_ONETERM) == 0) {
+            if (!this.bHash) {
+                var nKeep = 0;
+                if (iOff != this.pLeaf.firstTermOff()) {
+                    let r = getVarint32(this.pLeaf.p, iOff);
+                    iOff += r.0;
+                    nKeep = r.1;
+                }
+                this.iLeafOffset = iOff;
+                this.loadTerm(nKeep);
+            } else {
+                if (!this.nextInHash()) {
+                    this.setEof();
+                    return false;
+                }
+                this.iEndofDoclist = this.pLeaf.nn;
+            }
+            bNewTerm = true;
+        } else {
+            this.setEof();
+            return false;
+        }
+
+        this.loadNPos();
+        return bNewTerm;
+    }
+
+    # C: fts5SegIterNext
+    safe modifier func nextForward(): bool {
+        var bNewTerm = false;
+        var nKeep = 0;
+
+        # Search for the end of the position list within the current page.
+        let a = this.pLeaf.p;
+        let n = this.pLeaf.szLeaf;
+        var iOff = this.iLeafOffset + this.nPos;
+        if (iOff < n) {
+            # The next entry is on the current page.
+            if (iOff >= this.iEndofDoclist) {
+                bNewTerm = true;
+                if (iOff != this.pLeaf.firstTermOff()) {
+                    let r = getVarint32(a, iOff);
+                    iOff += r.0;
+                    nKeep = r.1;
+                }
+            } else {
+                let r = getVarint64(a, iOff);
+                iOff += r.0;
+                this.iRowid = add64(this.iRowid, r.1);
+            }
+            this.iLeafOffset = iOff;
+        } else if (this.bHash) {
+            if ((this.flags & FTS5_SEGITER_ONETERM) != 0 || !this.nextInHash()) {
+                this.setEof();
+                return false;
+            }
+            this.iEndofDoclist = this.pLeaf.nn + 1;
+            this.loadForwardNPos();
+            return true;
+        } else {
+            iOff = 0;
+            # Next entry is not on the current page
+            while (iOff == 0) {
+                this.nextPage();
+                if (!this.bLeaf) { break; }
+                let pLeaf = this.pLeaf;
+                iOff = pLeaf.firstRowidOff();
+                if (iOff != 0 && iOff < pLeaf.szLeaf) {
+                    let r = getVarint64(pLeaf.p, iOff);
+                    iOff += r.0;
+                    this.iRowid = r.1;
+                    this.iLeafOffset = iOff;
+
+                    if (pLeaf.nn > pLeaf.szLeaf) {
+                        let rX = getVarint32(pLeaf.p, pLeaf.szLeaf);
+                        this.iPgidxOff = pLeaf.szLeaf + rX.0;
+                        this.iEndofDoclist = rX.1;
+                    }
+                } else if (pLeaf.nn > pLeaf.szLeaf) {
+                    let r = getVarint32(pLeaf.p, pLeaf.szLeaf);
+                    this.iPgidxOff = pLeaf.szLeaf + r.0;
+                    iOff = r.1;
+                    this.iLeafOffset = iOff;
+                    this.iEndofDoclist = iOff;
+                    bNewTerm = true;
+                }
+                if (iOff > pLeaf.szLeaf) {
+                    this.p.rc = FTS5_CORRUPT;
+                    return false;
+                }
+            }
+        }
+
+        # Check if the iterator is now at EOF. If so, return early.
+        if (this.bLeaf) {
+            if (bNewTerm) {
+                if ((this.flags & FTS5_SEGITER_ONETERM) != 0) {
+                    this.setEof();
+                } else {
+                    this.loadTerm(nKeep);
+                    this.loadNPos();
+                    return true;
+                }
+            } else {
+                # The following could be done by calling fts5SegIterLoadNPos(). But this block is particularly
+                # performance critical, so equivalent code is inlined.
+                this.loadForwardNPos();
+            }
+        }
+        return false;
+    }
+
+    safe modifier func loadForwardNPos(): void {
+        let r = getVarint32(this.pLeaf.p, this.iLeafOffset);
+        this.iLeafOffset += r.0;
+        this.bDel = (r.1 & 0x0001) != 0;
+        this.nPos = r.1 >> 1;
+    }
+
+    # The iterator currently points to the first rowid in a doclist. This function sets the iterator up so that iterates
+    # in reverse order through the doclist.
+    # C: fts5SegIterReverse
+    safe modifier func reverse(): void {
+        var pLast: Option[Fts5Data] = None;
+        var pgnoLast = 0;
+
+        var bDlidx = false;
+        if (this.p.pConfig.iVersion == FTS5_CURRENT_VERSION) {
+            match (this.pDlidx) {
+                Some(pDlidx) => {
+                    bDlidx = true;
+                    pgnoLast = pDlidx.pgno();
+                }
+                None => {}
+            }
+        }
+        if (bDlidx) {
+            pLast = this.p.leafRead(segmentRowid(this.iSegid, pgnoLast));
+        } else {
+            let pLeaf = this.pLeaf;       # Current leaf data
+
+            # Currently, Fts5SegIter.iLeafOffset points to the first byte of position-list content for the current
+            # rowid. Back it up so that it points to the start of the position-list size field.
+            var iPoslist = if (this.iTermLeafPgno == this.iLeafPgno) { this.iTermLeafOffset } else { 4 };
+            iPoslist += getVarint64(pLeaf.p, iPoslist).0;
+            this.iLeafOffset = iPoslist;
+
+            # If this condition is true then the largest rowid for the current term may not be stored on the current
+            # page. So search forward to see where said rowid really is.
+            if (this.iEndofDoclist >= pLeaf.szLeaf) {
+                # The last rowid in the doclist may not be on the current page. Search forward to find the page
+                # containing the last rowid.
+                var pgno = this.iLeafPgno + 1;
+                while (this.p.rc == SQLITE_OK && pgno <= this.pgnoLast) {
+                    match (this.p.leafRead(segmentRowid(this.iSegid, pgno))) {
+                        Some(pNew) => {
+                            if (pNew.firstRowidOff() != 0) {
+                                pLast = Some(pNew);
+                                pgnoLast = pgno;
+                            }
+                            if (!pNew.isTermless()) { break; }
+                        }
+                        None => {}
+                    }
+                    pgno += 1;
+                }
+            }
+        }
+
+        # If pLast is NULL at this point, then the last rowid for this doclist lies on the page currently indicated by
+        # the iterator. In this case pIter->iLeafOffset is already set to point to the position-list size field
+        # associated with the first relevant rowid on the page.
+        #
+        # Or, if pLast is non-NULL, then it is the page that contains the last rowid. In this case configure the
+        # iterator so that it points to the first rowid on this page.
+        match (pLast) {
+            Some(pL) => {
+                this.setLeaf(pLast);
+                this.iLeafPgno = pgnoLast;
+                var iOff = pL.firstRowidOff();
+                if (iOff > pL.szLeaf) {
+                    this.p.rc = FTS5_CORRUPT;
+                    return;
+                }
+                let r = getVarint64(pL.p, iOff);
+                iOff += r.0;
+                this.iRowid = r.1;
+                this.iLeafOffset = iOff;
+                this.iEndofDoclist = if (pL.isTermless()) { pL.nn + 1 } else { pL.firstTermOff() };
+            }
+            None => {}
+        }
+        this.reverseInitPage();
+    }
+
+    # The iterator currently points to the first rowid of a doclist. There is a doclist-index associated with the final
+    # term on the current page. If the current term is the last term on the page, load the doclist-index from disk and
+    # initialize an iterator at (pIter->pDlidx).
+    # C: fts5SegIterLoadDlidx
+    safe modifier func loadDlidx(): void {
+        # Check if the current doclist ends on this page. If it does, return early without loading the doclist-index (as
+        # it belongs to a different term.
+        if (this.iTermLeafPgno == this.iLeafPgno && this.iEndofDoclist < this.pLeaf.szLeaf) { return; }
+        let bRev = (this.flags & FTS5_SEGITER_REVERSE) != 0;
+        let pDlidx = Fts5DlidxIter(this.p, bRev, this.iSegid, this.iTermLeafPgno);
+        this.pDlidx = if (this.p.rc == SQLITE_OK) { Some(pDlidx) } else { None };
+    }
+
+    # The iterator object currently contains no valid values except for the Fts5SegIter.pLeaf member variable. This
+    # function searches the leaf page for a term matching (pTerm/nTerm).
+    #
+    # If the specified term is found on the page, then the iterator is left pointing to it. If argument bGe is zero and
+    # the term is not found, the iterator is left pointing at EOF.
+    #
+    # If bGe is non-zero and the specified term is not found, then the iterator is left pointing to the smallest term in
+    # the segment that is larger than the specified term, even if this term is not on the current page.
+    # C: fts5LeafSeek
+    safe modifier func leafSeek(bGe: bool, pTerm: ByteBuf, nTerm: int): void {
+        var a = this.pLeaf.p;
+        var n = this.pLeaf.nn;
+        var nMatch = 0;
+        var nKeep = 0;
+        var nNew = 0;
+        var bEndOfPage = false;
+        var bFound = false;
+
+        var iPgidx = this.pLeaf.szLeaf;   # Current offset in pgidx
+        var r = getVarint32(a, iPgidx);
+        iPgidx += r.0;
+        var iTermOff = r.1;
+        var iOff = iTermOff;
+        if (iOff > n) {
+            this.p.rc = FTS5_CORRUPT;
+            return;
+        }
+
+        while (true) {
+            # Figure out how many new bytes are in this term
+            r = getVarint32(a, iOff);
+            iOff += r.0;
+            nNew = r.1;
+            if (nKeep < nMatch) { break; }
+
+            if (nKeep == nMatch) {
+                let nCmp = if (nNew < nTerm - nMatch) { nNew } else { nTerm - nMatch };
+                var i = 0;
+                while (i < nCmp && b8(a, iOff + i) == (pTerm.d[nMatch + i] as int)) { i += 1; }
+                nMatch += i;
+                if (nTerm == nMatch) {
+                    bFound = i == nNew;
+                    break;
+                } else if (i < nNew && b8(a, iOff + i) > (pTerm.d[nMatch] as int)) {
+                    break;
+                }
+            }
+
+            if (iPgidx >= n) {
+                bEndOfPage = true;
+                break;
+            }
+
+            r = getVarint32(a, iPgidx);
+            iPgidx += r.0;
+            iTermOff = (iTermOff + r.1) & 0xFFFFFFFF;
+            iOff = iTermOff;
+            if (iOff >= n) {
+                this.p.rc = FTS5_CORRUPT;
+                return;
+            }
+
+            # Read the nKeep field of the next term.
+            r = getVarint32(a, iOff);
+            iOff += r.0;
+            nKeep = r.1;
+        }
+
+        if (!bFound) {                    # C: search_failed
+            if (!bGe) {
+                this.setEof();
+                return;
+            } else if (bEndOfPage) {
+                while (true) {
+                    this.nextPage();
+                    if (!this.bLeaf) { return; }
+                    a = this.pLeaf.p;
+                    if (!this.pLeaf.isTermless()) {
+                        iPgidx = this.pLeaf.szLeaf;
+                        r = getVarint32(a, iPgidx);
+                        iPgidx += r.0;
+                        iOff = r.1;
+                        if (iOff < 4 || iOff >= this.pLeaf.szLeaf) {
+                            this.p.rc = FTS5_CORRUPT;
+                            return;
+                        } else {
+                            nKeep = 0;
+                            iTermOff = iOff;
+                            n = this.pLeaf.nn;
+                            r = getVarint32(a, iOff);
+                            iOff += r.0;
+                            nNew = r.1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        # C: search_success
+        if (iOff + nNew > n || nNew < 1) {
+            this.p.rc = FTS5_CORRUPT;
+            return;
+        }
+        this.iLeafOffset = iOff + nNew;
+        this.iTermLeafOffset = this.iLeafOffset;
+        this.iTermLeafPgno = this.iLeafPgno;
+
+        this.term.setTo(nKeep, pTerm, 0);
+        this.term.appendBlob(nNew, a, iOff);
+
+        if (iPgidx >= n) {
+            this.iEndofDoclist = this.pLeaf.nn + 1;
+        } else {
+            r = getVarint32(a, iPgidx);
+            iPgidx += r.0;
+            this.iEndofDoclist = sum32(iTermOff, r.1);
+        }
+        this.iPgidxOff = iPgidx;
+
+        this.loadRowid();
+        this.loadNPos();
+    }
+
+    # Initialize the new object to point to term pTerm/nTerm within segment pSeg. If there is no such term in the index,
+    # the iterator is set to EOF.
+    #
+    # If an error occurs, Fts5Index.rc is set to an appropriate error code. If an error has already occurred when this
+    # function is called, it is a no-op.
+    # C: fts5SegIterSeekInit, fts5IdxSelectStmt
+    pub safe modifier func seekInit(pTerm: ByteBuf, nTerm: int, flags: int, pSeg: Fts5StructureSegment): void {
+        var iPg = 1;
+        let bGe = (flags & FTS5INDEX_QUERY_SCAN) != 0;
+        var bDlidx = false;               # True if there is a doclist-index
+        this.setSeg(pSeg);
+
+        # This block sets stack variable iPg to the leaf page number that may contain term (pTerm/nTerm), if it is
+        # present in the segment.
+        if (this.p.pIdxSelect == None) {
+            this.p.pIdxSelect = this.p.prepareStmt(
+                "SELECT pgno FROM '%q'.'%q_idx' WHERE segid=? AND term<=? ORDER BY term DESC LIMIT 1",
+                this.p.names());
+        }
+        if (this.p.rc != SQLITE_OK) { return; }
+        match (this.p.pIdxSelect) {
+            Some(pIdxSelect) => {
+                bindInt64(pIdxSelect, 1, pSeg.iSegid);
+                bindBlob64(pIdxSelect, 2, Some(pTerm), 0, nTerm, xdelStatic());
+                if (step(pIdxSelect) == SQLITE_ROW) {
+                    let val = columnInt(pIdxSelect, 0);
+                    iPg = val >> 1;
+                    bDlidx = (val & 0x0001) != 0;
+                }
+                this.p.rc = reset(this.p.pIdxSelect);
+                bindNull(pIdxSelect, 2);
+            }
+            None => {}
+        }
+
+        if (iPg < pSeg.pgnoFirst) {
+            iPg = pSeg.pgnoFirst;
+            bDlidx = false;
+        }
+
+        this.iLeafPgno = iPg - 1;
+        this.nextPage();
+
+        if (this.bLeaf) { this.leafSeek(bGe, pTerm, nTerm); }
+
+        if (this.p.rc == SQLITE_OK && (!bGe || (flags & FTS5INDEX_QUERY_SCANONETERM) != 0)) {
+            this.flags = this.flags | FTS5_SEGITER_ONETERM;
+            if (this.bLeaf) {
+                if ((flags & FTS5INDEX_QUERY_DESC) != 0) { this.flags = this.flags | FTS5_SEGITER_REVERSE; }
+                if (bDlidx) { this.loadDlidx(); }
+                if ((flags & FTS5INDEX_QUERY_DESC) != 0) { this.reverse(); }
+            }
+        }
+
+        this.setNext();
+        if ((flags & FTS5INDEX_QUERY_SCANONETERM) == 0) { this.allocTombstone(); }
+
+        # Either:
+        #
+        #   1) an error has occurred, or
+        #   2) the iterator points to EOF, or
+        #   3) the iterator points to an entry with term (pTerm/nTerm), or
+        #   4) the FTS5INDEX_QUERY_SCAN flag was set and the iterator points to an entry with a term greater than or
+        #      equal to (pTerm/nTerm).
+    }
+
+    # This is similar to fts5SegIterSeekInit(), except that it initializes the segment iterator to point to the first
+    # term following the page with pToken/nToken on it.
+    # C: fts5SegIterNextInit, fts5IdxNextStmt
+    pub safe modifier func nextInit(pTerm: ByteBuf, nTerm: int, pSeg: Fts5StructureSegment): void {
+        var iPg = -1;                     # Page of segment to open
+        var bDlidx = false;
+
+        if (this.p.pIdxNextSelect == None) {
+            this.p.pIdxNextSelect = this.p.prepareStmt(
+                "SELECT pgno FROM '%q'.'%q_idx' WHERE segid=? AND term>? ORDER BY term ASC LIMIT 1",
+                this.p.names());
+        }
+        match (this.p.pIdxNextSelect) {
+            Some(pSel) => {
+                bindInt64(pSel, 1, pSeg.iSegid);
+                bindBlob64(pSel, 2, Some(pTerm), 0, nTerm, xdelStatic());
+                if (step(pSel) == SQLITE_ROW) {
+                    let val = columnInt64(pSel, 0);
+                    iPg = val >> 1;
+                    bDlidx = (val & 0x0001) != 0;
+                }
+                this.p.rc = reset(this.p.pIdxNextSelect);
+                bindNull(pSel, 2);
+                if (this.p.rc != SQLITE_OK) { return; }
+            }
+            None => {}
+        }
+
+        this.setSeg(pSeg);
+        this.flags = FTS5_SEGITER_ONETERM;
+        if (iPg >= 0) {
+            this.iLeafPgno = iPg - 1;
+            this.nextPage();
+            this.setNext();
+        }
+        if (this.bLeaf) {
+            this.iPgidxOff = this.pLeaf.szLeaf;
+            let r = getVarint32(this.pLeaf.p, this.iPgidxOff);
+            this.iPgidxOff += r.0;
+            this.iLeafOffset = r.1;
+            this.loadTerm(0);
+            this.loadNPos();
+            if (bDlidx) { this.loadDlidx(); }
+        }
+    }
+
+    # Initialize the new object to point to term pTerm/nTerm within the in-memory hash table, or, if there is none, to
+    # the first. If there is no such term in the hash-table, the iterator is set to EOF.
+    #
+    # If an error occurs, Fts5Index.rc is set to an appropriate error code. If an error has already occurred when this
+    # function is called, it is a no-op.
+    # C: fts5SegIterHashInit
+    pub safe modifier func hashInit(pTerm: ByteBuf, nTerm: int, flags: int): void {
+        var iStart = 0;
+        match (this.p.pHash) {
+            None => {}
+            Some(p0) => {
+                let pHash = p0;
+                if (nTerm == 0 || (flags & FTS5INDEX_QUERY_SCAN) != 0) {
+                    pHash.scanInit(pTerm, nTerm);
+                    let (a, nT, n) = pHash.scanEntry();
+                    if (nT != 0) {
+                        this.setLeaf(Some(Fts5Data(a, n, n)));
+                        this.term.setTo(nT, a, 0);
+                        iStart = nT;
+                    }
+
+                    # The call to sqlite3Fts5HashScanInit() causes the hash table to fill the size field of all existing
+                    # position lists. This means they can no longer be appended to. Since the only scenario in which
+                    # they can be appended to is if the previous operation on this table was a DELETE, by clearing the
+                    # Fts5Index.bDelete flag we can avoid this possibility altogether.
+                    this.p.bDelete = false;
+                } else {
+                    match (pHash.query(pTerm, nTerm)) {
+                        Some(r) => {
+                            this.setLeaf(Some(Fts5Data(r.0, r.1, r.1)));
+                            this.term.setTo(nTerm, pTerm, 0);
+                        }
+                        None => {}
+                    }
+                    this.flags = this.flags | FTS5_SEGITER_ONETERM;
+                }
+            }
+        }
+
+        if (this.bLeaf) {
+            let r = getVarint64(this.pLeaf.p, iStart);
+            this.iLeafOffset = iStart + r.0;
+            this.iRowid = r.1;
+            this.iEndofDoclist = this.pLeaf.nn;
+
+            if ((flags & FTS5INDEX_QUERY_DESC) != 0) {
+                this.flags = this.flags | FTS5_SEGITER_REVERSE;
+                this.reverseInitPage();
+            } else {
+                this.loadNPos();
+            }
+        }
+        this.setNext();
+    }
+
+    # Initialize the new object to iterate through the doclist in pData.
+    # C: a part of fts5MultiIterNew2
+    pub safe modifier func doclistInit(pData: Fts5Data, bDesc: bool): void {
+        this.flags = FTS5_SEGITER_ONETERM;
+        if (pData.szLeaf > 0) {
+            this.setLeaf(Some(pData));
+            let r = getVarint64(pData.p, 0);
+            this.iLeafOffset = r.0;
+            this.iRowid = r.1;
+            this.iEndofDoclist = pData.nn;
+            if (bDesc) {
+                this.flags = this.flags | FTS5_SEGITER_REVERSE;
+                this.reverseInitPage();
+            } else {
+                this.loadNPos();
+            }
+        }
+        this.setNext();
+    }
+
+    # C: pIter->aSeg[iSeg].flags |= FTS5_SEGITER_ONETERM (fts5SetupTokendataIter)
+    pub safe modifier func setOneTerm(): void { this.flags = this.flags | FTS5_SEGITER_ONETERM; }
+
+    # Move the seg-iter so that it points to the first rowid on page iLeafPgno. It is an error if leaf iLeafPgno does
+    # not exist. Unless the db is a 'secure-delete' db, if it contains no rowids then this is also an error.
+    # C: fts5SegIterGotoPage
+    safe modifier func gotoPage(iLeafPgno: int): void {
+        if (iLeafPgno > this.pgnoLast) {
+            this.p.rc = FTS5_CORRUPT;
+        } else {
+            this.pNextLeaf = None;
+            this.iLeafPgno = iLeafPgno - 1;
+
+            while (this.p.rc == SQLITE_OK) {
+                this.nextPage();
+                if (!this.bLeaf) { break; }
+                var iOff = this.pLeaf.firstRowidOff();
+                if (iOff > 0) {
+                    if (iOff < 4 || iOff >= this.pLeaf.szLeaf) {
+                        this.p.rc = FTS5_CORRUPT;
+                    } else {
+                        let r = getVarint64(this.pLeaf.p, iOff);
+                        iOff += r.0;
+                        this.iRowid = r.1;
+                        this.iLeafOffset = iOff;
+                        this.loadNPos();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    # Advance the iterator until it is at or past rowid iFrom. Regardless of the value of iFrom, the iterator is always
+    # advanced at least once.
+    # C: fts5SegIterNextFrom
+    pub safe modifier func nextFrom(iMatch: int): void {
+        let bRev = (this.flags & FTS5_SEGITER_REVERSE) != 0;
+        var iLeafPgno = this.iLeafPgno;
+        var bMove = true;
+
+        match (this.pDlidx) {
+            None => {}
+            Some(pD0) => {
+                let pDlidx = pD0;
+                if (!bRev) {
+                    while (!pDlidx.eof() && iMatch > pDlidx.rowid()) {
+                        iLeafPgno = pDlidx.pgno();
+                        pDlidx.next();
+                    }
+                    if (iLeafPgno > this.iLeafPgno) {
+                        this.gotoPage(iLeafPgno);
+                        bMove = false;
+                    }
+                } else {
+                    while (!pDlidx.eof() && iMatch < pDlidx.rowid()) { pDlidx.prev(); }
+                    iLeafPgno = pDlidx.pgno();
+
+                    if (iLeafPgno < this.iLeafPgno) {
+                        this.iLeafPgno = iLeafPgno + 1;
+                        this.reverseNewPage();
+                        bMove = false;
+                    }
+                }
+            }
+        }
+
+        while (true) {
+            if (bMove && this.p.rc == SQLITE_OK) { this.next(); }
+            if (!this.bLeaf) { break; }
+            if (!bRev && this.iRowid >= iMatch) { break; }
+            if (bRev && this.iRowid <= iMatch) { break; }
+            bMove = true;
+            if (this.p.rc != SQLITE_OK) { break; }
+        }
+    }
+
+    # Gives the parts of the current position list to pSink.
+    # C: fts5ChunkIterate
+    pub safe modifier func chunkIterate(pS0: Fts5ChunkSink): void {
+        let pSink = pS0;
+        var nRem = this.nPos;             # Number of bytes still to come
+        var pChunk = this.pLeaf.p;
+        var iChunk = this.iLeafOffset;
+        var nChunk = if (nRem < this.pLeaf.szLeaf - iChunk) { nRem } else { this.pLeaf.szLeaf - iChunk };
+        var pgno = this.iLeafPgno;
+        let pgnoSave = if ((this.flags & FTS5_SEGITER_REVERSE) == 0) { pgno + 1 } else { 0 };
+
+        while (true) {
+            # An empty part goes to the sink as well: it can make Fts5SegWriter flush a page that is full.
+            if (nChunk >= 0) { pSink.chunk(pChunk, iChunk, nChunk); }
+            nRem -= nChunk;
+            if (nRem <= 0) {
+                break;
+            } else if (this.bHash) {
+                this.p.rc = FTS5_CORRUPT;
+                return;
+            } else {
+                pgno += 1;
+                let pData = this.p.leafRead(segmentRowid(this.iSegid, pgno));
+                match (pData) {
+                    None => { return; }
+                    Some(pD) => {
+                        pChunk = pD.p;
+                        iChunk = 4;
+                        nChunk = if (nRem < pD.szLeaf - 4) { nRem } else { pD.szLeaf - 4 };
+                        if (pgno == pgnoSave) { this.pNextLeaf = pData; }
+                    }
+                }
+            }
+        }
+    }
+
+    # The iterator currently points to a valid entry (not EOF). This function appends the position list data for the
+    # current entry to buffer pBuf. It does not make a copy of the position-list size field.
+    # C: fts5SegiterPoslist
+    pub safe modifier func poslist(pColset: Option[Fts5Colset], pB0: Fts5Buffer): void {
+        let pBuf = pB0;
+        match (pColset) {
+            None => { this.chunkIterate(PoslistSink(pBuf)); }
+            Some(pC) => {
+                if (this.p.pConfig.eDetail == FTS5_DETAIL_FULL) {
+                    this.chunkIterate(PoslistFilterSink(pBuf, pC));
+                } else {
+                    this.chunkIterate(PoslistOffsetsSink(pBuf, pC));
+                }
+            }
+        }
+        pBuf.grow(FTS5_DATA_ZERO_PADDING);
+        fill(edits: pBuf.p, pBuf.n, FTS5_DATA_ZERO_PADDING, 0);
+    }
+}
+
+# C: fts5PoslistCallback
+class PoslistSink implements Fts5ChunkSink {
+    var pBuf: Fts5Buffer;                 # Append to this buffer
+
+    pub new(pBuf: Fts5Buffer) { this.pBuf = pBuf; }
+
+    pub safe modifier func chunk(pChunk: ByteBuf, off: int, nChunk: int): void {
+        this.pBuf.appendBlob(nChunk, pChunk, off);
+    }
+}
+
+# TODO: Make this more efficient!
+# C: fts5IndexColsetTest
+func colsetTest(pColset: Fts5Colset, iCol: int): bool {
+    for (i in pColset.aiCol) {
+        if (i == iCol) { return true; }
+    }
+    return false;
+}
+
+# C: struct PoslistOffsetsCtx, fts5PoslistOffsetsCallback
+class PoslistOffsetsSink implements Fts5ChunkSink {
+    var pBuf: Fts5Buffer;                 # Append to this buffer
+    var pColset: Fts5Colset;              # Restrict matches to this column
+    var iRead: int = 0;
+    var iWrite: int = 0;
+
+    pub new(pBuf: Fts5Buffer, pColset: Fts5Colset) {
+        this.pBuf = pBuf;
+        this.pColset = pColset;
+    }
+
+    pub safe modifier func chunk(pChunk: ByteBuf, off: int, nChunk: int): void {
+        var i = 0;
+        while (i < nChunk) {
+            let r = getVarint32(pChunk, off + i);
+            i += r.0;
+            let iVal = r.1 + this.iRead - 2;
+            this.iRead = iVal;
+            if (colsetTest(this.pColset, iVal)) {
+                this.pBuf.appendVarint(iVal + 2 - this.iWrite);
+                this.iWrite = iVal;
+            }
+        }
+    }
+}
+
+# C: struct PoslistCallbackCtx, fts5PoslistFilterCallback
+class PoslistFilterSink implements Fts5ChunkSink {
+    var pBuf: Fts5Buffer;                 # Append to this buffer
+    var pColset: Fts5Colset;              # Restrict matches to this column
+    var eState: int;                      # 0 or 1: whether the column is one of the colset; 2: its number is to come
+
+    pub new(pBuf: Fts5Buffer, pColset: Fts5Colset) {
+        this.pBuf = pBuf;
+        this.pColset = pColset;
+        this.eState = if (colsetTest(pColset, 0)) { 1 } else { 0 };
+    }
+
+    pub safe modifier func chunk(pChunk: ByteBuf, off: int, nChunk: int): void {
+        if (nChunk <= 0) { return; }
+
+        # Search through to find the first varint with value 1. This is the start of the next columns hits.
+        var i = off;
+        let iEnd = off + nChunk;
+        var iStart = off;
+
+        if (this.eState == 2) {
+            let r = getVarint32(pChunk, i);
+            i += r.0;
+            if (colsetTest(this.pColset, r.1)) {
+                this.eState = 1;
+                this.pBuf.appendVarint(1);
+            } else {
+                this.eState = 0;
+            }
+        }
+
+        while (true) {
+            while (i < iEnd && b8(pChunk, i) != 0x01) {
+                while ((b8(pChunk, i) & 0x80) != 0) { i += 1; }
+                i += 1;
+            }
+            if (this.eState != 0) { this.pBuf.appendBlob(i - iStart, pChunk, iStart); }
+            if (i < iEnd) {
+                iStart = i;
+                i += 1;
+                if (i >= iEnd) {
+                    this.eState = 2;
+                } else {
+                    let r = getVarint32(pChunk, i);
+                    i += r.0;
+                    this.eState = if (colsetTest(this.pColset, r.1)) { 1 } else { 0 };
+                    if (this.eState != 0) {
+                        this.pBuf.appendBlob(i - iStart, pChunk, iStart);
+                        iStart = i;
+                    }
+                }
+            }
+            if (i >= iEnd) { break; }
+        }
+    }
+}

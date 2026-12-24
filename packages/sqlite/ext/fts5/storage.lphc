@@ -1,0 +1,834 @@
+@mode(host.native)
+
+# Port of fts5_storage.c (SQLite 3.46.0): the shadow tables with the content, the size of each document and the
+# configuration of an FTS5 table, and what goes to the index when a row changes.
+#
+# sqlite3Fts5CreateTable and fts5ExecPrintf are in sqlite.ext.fts5.index, which needs them too.
+
+from sqlite.api.connection import (lastInsertRowid, setLastInsertRowid);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, errMsg, prepareV2, prepareV3);
+from sqlite.consts import (SQLITE_INTEGER, SQLITE_MISMATCH, SQLITE_OK, SQLITE_PREPARE_NO_VTAB,
+                           SQLITE_PREPARE_PERSISTENT, SQLITE_RANGE, SQLITE_ROW);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, Fts5Termset, getVarint32);
+from sqlite.ext.fts5.data import (Fts5Index);
+from sqlite.ext.fts5.fts5int import (Fts5Config, Fts5TokenSink, FTS5_CONTENT_EXTERNAL, FTS5_CONTENT_NORMAL,
+                                     FTS5_CORRUPT, FTS5_CURRENT_VERSION, FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL,
+                                     FTS5_DETAIL_NONE, FTS5_MAX_TOKEN_SIZE, FTS5_TOKEN_COLOCATED,
+                                     FTS5_TOKENIZE_DOCUMENT, add64, fts5Mprintf, textOr);
+from sqlite.ext.fts5.index import (charlenToBytelen, createTable, execPrintf, indexBeginWrite, indexContentlessDelete,
+                                   indexEntryCksum, indexGetAverages, indexGetOrigin, indexIntegrityCheck, indexMerge,
+                                   indexOptimize, indexReinit, indexReset, indexRollback, indexSetAverages,
+                                   indexSetCookie, indexSync, indexWrite);
+from sqlite.util.bytes import (ByteBuf, copy, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, bindText, bindValue, columnBlob, columnInt64,
+                                 columnValue, valueInt64, valueTextUtf8);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (Mem, valueType, xdelStatic);
+
+pub const FTS5_STMT_SCAN_ASC: int = 0;    # SELECT rowid, * FROM ... ORDER BY 1 ASC
+pub const FTS5_STMT_SCAN_DESC: int = 1;   # SELECT rowid, * FROM ... ORDER BY 1 DESC
+pub const FTS5_STMT_LOOKUP: int = 2;      # SELECT rowid, * FROM ... WHERE rowid=?
+const FTS5_STMT_INSERT_CONTENT: int = 3;
+const FTS5_STMT_REPLACE_CONTENT: int = 4;
+const FTS5_STMT_DELETE_CONTENT: int = 5;
+const FTS5_STMT_REPLACE_DOCSIZE: int = 6;
+const FTS5_STMT_DELETE_DOCSIZE: int = 7;
+const FTS5_STMT_LOOKUP_DOCSIZE: int = 8;
+const FTS5_STMT_REPLACE_CONFIG: int = 9;
+const FTS5_STMT_SCAN: int = 10;
+
+const AZ_STMT: list[string] = [
+    "SELECT %s FROM %s T WHERE T.%Q >= ? AND T.%Q <= ? ORDER BY T.%Q ASC",
+    "SELECT %s FROM %s T WHERE T.%Q <= ? AND T.%Q >= ? ORDER BY T.%Q DESC",
+    "SELECT %s FROM %s T WHERE T.%Q=?",               # LOOKUP
+
+    "INSERT INTO %Q.'%q_content' VALUES(%s)",         # INSERT_CONTENT
+    "REPLACE INTO %Q.'%q_content' VALUES(%s)",        # REPLACE_CONTENT
+    "DELETE FROM %Q.'%q_content' WHERE id=?",         # DELETE_CONTENT
+    "REPLACE INTO %Q.'%q_docsize' VALUES(?,?%s)",     # REPLACE_DOCSIZE
+    "DELETE FROM %Q.'%q_docsize' WHERE id=?",         # DELETE_DOCSIZE
+
+    "SELECT sz%s FROM %Q.'%q_docsize' WHERE id=?",    # LOOKUP_DOCSIZE
+
+    "REPLACE INTO %Q.'%q_config' VALUES(?,?)",        # REPLACE_CONFIG
+    "SELECT %s FROM %s AS T"                          # SCAN
+];
+
+# The text of pVal for a tokenizer: (the bytes from the first on, how many). None is C's NULL pointer.
+# C: sqlite3_value_text and sqlite3_value_bytes
+pub safe func valueForTokenizer(p0: Mem): (Option[ByteBuf], int) {
+    let p = p0;
+    if (!valueTextUtf8(edits: p)) { return (None, 0); }
+    if (p.zOff == 0) { return (Some(p.z), p.n); }
+    let z = ByteBuf(p.n);
+    copy(edits: z, 0, p.z, p.zOff, p.n);
+    return (Some(z), p.n);
+}
+
+# C: struct Fts5Storage
+pub class Fts5Storage {
+    pub var pConfig: Fts5Config;
+    pub var pIndex: Fts5Index;
+    var bTotalsValid: bool = false;       # True if nTotalRow/aTotalSize[] are valid
+    var nTotalRow: int = 0;               # Total number of rows in FTS table
+    var aTotalSize: list[int] = [];       # Total sizes of each column
+    var aStmt: list[Option[Vdbe]] = [];
+
+    pub new(pConfig: Fts5Config, pIndex: Fts5Index) {
+        this.pConfig = pConfig;
+        this.pIndex = pIndex;
+        for (i in 0..pConfig.nCol) { this.aTotalSize.push(0); }
+        for (i in 0..AZ_STMT.len()) { this.aStmt.push(None); }
+    }
+
+    # The names of the database and of the table, the arguments of most statements.
+    safe func names(): list[PrintfArg] {
+        return [PrintfArg.Text(this.pConfig.zDb), PrintfArg.Text(this.pConfig.zName)];
+    }
+
+    # The text of statement eStmt.
+    # C: a part of fts5StorageGetStmt
+    safe func stmtText(eStmt: int): list[uint8] {
+        let pC = this.pConfig;
+        let zExprs = PrintfArg.Text(pC.zContentExprlist);
+        let zContent = PrintfArg.Text(textOr(pC.zContent));
+        let zRowid = PrintfArg.Text(textOr(pC.zContentRowid));
+        var args = this.names();
+        match (eStmt) {
+            FTS5_STMT_SCAN => { args = [zExprs, zContent]; }
+            FTS5_STMT_SCAN_ASC => { args = [zExprs, zContent, zRowid, zRowid, zRowid]; }
+            FTS5_STMT_SCAN_DESC => { args = [zExprs, zContent, zRowid, zRowid, zRowid]; }
+            FTS5_STMT_LOOKUP => { args = [zExprs, zContent, zRowid]; }
+            FTS5_STMT_INSERT_CONTENT => { args.push(PrintfArg.Text(bindList(pC.nCol + 1))); }
+            FTS5_STMT_REPLACE_CONTENT => { args.push(PrintfArg.Text(bindList(pC.nCol + 1))); }
+            FTS5_STMT_REPLACE_DOCSIZE => {
+                args.push(PrintfArg.Text(textBytes(if (pC.bContentlessDelete) { ",?" } else { "" })));
+            }
+            FTS5_STMT_LOOKUP_DOCSIZE => {
+                args = [PrintfArg.Text(textBytes(if (pC.bContentlessDelete) { ",origin" } else { "" }))] + args;
+            }
+            _ => {}
+        }
+        return fts5Mprintf(AZ_STMT[eStmt], args);
+    }
+
+    # Prepare statement eStmt if it has not already been prepared: (SQLITE_OK if successful, or an SQLite error code if
+    # an error occurs, the statement). An error message goes to pErr.
+    # C: fts5StorageGetStmt
+    safe modifier func getStmt(eStmt: int, pErr0: Option[Sqlite3Vtab]): (int, Option[Vdbe]) {
+        var rc = SQLITE_OK;
+        if (this.aStmt[eStmt] == None) {
+            let pC = this.pConfig;
+            let zSql = this.stmtText(eStmt);
+            var f = SQLITE_PREPARE_PERSISTENT;
+            if (eStmt > FTS5_STMT_LOOKUP) { f = f | SQLITE_PREPARE_NO_VTAB; }
+            let bLock = pC.bLock;
+            let pOut = PrepareOut();
+            pC.bLock = true;
+            rc = prepareV3(pC.db, fromList(zSql), 0, zSql.len(), f, pOut);
+            pC.bLock = bLock;
+            this.aStmt[eStmt] = pOut.pStmt;
+            if (rc != SQLITE_OK) {
+                match (pErr0) {
+                    Some(p0) => {
+                        let pErr = p0;
+                        pErr.zErrMsg = Some(errMsg(pC.db));
+                    }
+                    None => {}
+                }
+            }
+        }
+        let pStmt = this.aStmt[eStmt];
+        reset(pStmt);
+        return (rc, pStmt);
+    }
+
+    # Runs a statement that needs the rowid alone.
+    safe modifier func runWithRowid(eStmt: int, iRowid: int): int {
+        let (rc, pOpt) = this.getStmt(eStmt, None);
+        match (pOpt) {
+            Some(pStmt) => {
+                bindInt64(pStmt, 1, iRowid);
+                step(pStmt);
+                return reset(pOpt);
+            }
+            None => { return rc; }
+        }
+    }
+
+    # C: fts5StorageRenameOne
+    safe func renameOne(zTail: string, zName: list[uint8]): int {
+        let z = PrintfArg.Text(textBytes(zTail));
+        return execPrintf(this.pConfig.db, "ALTER TABLE %Q.'%q_%s' RENAME TO '%q_%s';",
+                          this.names() + [z, PrintfArg.Text(zName), z]).0;
+    }
+
+    # C: sqlite3Fts5StorageRename
+    pub safe modifier func rename(zName: list[uint8]): int {
+        var rc = this.sync();
+        for (zTail in ["data", "idx", "config"]) {
+            if (rc == SQLITE_OK) { rc = this.renameOne(zTail, zName); }
+        }
+        if (rc == SQLITE_OK && this.pConfig.bColumnsize) { rc = this.renameOne("docsize", zName); }
+        if (rc == SQLITE_OK && this.pConfig.eContent == FTS5_CONTENT_NORMAL) { rc = this.renameOne("content", zName); }
+        return rc;
+    }
+
+    # Close the handle: finalize all SQL statements.
+    # C: sqlite3Fts5StorageClose
+    pub safe modifier func close(): void {
+        for (i in 0..this.aStmt.len()) {
+            finalize(this.aStmt[i]);
+            this.aStmt[i] = None;
+        }
+    }
+
+    # If a row with rowid iDel is present in the %_content table, add the delete-markers to the FTS index necessary to
+    # delete it. Do not actually remove the %_content row at this time though. The values of the row are apVal from iVal
+    # on, if hasVal.
+    # C: fts5StorageDeleteFromIndex
+    safe modifier func deleteFromIndex(iDel: int, hasVal: bool, apVal: list[Mem], iVal: int): int {
+        let pConfig = this.pConfig;
+        var pSeek: Option[Vdbe] = None;   # SELECT to read row iDel from %_data
+        var rc = SQLITE_OK;
+        if (!hasVal) {
+            let r = this.getStmt(FTS5_STMT_LOOKUP, None);
+            if (r.0 != SQLITE_OK) { return r.0; }
+            pSeek = r.1;
+            let pStmt = pSeek.unwrap();
+            bindInt64(pStmt, 1, iDel);
+            if (step(pStmt) != SQLITE_ROW) { return reset(pSeek); }
+        }
+
+        let ctx = Fts5InsertCtx(this.pIndex, -1);
+        for (iCol in 0..pConfig.nCol) {
+            if (rc != SQLITE_OK) { break; }
+            if (!pConfig.abUnindexed[iCol]) {
+                let pVal = if (hasVal) { apVal[iVal + iCol] } else { columnValue(pSeek.unwrap(), iCol + 1) };
+                let (zText, nText) = valueForTokenizer(pVal);
+                ctx.szCol = 0;
+                rc = pConfig.tokenize(FTS5_TOKENIZE_DOCUMENT, zText, nText, ctx);
+                this.aTotalSize[iCol] = add64(this.aTotalSize[iCol], -ctx.szCol);
+                if (this.aTotalSize[iCol] < 0) { rc = FTS5_CORRUPT; }
+            }
+        }
+        if (rc == SQLITE_OK && this.nTotalRow < 1) {
+            rc = FTS5_CORRUPT;
+        } else {
+            this.nTotalRow = add64(this.nTotalRow, -1);
+        }
+
+        let rc2 = reset(pSeek);
+        return if (rc == SQLITE_OK) { rc2 } else { rc };
+    }
+
+    # This function is called to process a DELETE on a contentless_delete=1 table. It adds the tombstone required to
+    # delete the entry with rowid iDel. If successful, SQLITE_OK is returned. Or, if an error occurs, an SQLite error
+    # code.
+    # C: fts5StorageContentlessDelete
+    safe modifier func contentlessDelete(iDel: int): int {
+        var iOrigin = 0;
+
+        # Look up the origin of the document in the %_docsize table. Store this in stack variable iOrigin.
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_LOOKUP_DOCSIZE, None);
+        match (pOpt) {
+            Some(pLookup) => {
+                bindInt64(pLookup, 1, iDel);
+                if (step(pLookup) == SQLITE_ROW) { iOrigin = columnInt64(pLookup, 1); }
+                rc = reset(pOpt);
+            }
+            None => {}
+        }
+
+        if (rc == SQLITE_OK && iOrigin != 0) { rc = indexContentlessDelete(this.pIndex, iOrigin, iDel); }
+        return rc;
+    }
+
+    # Insert a record into the %_docsize table. Specifically, do:
+    #
+    #   INSERT OR REPLACE INTO %_docsize(id, sz) VALUES(iRowid, pBuf);
+    #
+    # If there is no %_docsize table (as happens if the columnsize=0 option is specified when the FTS5 table is
+    # created), this function is a no-op.
+    # C: fts5StorageInsertDocsize
+    safe modifier func insertDocsize(iRowid: int, pBuf: Fts5Buffer): int {
+        if (!this.pConfig.bColumnsize) { return SQLITE_OK; }
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_REPLACE_DOCSIZE, None);
+        match (pOpt) {
+            Some(pReplace) => {
+                bindInt64(pReplace, 1, iRowid);
+                if (this.pConfig.bContentlessDelete) {
+                    let r = indexGetOrigin(this.pIndex);
+                    rc = r.0;
+                    bindInt64(pReplace, 3, r.1);
+                }
+                if (rc == SQLITE_OK) {
+                    bindBlob64(pReplace, 2, Some(pBuf.p), 0, pBuf.n, xdelStatic());
+                    step(pReplace);
+                    rc = reset(pOpt);
+                    bindNull(pReplace, 2);
+                }
+            }
+            None => {}
+        }
+        return rc;
+    }
+
+    # Load the contents of the "averages" record from disk into the nTotalRow and aTotalSize[] variables. If successful,
+    # and if argument bCache is true, set the bTotalsValid flag to indicate that the contents of aTotalSize[] and
+    # nTotalRow are valid until further notice.
+    #
+    # Return SQLITE_OK if successful, or an SQLite error code if an error occurs.
+    # C: fts5StorageLoadTotals
+    safe modifier func loadTotals(bCache: bool): int {
+        var rc = SQLITE_OK;
+        if (!this.bTotalsValid) {
+            let r = indexGetAverages(this.pIndex, edits: this.aTotalSize);
+            rc = r.0;
+            this.nTotalRow = r.1;
+            this.bTotalsValid = bCache;
+        }
+        return rc;
+    }
+
+    # Store the current contents of the nTotalRow and aTotalSize[] variables in the "averages" record on disk.
+    #
+    # Return SQLITE_OK if successful, or an SQLite error code if an error occurs.
+    # C: fts5StorageSaveTotals
+    safe modifier func saveTotals(): int {
+        let buf = Fts5Buffer();
+        buf.appendVarint(this.nTotalRow);
+        for (n in this.aTotalSize) { buf.appendVarint(n); }
+        return indexSetAverages(this.pIndex, buf.p, buf.n);
+    }
+
+    # Remove a row from the FTS table. The values of the row are apVal from iVal on, if hasVal.
+    # C: sqlite3Fts5StorageDelete
+    pub safe modifier func delete(iDel: int, hasVal: bool, apVal: list[Mem], iVal: int): int {
+        let pConfig = this.pConfig;
+        var rc = this.loadTotals(true);
+
+        # Delete the index records
+        if (rc == SQLITE_OK) { rc = indexBeginWrite(this.pIndex, true, iDel); }
+
+        if (rc == SQLITE_OK) {
+            if (pConfig.bContentlessDelete) {
+                rc = this.contentlessDelete(iDel);
+            } else {
+                rc = this.deleteFromIndex(iDel, hasVal, apVal, iVal);
+            }
+        }
+
+        # Delete the %_docsize record
+        if (rc == SQLITE_OK && pConfig.bColumnsize) { rc = this.runWithRowid(FTS5_STMT_DELETE_DOCSIZE, iDel); }
+
+        # Delete the %_content record
+        if (rc == SQLITE_OK && pConfig.eContent == FTS5_CONTENT_NORMAL) {
+            rc = this.runWithRowid(FTS5_STMT_DELETE_CONTENT, iDel);
+        }
+        return rc;
+    }
+
+    # Delete all entries in the FTS5 index.
+    # C: sqlite3Fts5StorageDeleteAll
+    pub safe modifier func deleteAll(): int {
+        let pConfig = this.pConfig;
+        this.bTotalsValid = false;
+
+        # Delete the contents of the %_data and %_docsize tables.
+        var rc = execPrintf(pConfig.db, "DELETE FROM %Q.'%q_data';DELETE FROM %Q.'%q_idx';",
+                            this.names() + this.names()).0;
+        if (rc == SQLITE_OK && pConfig.bColumnsize) {
+            rc = execPrintf(pConfig.db, "DELETE FROM %Q.'%q_docsize';", this.names()).0;
+        }
+
+        # Reinitialize the %_data table. This call creates the initial structure and averages records.
+        if (rc == SQLITE_OK) { rc = indexReinit(this.pIndex); }
+        if (rc == SQLITE_OK) { rc = this.configValue(textBytes("version"), None, FTS5_CURRENT_VERSION); }
+        return rc;
+    }
+
+    # Tokenizes a column of a new row and adds the size of it to buf.
+    safe modifier func insertColumn(ctx0: Fts5InsertCtx, pVal: Mem, buf0: Fts5Buffer): int {
+        let ctx = ctx0;
+        let buf = buf0;
+        var rc = SQLITE_OK;
+        ctx.szCol = 0;
+        if (!this.pConfig.abUnindexed[ctx.iCol]) {
+            let (zText, nText) = valueForTokenizer(pVal);
+            rc = this.pConfig.tokenize(FTS5_TOKENIZE_DOCUMENT, zText, nText, ctx);
+        }
+        if (rc == SQLITE_OK) { buf.appendVarint(ctx.szCol); }
+        this.aTotalSize[ctx.iCol] = add64(this.aTotalSize[ctx.iCol], ctx.szCol);
+        return rc;
+    }
+
+    # C: sqlite3Fts5StorageRebuild
+    pub safe modifier func rebuild(): int {
+        let pConfig = this.pConfig;
+        let buf = Fts5Buffer();
+        let ctx = Fts5InsertCtx(this.pIndex, 0);
+        var pScan: Option[Vdbe] = None;
+        var rc = this.deleteAll();
+        if (rc == SQLITE_OK) { rc = this.loadTotals(true); }
+
+        if (rc == SQLITE_OK) {
+            let r = this.getStmt(FTS5_STMT_SCAN, pConfig.pVtabErr);
+            rc = r.0;
+            pScan = r.1;
+        }
+
+        while (rc == SQLITE_OK) {
+            let pStmt = pScan.unwrap();
+            if (step(pStmt) != SQLITE_ROW) { break; }
+            let iRowid = columnInt64(pStmt, 0);
+
+            buf.zero();
+            rc = indexBeginWrite(this.pIndex, false, iRowid);
+            for (iCol in 0..pConfig.nCol) {
+                if (rc != SQLITE_OK) { break; }
+                ctx.iCol = iCol;
+                rc = this.insertColumn(ctx, columnValue(pStmt, iCol + 1), buf);
+            }
+            this.nTotalRow = add64(this.nTotalRow, 1);
+
+            if (rc == SQLITE_OK) { rc = this.insertDocsize(iRowid, buf); }
+        }
+        let rc2 = reset(pScan);
+        if (rc == SQLITE_OK) { rc = rc2; }
+
+        # Write the averages record
+        if (rc == SQLITE_OK) { rc = this.saveTotals(); }
+        return rc;
+    }
+
+    # C: sqlite3Fts5StorageOptimize
+    pub safe modifier func optimize(): int { return indexOptimize(this.pIndex); }
+
+    # C: sqlite3Fts5StorageMerge
+    pub safe modifier func merge(nMerge: int): int { return indexMerge(this.pIndex, nMerge); }
+
+    # C: sqlite3Fts5StorageReset
+    pub safe modifier func resetIndex(): int { return indexReset(this.pIndex); }
+
+    # Allocate a new rowid: (an error code, the rowid). This is used for "external content" tables when a NULL value is
+    # inserted into the rowid column. The new rowid is allocated by inserting a dummy row into the %_docsize table. The
+    # dummy will be overwritten later.
+    #
+    # If the %_docsize table does not exist, SQLITE_MISMATCH is returned. In this case the user is required to provide a
+    # rowid explicitly.
+    # C: fts5StorageNewRowid
+    safe modifier func newRowid(): (int, int) {
+        if (!this.pConfig.bColumnsize) { return (SQLITE_MISMATCH, 0); }
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_REPLACE_DOCSIZE, None);
+        match (pOpt) {
+            Some(pReplace) => {
+                bindNull(pReplace, 1);
+                bindNull(pReplace, 2);
+                step(pReplace);
+                rc = reset(pOpt);
+            }
+            None => {}
+        }
+        return (rc, if (rc == SQLITE_OK) { lastInsertRowid(this.pConfig.db) } else { 0 });
+    }
+
+    # Insert a new row into the FTS content table: (an error code, its rowid).
+    # C: sqlite3Fts5StorageContentInsert
+    pub safe modifier func contentInsert(apVal: list[Mem]): (int, int) {
+        let pConfig = this.pConfig;
+
+        # Insert the new row into the %_content table.
+        if (pConfig.eContent != FTS5_CONTENT_NORMAL) {
+            if (valueType(apVal[1]) == SQLITE_INTEGER) { return (SQLITE_OK, valueInt64(apVal[1])); }
+            return this.newRowid();
+        }
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_INSERT_CONTENT, None);
+        match (pOpt) {
+            Some(pInsert) => {
+                for (i in 1..pConfig.nCol + 2) {
+                    if (rc == SQLITE_OK) { rc = bindValue(pInsert, i, apVal[i]); }
+                }
+                if (rc == SQLITE_OK) {
+                    step(pInsert);
+                    rc = reset(pOpt);
+                }
+            }
+            None => {}
+        }
+        return (rc, lastInsertRowid(pConfig.db));
+    }
+
+    # Insert new entries into the FTS index and %_docsize table.
+    # C: sqlite3Fts5StorageIndexInsert
+    pub safe modifier func indexInsert(apVal: list[Mem], iRowid: int): int {
+        let ctx = Fts5InsertCtx(this.pIndex, 0);
+        let buf = Fts5Buffer();           # Buffer used to build up %_docsize blob
+        var rc = this.loadTotals(true);
+
+        if (rc == SQLITE_OK) { rc = indexBeginWrite(this.pIndex, false, iRowid); }
+        for (iCol in 0..this.pConfig.nCol) {
+            if (rc != SQLITE_OK) { break; }
+            ctx.iCol = iCol;
+            rc = this.insertColumn(ctx, apVal[iCol + 2], buf);
+        }
+        this.nTotalRow = add64(this.nTotalRow, 1);
+
+        # Write the %_docsize record
+        if (rc == SQLITE_OK) { rc = this.insertDocsize(iRowid, buf); }
+        return rc;
+    }
+
+    # C: fts5StorageCount
+    safe func count(zSuffix: string): (int, int) {
+        var nRow = 0;
+        let zSql = fts5Mprintf("SELECT count(*) FROM %Q.'%q_%s'",
+                               this.names() + [PrintfArg.Text(textBytes(zSuffix))]);
+        let pOut = PrepareOut();
+        var rc = prepareV2(this.pConfig.db, fromList(zSql), 0, zSql.len(), pOut);
+        if (rc == SQLITE_OK) {
+            match (pOut.pStmt) {
+                Some(pCnt) => {
+                    if (step(pCnt) == SQLITE_ROW) { nRow = columnInt64(pCnt, 0); }
+                }
+                None => {}
+            }
+            rc = finalize(pOut.pStmt);
+        }
+        return (rc, nRow);
+    }
+
+    # Adds the entries that the index should have for the current row of the scan to ctx.cksum, and the sizes of its
+    # columns to aTotal.
+    # C: a part of sqlite3Fts5StorageIntegrity
+    safe modifier func integrityRow(pScan: Vdbe, ctx0: Fts5IntegrityCtx, edits aTotal: list[int]): int {
+        let ctx = ctx0;
+        let pConfig = this.pConfig;
+        var aColSize: list[int] = [];
+        ctx.iRowid = columnInt64(pScan, 0);
+        ctx.szCol = 0;
+        ctx.pTermset = None;
+        if (pConfig.bColumnsize) {
+            let r = this.docsize(ctx.iRowid);
+            if (r.0 != SQLITE_OK) { return r.0; }
+            aColSize = r.1;
+        }
+        if (pConfig.eDetail == FTS5_DETAIL_NONE) { ctx.pTermset = Some(Fts5Termset()); }
+        for (i in 0..pConfig.nCol) {
+            if (pConfig.abUnindexed[i]) { continue; }
+            ctx.iCol = i;
+            ctx.szCol = 0;
+            if (pConfig.eDetail == FTS5_DETAIL_COLUMNS) { ctx.pTermset = Some(Fts5Termset()); }
+            let (zText, nText) = valueForTokenizer(columnValue(pScan, i + 1));
+            var rc = pConfig.tokenize(FTS5_TOKENIZE_DOCUMENT, zText, nText, ctx);
+            if (rc == SQLITE_OK && pConfig.bColumnsize && ctx.szCol != aColSize[i]) { rc = FTS5_CORRUPT; }
+            aTotal[i] = add64(aTotal[i], ctx.szCol);
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        return SQLITE_OK;
+    }
+
+    # Check that the contents of the FTS index match that of the %_content table. Return SQLITE_OK if they do, or
+    # SQLITE_CORRUPT if not. Return some other SQLite error code if an error occurs while attempting to determine this.
+    # C: sqlite3Fts5StorageIntegrity
+    pub safe modifier func integrity(iArg: int): int {
+        let pConfig = this.pConfig;
+        let ctx = Fts5IntegrityCtx(pConfig);
+        var rc = SQLITE_OK;
+        let bUseCksum = pConfig.eContent == FTS5_CONTENT_NORMAL
+            || (pConfig.eContent == FTS5_CONTENT_EXTERNAL && iArg != 0);
+        if (bUseCksum) {
+            var aTotal: list[int] = [];
+            for (i in 0..pConfig.nCol) { aTotal.push(0); }
+
+            # Generate the expected index checksum based on the contents of the %_content table. This block stores the
+            # checksum in ctx.cksum.
+            let r = this.getStmt(FTS5_STMT_SCAN, None);
+            rc = r.0;
+            if (rc == SQLITE_OK) {
+                let pScan = r.1.unwrap();
+                while (rc == SQLITE_OK && step(pScan) == SQLITE_ROW) {
+                    rc = this.integrityRow(pScan, ctx, edits: aTotal);
+                }
+                let rc2 = reset(r.1);
+                if (rc == SQLITE_OK) { rc = rc2; }
+            }
+
+            # Test that the "totals" (sometimes called "averages") record looks Ok
+            if (rc == SQLITE_OK) {
+                rc = this.loadTotals(false);
+                for (i in 0..pConfig.nCol) {
+                    if (rc == SQLITE_OK && this.aTotalSize[i] != aTotal[i]) { rc = FTS5_CORRUPT; }
+                }
+            }
+
+            # Check that the %_docsize and %_content tables contain the expected number of rows.
+            if (rc == SQLITE_OK && pConfig.eContent == FTS5_CONTENT_NORMAL) {
+                let c = this.count("content");
+                rc = if (c.0 == SQLITE_OK && c.1 != this.nTotalRow) { FTS5_CORRUPT } else { c.0 };
+            }
+            if (rc == SQLITE_OK && pConfig.bColumnsize) {
+                let c = this.count("docsize");
+                rc = if (c.0 == SQLITE_OK && c.1 != this.nTotalRow) { FTS5_CORRUPT } else { c.0 };
+            }
+        }
+
+        # Pass the expected checksum down to the FTS index module. It will verify, amongst other things, that it matches
+        # the checksum generated by inspecting the index itself.
+        if (rc == SQLITE_OK) { rc = indexIntegrityCheck(this.pIndex, ctx.cksum, bUseCksum); }
+        return rc;
+    }
+
+    # Obtain an SQLite statement handle that may be used to read data from the %_content table.
+    # C: sqlite3Fts5StorageStmt
+    pub safe modifier func takeStmt(eStmt: int, pErr: Option[Sqlite3Vtab]): (int, Option[Vdbe]) {
+        let r = this.getStmt(eStmt, pErr);
+        if (r.0 == SQLITE_OK) { this.aStmt[eStmt] = None; }
+        return r;
+    }
+
+    # Release an SQLite statement handle obtained via an earlier call to takeStmt(). The eStmt parameter passed to this
+    # function must match that passed to the takeStmt() call.
+    # C: sqlite3Fts5StorageStmtRelease
+    pub safe modifier func releaseStmt(eStmt: int, pStmt: Option[Vdbe]): void {
+        if (this.aStmt[eStmt] == None) {
+            reset(pStmt);
+            this.aStmt[eStmt] = pStmt;
+        } else {
+            finalize(pStmt);
+        }
+    }
+
+    # This function reads the %_docsize record for the specified rowid: (an error code, the size of each table column).
+    #
+    # An SQLite error code is returned if an error occurs, or SQLITE_OK otherwise.
+    # C: sqlite3Fts5StorageDocsize, fts5StorageDecodeSizeArray
+    pub safe modifier func docsize(iRowid: int): (int, list[int]) {
+        var aCol: list[int] = [];
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_LOOKUP_DOCSIZE, None);
+        match (pOpt) {
+            Some(pLookup) => {
+                var bCorrupt = true;
+                bindInt64(pLookup, 1, iRowid);
+                if (step(pLookup) == SQLITE_ROW) {
+                    var a: list[uint8] = [];
+                    match (columnBlob(pLookup, 0)) {
+                        Some(z) => { a = z; }
+                        None => {}
+                    }
+                    let aBlob = fromList(a);
+                    let nBlob = a.len();
+                    var iOff = 0;
+                    while (aCol.len() < this.pConfig.nCol && iOff < nBlob) {
+                        let r = getVarint32(aBlob, iOff);
+                        iOff += r.0;
+                        aCol.push(r.1);
+                    }
+                    bCorrupt = aCol.len() < this.pConfig.nCol || iOff != nBlob;
+                }
+                rc = reset(pOpt);
+                if (bCorrupt && rc == SQLITE_OK) { rc = FTS5_CORRUPT; }
+            }
+            None => {}
+        }
+        while (aCol.len() < this.pConfig.nCol) { aCol.push(0); }
+        return (rc, aCol);
+    }
+
+    # The number of tokens in column iCol of all rows, or in all columns if it is negative.
+    # C: sqlite3Fts5StorageSize
+    pub safe modifier func size(iCol: int): (int, int) {
+        let rc = this.loadTotals(false);
+        if (rc != SQLITE_OK) { return (rc, 0); }
+        if (iCol < 0) {
+            var nToken = 0;
+            for (n in this.aTotalSize) { nToken = add64(nToken, n); }
+            return (rc, nToken);
+        }
+        if (iCol >= this.pConfig.nCol) { return (SQLITE_RANGE, 0); }
+        return (rc, this.aTotalSize[iCol]);
+    }
+
+    # C: sqlite3Fts5StorageRowCount
+    pub safe modifier func rowCount(): (int, int) {
+        let rc = this.loadTotals(false);
+        if (rc != SQLITE_OK) { return (rc, 0); }
+
+        # nTotalRow being zero does not necessarily indicate a corrupt database - it might be that the FTS5 table really
+        # does contain zero rows. However this function is only called from the xRowCount() API, and there is no way for
+        # that API to be invoked if the table contains no rows. Hence the FTS5_CORRUPT return.
+        return (if (this.nTotalRow <= 0) { FTS5_CORRUPT } else { rc }, this.nTotalRow);
+    }
+
+    # Flush any data currently held in-memory to disk.
+    # C: sqlite3Fts5StorageSync
+    pub safe modifier func sync(): int {
+        var rc = SQLITE_OK;
+        let iLastRowid = lastInsertRowid(this.pConfig.db);
+        if (this.bTotalsValid) {
+            rc = this.saveTotals();
+            if (rc == SQLITE_OK) { this.bTotalsValid = false; }
+        }
+        if (rc == SQLITE_OK) { rc = indexSync(this.pIndex); }
+        setLastInsertRowid(this.pConfig.db, iLastRowid);
+        return rc;
+    }
+
+    # C: sqlite3Fts5StorageRollback
+    pub safe modifier func rollback(): int {
+        this.bTotalsValid = false;
+        return indexRollback(this.pIndex);
+    }
+
+    # Set option z to pVal, or to iVal if there is no pVal.
+    # C: sqlite3Fts5StorageConfigValue
+    pub safe modifier func configValue(z: list[uint8], pVal: Option[Mem], iVal: int): int {
+        var (rc, pOpt) = this.getStmt(FTS5_STMT_REPLACE_CONFIG, None);
+        match (pOpt) {
+            Some(pReplace) => {
+                bindText(pReplace, 1, z);
+                match (pVal) {
+                    Some(p) => { bindValue(pReplace, 2, p); }
+                    None => { bindInt64(pReplace, 2, iVal); }
+                }
+                step(pReplace);
+                rc = reset(pOpt);
+                bindNull(pReplace, 1);
+            }
+            None => {}
+        }
+        if (rc == SQLITE_OK && pVal != None) {
+            let iNew = this.pConfig.iCookie + 1;
+            rc = indexSetCookie(this.pIndex, iNew);
+            if (rc == SQLITE_OK) { this.pConfig.iCookie = iNew; }
+        }
+        return rc;
+    }
+}
+
+# "?,?,...,?"
+func bindList(n: int): list[uint8] {
+    var z: list[uint8] = [];
+    for (i in 0..n) {
+        if (i > 0) { z.push(0x2C); }
+        z.push(0x3F);
+    }
+    return z;
+}
+
+# Drop all shadow tables. Return SQLITE_OK if successful or an SQLite error code otherwise.
+# C: sqlite3Fts5DropAll
+pub safe func dropAll(pConfig: Fts5Config): int {
+    let names = [PrintfArg.Text(pConfig.zDb), PrintfArg.Text(pConfig.zName)];
+    var rc = execPrintf(pConfig.db, "DROP TABLE IF EXISTS %Q.'%q_data';DROP TABLE IF EXISTS %Q.'%q_idx';"
+                        + "DROP TABLE IF EXISTS %Q.'%q_config';", names + names + names).0;
+    if (rc == SQLITE_OK && pConfig.bColumnsize) {
+        rc = execPrintf(pConfig.db, "DROP TABLE IF EXISTS %Q.'%q_docsize';", names).0;
+    }
+    if (rc == SQLITE_OK && pConfig.eContent == FTS5_CONTENT_NORMAL) {
+        rc = execPrintf(pConfig.db, "DROP TABLE IF EXISTS %Q.'%q_content';", names).0;
+    }
+    return rc;
+}
+
+# Open a new Fts5Storage handle. If the bCreate argument is true, create and initialize the underlying tables.
+#
+# The result is SQLITE_OK and the new object, or else an SQLite error code and a message.
+# C: sqlite3Fts5StorageOpen
+pub safe func storageOpen(pConfig: Fts5Config, pIndex: Fts5Index, bCreate: bool):
+        (int, Option[Fts5Storage], Option[list[uint8]]) {
+    let p = Fts5Storage(pConfig, pIndex);
+    if (bCreate) {
+        var r: (int, Option[list[uint8]]) = (SQLITE_OK, None);
+        if (pConfig.eContent == FTS5_CONTENT_NORMAL) {
+            var zDefn = "id INTEGER PRIMARY KEY";
+            for (i in 0..pConfig.nCol) { zDefn = zDefn + ", c" + str(i); }
+            r = createTable(pConfig, "content", textBytes(zDefn), false);
+        }
+
+        if (r.0 == SQLITE_OK && pConfig.bColumnsize) {
+            let zCols = if (pConfig.bContentlessDelete) { "id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER" } else {
+                "id INTEGER PRIMARY KEY, sz BLOB" };
+            r = createTable(pConfig, "docsize", textBytes(zCols), false);
+        }
+        if (r.0 == SQLITE_OK) { r = createTable(pConfig, "config", textBytes("k PRIMARY KEY, v"), true); }
+        if (r.0 == SQLITE_OK) { r = (p.configValue(textBytes("version"), None, FTS5_CURRENT_VERSION), None); }
+        if (r.0 != SQLITE_OK) {
+            p.close();
+            return (r.0, None, r.1);
+        }
+    }
+    return (SQLITE_OK, Some(p), None);
+}
+
+# Tokenization callback used when inserting tokens into the FTS index.
+# C: struct Fts5InsertCtx, fts5StorageInsertCallback
+class Fts5InsertCtx implements Fts5TokenSink {
+    var pIndex: Fts5Index;
+    pub var iCol: int;
+    pub var szCol: int = 0;               # Size of column value in tokens
+
+    pub new(pIndex: Fts5Index, iCol: int) {
+        this.pIndex = pIndex;
+        this.iCol = iCol;
+    }
+
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken0: int, iUnused1: int, iUnused2: int): int {
+        let nToken = if (nToken0 > FTS5_MAX_TOKEN_SIZE) { FTS5_MAX_TOKEN_SIZE } else { nToken0 };
+        if ((tflags & FTS5_TOKEN_COLOCATED) == 0 || this.szCol == 0) { this.szCol += 1; }
+        return indexWrite(this.pIndex, this.iCol, this.szCol - 1, pToken, nToken);
+    }
+}
+
+# Context object used by integrity(), with the tokenization callback used by it.
+# C: struct Fts5IntegrityCtx, fts5StorageIntegrityCallback
+class Fts5IntegrityCtx implements Fts5TokenSink {
+    pub var iRowid: int = 0;
+    pub var iCol: int = 0;
+    pub var szCol: int = 0;
+    pub var cksum: int = 0;
+    pub var pTermset: Option[Fts5Termset] = None;
+    var pConfig: Fts5Config;
+
+    pub new(pConfig: Fts5Config) { this.pConfig = pConfig; }
+
+    # C: sqlite3Fts5TermsetAdd
+    safe modifier func present(iIdx: int, pTerm: ByteBuf, nTerm: int): bool {
+        match (this.pTermset) {
+            Some(p0) => {
+                let p = p0;
+                return p.add(iIdx, pTerm, 0, nTerm);
+            }
+            None => { return false; }
+        }
+    }
+
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken0: int, iUnused1: int, iUnused2: int): int {
+        let nToken = if (nToken0 > FTS5_MAX_TOKEN_SIZE) { FTS5_MAX_TOKEN_SIZE } else { nToken0 };
+        if ((tflags & FTS5_TOKEN_COLOCATED) == 0 || this.szCol == 0) { this.szCol += 1; }
+
+        var iPos = 0;
+        var iCol = 0;
+        if (this.pConfig.eDetail == FTS5_DETAIL_FULL) {
+            iPos = this.szCol - 1;
+            iCol = this.iCol;
+        } else if (this.pConfig.eDetail == FTS5_DETAIL_COLUMNS) {
+            iPos = this.iCol;
+        }
+
+        if (!this.present(0, pToken, nToken)) {
+            this.cksum = this.cksum ^ indexEntryCksum(this.iRowid, iCol, iPos, 0, pToken, nToken);
+        }
+
+        for (ii in 0..this.pConfig.aPrefix.len()) {
+            let nByte = charlenToBytelen(pToken, nToken, this.pConfig.aPrefix[ii]);
+            if (nByte != 0 && !this.present(ii + 1, pToken, nByte)) {
+                this.cksum = this.cksum ^ indexEntryCksum(this.iRowid, iCol, iPos, ii + 1, pToken, nByte);
+            }
+        }
+        return SQLITE_OK;
+    }
+}

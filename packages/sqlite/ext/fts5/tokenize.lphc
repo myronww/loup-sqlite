@@ -1,0 +1,730 @@
+@mode(host.native)
+
+# Port of fts5_tokenize.c (SQLite 3.46.0): the tokenizers that FTS5 has: ascii, unicode61, porter and trigram.
+#
+# The rules of the steps of the porter stemmer, which are generated code in C, are tables here.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_DONE);
+from sqlite.ext.fts5.fts5int import (Fts5Global, Fts5Tokenizer, Fts5TokenizerOut, Fts5TokenSink, FTS5_PATTERN_NONE,
+                                     FTS5_PATTERN_LIKE, FTS5_PATTERN_GLOB, at);
+from sqlite.ext.fts5.global import (createTokenizer, locateTokenizer);
+from sqlite.ext.fts5.unicode2 import (unicodeAscii, unicodeCatParse, unicodeCategory, unicodeFold,
+                                      unicodeIsdiacritic);
+from sqlite.util.bytes import (ByteBuf, copy, fromList, getByte, move, putByte, putList, resize, textBytes);
+from sqlite.util.utf import (readUtf8);
+from sqlite.util.util import (strICmp);
+
+# --------------------------------------------------------------------------------------------------------------------
+# Start of ascii tokenizer implementation.
+
+# C: struct AsciiTokenizer
+class AsciiTokenizer implements Fts5Tokenizer {
+    pub var aTokenChar: list[bool] = [];
+
+    # For tokenizers with no "unicode" modifier, the set of token characters is the same as the set of ASCII range
+    # alphanumeric characters.
+    # C: aAsciiTokenChar
+    pub new() {
+        for (c in 0..128) {
+            this.aTokenChar.push((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A));
+        }
+    }
+
+    # C: fts5AsciiAddExceptions
+    pub safe modifier func addExceptions(zArg: list[uint8], bTokenChars: bool): void {
+        for (c in zArg) {
+            if (c < 0x80) { this.aTokenChar[c as int] = bTokenChars; }
+        }
+    }
+
+    pub modifier func pattern(): int { return FTS5_PATTERN_NONE; }
+
+    # Tokenize some text using the ascii tokenizer.
+    # C: fts5AsciiTokenize
+    pub safe modifier func tokenize(pSink: Fts5TokenSink, flags: int, pText: ByteBuf, nText: int): int {
+        var rc = SQLITE_OK;
+        var iStart = 0;
+        let pFold = ByteBuf(64);
+        while (iStart < nText && rc == SQLITE_OK) {
+            # Skip any leading divider characters.
+            while (iStart < nText && !this.isToken(getByte(pText, iStart))) { iStart += 1; }
+            if (iStart == nText) { break; }
+
+            # Count the token characters
+            var ie = iStart + 1;
+            while (ie < nText && this.isToken(getByte(pText, ie))) { ie += 1; }
+
+            # Fold to lower case
+            let nByte = ie - iStart;
+            if (nByte > pFold.len()) { resize(edits: pFold, nByte * 2); }
+            for (i in 0..nByte) { putByte(edits: pFold, i, asciiFold(getByte(pText, iStart + i))); }
+
+            # Invoke the token callback
+            rc = pSink.token(0, pFold, nByte, iStart, ie);
+            iStart = ie + 1;
+        }
+        return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
+    }
+
+    func isToken(c: int): bool { return c >= 0x80 || this.aTokenChar[c]; }
+}
+
+# C: asciiFold
+func asciiFold(c: int): int { return if (c >= 0x41 && c <= 0x5A) { c + 32 } else { c }; }
+
+# Create an "ascii" tokenizer.
+# C: fts5AsciiCreate
+safe func asciiCreate(pGlobal: Fts5Global, azArg: list[list[uint8]], pOut0: Fts5TokenizerOut): int {
+    let pOut = pOut0;
+    if (azArg.len() % 2 != 0) { return SQLITE_ERROR; }
+    let p = AsciiTokenizer();
+    var i = 0;
+    while (i < azArg.len()) {
+        if (strICmp(azArg[i], textBytes("tokenchars")) == 0) {
+            p.addExceptions(azArg[i + 1], true);
+        } else if (strICmp(azArg[i], textBytes("separators")) == 0) {
+            p.addExceptions(azArg[i + 1], false);
+        } else {
+            return SQLITE_ERROR;
+        }
+        i += 2;
+    }
+    pOut.pTok = Some(p);
+    return SQLITE_OK;
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Start of unicode61 tokenizer implementation.
+
+# Writes the character c at b[o]. The result is where the next one goes.
+# C: WRITE_UTF8
+func putUtf8(edits b: ByteBuf, o: int, c: int): int {
+    if (c < 0x00080) {
+        putByte(edits: b, o, c);
+        return o + 1;
+    }
+    if (c < 0x00800) {
+        putByte(edits: b, o, 0xC0 + ((c >> 6) & 0x1F));
+        putByte(edits: b, o + 1, 0x80 + (c & 0x3F));
+        return o + 2;
+    }
+    if (c < 0x10000) {
+        putByte(edits: b, o, 0xE0 + ((c >> 12) & 0x0F));
+        putByte(edits: b, o + 1, 0x80 + ((c >> 6) & 0x3F));
+        putByte(edits: b, o + 2, 0x80 + (c & 0x3F));
+        return o + 3;
+    }
+    putByte(edits: b, o, 0xF0 + ((c >> 18) & 0x07));
+    putByte(edits: b, o + 1, 0x80 + ((c >> 12) & 0x3F));
+    putByte(edits: b, o + 2, 0x80 + ((c >> 6) & 0x3F));
+    putByte(edits: b, o + 3, 0x80 + (c & 0x3F));
+    return o + 4;
+}
+
+# Values for eRemoveDiacritic (must match internals of sqlite.ext.fts5.unicode2). 0 is to remove none.
+const FTS5_REMOVE_DIACRITICS_SIMPLE: int = 1;
+const FTS5_REMOVE_DIACRITICS_COMPLEX: int = 2;
+
+# C: struct Unicode61Tokenizer
+class Unicode61Tokenizer implements Fts5Tokenizer {
+    pub var aTokenChar: list[bool] = [];  # ASCII range token characters
+    var aFold: ByteBuf;                   # Buffer to fold text into
+    pub var eRemoveDiacritic: int = FTS5_REMOVE_DIACRITICS_SIMPLE;   # True if remove_diacritics=1 is set
+    var aiException: list[int] = [];
+    var aCategory: list[bool] = [];       # True for token char categories
+
+    pub new() {
+        this.aFold = ByteBuf(64);
+        for (i in 0..128) { this.aTokenChar.push(false); }
+        for (i in 0..32) { this.aCategory.push(false); }
+    }
+
+    pub modifier func pattern(): int { return FTS5_PATTERN_NONE; }
+
+    # The characters of z are exceptions: token characters or separators, whatever their category.
+    # C: fts5UnicodeAddExceptions
+    pub safe modifier func addExceptions(z: list[uint8], bTokenChars: bool): void {
+        let b = fromList(z);
+        var iCsr = 0;
+        while (iCsr < z.len()) {
+            let r = readUtf8(b, 0, iCsr, z.len());
+            let iCode = r.0;
+            iCsr = r.1;
+            if (iCode < 128) {
+                this.aTokenChar[iCode] = bTokenChars;
+            } else if (this.aCategory[unicodeCategory(iCode)] != bTokenChars && !unicodeIsdiacritic(iCode)) {
+                var i = 0;
+                while (i < this.aiException.len() && this.aiException[i] <= iCode) { i += 1; }
+                this.aiException.push(iCode);
+                var j = this.aiException.len() - 1;
+                while (j > i) {
+                    this.aiException[j] = this.aiException[j - 1];
+                    j -= 1;
+                }
+                this.aiException[i] = iCode;
+            }
+        }
+    }
+
+    # Return true if the aiException[] array contains the value iCode.
+    # C: fts5UnicodeIsException
+    func isException(iCode: int): bool {
+        var iLo = 0;
+        var iHi = this.aiException.len() - 1;
+        while (iHi >= iLo) {
+            let iTest = (iHi + iLo) / 2;
+            if (iCode == this.aiException[iTest]) {
+                return true;
+            } else if (iCode > this.aiException[iTest]) {
+                iLo = iTest + 1;
+            } else {
+                iHi = iTest - 1;
+            }
+        }
+        return false;
+    }
+
+    # C: unicodeSetCategories
+    pub safe modifier func setCategories(zCat: list[uint8]): int {
+        var i = 0;
+        while (at(zCat, i) != 0) {
+            while (at(zCat, i) == 0x20 || at(zCat, i) == 0x09) { i += 1; }
+            if (at(zCat, i) != 0 && !unicodeCatParse(zCat, i, edits: this.aCategory)) { return SQLITE_ERROR; }
+            while (at(zCat, i) != 0x20 && at(zCat, i) != 0x09 && at(zCat, i) != 0) { i += 1; }
+        }
+        unicodeAscii(this.aCategory, edits: this.aTokenChar);
+        return SQLITE_OK;
+    }
+
+    # Return true if, for the purposes of tokenizing with the tokenizer, codepoint iCode is considered a token character
+    # (not a separator).
+    # C: fts5UnicodeIsAlnum
+    func isAlnum(iCode: int): bool {
+        return this.aCategory[unicodeCategory(iCode)] != this.isException(iCode);
+    }
+
+    # C: fts5UnicodeTokenize
+    pub safe modifier func tokenize(pSink: Fts5TokenSink, flags: int, pText: ByteBuf, nText: int): int {
+        var rc = SQLITE_OK;
+        var iCsr = 0;
+
+        # Each iteration of this loop gobbles up a contiguous run of separators, then the next token.
+        while (rc == SQLITE_OK) {
+            var iCode = -1;               # non-ASCII codepoint read from input, that starts the token
+            var iOut = 0;
+            var iStart = 0;
+            var ie = 0;
+
+            # Skip any separator characters.
+            while (true) {
+                if (iCsr >= nText) { return SQLITE_OK; }
+                let c = getByte(pText, iCsr);
+                if ((c & 0x80) != 0) {
+                    # A character outside of the ascii range. Skip past it if it is a separator character. Or break out
+                    # of the loop if it is not.
+                    iStart = iCsr;
+                    let r = readUtf8(pText, 0, iCsr, nText);
+                    iCsr = r.1;
+                    if (this.isAlnum(r.0)) {
+                        iCode = r.0;
+                        break;
+                    }
+                } else {
+                    if (this.aTokenChar[c]) {
+                        iStart = iCsr;
+                        break;
+                    }
+                    iCsr += 1;
+                }
+            }
+
+            # Run through the tokenchars. Fold them into the output buffer along the way.
+            while (iCode >= 0 || iCsr < nText) {
+                # Grow the output buffer so that there is sufficient space to fit the largest possible utf-8 character.
+                if (iOut > this.aFold.len() - 6) { resize(edits: this.aFold, this.aFold.len() * 2); }
+
+                let c = if (iCode >= 0) { 0x80 } else { getByte(pText, iCsr) };
+                if ((c & 0x80) != 0) {
+                    # An non-ascii-range character. Fold it into the output buffer if it is a token character, or break
+                    # out of the loop if it is not.
+                    if (iCode < 0) {
+                        let r = readUtf8(pText, 0, iCsr, nText);
+                        iCsr = r.1;
+                        if (!this.isAlnum(r.0) && !unicodeIsdiacritic(r.0)) { break; }
+                        iCode = r.0;
+                    }
+                    iCode = unicodeFold(iCode, this.eRemoveDiacritic);
+                    if (iCode != 0) { iOut = putUtf8(edits: this.aFold, iOut, iCode); }
+                    iCode = -1;
+                } else if (!this.aTokenChar[c]) {
+                    # An ascii-range separator character. End of token.
+                    break;
+                } else {
+                    putByte(edits: this.aFold, iOut, asciiFold(c));
+                    iOut += 1;
+                    iCsr += 1;
+                }
+                ie = iCsr;
+            }
+
+            # Invoke the token callback
+            rc = pSink.token(0, this.aFold, iOut, iStart, ie);
+        }
+        return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
+    }
+}
+
+# True if zArg is one of the digits from 0 to iMax.
+func isDigitTo(zArg: list[uint8], iMax: int): bool {
+    return zArg.len() == 1 && at(zArg, 0) >= 0x30 && at(zArg, 0) <= 0x30 + iMax;
+}
+
+# Create a "unicode61" tokenizer.
+# C: fts5UnicodeCreate
+safe func unicodeCreate(pGlobal: Fts5Global, azArg: list[list[uint8]], pOut0: Fts5TokenizerOut): int {
+    let pOut = pOut0;
+    if (azArg.len() % 2 != 0) { return SQLITE_ERROR; }
+    let p = Unicode61Tokenizer();
+    var zCat = textBytes("L* N* Co");
+
+    # Search for a "categories" argument
+    var i = 0;
+    while (i < azArg.len()) {
+        if (strICmp(azArg[i], textBytes("categories")) == 0) { zCat = azArg[i + 1]; }
+        i += 2;
+    }
+    if (p.setCategories(zCat) != SQLITE_OK) { return SQLITE_ERROR; }
+
+    i = 0;
+    while (i < azArg.len()) {
+        let zArg = azArg[i + 1];
+        if (strICmp(azArg[i], textBytes("remove_diacritics")) == 0) {
+            if (!isDigitTo(zArg, FTS5_REMOVE_DIACRITICS_COMPLEX)) { return SQLITE_ERROR; }
+            p.eRemoveDiacritic = at(zArg, 0) - 0x30;
+        } else if (strICmp(azArg[i], textBytes("tokenchars")) == 0) {
+            p.addExceptions(zArg, true);
+        } else if (strICmp(azArg[i], textBytes("separators")) == 0) {
+            p.addExceptions(zArg, false);
+        } else if (strICmp(azArg[i], textBytes("categories")) != 0) {
+            return SQLITE_ERROR;
+        }
+        i += 2;
+    }
+    pOut.pTok = Some(p);
+    return SQLITE_OK;
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Start of porter stemmer implementation.
+
+# Any tokens larger than this (in bytes) are passed through without stemming.
+const FTS5_PORTER_MAX_TOKEN: int = 64;
+
+# C: struct PorterTokenizer
+class PorterTokenizer implements Fts5Tokenizer {
+    var pTokenizer: Fts5Tokenizer;        # Parent tokenizer instance
+    var pRules: PorterRules;
+
+    pub new(pTokenizer: Fts5Tokenizer) {
+        this.pTokenizer = pTokenizer;
+        this.pRules = PorterRules();
+    }
+
+    pub modifier func pattern(): int { return FTS5_PATTERN_NONE; }
+
+    # Tokenize using the porter tokenizer.
+    # C: fts5PorterTokenize
+    pub safe modifier func tokenize(pSink: Fts5TokenSink, flags: int, pText: ByteBuf, nText: int): int {
+        return this.pTokenizer.tokenize(PorterContext(pSink, this.pRules), flags, pText, nText);
+    }
+}
+
+# Create a "porter" tokenizer.
+# C: fts5PorterCreate
+safe func porterCreate(pGlobal: Fts5Global, azArg: list[list[uint8]], pOut0: Fts5TokenizerOut): int {
+    let pOut = pOut0;
+    let zBase = if (azArg.len() > 0) { azArg[0] } else { textBytes("unicode61") };
+    let iMod = locateTokenizer(pGlobal, zBase);
+    if (iMod < 0) { return SQLITE_ERROR; }
+    let pMod = pGlobal.aTok[iMod];
+    let xCreate = pMod.xCreate;
+    let pBase = Fts5TokenizerOut();
+    let rc = xCreate(pGlobal, if (azArg.len() > 0) { azArg[1 : ] } else { azArg }, pBase);
+    if (rc != SQLITE_OK) { return rc; }
+    match (pBase.pTok) {
+        Some(pTok) => { pOut.pTok = Some(PorterTokenizer(pTok)); }
+        None => {}
+    }
+    return SQLITE_OK;
+}
+
+# The conditions of the rules, for the stem that is left without the suffix
+const ALWAYS: int = 0;
+const M_GT_0: int = 1;                    # (m > 0)
+const M_GT_1: int = 2;                    # (m > 1)
+const VOWEL: int = 3;                     # (*v*)
+
+# The rules of each step: a suffix and what replaces it. No two suffixes of a step end a word both, but for a longer one
+# that comes first.
+# C: fts5PorterStep1B2
+const STEP_1B2: list[string] = ["at", "ate", "bl", "ble", "iz", "ize"];
+# C: fts5PorterStep2
+const STEP_2: list[string] = [
+    "ational", "ate", "tional", "tion", "enci", "ence", "anci", "ance", "izer", "ize", "logi", "log", "bli", "ble",
+    "alli", "al", "entli", "ent", "eli", "e", "ousli", "ous", "ization", "ize", "ation", "ate", "ator", "ate", "alism",
+    "al", "iveness", "ive", "fulness", "ful", "ousness", "ous", "aliti", "al", "iviti", "ive", "biliti", "ble"
+];
+# C: fts5PorterStep3
+const STEP_3: list[string] = [
+    "ical", "ic", "ness", "", "icate", "ic", "iciti", "ic", "ful", "", "ative", "", "alize", "al"
+];
+# C: fts5PorterStep4
+const STEP_4: list[string] = [
+    "al", "", "ance", "", "ence", "", "er", "", "ic", "", "able", "", "ible", "", "ant", "", "ement", "", "ment", "",
+    "ent", "", "ion", "", "ou", "", "ism", "", "ate", "", "iti", "", "ous", "", "ive", "", "ize", ""
+];
+
+# One rule, as bytes
+class PorterRule {
+    pub var zSuffix: list[uint8];
+    pub var zOutput: list[uint8];
+
+    pub new(zSuffix: list[uint8], zOutput: list[uint8]) {
+        this.zSuffix = zSuffix;
+        this.zOutput = zOutput;
+    }
+}
+
+# The rules of each step
+class PorterRules {
+    pub var aStep1B: list[PorterRule];
+    pub var aEed: list[PorterRule];
+    pub var aStep1B2: list[PorterRule];
+    pub var aStep2: list[PorterRule];
+    pub var aStep3: list[PorterRule];
+    pub var aStep4: list[PorterRule];
+
+    pub new() {
+        this.aStep1B = porterRules(["ed", "", "ing", ""]);
+        this.aEed = porterRules(["eed", "ee"]);
+        this.aStep1B2 = porterRules(STEP_1B2);
+        this.aStep2 = porterRules(STEP_2);
+        this.aStep3 = porterRules(STEP_3);
+        this.aStep4 = porterRules(STEP_4);
+    }
+}
+
+func porterRules(azRule: list[string]): list[PorterRule] {
+    var aRule: list[PorterRule] = [];
+    for (i in 0..azRule.len() / 2) {
+        aRule.push(PorterRule(textBytes(azRule[i * 2]), textBytes(azRule[i * 2 + 1])));
+    }
+    return aRule;
+}
+
+# The tokens of the parent tokenizer go here, and their stems to the sink.
+# C: struct PorterContext
+class PorterContext implements Fts5TokenSink {
+    var pSink: Fts5TokenSink;
+    var pRules: PorterRules;
+    var aBuf: ByteBuf;
+    var nBuf: int = 0;
+
+    pub new(pSink: Fts5TokenSink, pRules: PorterRules) {
+        this.pSink = pSink;
+        this.pRules = pRules;
+        this.aBuf = ByteBuf(FTS5_PORTER_MAX_TOKEN + 64);
+    }
+
+    # The character i before the end of the word. The one before the start is a 0: C reads what is before the buffer.
+    func fromEnd(i: int): int { return if (i <= this.nBuf) { getByte(this.aBuf, this.nBuf - i) } else { 0 }; }
+
+    # True if the word ends with zSuffix, and has more characters.
+    func hasSuffix(zSuffix: list[uint8]): bool {
+        let n = zSuffix.len();
+        if (this.nBuf <= n) { return false; }
+        for (i in 0..n) {
+            if (this.aBuf.d[this.nBuf - n + i] != zSuffix[i]) { return false; }
+        }
+        return true;
+    }
+
+    # Finds the rule whose suffix the word has, and applies it if the condition eCond holds. True if it is applied.
+    safe modifier func step(aRule: list[PorterRule], eCond: int): bool {
+        for (pRule in aRule) {
+            if (this.hasSuffix(pRule.zSuffix)) {
+                let nStem = this.nBuf - pRule.zSuffix.len();
+                if (!this.condition(eCond, nStem)) { return false; }
+                putList(edits: this.aBuf, nStem, pRule.zOutput);
+                this.nBuf = nStem + pRule.zOutput.len();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    func condition(eCond: int, nStem: int): bool {
+        if (eCond == M_GT_0) { return this.gobbleVC(0, nStem, false) != 0; }
+        if (eCond == M_GT_1) {
+            # C: fts5Porter_MGt1_and_S_or_T, porter rule condition: (m > 1 and (*S or *T))
+            if (this.fromEnd(3) == 0x69 && this.fromEnd(2) == 0x6F && this.fromEnd(1) == 0x6E) {
+                let c = getByte(this.aBuf, nStem - 1);
+                if (c != 0x73 && c != 0x74) { return false; }
+            }
+            return this.mGt1(nStem);
+        }
+        if (eCond == VOWEL) { return this.hasVowel(nStem); }
+        return true;
+    }
+
+    # C: fts5PorterGobbleVC
+    func gobbleVC(iStem: int, nStem: int, bPrevCons: bool): int {
+        var bCons = bPrevCons;
+        # Scan for a vowel
+        var i = 0;
+        while (i < nStem) {
+            bCons = !isVowel(getByte(this.aBuf, iStem + i), bCons);
+            if (!bCons) { break; }
+            i += 1;
+        }
+        # Scan for a consonent
+        i += 1;
+        while (i < nStem) {
+            bCons = !isVowel(getByte(this.aBuf, iStem + i), bCons);
+            if (bCons) { return i + 1; }
+            i += 1;
+        }
+        return 0;
+    }
+
+    # porter rule condition: (m > 1)
+    # C: fts5Porter_MGt1
+    func mGt1(nStem: int): bool {
+        let n = this.gobbleVC(0, nStem, false);
+        return n != 0 && this.gobbleVC(n, nStem - n, true) != 0;
+    }
+
+    # porter rule condition: (m = 1)
+    # C: fts5Porter_MEq1
+    func mEq1(nStem: int): bool {
+        let n = this.gobbleVC(0, nStem, false);
+        return n != 0 && this.gobbleVC(n, nStem - n, true) == 0;
+    }
+
+    # porter rule condition: (*o)
+    # C: fts5Porter_Ostar
+    func oStar(nStem: int): bool {
+        let c = getByte(this.aBuf, nStem - 1);
+        if (c == 0x77 || c == 0x78 || c == 0x79) { return false; }
+        var mask = 0;
+        var bCons = false;
+        for (i in 0..nStem) {
+            bCons = !isVowel(getByte(this.aBuf, i), bCons);
+            mask = ((mask << 1) + (if (bCons) { 1 } else { 0 })) & 0x0007;
+        }
+        return mask == 0x0005;
+    }
+
+    # porter rule condition: (*v*)
+    # C: fts5Porter_Vowel
+    func hasVowel(nStem: int): bool {
+        for (i in 0..nStem) {
+            if (isVowel(getByte(this.aBuf, i), i > 0)) { return true; }
+        }
+        return false;
+    }
+
+    # C: fts5PorterStep1A
+    safe modifier func step1A(): void {
+        if (this.fromEnd(1) != 0x73) { return; }
+        if (this.fromEnd(2) == 0x65) {
+            if ((this.nBuf > 4 && this.fromEnd(4) == 0x73 && this.fromEnd(3) == 0x73)
+                || (this.nBuf > 3 && this.fromEnd(3) == 0x69)) {
+                this.nBuf -= 2;
+            } else {
+                this.nBuf -= 1;
+            }
+        } else if (this.fromEnd(2) != 0x73) {
+            this.nBuf -= 1;
+        }
+    }
+
+    # True if step 1B2 is to follow.
+    # C: fts5PorterStep1B
+    safe modifier func step1B(): bool {
+        if (this.hasSuffix(this.pRules.aEed[0].zSuffix)) {
+            this.step(this.pRules.aEed, M_GT_0);
+            return false;
+        }
+        return this.step(this.pRules.aStep1B, VOWEL);
+    }
+
+    # C: fts5PorterCb
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken: int, iStart: int, iEnd: int): int {
+        if (nToken > FTS5_PORTER_MAX_TOKEN || nToken < 3) {
+            return this.pSink.token(tflags, pToken, nToken, iStart, iEnd);
+        }
+        copy(edits: this.aBuf, 0, pToken, 0, nToken);
+        this.nBuf = nToken;
+
+        # Step 1.
+        this.step1A();
+        if (this.step1B()) {
+            if (!this.step(this.pRules.aStep1B2, ALWAYS)) {
+                let c = this.fromEnd(1);
+                if (!isVowel(c, false) && c != 0x6C && c != 0x73 && c != 0x7A && c == this.fromEnd(2)) {
+                    this.nBuf -= 1;
+                } else if (this.mEq1(this.nBuf) && this.oStar(this.nBuf)) {
+                    putByte(edits: this.aBuf, this.nBuf, 0x65);
+                    this.nBuf += 1;
+                }
+            }
+        }
+
+        # Step 1C.
+        if (this.fromEnd(1) == 0x79 && this.hasVowel(this.nBuf - 1)) {
+            putByte(edits: this.aBuf, this.nBuf - 1, 0x69);
+        }
+
+        # Steps 2 through 4.
+        this.step(this.pRules.aStep2, M_GT_0);
+        this.step(this.pRules.aStep3, M_GT_0);
+        this.step(this.pRules.aStep4, M_GT_1);
+
+        # Step 5a.
+        if (this.fromEnd(1) == 0x65) {
+            if (this.mGt1(this.nBuf - 1) || (this.mEq1(this.nBuf - 1) && !this.oStar(this.nBuf - 1))) {
+                this.nBuf -= 1;
+            }
+        }
+
+        # Step 5b.
+        if (this.nBuf > 1 && this.fromEnd(1) == 0x6C && this.fromEnd(2) == 0x6C && this.mGt1(this.nBuf - 1)) {
+            this.nBuf -= 1;
+        }
+        return this.pSink.token(tflags, this.aBuf, this.nBuf, iStart, iEnd);
+    }
+}
+
+# C: fts5PorterIsVowel
+func isVowel(c: int, bYIsVowel: bool): bool {
+    return c == 0x61 || c == 0x65 || c == 0x69 || c == 0x6F || c == 0x75 || (bYIsVowel && c == 0x79);
+}
+
+# --------------------------------------------------------------------------------------------------------------------
+# Start of trigram implementation.
+
+# C: struct TrigramTokenizer
+class TrigramTokenizer implements Fts5Tokenizer {
+    pub var bFold: bool = true;           # True to fold to lower-case
+    pub var iFoldParam: int = 0;          # Parameter to pass to unicodeFold()
+
+    pub new() {}
+
+    # C: sqlite3Fts5TokenizerPattern
+    pub modifier func pattern(): int {
+        if (this.iFoldParam != 0) { return FTS5_PATTERN_NONE; }
+        return if (this.bFold) { FTS5_PATTERN_LIKE } else { FTS5_PATTERN_GLOB };
+    }
+
+    # The next character of the text that is not folded away: its start, it (0 at the end), and where the one after it
+    # starts. The text ends at a 0 too.
+    func nextChar(pText: ByteBuf, i0: int, nText: int): (int, int, int) {
+        var i = i0;
+        while (true) {
+            let iStart = i;
+            if (i >= nText) { return (iStart, 0, i); }
+            let r = readUtf8(pText, 0, i, nText);
+            i = r.1;
+            if (r.0 == 0) { return (iStart, 0, i); }
+            let iCode = if (this.bFold) { unicodeFold(r.0, this.iFoldParam) } else { r.0 };
+            if (iCode != 0) { return (iStart, iCode, i); }
+        }
+        return (i, 0, i);
+    }
+
+    # Trigram tokenizer tokenize routine.
+    # C: fts5TriTokenize
+    pub safe modifier func tokenize(pSink: Fts5TokenSink, flags: int, pText: ByteBuf, nText: int): int {
+        let aBuf = ByteBuf(32);
+        var iOut = 0;
+        var i = 0;
+        var aStart = [0, 0, 0];           # Input offset of each character in aBuf[]
+
+        # Populate aBuf[] with the characters for the first trigram.
+        for (ii in 0..3) {
+            let r = this.nextChar(pText, i, nText);
+            aStart[ii] = r.0;
+            if (r.1 == 0) { return SQLITE_OK; }
+            i = r.2;
+            iOut = putUtf8(edits: aBuf, iOut, r.1);
+        }
+
+        # At the start of each iteration of this loop:
+        #
+        #  aBuf:      Contains 3 characters. The 3 characters of the next trigram.
+        #  iOut:      Is the offset following the last character in aBuf.
+        #  aStart[3]: Contains the byte offset in the input text corresponding to the start of each of the three
+        #             characters in the buffer.
+        while (true) {
+            # Read characters from the input up until the first non-diacritic
+            let r = this.nextChar(pText, i, nText);
+            let iNext = r.0;              # Start of character following current tri
+            i = r.2;
+
+            # Pass the current trigram back to fts5
+            let rc = pSink.token(0, aBuf, iOut, aStart[0], iNext);
+            if (r.1 == 0 || rc != SQLITE_OK) { return rc; }
+
+            # Remove the first character from buffer aBuf[]. Append the character with codepoint iCode.
+            var z1 = 1;
+            if (getByte(aBuf, 0) >= 0xC0) {
+                while (z1 < iOut && (getByte(aBuf, z1) & 0xC0) == 0x80) { z1 += 1; }
+            }
+            move(edits: aBuf, 0, z1, iOut - z1);
+            iOut = putUtf8(edits: aBuf, iOut - z1, r.1);
+
+            # Update the aStart[] array
+            aStart[0] = aStart[1];
+            aStart[1] = aStart[2];
+            aStart[2] = iNext;
+        }
+        return SQLITE_OK;
+    }
+}
+
+# Allocate a trigram tokenizer.
+# C: fts5TriCreate
+safe func triCreate(pGlobal: Fts5Global, azArg: list[list[uint8]], pOut0: Fts5TokenizerOut): int {
+    let pOut = pOut0;
+    let pNew = TrigramTokenizer();
+    var i = 0;
+    while (i < azArg.len()) {
+        # C reads the pointer after the last argument, which is NULL, if there is an odd number.
+        let zArg: list[uint8] = if (i + 1 < azArg.len()) { azArg[i + 1] } else { [] };
+        if (strICmp(azArg[i], textBytes("case_sensitive")) == 0) {
+            if (!isDigitTo(zArg, 1)) { return SQLITE_ERROR; }
+            pNew.bFold = at(zArg, 0) == 0x30;
+        } else if (strICmp(azArg[i], textBytes("remove_diacritics")) == 0) {
+            if (!isDigitTo(zArg, 2)) { return SQLITE_ERROR; }
+            pNew.iFoldParam = if (at(zArg, 0) != 0x30) { 2 } else { 0 };
+        } else {
+            return SQLITE_ERROR;
+        }
+        i += 2;
+    }
+    if (pNew.iFoldParam != 0 && !pNew.bFold) { return SQLITE_ERROR; }
+    pOut.pTok = Some(pNew);
+    return SQLITE_OK;
+}
+
+safe func noDestroy(): void {}
+
+# Register all built-in tokenizers with FTS5.
+# C: sqlite3Fts5TokenizerInit
+pub safe func tokenizerInit(pGlobal: Fts5Global): void {
+    createTokenizer(pGlobal, textBytes("unicode61"), unicodeCreate, noDestroy);
+    createTokenizer(pGlobal, textBytes("ascii"), asciiCreate, noDestroy);
+    createTokenizer(pGlobal, textBytes("porter"), porterCreate, noDestroy);
+    createTokenizer(pGlobal, textBytes("trigram"), triCreate, noDestroy);
+}

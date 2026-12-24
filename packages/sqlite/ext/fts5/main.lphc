@@ -1,0 +1,1914 @@
+@mode(host.native)
+
+# Port of fts5_main.c (SQLite 3.46.0): the virtual table module of FTS5, its cursors, and what an auxiliary function can
+# ask about the current row (the methods of Fts5Context). The part that registers and finds tokenizers and auxiliary
+# functions is in sqlite.ext.fts5.global, and what registers the module is in sqlite.ext.fts5.fts5.
+#
+# Left out: fts5CheckTransactionState and the command 'prefix-index', which are for SQLITE_DEBUG.
+#
+# Not as in C: a cursor that has no expression, as in "SELECT f(t) FROM t", answers an auxiliary function that asks for
+# the size of a phrase, or for a phrase that there is not, with zero or SQLITE_RANGE, where C may read memory it should
+# not. All auxiliary functions of a connection have one implementation (decision 0007), and the user data of a
+# call is the index of the function in Fts5Global.aAux.
+#
+# NOTES ON TRANSACTIONS:
+#
+# SQLite invokes the following virtual table methods as transactions are opened and closed by the user:
+#
+#     xBegin():    Start of a new transaction.
+#     xSync():     Initial part of two-phase commit.
+#     xCommit():   Final part of two-phase commit.
+#     xRollback(): Rollback the transaction.
+#
+# Anything that is required as part of a commit that may fail is performed in the xSync() callback. Current versions of
+# SQLite ignore any errors returned by xCommit().
+#
+# And as sub-transactions are opened/closed:
+#
+#     xSavepoint(int S):  Open savepoint S.
+#     xRelease(int S):    Commit and close savepoint S.
+#     xRollbackTo(int S): Rollback to start of savepoint S.
+#
+# During a write-transaction the index module may cache some data in-memory. It is flushed to disk whenever xSync(),
+# xRelease() or xSavepoint() is called. And discarded whenever xRollback() or xRollbackTo() is called.
+
+from sqlite.api.main import (errStr);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, errMsg, prepareV3);
+from sqlite.compile.vtab import (vtabConfig);
+from sqlite.consts import (SQLITE_ABORT, SQLITE_CORRUPT, SQLITE_DONE, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ,
+                           SQLITE_INDEX_CONSTRAINT_GE, SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE,
+                           SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_SCAN_UNIQUE,
+                           SQLITE_INTEGER, SQLITE_MISMATCH, SQLITE_MUTEX_STATIC_MAIN, SQLITE_NULL, SQLITE_OK,
+                           SQLITE_PREPARE_PERSISTENT, SQLITE_RANGE, SQLITE_REPLACE, SQLITE_ROW,
+                           SQLITE_VTAB_CONSTRAINT_SUPPORT, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (DataPtr, Sqlite3);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, Fts5PoslistReader, getVarint32);
+from sqlite.ext.fts5.config import (configDeclareVtab, configParse, configParseRank, configSetValue);
+from sqlite.ext.fts5.data import (Fts5Index);
+from sqlite.ext.fts5.expr import (Fts5Expr);
+from sqlite.ext.fts5.fts5int import (Fts5Auxiliary, Fts5Config, Fts5Context, Fts5CsrRef, Fts5Global, Fts5PhraseIter,
+                                     Fts5TokenSink, FTS5_CONTENT_NONE, FTS5_CONTENT_NORMAL, FTS5_CORRUPT,
+                                     FTS5_CURRENT_VERSION, FTS5_CURRENT_VERSION_SECUREDELETE, FTS5_DEFAULT_RANK,
+                                     FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL, FTS5_PATTERN_GLOB, FTS5_PATTERN_LIKE,
+                                     FTS5_TOKEN_COLOCATED, FTS5_TOKENIZE_AUX, at, fts5Mprintf, pos2column, pos2offset,
+                                     textOr);
+from sqlite.ext.fts5.index import (indexLoadConfig, indexOpen, indexRollback);
+from sqlite.ext.fts5.parse import (exprAnd, exprNew, exprPattern);
+from sqlite.ext.fts5.storage import (Fts5Storage, FTS5_STMT_LOOKUP, FTS5_STMT_SCAN_ASC, FTS5_STMT_SCAN_DESC, dropAll,
+                                     storageOpen, valueForTokenizer);
+from sqlite.funcs.args import (resultBlobOf);
+from sqlite.mutex.mutex import (mutexEnter, mutexLeave, staticMutex);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindValue, columnBlob, columnCount, columnInt64, columnValue, registerStep,
+                                 resultError, resultInt64, resultValue, userData, valueInt, valueInt64, valueTextBytes,
+                                 vtabNochange);
+from sqlite.vdbe.vdbeint import (IndexConstraint, IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase,
+                                 VtabCursorMethods, VtabCursorOut, VtabFuncOut, VtabModule, VtabOut, newVtab);
+from sqlite.vdbe.vdbemem import (Mem, valueNumericType, valueType);
+from sqlite.vtab.vtab import (vtabOnConflict);
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+const LARGEST_INT64: int = 9223372036854775807;
+
+# pStmt:
+#   SELECT rowid, <fts> FROM <fts> ORDER BY +rank;
+#
+# aIdx[]:
+#   There is one entry in the aIdx[] array for each phrase in the query, the value of which is the offset within
+#   aPoslist[] following the last byte of the position list for the corresponding phrase.
+# C: struct Fts5Sorter
+class Fts5Sorter {
+    pub var pStmt: Option[Vdbe] = None;
+    pub var iRowid: int = 0;              # Current rowid
+    pub var aPoslist: ByteBuf;            # Position lists for current row
+    pub var aIdx: list[int] = [];         # Offsets into aPoslist for current row
+
+    pub new(nPhrase: int) {
+        this.aPoslist = ByteBuf(0);
+        for (i in 0..nPhrase) { this.aIdx.push(0); }
+    }
+
+    # The current position list for phrase iPhrase.
+    pub func poslist(iPhrase: int): (ByteBuf, int, int) {
+        let i1 = if (iPhrase == 0) { 0 } else { this.aIdx[iPhrase - 1] };
+        return (this.aPoslist, i1, this.aIdx[iPhrase] - i1);
+    }
+}
+
+# Bits that make up the "idxNum" parameter passed indirectly by xBestIndex() to xFilter().
+const FTS5_BI_ORDER_RANK: int = 0x0020;
+const FTS5_BI_ORDER_ROWID: int = 0x0040;
+const FTS5_BI_ORDER_DESC: int = 0x0080;
+
+# Values for Fts5Cursor.csrflags
+const FTS5CSR_EOF: int = 0x01;
+const FTS5CSR_REQUIRE_CONTENT: int = 0x02;
+const FTS5CSR_REQUIRE_DOCSIZE: int = 0x04;
+const FTS5CSR_REQUIRE_INST: int = 0x08;
+const FTS5CSR_REQUIRE_RESEEK: int = 0x20;
+const FTS5CSR_REQUIRE_POSLIST: int = 0x40;
+
+# C: struct Fts5Auxdata
+class Fts5Auxdata {
+    pub var iAux: int;                    # Extension to which this belongs, an index in Fts5Global.aAux
+    pub var pPtr: Option[DataPtr] = None; # Pointer value
+
+    pub new(iAux: int) { this.iAux = iAux; }
+}
+
+# The different query plans.
+const FTS5_PLAN_MATCH: int = 1;           # (<tbl> MATCH ?)
+const FTS5_PLAN_SOURCE: int = 2;          # A source cursor for SORTED_MATCH
+const FTS5_PLAN_SPECIAL: int = 3;         # An internal query
+const FTS5_PLAN_SORTED_MATCH: int = 4;    # (<tbl> MATCH ? ORDER BY rank)
+const FTS5_PLAN_SCAN: int = 5;            # No usable constraint
+const FTS5_PLAN_ROWID: int = 6;           # (rowid = ?)
+
+# Counts the tokens of a text.
+# C: fts5ColumnSizeCb
+class ColumnSizeSink implements Fts5TokenSink {
+    pub var nCnt: int = 0;
+
+    pub new() {}
+
+    pub safe modifier func token(tflags: int, pUnused: ByteBuf, nUnused: int, iUnused1: int, iUnused2: int): int {
+        if ((tflags & FTS5_TOKEN_COLOCATED) == 0) { this.nCnt += 1; }
+        return SQLITE_OK;
+    }
+}
+
+func rowidLimit(pVal0: Option[Mem], iDefault: int): int {
+    match (pVal0) {
+        Some(p0) => {
+            let pVal = p0;
+            safe {
+                if (valueNumericType(edits: pVal) == SQLITE_INTEGER) { return valueInt64(pVal); }
+            }
+        }
+        None => {}
+    }
+    return iDefault;
+}
+
+# Virtual-table cursor object.
+#
+# iSpecial:
+#   If this is a 'special' query (refer to method specialMatch()), then this variable contains the result of the query.
+#
+# iFirstRowid, iLastRowid:
+#   These variables are only used for FTS5_PLAN_MATCH cursors. Assuming the cursor iterates in ascending order of
+#   rowids, iFirstRowid is the lower limit of rowids to return, and iLastRowid the upper. In other words, the WHERE
+#   clause in the user's query might have been:
+#
+#       <tbl> MATCH <expr> AND rowid BETWEEN $iFirstRowid AND $iLastRowid
+#
+#   If the cursor iterates in descending order of rowid, iFirstRowid is the upper limit (i.e. the "first" rowid visited)
+#   and iLastRowid the lower.
+# C: struct Fts5Cursor, and struct sFts5Api
+pub class Fts5Cursor implements Fts5Context, Fts5CsrRef {
+    pub var pVtab: Sqlite3Vtab;
+    pub var pTab: Fts5FullTable;          # The object behind pVtab
+    var aColumnSize: list[int] = [];      # Values for columnSize()
+    var iCsrId: int;                      # Cursor id
+
+    # Reset by freeComponents()
+    pub var ePlan: int = 0;               # FTS5_PLAN_XXX value
+    var bDesc: bool = false;              # True for "ORDER BY rowid DESC" queries
+    var iFirstRowid: int = 0;             # Return no rowids earlier than this
+    var iLastRowid: int = 0;              # Return no rowids later than this
+    var pStmt: Option[Vdbe] = None;       # Statement used to read %_content
+    var pExpr: Option[Fts5Expr] = None;   # Expression for MATCH queries
+    var pSorter: Option[Fts5Sorter] = None;    # Sorter for "ORDER BY rank" queries
+    var csrflags: int = 0;                # Mask of cursor flags (see above)
+    var iSpecial: int = 0;                # Result of special query
+
+    # "rank" function. Populated on demand from column().
+    var zRank: list[uint8] = [];          # Rank function
+    var zRankArgs: Option[list[uint8]] = None;   # Rank function args
+    var iRank: int = -1;                  # Rank callback (or -1), an index in Fts5Global.aAux
+    var apRankArg: list[Mem] = [];        # Array of trailing arguments
+    var pRankArgStmt: Option[Vdbe] = None;       # Origin of objects in apRankArg[]
+
+    # Auxiliary data storage
+    pub var iAux: int = -1;               # Currently executing extension function
+    var aAuxdata: list[Fts5Auxdata] = []; # List of saved aux-data
+
+    # Cache used by auxiliary functions inst() and instCount()
+    var nInstCount: int = 0;              # Number of phrase instances
+    var aInst: list[int] = [];            # 3 integers per phrase instance
+
+    pub new(pVtab: Sqlite3Vtab, pTab: Fts5FullTable, iCsrId: int) {
+        this.pVtab = pVtab;
+        this.pTab = pTab;
+        this.iCsrId = iCsrId;
+        for (i in 0..pTab.pConfig.nCol) { this.aColumnSize.push(0); }
+    }
+
+    pub func csrId(): int { return this.iCsrId; }
+
+    # C: CsrFlagTest
+    func flag(f: int): bool { return (this.csrflags & f) != 0; }
+
+    # C: CsrFlagSet, CsrFlagClear
+    pub modifier func setFlag(f: int): void { this.csrflags = this.csrflags | f; }
+    modifier func clearFlag(f: int): void { this.csrflags = this.csrflags & bnot f; }
+
+    func expr(): Fts5Expr { return this.pExpr.unwrap(); }
+
+    # C: fts5StmtType
+    func stmtType(): int {
+        if (this.ePlan != FTS5_PLAN_SCAN) { return FTS5_STMT_LOOKUP; }
+        return if (this.bDesc) { FTS5_STMT_SCAN_DESC } else { FTS5_STMT_SCAN_ASC };
+    }
+
+    # This function is called after the cursor is moved to point at a different row. It clears all cached data specific
+    # to the previous row stored by the cursor object.
+    # C: fts5CsrNewrow
+    modifier func newRow(): void {
+        this.setFlag(FTS5CSR_REQUIRE_CONTENT | FTS5CSR_REQUIRE_DOCSIZE | FTS5CSR_REQUIRE_INST
+                     | FTS5CSR_REQUIRE_POSLIST);
+    }
+
+    # C: fts5FreeCursorComponents
+    safe modifier func freeComponents(): void {
+        let pStorage = this.pTab.pStorage;
+        if (this.pStmt != None) { pStorage.releaseStmt(this.stmtType(), this.pStmt); }
+        match (this.pSorter) {
+            Some(pSorter) => { finalize(pSorter.pStmt); }
+            None => {}
+        }
+        if (this.ePlan != FTS5_PLAN_SOURCE) {
+            match (this.pExpr) {
+                Some(p0) => {
+                    let p = p0;
+                    p.free();
+                }
+                None => {}
+            }
+        }
+        finalize(this.pRankArgStmt);
+        this.pTab.pIndex.closeReader();
+
+        this.ePlan = 0;
+        this.bDesc = false;
+        this.iFirstRowid = 0;
+        this.iLastRowid = 0;
+        this.pStmt = None;
+        this.pExpr = None;
+        this.pSorter = None;
+        this.csrflags = 0;
+        this.iSpecial = 0;
+        this.zRank = [];
+        this.zRankArgs = None;
+        this.iRank = -1;
+        this.apRankArg = [];
+        this.pRankArgStmt = None;
+        this.iAux = -1;
+        this.aAuxdata = [];
+        this.nInstCount = 0;
+        this.aInst = [];
+    }
+
+    # C: fts5CloseMethod
+    pub safe modifier func close(): int {
+        this.freeComponents();
+
+        # Remove the cursor from the Fts5Global.aCsr list
+        let pGlobal = this.pTab.pGlobal;
+        var aCsr: list[Fts5CsrRef] = [];
+        for (p in pGlobal.aCsr) {
+            if (p.csrId() != this.iCsrId) { aCsr.push(p); }
+        }
+        pGlobal.aCsr = aCsr;
+        return SQLITE_OK;
+    }
+
+    # C: fts5SorterNext
+    safe modifier func sorterNext(): int {
+        let pSorter = this.pSorter.unwrap();
+        let pStmt = pSorter.pStmt.unwrap();
+        let rc = step(pStmt);
+        if (rc == SQLITE_DONE) {
+            this.setFlag(FTS5CSR_EOF | FTS5CSR_REQUIRE_CONTENT);
+            return SQLITE_OK;
+        }
+        if (rc != SQLITE_ROW) { return rc; }
+
+        pSorter.iRowid = columnInt64(pStmt, 0);
+
+        # The blob is empty in detail=none mode.
+        match (columnBlob(pStmt, 1)) {
+            Some(z) => {
+                if (z.len() > 0) {
+                    let aBlob = fromList(z);
+                    let nIdx = pSorter.aIdx.len();
+                    var a = 0;
+                    var iOff = 0;
+                    for (i in 0..nIdx - 1) {
+                        let (n, iVal) = getVarint32(aBlob, a);
+                        a += n;
+                        iOff += iVal;
+                        pSorter.aIdx[i] = iOff;
+                    }
+                    if (nIdx > 0) { pSorter.aIdx[nIdx - 1] = z.len() - a; }
+                    pSorter.aPoslist = fromList(z[a : z.len()]);
+                }
+            }
+            None => {}
+        }
+        this.newRow();
+        return SQLITE_OK;
+    }
+
+    # If the REQUIRE_RESEEK flag is set on the cursor, close and reopen all Fts5Iter iterators that the cursor is using.
+    # Then attempt to move the cursor to a rowid equal to or laster (in the cursors sort order - ASC or DESC) than the
+    # current rowid.
+    #
+    # The result is SQLITE_OK if successful or if no reseek was required, or an error code if an error occurred, and
+    # whether the new rowid is not equal to the old.
+    # C: fts5CursorReseek
+    safe modifier func reseek(): (int, bool) {
+        if (!this.flag(FTS5CSR_REQUIRE_RESEEK)) { return (SQLITE_OK, false); }
+        let pExpr = this.expr();
+        let iRowid = pExpr.rowid();
+        var bSkip = false;
+        let rc = pExpr.first(this.pTab.pIndex, iRowid, this.bDesc);
+        if (rc == SQLITE_OK && iRowid != pExpr.rowid()) { bSkip = true; }
+
+        this.clearFlag(FTS5CSR_REQUIRE_RESEEK);
+        this.newRow();
+        if (pExpr.eof()) {
+            this.setFlag(FTS5CSR_EOF);
+            bSkip = true;
+        }
+        return (rc, bSkip);
+    }
+
+    # Advance the cursor to the next row in the table that matches the search criteria.
+    #
+    # Return SQLITE_OK if nothing goes wrong.  SQLITE_OK is returned even if we reach end-of-file.  The eof() method
+    # will be called subsequently to determine whether or not an EOF was hit.
+    # C: fts5NextMethod
+    pub safe modifier func next(): int {
+        let pConfig = this.pTab.pConfig;
+
+        # If this cursor uses FTS5_PLAN_MATCH and this is a tokendata=1 table, clear any token mappings accumulated at
+        # the index level. In other cases, specifically FTS5_PLAN_SOURCE and FTS5_PLAN_SORTED_MATCH, we need to retain
+        # the mappings for the entire query.
+        if (this.ePlan == FTS5_PLAN_MATCH && pConfig.bTokendata) { this.expr().clearTokens(); }
+
+        if (this.ePlan < 3) {
+            let (rc1, bSkip) = this.reseek();
+            if (rc1 != SQLITE_OK || bSkip) { return rc1; }
+            let pExpr = this.expr();
+            let rc = pExpr.next(this.iLastRowid);
+            if (pExpr.eof()) { this.setFlag(FTS5CSR_EOF); }
+            this.newRow();
+            return rc;
+        }
+        if (this.ePlan == FTS5_PLAN_SPECIAL) {
+            this.setFlag(FTS5CSR_EOF);
+            return SQLITE_OK;
+        }
+        if (this.ePlan == FTS5_PLAN_SORTED_MATCH) { return this.sorterNext(); }
+
+        let bLock = pConfig.bLock;
+        pConfig.bLock = true;
+        var rc = step(this.pStmt.unwrap());
+        pConfig.bLock = bLock;
+        if (rc == SQLITE_ROW) { return SQLITE_OK; }
+        this.setFlag(FTS5CSR_EOF);
+        rc = reset(this.pStmt);
+        if (rc != SQLITE_OK) { this.pVtab.zErrMsg = Some(errMsg(pConfig.db)); }
+        return rc;
+    }
+
+    # C: fts5CursorFirstSorted, fts5PrepareStatement
+    safe modifier func firstSorted(bDesc: bool): int {
+        let pTab = this.pTab;
+        let pConfig = pTab.pConfig;
+        let pSorter = Fts5Sorter(this.expr().phraseCount());
+
+        # TODO: It would be better to have some system for reusing statement handles here, rather than preparing a new
+        # one for each query. But that is not possible as SQLite reference counts the virtual table objects. And since
+        # the statement required here reads from this very virtual table, saving it creates a circular reference.
+        #
+        # If SQLite a built-in statement cache, this wouldn't be a problem.
+        let zSql = fts5Mprintf("SELECT rowid, rank FROM %Q.%Q ORDER BY %s(\"%w\"%s%s) %s",
+                               [PrintfArg.Text(pConfig.zDb), PrintfArg.Text(pConfig.zName), PrintfArg.Text(this.zRank),
+                                PrintfArg.Text(pConfig.zName),
+                                PrintfArg.Text(textBytes(if (this.zRankArgs != None) { ", " } else { "" })),
+                                textArg(this.zRankArgs),
+                                PrintfArg.Text(textBytes(if (bDesc) { "DESC" } else { "ASC" }))]);
+        let pOut = PrepareOut();
+        var rc = prepareV3(pConfig.db, fromList(zSql), 0, zSql.len(), SQLITE_PREPARE_PERSISTENT, pOut);
+        if (rc != SQLITE_OK) { setErr(pConfig, errMsg(pConfig.db)); }
+        pSorter.pStmt = pOut.pStmt;
+
+        this.pSorter = Some(pSorter);
+        if (rc == SQLITE_OK) {
+            pTab.pSortCsr = Some(this);
+            rc = this.sorterNext();
+            pTab.pSortCsr = None;
+        }
+
+        if (rc != SQLITE_OK) {
+            finalize(pSorter.pStmt);
+            this.pSorter = None;
+        }
+        return rc;
+    }
+
+    # C: fts5CursorFirst
+    safe modifier func first(bDesc: bool): int {
+        let pExpr = this.expr();
+        let rc = pExpr.first(this.pTab.pIndex, this.iFirstRowid, bDesc);
+        if (pExpr.eof()) { this.setFlag(FTS5CSR_EOF); }
+        this.newRow();
+        return rc;
+    }
+
+    # Process a "special" query. A special query is identified as one with a MATCH expression that begins with a '*'
+    # character. The remainder of the text passed to the MATCH operator are used as  the special query parameters.
+    # C: fts5SpecialMatch
+    safe modifier func specialMatch(zQuery: list[uint8]): int {
+        var i = 0;                        # Special query text
+        while (at(zQuery, i) == 0x20) { i += 1; }
+        var n = 0;                        # Number of bytes in text at z
+        while (at(zQuery, i + n) != 0 && at(zQuery, i + n) != 0x20) { n += 1; }
+        let z = zQuery[i : i + n];
+
+        this.ePlan = FTS5_PLAN_SPECIAL;
+        if (n == 5 && strNICmp(textBytes("reads"), z, n) == 0) {
+            this.iSpecial = this.pTab.pIndex.nRead;
+        } else if (n == 2 && strNICmp(textBytes("id"), z, n) == 0) {
+            this.iSpecial = this.iCsrId;
+        } else {
+            # An unrecognized directive. Return an error message.
+            this.pVtab.zErrMsg = Some(fts5Mprintf("unknown special query: %s", [PrintfArg.Text(z)]));
+            return SQLITE_ERROR;
+        }
+        return SQLITE_OK;
+    }
+
+    # C: fts5FindRankFunction
+    safe modifier func findRankFunction(): int {
+        let db = this.pTab.pConfig.db;
+        var rc = SQLITE_OK;
+        match (this.zRankArgs) {
+            Some(zRankArgs) => {
+                let zSql = fts5Mprintf("SELECT %s", [PrintfArg.Text(zRankArgs)]);
+                let pOut = PrepareOut();
+                rc = prepareV3(db, fromList(zSql), 0, zSql.len(), SQLITE_PREPARE_PERSISTENT, pOut);
+                if (rc == SQLITE_OK) {
+                    let pStmt = pOut.pStmt.unwrap();
+                    if (step(pStmt) == SQLITE_ROW) {
+                        this.apRankArg = [];
+                        for (i in 0..columnCount(pOut.pStmt)) { this.apRankArg.push(columnValue(pStmt, i)); }
+                        this.pRankArgStmt = pOut.pStmt;
+                    } else {
+                        rc = finalize(pOut.pStmt);
+                    }
+                }
+            }
+            None => {}
+        }
+
+        var iRank = -1;
+        if (rc == SQLITE_OK) {
+            iRank = findAuxiliary(this.pTab.pGlobal, this.zRank);
+            if (iRank < 0) {
+                this.pVtab.zErrMsg = Some(fts5Mprintf("no such function: %s", [PrintfArg.Text(this.zRank)]));
+                rc = SQLITE_ERROR;
+            }
+        }
+        this.iRank = iRank;
+        return rc;
+    }
+
+    # C: fts5CursorParseRank
+    safe modifier func parseRank(pRank: Option[Mem]): int {
+        let pConfig = this.pTab.pConfig;
+        match (pRank) {
+            Some(p) => {
+                let z = valueTextBytes(p);
+                match (configParseRank(z)) {
+                    Some(r) => {
+                        this.zRank = r.0;
+                        this.zRankArgs = r.1;
+                    }
+                    None => {
+                        this.pVtab.zErrMsg = Some(fts5Mprintf("parse error in rank function: %s", [textArg(z)]));
+                        return SQLITE_ERROR;
+                    }
+                }
+            }
+            None => {
+                match (pConfig.zRank) {
+                    Some(z) => {
+                        this.zRank = z;
+                        this.zRankArgs = pConfig.zRankArgs;
+                    }
+                    None => {
+                        this.zRank = textBytes(FTS5_DEFAULT_RANK);
+                        this.zRankArgs = None;
+                    }
+                }
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # This is the xFilter interface for the virtual table.  See the virtual table xFilter method documentation for
+    # additional information.
+    #
+    # There are three possible query strategies:
+    #
+    #   1. Full-text search using a MATCH operator.
+    #   2. A by-rowid lookup.
+    #   3. A full-table scan.
+    # C: fts5FilterMethod
+    pub safe modifier func filter(idxNum: int, idxStr: list[uint8], nVal: int, apVal: list[Mem]): int {
+        let pConfig = this.pTab.pConfig;
+        if (pConfig.bLock) {
+            this.pVtab.zErrMsg = Some(textBytes("recursively defined fts5 content table"));
+            return SQLITE_ERROR;
+        }
+        if (this.ePlan != 0) { this.freeComponents(); }
+
+        let pVtabErr = pConfig.pVtabErr;
+        pConfig.pVtabErr = Some(this.pVtab);
+        let rc = this.filterPlan(idxNum, idxStr, nVal, apVal);
+        pConfig.pVtabErr = pVtabErr;
+        return rc;
+    }
+
+    # Adds pNew to the expression of the cursor, unless rc says that there is none.
+    safe modifier func addExpr(rc: int, pNew: Option[Fts5Expr]): int {
+        if (rc != SQLITE_OK) { return rc; }
+        let r = exprAnd(this.pExpr, pNew);
+        if (r.0 == SQLITE_OK) { this.pExpr = r.1; }
+        return r.0;
+    }
+
+    # C: the part of fts5FilterMethod between which pzErrmsg is set
+    safe modifier func filterPlan(idxNum: int, idxStr: list[uint8], nVal: int, apVal: list[Mem]): int {
+        let pTab = this.pTab;
+        let pConfig = pTab.pConfig;
+        var pRank: Option[Mem] = None;    # rank MATCH ? expression (or NULL)
+        var pRowidEq: Option[Mem] = None; # rowid = ? expression (or NULL)
+        var pRowidLe: Option[Mem] = None; # rowid <= ? expression (or NULL)
+        var pRowidGe: Option[Mem] = None; # rowid >= ? expression (or NULL)
+        var iIdxStr = 0;
+        var rc = SQLITE_OK;
+
+        # Decode the arguments passed through to this function.
+        for (i in 0..nVal) {
+            let c = at(idxStr, iIdxStr);
+            iIdxStr += 1;
+            if (c == 0x72) {                      # 'r'
+                pRank = Some(apVal[i]);
+            } else if (c == 0x4D || c == 0x4C || c == 0x47) {
+                var iCol = 0;                     # Column on LHS of MATCH operator
+                while (at(idxStr, iIdxStr) >= 0x30 && at(idxStr, iIdxStr) <= 0x39) {
+                    iCol = iCol * 10 + at(idxStr, iIdxStr) - 0x30;
+                    iIdxStr += 1;
+                }
+                let zText = valueTextBytes(apVal[i]);
+                if (c == 0x4D) {                  # 'M'
+                    let z = textOr(zText);
+                    if (at(z, 0) == 0x2A) {
+                        # The user has issued a query of the form "MATCH '*...'". This indicates that the MATCH
+                        # expression is not a full text query, but a request for an internal parameter.
+                        return this.specialMatch(z[1 : z.len()]);
+                    }
+                    let (rcNew, pNew, zErr) = exprNew(pConfig, false, iCol, z);
+                    if (zErr != None) { this.pVtab.zErrMsg = zErr; }
+                    rc = this.addExpr(rcNew, pNew);
+                } else {                          # 'L', 'G'
+                    match (zText) {
+                        Some(z) => {
+                            let (rcNew, pNew, zErr) = exprPattern(pConfig, c == 0x47, iCol, z);
+                            if (zErr != None) { this.pVtab.zErrMsg = zErr; }
+                            rc = this.addExpr(rcNew, pNew);
+                        }
+                        None => {}
+                    }
+                }
+                if (rc != SQLITE_OK) { return rc; }
+            } else if (c == 0x3D) {               # '='
+                pRowidEq = Some(apVal[i]);
+            } else if (c == 0x3C) {               # '<'
+                pRowidLe = Some(apVal[i]);
+            } else {                              # '>'
+                pRowidGe = Some(apVal[i]);
+            }
+        }
+        let bOrderByRank = (idxNum & FTS5_BI_ORDER_RANK) != 0;
+        let bDesc = (idxNum & FTS5_BI_ORDER_DESC) != 0;
+        this.bDesc = bDesc;
+
+        # Set the cursor upper and lower rowid limits. Only some strategies actually use them. This is ok, as the
+        # xBestIndex() method leaves the IndexConstraintUsage.omit flag clear for range constraints on the rowid field.
+        if (pRowidEq != None) {
+            pRowidLe = pRowidEq;
+            pRowidGe = pRowidEq;
+        }
+        if (bDesc) {
+            this.iFirstRowid = rowidLimit(pRowidLe, LARGEST_INT64);
+            this.iLastRowid = rowidLimit(pRowidGe, SMALLEST_INT64);
+        } else {
+            this.iLastRowid = rowidLimit(pRowidLe, LARGEST_INT64);
+            this.iFirstRowid = rowidLimit(pRowidGe, SMALLEST_INT64);
+        }
+
+        rc = indexLoadConfig(pTab.pIndex);
+        if (rc != SQLITE_OK) { return rc; }
+
+        match (pTab.pSortCsr) {
+            Some(pSortCsr) => {
+                # If pSortCsr is non-NULL, then this call is being made as part of processing for a "... MATCH <expr>
+                # ORDER BY rank" query (ePlan is set to FTS5_PLAN_SORTED_MATCH). pSortCsr is the cursor that will return
+                # results to the user for this query. The current cursor is used to execute the query issued by method
+                # firstSorted() above.
+                if (pSortCsr.bDesc) {
+                    this.iLastRowid = pSortCsr.iFirstRowid;
+                    this.iFirstRowid = pSortCsr.iLastRowid;
+                } else {
+                    this.iLastRowid = pSortCsr.iLastRowid;
+                    this.iFirstRowid = pSortCsr.iFirstRowid;
+                }
+                this.ePlan = FTS5_PLAN_SOURCE;
+                this.pExpr = pSortCsr.pExpr;
+                return this.first(bDesc);
+            }
+            None => {}
+        }
+        if (this.pExpr != None) {
+            rc = this.parseRank(pRank);
+            if (rc != SQLITE_OK) { return rc; }
+            if (bOrderByRank) {
+                this.ePlan = FTS5_PLAN_SORTED_MATCH;
+                return this.firstSorted(bDesc);
+            }
+            this.ePlan = FTS5_PLAN_MATCH;
+            return this.first(bDesc);
+        }
+        if (pConfig.zContent == None) {
+            this.pVtab.zErrMsg = Some(fts5Mprintf("%s: table does not support scanning",
+                                                  [PrintfArg.Text(pConfig.zName)]));
+            return SQLITE_ERROR;
+        }
+
+        # This is either a full-table scan (ePlan==FTS5_PLAN_SCAN) or a lookup by rowid (ePlan==FTS5_PLAN_ROWID).
+        this.ePlan = if (pRowidEq != None) { FTS5_PLAN_ROWID } else { FTS5_PLAN_SCAN };
+        let r = pTab.pStorage.takeStmt(this.stmtType(), Some(this.pVtab));
+        this.pStmt = r.1;
+        if (r.0 != SQLITE_OK) { return r.0; }
+        let pStmt = r.1.unwrap();
+        match (pRowidEq) {
+            Some(p) => { bindValue(pStmt, 1, p); }
+            None => {
+                bindInt64(pStmt, 1, this.iFirstRowid);
+                bindInt64(pStmt, 2, this.iLastRowid);
+            }
+        }
+        return this.next();
+    }
+
+    # This is the xEof method of the virtual table. SQLite calls this routine to find out if it has reached the end of a
+    # result set.
+    # C: fts5EofMethod
+    pub func eof(): bool { return this.flag(FTS5CSR_EOF); }
+
+    # Return the rowid that the cursor currently points to.
+    # C: fts5CursorRowid, fts5ApiRowid
+    pub func rowid(): int {
+        match (this.pSorter) {
+            Some(pSorter) => { return pSorter.iRowid; }
+            None => { return this.expr().rowid(); }
+        }
+    }
+
+    # This is the xRowid method. The SQLite core calls this routine to retrieve the rowid for the current row of the
+    # result set. fts5 exposes %_content.rowid as the rowid for the virtual table.
+    # C: fts5RowidMethod
+    pub safe func rowidMethod(): int {
+        if (this.ePlan == FTS5_PLAN_SPECIAL) { return 0; }
+        if (this.ePlan == FTS5_PLAN_SOURCE || this.ePlan == FTS5_PLAN_MATCH || this.ePlan == FTS5_PLAN_SORTED_MATCH) {
+            return this.rowid();
+        }
+        return columnInt64(this.pStmt.unwrap(), 0);
+    }
+
+    # If the cursor requires seeking, seek it. Return SQLITE_OK if no error occurs, or an SQLite error code otherwise.
+    #
+    # If argument bErrormsg is true and an error occurs, an error message may be left in Sqlite3Vtab.zErrMsg.
+    # C: fts5SeekCursor
+    safe modifier func seek(bErrormsg: bool): int {
+        let pConfig = this.pTab.pConfig;
+
+        # If the cursor does not yet have a statement handle, obtain one now.
+        if (this.pStmt == None) {
+            let r = this.pTab.pStorage.takeStmt(this.stmtType(), if (bErrormsg) { Some(this.pVtab) } else { None });
+            this.pStmt = r.1;
+            if (r.0 != SQLITE_OK) { return r.0; }
+        }
+        if (!this.flag(FTS5CSR_REQUIRE_CONTENT)) { return SQLITE_OK; }
+
+        let pStmt = this.pStmt.unwrap();
+        reset(this.pStmt);
+        bindInt64(pStmt, 1, this.rowid());
+        let bLock = pConfig.bLock;
+        pConfig.bLock = true;
+        var rc = step(pStmt);
+        pConfig.bLock = bLock;
+        if (rc == SQLITE_ROW) {
+            this.clearFlag(FTS5CSR_REQUIRE_CONTENT);
+            return SQLITE_OK;
+        }
+        rc = reset(this.pStmt);
+        if (rc == SQLITE_OK) { return FTS5_CORRUPT; }
+        setErr(pConfig, errMsg(pConfig.db));
+        return rc;
+    }
+
+    # ---- what auxiliary functions can ask: struct sFts5Api
+
+    # C: fts5ApiColumnCount
+    pub func columnCount(): int { return this.pTab.pConfig.nCol; }
+
+    # C: fts5ApiColumnTotalSize
+    pub safe modifier func columnTotalSize(iCol: int): (int, int) { return this.pTab.pStorage.size(iCol); }
+
+    # C: fts5ApiRowCount
+    pub safe modifier func rowCount(): (int, int) { return this.pTab.pStorage.rowCount(); }
+
+    # C: fts5ApiTokenize
+    pub safe modifier func tokenize(pText: ByteBuf, nText: int, pSink: Fts5TokenSink): int {
+        return this.pTab.pConfig.tokenize(FTS5_TOKENIZE_AUX, Some(pText), nText, pSink);
+    }
+
+    # C: fts5ApiPhraseCount
+    pub func phraseCount(): int { return if (this.pExpr == None) { 0 } else { this.expr().phraseCount() }; }
+
+    # C: fts5ApiPhraseSize
+    pub func phraseSize(iPhrase: int): int {
+        return if (this.pExpr == None) { 0 } else { this.expr().phraseSize(iPhrase) };
+    }
+
+    # The text of a column of the current row for a tokenizer.
+    # C: fts5ApiColumnText
+    safe modifier func textOfColumn(iCol: int): (int, Option[ByteBuf], int) {
+        if (iCol < 0 || iCol >= this.pTab.pConfig.nCol) { return (SQLITE_RANGE, None, 0); }
+        if (this.pTab.isContentless() || this.ePlan == FTS5_PLAN_SPECIAL) { return (SQLITE_OK, None, 0); }
+        let rc = this.seek(false);
+        if (rc != SQLITE_OK) { return (rc, None, 0); }
+        let (z, n) = valueForTokenizer(columnValue(this.pStmt.unwrap(), iCol + 1));
+        return (SQLITE_OK, z, n);
+    }
+
+    pub safe modifier func columnText(iCol: int): (int, Option[ByteBuf]) {
+        let (rc, z, n) = this.textOfColumn(iCol);
+        match (z) {
+            Some(p) => { return (rc, Some(if (p.len() == n) { p } else { fromList(p.d[0 : n]) })); }
+            None => { return (rc, None); }
+        }
+    }
+
+    # The current position list for phrase iPhrase: (an error code, buffer, offset, size).
+    # C: fts5CsrPoslist
+    safe modifier func csrPoslist(iPhrase: int): (int, ByteBuf, int, int) {
+        let pConfig = this.pTab.pConfig;
+        if (iPhrase < 0 || iPhrase >= this.phraseCount()) { return (SQLITE_RANGE, ByteBuf(0), 0, 0); }
+        let pExpr = this.expr();
+        var rc = SQLITE_OK;
+        if (this.flag(FTS5CSR_REQUIRE_POSLIST)) {
+            if (pConfig.eDetail != FTS5_DETAIL_FULL) {
+                let aPopulator = pExpr.clearPoslists(this.pSorter == None);
+                for (i in 0..pConfig.nCol) {
+                    if (rc != SQLITE_OK) { break; }
+                    let r = this.textOfColumn(i);
+                    rc = r.0;
+                    if (rc == SQLITE_OK) { rc = pExpr.populatePoslists(aPopulator, i, r.1, r.2); }
+                }
+                match (this.pSorter) {
+                    Some(pSorter) => { pExpr.checkPoslists(pSorter.iRowid); }
+                    None => {}
+                }
+            }
+            this.clearFlag(FTS5CSR_REQUIRE_POSLIST);
+        }
+        if (rc != SQLITE_OK) { return (rc, ByteBuf(0), 0, 0); }
+        if (pConfig.eDetail == FTS5_DETAIL_FULL) {
+            match (this.pSorter) {
+                Some(pSorter) => {
+                    let (a, i, n) = pSorter.poslist(iPhrase);
+                    return (SQLITE_OK, a, i, n);
+                }
+                None => {}
+            }
+        }
+        let (a, i, n) = pExpr.poslist(iPhrase);
+        return (SQLITE_OK, a, i, n);
+    }
+
+    # Ensure that the nInstCount and aInst[] variables are populated correctly for the current view. Return SQLITE_OK if
+    # successful, or an SQLite error code otherwise.
+    # C: fts5CacheInstArray
+    safe modifier func cacheInstArray(): int {
+        if (!this.flag(FTS5CSR_REQUIRE_INST)) { return SQLITE_OK; }
+        let nCol = this.pTab.pConfig.nCol;
+        var aIter: list[Fts5PoslistReader] = [];   # One iterator for each phrase
+
+        # Initialize all iterators
+        for (i in 0..this.phraseCount()) {
+            let (rc, a, iStart, n) = this.csrPoslist(i);
+            if (rc != SQLITE_OK) {
+                this.nInstCount = 0;
+                this.clearFlag(FTS5CSR_REQUIRE_INST);
+                return rc;
+            }
+            aIter.push(Fts5PoslistReader(a, iStart, n));
+        }
+
+        var rc = SQLITE_OK;
+        var aInst: list[int] = [];
+        var nInst = 0;                    # Number instances seen so far
+        while (true) {
+            var iBest = -1;
+            for (i in 0..aIter.len()) {
+                if (!aIter[i].bEof && (iBest < 0 || aIter[i].iPos < aIter[iBest].iPos)) { iBest = i; }
+            }
+            if (iBest < 0) { break; }
+
+            nInst += 1;
+            let pBest = aIter[iBest];
+            let iCol = pos2column(pBest.iPos);
+            aInst.push(iBest);
+            aInst.push(iCol);
+            aInst.push(pos2offset(pBest.iPos));
+            if (iCol < 0 || iCol >= nCol) {
+                rc = FTS5_CORRUPT;
+                break;
+            }
+            pBest.next();
+        }
+        this.aInst = aInst;
+        this.nInstCount = nInst;
+        this.clearFlag(FTS5CSR_REQUIRE_INST);
+        return rc;
+    }
+
+    # C: fts5ApiInstCount
+    pub safe modifier func instCount(): (int, int) {
+        let rc = this.cacheInstArray();
+        return (rc, if (rc == SQLITE_OK) { this.nInstCount } else { 0 });
+    }
+
+    # C: fts5ApiInst
+    pub safe modifier func inst(iIdx: int): (int, int, int, int) {
+        let rc = this.cacheInstArray();
+        if (rc != SQLITE_OK) { return (rc, 0, 0, 0); }
+        if (iIdx < 0 || iIdx >= this.nInstCount) { return (SQLITE_RANGE, 0, 0, 0); }
+        return (SQLITE_OK, this.aInst[iIdx * 3], this.aInst[iIdx * 3 + 1], this.aInst[iIdx * 3 + 2]);
+    }
+
+    # C: fts5ApiColumnSize
+    pub safe modifier func columnSize(iCol: int): (int, int) {
+        let pConfig = this.pTab.pConfig;
+        var rc = SQLITE_OK;
+        if (this.flag(FTS5CSR_REQUIRE_DOCSIZE)) {
+            if (pConfig.bColumnsize) {
+                let r = this.pTab.pStorage.docsize(this.rowid());
+                rc = r.0;
+                this.aColumnSize = r.1;
+            } else {
+                for (i in 0..pConfig.nCol) {
+                    if (rc != SQLITE_OK) { break; }
+                    if (pConfig.abUnindexed[i]) { continue; }
+                    if (pConfig.zContent == None) {
+                        this.aColumnSize[i] = -1;
+                    } else {
+                        let r = this.textOfColumn(i);
+                        let pSink = ColumnSizeSink();
+                        rc = r.0;
+                        if (rc == SQLITE_OK) { rc = pConfig.tokenize(FTS5_TOKENIZE_AUX, r.1, r.2, pSink); }
+                        this.aColumnSize[i] = pSink.nCnt;
+                    }
+                }
+            }
+            this.clearFlag(FTS5CSR_REQUIRE_DOCSIZE);
+        }
+        if (iCol < 0) {
+            var nToken = 0;
+            for (n in this.aColumnSize) { nToken += n; }
+            return (rc, nToken);
+        }
+        if (iCol < pConfig.nCol) { return (rc, this.aColumnSize[iCol]); }
+        return (SQLITE_RANGE, 0);
+    }
+
+    # Implementation of the xSetAuxdata() method. (C: the pointer has a destructor.)
+    # C: fts5ApiSetAuxdata
+    pub safe modifier func setAuxdata(pPtr: Option[DataPtr]): int {
+        # Search through the cursors list of Fts5Auxdata objects for one that corresponds to the currently executing
+        # auxiliary function.
+        for (pData in this.aAuxdata) {
+            if (pData.iAux == this.iAux) {
+                pData.pPtr = pPtr;
+                return SQLITE_OK;
+            }
+        }
+        let pData = Fts5Auxdata(this.iAux);
+        pData.pPtr = pPtr;
+        this.aAuxdata.push(pData);
+        return SQLITE_OK;
+    }
+
+    # C: fts5ApiGetAuxdata
+    pub safe modifier func getAuxdata(bClear: bool): Option[DataPtr] {
+        for (pData in this.aAuxdata) {
+            if (pData.iAux == this.iAux) {
+                # Not with a copy of pPtr in a local: natively, it does not outlive the field (ask B18).
+                match (pData.pPtr) {
+                    Some(pPtr) => {
+                        if (bClear) { pData.pPtr = None; }
+                        return Some(pPtr);
+                    }
+                    None => { return None; }
+                }
+            }
+        }
+        return None;
+    }
+
+    # C: fts5ApiPhraseNext
+    pub safe modifier func phraseNext(p0: Fts5PhraseIter, iOff0: int): (int, int) {
+        let pIter = p0;
+        var iOff = iOff0;
+        if (pIter.i >= pIter.b) {
+            pIter.iCol = -1;
+            return (-1, -1);
+        }
+        var r = getVarint32(pIter.a, pIter.i);
+        pIter.i += r.0;
+        if (r.1 == 1) {
+            r = getVarint32(pIter.a, pIter.i);
+            pIter.i += r.0;
+            pIter.iCol = r.1;
+            iOff = 0;
+            r = getVarint32(pIter.a, pIter.i);
+            pIter.i += r.0;
+        }
+        return (pIter.iCol, iOff + r.1 - 2);
+    }
+
+    # C: fts5ApiPhraseFirst
+    pub safe modifier func phraseFirst(iPhrase: int): (int, Fts5PhraseIter, int, int) {
+        let (rc, a, i, n) = this.csrPoslist(iPhrase);
+        let pIter = phraseIter(a, i, n);
+        if (rc != SQLITE_OK) { return (rc, pIter, 0, 0); }
+        let (iCol, iOff) = this.phraseNext(pIter, 0);
+        return (rc, pIter, iCol, iOff);
+    }
+
+    # C: fts5ApiPhraseNextColumn
+    pub safe modifier func phraseNextColumn(p0: Fts5PhraseIter): int {
+        let pIter = p0;
+        if (this.pTab.pConfig.eDetail == FTS5_DETAIL_COLUMNS) {
+            if (pIter.i >= pIter.b) {
+                pIter.iCol = -1;
+            } else {
+                let r = getVarint32(pIter.a, pIter.i);
+                pIter.i += r.0;
+                pIter.iCol += r.1 - 2;
+            }
+            return pIter.iCol;
+        }
+        while (true) {
+            if (pIter.i >= pIter.b) {
+                pIter.iCol = -1;
+                return -1;
+            }
+            if (pIter.a.d[pIter.i] == 0x01) { break; }
+            pIter.i += getVarint32(pIter.a, pIter.i).0;
+        }
+        let r = getVarint32(pIter.a, pIter.i + 1);
+        pIter.i += 1 + r.0;
+        pIter.iCol = r.1;
+        return pIter.iCol;
+    }
+
+    # C: fts5ApiPhraseFirstColumn
+    pub safe modifier func phraseFirstColumn(iPhrase: int): (int, Fts5PhraseIter, int) {
+        if (iPhrase < 0 || iPhrase >= this.phraseCount()) { return (SQLITE_RANGE, phraseIter(ByteBuf(0), 0, 0), 0); }
+        if (this.pTab.pConfig.eDetail == FTS5_DETAIL_COLUMNS) {
+            var r = (ByteBuf(0), 0, 0);
+            match (this.pSorter) {
+                Some(pSorter) => { r = pSorter.poslist(iPhrase); }
+                None => { r = this.expr().phraseCollist(iPhrase); }
+            }
+            let pIter = phraseIter(r.0, r.1, r.2);
+            let iCol = this.phraseNextColumn(pIter);
+            return (SQLITE_OK, pIter, iCol);
+        }
+        let (rc, a, i, n) = this.csrPoslist(iPhrase);
+        let pIter = phraseIter(a, i, n);
+        if (rc == SQLITE_OK) {
+            if (n <= 0) {
+                pIter.iCol = -1;
+            } else if (a.d[i] == 0x01) {
+                let r = getVarint32(a, i + 1);
+                pIter.i += 1 + r.0;
+                pIter.iCol = r.1;
+            }
+        }
+        return (rc, pIter, pIter.iCol);
+    }
+
+    # xQueryToken() API implemenetation.
+    # C: fts5ApiQueryToken
+    pub func queryToken(iPhrase: int, iToken: int): (int, Option[list[uint8]]) {
+        if (this.pExpr == None) { return (SQLITE_RANGE, None); }
+        return this.expr().queryToken(iPhrase, iToken);
+    }
+
+    # xInstToken() API implemenetation.
+    # C: fts5ApiInstToken
+    pub safe modifier func instToken(iIdx: int, iToken: int): (int, Option[list[uint8]]) {
+        let (rc, iPhrase, iCol, iOff) = this.inst(iIdx);
+        if (rc != SQLITE_OK) { return (rc, None); }
+        return this.expr().instToken(this.rowid(), iPhrase, iCol, iOff, iToken);
+    }
+
+    # Implementation of API function xQueryPhrase().
+    # C: fts5ApiQueryPhrase
+    pub safe modifier func queryPhrase(iPhrase: int, xCallback: fn(Fts5Context): int): int {
+        var (rc, pOpt) = openCursor(this.pVtab, this.pTab);
+        match (pOpt) {
+            Some(p0) => {
+                let pNew = p0;
+                pNew.ePlan = FTS5_PLAN_MATCH;
+                pNew.iFirstRowid = SMALLEST_INT64;
+                pNew.iLastRowid = LARGEST_INT64;
+                let r = this.expr().clonePhrase(iPhrase);
+                rc = r.0;
+                pNew.pExpr = r.1;
+                if (rc == SQLITE_OK) {
+                    rc = pNew.first(false);
+                    while (rc == SQLITE_OK && !pNew.eof()) {
+                        rc = xCallback(pNew);
+                        if (rc != SQLITE_OK) {
+                            if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+                            break;
+                        }
+                        rc = pNew.next();
+                    }
+                }
+                pNew.close();
+            }
+            None => {}
+        }
+        return rc;
+    }
+
+    # Return a "position-list blob" corresponding to the current position of the cursor. A position-list blob contains
+    # the current position-list for each phrase in the query associated with the cursor.
+    #
+    # A position-list blob begins with (nPhrase-1) varints, where nPhrase is the number of phrases in the query.
+    # Following the varints are the concatenated position lists for each phrase, in order.
+    #
+    # The first varint (if it exists) contains the size of the position list for phrase 0. The second (same disclaimer)
+    # contains the size of position list 1. And so on. There is no size field for the final position list, as it can be
+    # derived from the total size of the blob.
+    # C: fts5PoslistBlob
+    safe func poslistBlob(pCtx: Sqlite3Context): void {
+        let pExpr = this.expr();
+        let nPhrase = pExpr.phraseCount();
+        let eDetail = this.pTab.pConfig.eDetail;
+        let val = Fts5Buffer();
+        if (eDetail == FTS5_DETAIL_FULL || eDetail == FTS5_DETAIL_COLUMNS) {
+            var aList: list[(ByteBuf, int, int)] = [];
+            for (i in 0..nPhrase) {
+                aList.push(if (eDetail == FTS5_DETAIL_FULL) { pExpr.poslist(i) } else { pExpr.phraseCollist(i) });
+            }
+
+            # Append the varints
+            for (i in 0..nPhrase - 1) { val.appendVarint(aList[i].2); }
+
+            # Append the position lists
+            for (r in aList) { val.appendBlob(r.2, r.0, r.1); }
+        }
+        if (val.n > 0) { resultBlobOf(pCtx, val.p.d[0 : val.n], 0); }
+    }
+
+    # This is the xColumn method, called by SQLite to request a value from the row that the supplied cursor currently
+    # points to.
+    # C: fts5ColumnMethod
+    pub safe modifier func column(pCtx: Sqlite3Context, iCol: int): int {
+        let pConfig = this.pTab.pConfig;
+        var rc = SQLITE_OK;
+        if (this.ePlan == FTS5_PLAN_SPECIAL) {
+            if (iCol == pConfig.nCol) { resultInt64(pCtx, this.iSpecial); }
+        } else if (iCol == pConfig.nCol) {
+            # User is requesting the value of the special column with the same name as the table. Return the cursor
+            # integer id number. This value is only useful in that it may be passed as the first argument to an FTS5
+            # auxiliary function.
+            resultInt64(pCtx, this.iCsrId);
+        } else if (iCol == pConfig.nCol + 1) {
+            # The value of the "rank" column.
+            if (this.ePlan == FTS5_PLAN_SOURCE) {
+                this.poslistBlob(pCtx);
+            } else if (this.ePlan == FTS5_PLAN_MATCH || this.ePlan == FTS5_PLAN_SORTED_MATCH) {
+                if (this.iRank < 0) { rc = this.findRankFunction(); }
+                if (rc == SQLITE_OK) { apiInvoke(this.iRank, this, pCtx, this.apRankArg.len(), this.apRankArg); }
+            }
+        } else if (!this.pTab.isContentless()) {
+            pConfig.pVtabErr = Some(this.pVtab);
+            rc = this.seek(true);
+            if (rc == SQLITE_OK) { resultValue(pCtx, columnValue(this.pStmt.unwrap(), iCol + 1)); }
+            pConfig.pVtabErr = None;
+        } else if (pConfig.bContentlessDelete && vtabNochange(pCtx)) {
+            let zErr = fts5Mprintf("cannot UPDATE a subset of columns on fts5 contentless-delete table: %s",
+                                   [PrintfArg.Text(pConfig.zName)]);
+            resultError(pCtx, Some(fromList(zErr)), 0, zErr.len());
+        }
+        return rc;
+    }
+}
+
+# C: *pConfig->pzErrmsg = zErr, if there is such a pointer
+safe func setErr(pConfig: Fts5Config, zErr: list[uint8]): void {
+    match (pConfig.pVtabErr) {
+        Some(p0) => {
+            let p = p0;
+            p.zErrMsg = Some(zErr);
+        }
+        None => {}
+    }
+}
+
+safe func phraseIter(a: ByteBuf, i: int, n: int): Fts5PhraseIter {
+    let pIter = Fts5PhraseIter(a);
+    pIter.i = i;
+    pIter.b = i + n;
+    return pIter;
+}
+
+# Search for an auxiliary function named zName. The result is its index in pGlobal.aAux, or -1 if no such function
+# exists.
+# C: fts5FindAuxiliary
+func findAuxiliary(pGlobal: Fts5Global, zName: list[uint8]): int {
+    var i = pGlobal.aAux.len() - 1;
+    while (i >= 0 && strICmp(zName, pGlobal.aAux[i].zFunc) != 0) { i -= 1; }
+    return i;
+}
+
+# Opens a cursor on the table pTab, which is the object behind pVtab.
+# C: fts5OpenMethod
+safe func openCursor(pVtab: Sqlite3Vtab, pT0: Fts5FullTable): (int, Option[Fts5Cursor]) {
+    let pTab = pT0;
+    let rc = pTab.newTransaction();
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let pGlobal = pTab.pGlobal;
+    pGlobal.iNextId += 1;
+    let pCsr = Fts5Cursor(pVtab, pTab, pGlobal.iNextId);
+    pGlobal.aCsr.push(pCsr);
+    return (SQLITE_OK, Some(pCsr));
+}
+
+# C: fts5ApiInvoke
+safe func apiInvoke(iAux: int, pC0: Fts5Cursor, context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pCsr = pC0;
+    let pAux: Fts5Auxiliary = pCsr.pTab.pGlobal.aAux[iAux];
+    let xFunc = pAux.xFunc;
+    pCsr.iAux = iAux;
+    xFunc(pCsr, context, argc, argv);
+    pCsr.iAux = -1;
+}
+
+# C: fts5CursorFromCsrid
+safe func cursorFromCsrid(pGlobal: Fts5Global, iCsrId: int): Option[Fts5Cursor] {
+    for (p in pGlobal.aCsr) {
+        if (p.csrId() == iCsrId) { return Some(p as Fts5Cursor); }
+    }
+    return None;
+}
+
+# Every auxiliary function as an SQL function.
+# C: fts5ApiCallback
+safe func apiCallback(pGlobal: Fts5Global, context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let iCsrId = valueInt64(argv[0]);
+    match (cursorFromCsrid(pGlobal, iCsrId)) {
+        Some(pCsr) => {
+            if (pCsr.ePlan != 0) {
+                apiInvoke(userData(context), pCsr, context, argc - 1, argv[1 : argc]);
+                return;
+            }
+        }
+        None => {}
+    }
+    let zErr = fts5Mprintf("no such cursor: %lld", [PrintfArg.Int(iCsrId)]);
+    resultError(context, Some(fromList(zErr)), 0, zErr.len());
+}
+
+# The number of connections that have registered apiCallback: each has a name of its own.
+var gNextImpl: int = 1;
+
+# The name of the implementation of the auxiliary functions of pGlobal's connection.
+safe func apiImpl(pG0: Fts5Global): string {
+    let pGlobal = pG0;
+    if (pGlobal.zImpl == "") {
+        let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+        mutexEnter(mutex);
+        pGlobal.zImpl = "fts5 " + str(gNextImpl);
+        gNextImpl += 1;
+        mutexLeave(mutex);
+        registerStep(pGlobal.zImpl, func(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+            apiCallback(pGlobal, context, argc, argv);
+        });
+    }
+    return pGlobal.zImpl;
+}
+
+# Given cursor id iId, return the corresponding table object, or None if the cursor id does not exist.
+# C: sqlite3Fts5TableFromCsrid
+pub safe func tableFromCsrid(pGlobal: Fts5Global, iCsrId: int): Option[Fts5FullTable] {
+    match (cursorFromCsrid(pGlobal, iCsrId)) {
+        Some(pCsr) => { return Some(pCsr.pTab); }
+        None => { return None; }
+    }
+}
+
+# C: fts5UsePatternMatch
+func usePatternMatch(pConfig: Fts5Config, p: IndexConstraint): bool {
+    if (pConfig.ePattern == FTS5_PATTERN_GLOB && p.op == FTS5_PATTERN_GLOB) { return true; }
+    return pConfig.ePattern == FTS5_PATTERN_LIKE && (p.op == FTS5_PATTERN_LIKE || p.op == FTS5_PATTERN_GLOB);
+}
+
+# An FTS5 table.
+# C: struct Fts5FullTable, struct Fts5Table
+pub class Fts5FullTable : VtabBase {
+    pub var pConfig: Fts5Config;          # Virtual table configuration
+    pub var pIndex: Fts5Index;            # Full-text index
+    pub var pStorage: Fts5Storage;        # Document store
+    pub var pGlobal: Fts5Global;          # Global (connection wide) data
+    pub var pSortCsr: Option[Fts5Cursor] = None;   # Sort data from this cursor
+    var iSavepoint: int = 0;              # Successful xSavepoint()+1
+    pub var iTab: int;                    # Tells the tables of a connection apart. Not in C
+
+    pub new(pConfig: Fts5Config, pIndex: Fts5Index, pStorage: Fts5Storage, pGlobal: Fts5Global, iTab: int) {
+        super();
+        this.pConfig = pConfig;
+        this.pIndex = pIndex;
+        this.pStorage = pStorage;
+        this.pGlobal = pGlobal;
+        this.iTab = iTab;
+    }
+
+    # Return true if this is a contentless table.
+    # C: fts5IsContentless
+    pub func isContentless(): bool { return this.pConfig.eContent == FTS5_CONTENT_NONE; }
+
+    # C: fts5FreeVtab
+    pub safe modifier func free(): void {
+        this.pIndex.close();
+        this.pStorage.close();
+    }
+
+    # The xDisconnect() virtual table method.
+    # C: fts5DisconnectMethod
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        this.free();
+        return SQLITE_OK;
+    }
+
+    # The xDestroy() virtual table method.
+    # C: fts5DestroyMethod
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int {
+        let rc = dropAll(this.pConfig);
+        if (rc == SQLITE_OK) { this.free(); }
+        return rc;
+    }
+
+    # Implementation of the xBestIndex method for FTS5 tables. Within the WHERE constraint, it searches for the
+    # following:
+    #
+    #   1. A MATCH constraint against the table column.
+    #   2. A MATCH constraint against the "rank" column.
+    #   3. A MATCH constraint against some other column.
+    #   4. An == constraint against the rowid column.
+    #   5. A < or <= constraint against the rowid column.
+    #   6. A > or >= constraint against the rowid column.
+    #
+    # Within the ORDER BY, the following are supported:
+    #
+    #   5. ORDER BY rank [ASC|DESC]
+    #   6. ORDER BY rowid [ASC|DESC]
+    #
+    # Information for the xFilter call is passed via both the idxNum and idxStr variables. Specifically, idxNum is a
+    # bitmask of the following flags used to encode the ORDER BY clause:
+    #
+    #     FTS5_BI_ORDER_RANK
+    #     FTS5_BI_ORDER_ROWID
+    #     FTS5_BI_ORDER_DESC
+    #
+    # idxStr is used to encode data from the WHERE clause. For each argument passed to the xFilter method, the following
+    # is appended to idxStr:
+    #
+    #   Match against table column:            "m"
+    #   Match against rank column:             "r"
+    #   Match against other column:            "M<column-number>"
+    #   LIKE  against other column:            "L<column-number>"
+    #   GLOB  against other column:            "G<column-number>"
+    #   Equality constraint against the rowid: "="
+    #   A < or <= against the rowid:           "<"
+    #   A > or >= against the rowid:           ">"
+    #
+    # This function ensures that there is at most one "r" or "=". And that if there exists an "=" then there is no "<"
+    # or ">".
+    #
+    # Costs are assigned as follows:
+    #
+    #  a) If an unusable MATCH operator is present in the WHERE clause, the cost is unconditionally set to 1e50 (a
+    #  really
+    #     big number).
+    #
+    #  a) If a MATCH operator is present, the cost depends on the other constraints also present. As follows:
+    #
+    #       * No other constraints:         cost=1000.0
+    #       * One rowid range constraint:   cost=750.0
+    #       * Both rowid range constraints: cost=500.0
+    #       * An == rowid constraint:       cost=100.0
+    #
+    #  b) Otherwise, if there is no MATCH:
+    #
+    #       * No other constraints:         cost=1000000.0
+    #       * One rowid range constraint:   cost=750000.0
+    #       * Both rowid range constraints: cost=250000.0
+    #       * An == rowid constraint:       cost=10.0
+    #
+    # Costs are not modified by the ORDER BY clause.
+    # C: fts5BestIndexMethod
+    pub override safe modifier func bestIndex(pV0: Sqlite3Vtab, pI0: IndexInfo): int {
+        let pVtab = pV0;
+        let pInfo = pI0;
+        let pConfig = this.pConfig;
+        let nCol = pConfig.nCol;
+        var idxFlags = 0;                 # Parameter passed through to xFilter()
+        var idxStr: list[uint8] = [];
+        var iCons = 0;
+        var bSeenEq = false;
+        var bSeenGt = false;
+        var bSeenLt = false;
+        var bSeenMatch = false;
+        var bSeenRank = false;
+
+        if (pConfig.bLock) {
+            pVtab.zErrMsg = Some(textBytes("recursively defined fts5 content table"));
+            return SQLITE_ERROR;
+        }
+
+        for (i in 0..pInfo.aConstraint.len()) {
+            let p = pInfo.aConstraint[i];
+            let iCol = p.iColumn;
+            let pUse = pInfo.aConstraintUsage[i];
+            if (p.op == SQLITE_INDEX_CONSTRAINT_MATCH || (p.op == SQLITE_INDEX_CONSTRAINT_EQ && iCol >= nCol)) {
+                # A MATCH operator or equivalent
+                if (!p.usable || iCol < 0) {
+                    # As there exists an unusable MATCH constraint this is an unusable plan. Set a prohibitively high
+                    # cost.
+                    pInfo.estimatedCost = 1e50;
+                    pInfo.idxStr = Some(idxStr);
+                    return SQLITE_OK;
+                }
+                if (iCol == nCol + 1) {
+                    if (bSeenRank) { continue; }
+                    idxStr.push(0x72);    # 'r'
+                    bSeenRank = true;
+                } else {
+                    bSeenMatch = true;
+                    idxStr = idxStr + textBytes("M" + str(iCol));
+                }
+                iCons += 1;
+                pUse.argvIndex = iCons;
+                pUse.omit = true;
+            } else if (p.usable) {
+                if (iCol >= 0 && iCol < nCol && usePatternMatch(pConfig, p)) {
+                    idxStr = idxStr + textBytes((if (p.op == FTS5_PATTERN_LIKE) { "L" } else { "G" }) + str(iCol));
+                    iCons += 1;
+                    pUse.argvIndex = iCons;
+                } else if (!bSeenEq && p.op == SQLITE_INDEX_CONSTRAINT_EQ && iCol < 0) {
+                    idxStr.push(0x3D);    # '='
+                    bSeenEq = true;
+                    iCons += 1;
+                    pUse.argvIndex = iCons;
+                }
+            }
+        }
+
+        if (!bSeenEq) {
+            for (i in 0..pInfo.aConstraint.len()) {
+                let p = pInfo.aConstraint[i];
+                if (p.iColumn >= 0 || !p.usable) { continue; }
+                if (p.op == SQLITE_INDEX_CONSTRAINT_LT || p.op == SQLITE_INDEX_CONSTRAINT_LE) {
+                    if (bSeenLt) { continue; }
+                    idxStr.push(0x3C);    # '<'
+                    bSeenLt = true;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_GT || p.op == SQLITE_INDEX_CONSTRAINT_GE) {
+                    if (bSeenGt) { continue; }
+                    idxStr.push(0x3E);    # '>'
+                    bSeenGt = true;
+                } else {
+                    continue;
+                }
+                let pUse = pInfo.aConstraintUsage[i];
+                iCons += 1;
+                pUse.argvIndex = iCons;
+            }
+        }
+        pInfo.idxStr = Some(idxStr);
+
+        # Set idxFlags flags for the ORDER BY clause
+        #
+        # Note that tokendata=1 tables cannot currently handle "ORDER BY rowid DESC".
+        if (pInfo.aOrderBy.len() == 1) {
+            let iSort = pInfo.aOrderBy[0].iColumn;
+            let bDesc = pInfo.aOrderBy[0].desc;
+            if (iSort == nCol + 1 && bSeenMatch) {
+                idxFlags = FTS5_BI_ORDER_RANK;
+            } else if (iSort == -1 && (!bDesc || !pConfig.bTokendata)) {
+                idxFlags = FTS5_BI_ORDER_ROWID;
+            }
+            if (idxFlags != 0) {
+                pInfo.orderByConsumed = true;
+                if (bDesc) { idxFlags = idxFlags | FTS5_BI_ORDER_DESC; }
+            }
+        }
+
+        # Calculate the estimated cost based on the flags set in idxFlags.
+        if (bSeenEq) {
+            pInfo.estimatedCost = if (bSeenMatch) { 100.0 } else { 10.0 };
+            if (!bSeenMatch) { pInfo.idxFlags = pInfo.idxFlags | SQLITE_INDEX_SCAN_UNIQUE; }
+        } else if (bSeenLt && bSeenGt) {
+            pInfo.estimatedCost = if (bSeenMatch) { 500.0 } else { 250000.0 };
+        } else if (bSeenLt || bSeenGt) {
+            pInfo.estimatedCost = if (bSeenMatch) { 750.0 } else { 750000.0 };
+        } else {
+            pInfo.estimatedCost = if (bSeenMatch) { 1000.0 } else { 1000000.0 };
+        }
+
+        pInfo.idxNum = idxFlags;
+        return SQLITE_OK;
+    }
+
+    # C: fts5NewTransaction
+    pub safe modifier func newTransaction(): int {
+        for (p in this.pGlobal.aCsr) {
+            let pCsr = p as Fts5Cursor;
+            if (pCsr.pTab.iTab == this.iTab) { return SQLITE_OK; }
+        }
+        return this.pStorage.resetIndex();
+    }
+
+    # Implementation of xOpen method.
+    # C: fts5OpenMethod
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pO0: VtabCursorOut): int {
+        let pOut = pO0;
+        let (rc, pOpt) = openCursor(pVtab, this);
+        match (pOpt) {
+            Some(pCsr) => { pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, Fts5CursorMethods(pCsr))); }
+            None => {}
+        }
+        return rc;
+    }
+
+    # Set the FTS5CSR_REQUIRE_RESEEK flag on all FTS5_PLAN_MATCH cursors open on this table.
+    # C: fts5TripCursors
+    safe modifier func tripCursors(): void {
+        for (p in this.pGlobal.aCsr) {
+            let pCsr = p as Fts5Cursor;
+            if (pCsr.ePlan == FTS5_PLAN_MATCH && pCsr.pTab.iTab == this.iTab) { pCsr.setFlag(FTS5CSR_REQUIRE_RESEEK); }
+        }
+    }
+
+    # This function is called to handle an FTS INSERT command. In other words, an INSERT statement of the form:
+    #
+    #     INSERT INTO fts(fts) VALUES($pCmd)
+    #     INSERT INTO fts(fts, rank) VALUES($pCmd, $pVal)
+    #
+    # Argument zCmd is the value assigned to column "fts" by the INSERT statement. This function returns SQLITE_OK if
+    # successful, or an SQLite error code if an error occurs.
+    #
+    # The commands implemented by this function are documented in the "Special INSERT Directives" section of the
+    # documentation. It should be updated if more commands are added to this function.
+    # C: fts5SpecialInsert
+    safe modifier func specialInsert(pV0: Sqlite3Vtab, zCmd: list[uint8], pVal: Mem): int {
+        let pVtab = pV0;
+        let pConfig = this.pConfig;
+        let pStorage = this.pStorage;
+        var rc = SQLITE_OK;
+        var bLoadConfig = false;
+
+        if (strICmp(textBytes("delete-all"), zCmd) == 0) {
+            if (pConfig.eContent == FTS5_CONTENT_NORMAL) {
+                pVtab.zErrMsg = Some(textBytes("'delete-all' may only be used with a "
+                                               + "contentless or external content fts5 table"));
+                rc = SQLITE_ERROR;
+            } else {
+                rc = pStorage.deleteAll();
+            }
+            bLoadConfig = true;
+        } else if (strICmp(textBytes("rebuild"), zCmd) == 0) {
+            if (pConfig.eContent == FTS5_CONTENT_NONE) {
+                pVtab.zErrMsg = Some(textBytes("'rebuild' may not be used with a contentless fts5 table"));
+                rc = SQLITE_ERROR;
+            } else {
+                rc = pStorage.rebuild();
+            }
+            bLoadConfig = true;
+        } else if (strICmp(textBytes("optimize"), zCmd) == 0) {
+            rc = pStorage.optimize();
+        } else if (strICmp(textBytes("merge"), zCmd) == 0) {
+            rc = pStorage.merge(valueInt(pVal));
+        } else if (strICmp(textBytes("integrity-check"), zCmd) == 0) {
+            rc = pStorage.integrity(valueInt(pVal));
+        } else if (strICmp(textBytes("flush"), zCmd) == 0) {
+            rc = this.flushToDisk();
+        } else {
+            rc = this.flushToDisk();
+            if (rc == SQLITE_OK) { rc = indexLoadConfig(this.pIndex); }
+            if (rc == SQLITE_OK) {
+                if (configSetValue(pConfig, zCmd, pVal)) {
+                    rc = pStorage.configValue(zCmd, Some(pVal), 0);
+                } else {
+                    rc = SQLITE_ERROR;
+                }
+            }
+        }
+
+        if (rc == SQLITE_OK && bLoadConfig) {
+            pConfig.iCookie -= 1;
+            rc = indexLoadConfig(this.pIndex);
+        }
+        return rc;
+    }
+
+    # C: fts5StorageInsert
+    safe modifier func storageInsert(apVal: list[Mem], pR0: IntOut): int {
+        let pRowid = pR0;
+        let r = this.pStorage.contentInsert(apVal);
+        pRowid.v = r.1;
+        if (r.0 != SQLITE_OK) { return r.0; }
+        return this.pStorage.indexInsert(apVal, pRowid.v);
+    }
+
+    # This function is the implementation of the xUpdate callback used by FTS3 virtual tables. It is invoked by SQLite
+    # each time a row is to be inserted, updated or deleted.
+    #
+    # A delete specifies a single argument - the rowid of the row to remove.
+    #
+    # Update and insert operations pass:
+    #
+    #   1. The "old" rowid, or NULL.
+    #   2. The "new" rowid.
+    #   3. Values for each of the nCol matchable columns.
+    #   4. Values for the two hidden columns (<tablename> and "rank").
+    # C: fts5UpdateMethod
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nArg: int, apVal: list[Mem], pRowid: IntOut): int {
+        let pConfig = this.pConfig;
+        var rc = SQLITE_OK;
+
+        # A transaction must be open when this is called.
+        if (pConfig.pgsz == 0) {
+            rc = indexLoadConfig(this.pIndex);
+            if (rc != SQLITE_OK) { return rc; }
+        }
+
+        pConfig.pVtabErr = Some(pVtab);
+
+        # Put any active cursors into REQUIRE_SEEK state.
+        this.tripCursors();
+
+        let r = this.updateRow(pVtab, nArg, apVal, pRowid);
+        rc = r.0;
+        if (rc == SQLITE_OK && r.1 && pConfig.bSecureDelete && pConfig.iVersion == FTS5_CURRENT_VERSION) {
+            rc = this.pStorage.configValue(textBytes("version"), None, FTS5_CURRENT_VERSION_SECUREDELETE);
+            if (rc == SQLITE_OK) { pConfig.iVersion = FTS5_CURRENT_VERSION_SECUREDELETE; }
+        }
+
+        pConfig.pVtabErr = None;
+        return rc;
+    }
+
+    # The result is an error code, and whether the operation is an update or a delete.
+    # C: a part of fts5UpdateMethod
+    safe modifier func updateRow(pV0: Sqlite3Vtab, nArg: int, apVal: list[Mem], pR0: IntOut): (int, bool) {
+        let pVtab = pV0;
+        let pRowid = pR0;
+        let pConfig = this.pConfig;
+        let pStorage = this.pStorage;
+        let nCol = pConfig.nCol;
+        let eType0 = valueType(apVal[0]);
+        if (eType0 == SQLITE_NULL && valueType(apVal[2 + nCol]) != SQLITE_NULL) {
+            # A "special" INSERT op. These are handled separately.
+            let z = textOr(valueTextBytes(apVal[2 + nCol]));
+            if (pConfig.eContent != FTS5_CONTENT_NORMAL && strICmp(textBytes("delete"), z) == 0) {
+                if (pConfig.bContentlessDelete) {
+                    pVtab.zErrMsg = Some(textBytes("'delete' may not be used with a contentless_delete=1 table"));
+                    return (SQLITE_ERROR, false);
+                }
+                # C: fts5SpecialDelete
+                if (valueType(apVal[1]) != SQLITE_INTEGER) { return (SQLITE_OK, false); }
+                return (pStorage.delete(valueInt64(apVal[1]), true, apVal, 2), false);
+            }
+            return (this.specialInsert(pVtab, z, apVal[2 + nCol + 1]), false);
+        }
+
+        # A regular INSERT, UPDATE or DELETE statement. The trick here is that any conflict on the rowid value must be
+        # detected before any modifications are made to the database file. There are 4 cases:
+        #
+        #   1) DELETE
+        #   2) UPDATE (rowid not modified)
+        #   3) UPDATE (rowid modified)
+        #   4) INSERT
+        #
+        # Cases 3 and 4 may violate the rowid constraint.
+        var eConflict = SQLITE_ABORT;
+        if (pConfig.eContent == FTS5_CONTENT_NORMAL || pConfig.bContentlessDelete) {
+            eConflict = vtabOnConflict(pConfig.db);
+        }
+
+        # Filter out attempts to run UPDATE or DELETE on contentless tables. This is not suported. Except - they are
+        # both supported if the CREATE VIRTUAL TABLE statement contained "contentless_delete=1".
+        if (eType0 == SQLITE_INTEGER && pConfig.eContent == FTS5_CONTENT_NONE && !pConfig.bContentlessDelete) {
+            let zOp = if (nArg > 1) { "UPDATE" } else { "DELETE from" };
+            pVtab.zErrMsg = Some(fts5Mprintf("cannot %s contentless fts5 table: %s",
+                                             [PrintfArg.Text(textBytes(zOp)), PrintfArg.Text(pConfig.zName)]));
+            return (SQLITE_ERROR, false);
+        }
+
+        # DELETE
+        if (nArg == 1) { return (pStorage.delete(valueInt64(apVal[0]), false, apVal, 0), true); }
+
+        # INSERT or UPDATE
+        let pNew = apVal[1];
+        let eType1 = valueNumericType(edits: pNew);
+        if (eType1 != SQLITE_INTEGER && eType1 != SQLITE_NULL) { return (SQLITE_MISMATCH, false); }
+
+        if (eType0 != SQLITE_INTEGER) {
+            # An INSERT statement. If the conflict-mode is REPLACE, first remove the current entry (if any).
+            let bDelete = eConflict == SQLITE_REPLACE && eType1 == SQLITE_INTEGER;
+            var rc = SQLITE_OK;
+            if (bDelete) { rc = pStorage.delete(valueInt64(pNew), false, apVal, 0); }
+            if (rc == SQLITE_OK) { rc = this.storageInsert(apVal, pRowid); }
+            return (rc, bDelete);
+        }
+
+        # UPDATE
+        let iOld = valueInt64(apVal[0]);  # Old rowid
+        let iNew = valueInt64(pNew);      # New rowid
+        if (eType1 == SQLITE_INTEGER && iOld != iNew && eConflict != SQLITE_REPLACE) {
+            let r = pStorage.contentInsert(apVal);
+            var rc = r.0;
+            pRowid.v = r.1;
+            if (rc == SQLITE_OK) { rc = pStorage.delete(iOld, false, apVal, 0); }
+            if (rc == SQLITE_OK) { rc = pStorage.indexInsert(apVal, pRowid.v); }
+            return (rc, true);
+        }
+        var rc = pStorage.delete(iOld, false, apVal, 0);
+        if (rc == SQLITE_OK && eType1 == SQLITE_INTEGER && iOld != iNew) {
+            rc = pStorage.delete(iNew, false, apVal, 0);
+        }
+        if (rc == SQLITE_OK) { rc = this.storageInsert(apVal, pRowid); }
+        return (rc, true);
+    }
+
+    # Implementation of xSync() method.
+    # C: fts5SyncMethod
+    pub override safe modifier func sync(pVtab: Sqlite3Vtab): int {
+        let pConfig = this.pConfig;
+        pConfig.pVtabErr = Some(pVtab);
+        let rc = this.flushToDisk();
+        pConfig.pVtabErr = None;
+        return rc;
+    }
+
+    # Implementation of xBegin() method.
+    # C: fts5BeginMethod
+    pub override safe modifier func begin(pVtab: Sqlite3Vtab): int {
+        this.newTransaction();
+        return SQLITE_OK;
+    }
+
+    # Implementation of xCommit() method. This is a no-op. The contents of the pending-terms hash-table have already
+    # been flushed into the database by sync().
+    # C: fts5CommitMethod
+    pub override safe modifier func commit(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # Implementation of xRollback(). Discard the contents of the pending-terms hash-table. Any changes made to the
+    # database are reverted by SQLite.
+    # C: fts5RollbackMethod
+    pub override safe modifier func rollback(pVtab: Sqlite3Vtab): int { return this.pStorage.rollback(); }
+
+    # This routine implements the xFindFunction method for the FTS3 virtual table.
+    # C: fts5FindFunctionMethod
+    pub override safe modifier func findFunction(pVtab: Sqlite3Vtab, nUnused: int, zName: list[uint8],
+                                                 pO0: VtabFuncOut): int {
+        let pOut = pO0;
+        let iAux = findAuxiliary(this.pGlobal, zName);
+        if (iAux < 0) { return 0; }       # No function of the specified name was found.
+        pOut.xFunc = apiImpl(this.pGlobal);
+        pOut.pArg = iAux;
+        return 1;
+    }
+
+    # Implementation of FTS5 xRename method. Rename an fts5 table.
+    # C: fts5RenameMethod
+    pub override safe modifier func rename(pVtab: Sqlite3Vtab, zName: list[uint8]): int {
+        return this.pStorage.rename(zName);
+    }
+
+    # C: sqlite3Fts5FlushToDisk
+    pub safe modifier func flushToDisk(): int {
+        this.tripCursors();
+        return this.pStorage.sync();
+    }
+
+    # The xSavepoint() method.
+    #
+    # Flush the contents of the pending-terms table to disk.
+    # C: fts5SavepointMethod
+    pub override safe modifier func savepoint(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        let rc = this.flushToDisk();
+        if (rc == SQLITE_OK) { this.iSavepoint = iSavepoint + 1; }
+        return rc;
+    }
+
+    # The xRelease() method.
+    #
+    # This is a no-op.
+    # C: fts5ReleaseMethod
+    pub override safe modifier func release(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        var rc = SQLITE_OK;
+        if (iSavepoint + 1 < this.iSavepoint) {
+            rc = this.flushToDisk();
+            if (rc == SQLITE_OK) { this.iSavepoint = iSavepoint; }
+        }
+        return rc;
+    }
+
+    # The xRollbackTo() method.
+    #
+    # Discard the contents of the pending terms table.
+    # C: fts5RollbackToMethod
+    pub override safe modifier func rollbackTo(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        this.tripCursors();
+        if (iSavepoint + 1 > this.iSavepoint) { return SQLITE_OK; }
+        this.pConfig.pgsz = 0;
+        return this.pStorage.rollback();
+    }
+
+    # Run an integrity check on the FTS5 data structures.  Return a string if anything is found amiss.  Return a NULL
+    # pointer if everything is OK.
+    # C: fts5IntegrityMethod
+    pub override safe modifier func integrity(pVtab: Sqlite3Vtab, zSchema: list[uint8], zTabname: list[uint8],
+                                              isQuick: int, pO0: VtabOut): int {
+        let pOut = pO0;
+        var rc = this.pStorage.integrity(0);
+        if ((rc & 0xff) == SQLITE_CORRUPT) {
+            pOut.zErr = Some(fts5Mprintf("malformed inverted index for FTS5 table %s.%s",
+                                         [PrintfArg.Text(zSchema), PrintfArg.Text(zTabname)]));
+            rc = SQLITE_OK;
+        } else if (rc != SQLITE_OK) {
+            pOut.zErr = Some(fts5Mprintf("unable to validate the inverted index for FTS5 table %s.%s: %s",
+                                         [PrintfArg.Text(zSchema), PrintfArg.Text(zTabname),
+                                          PrintfArg.Text(textBytes(errStr(rc)))]));
+        }
+        this.pIndex.closeReader();
+        return rc;
+    }
+}
+
+# The methods of a cursor.
+class Fts5CursorMethods implements VtabCursorMethods {
+    var pCsr: Fts5Cursor;
+
+    pub new(pCsr: Fts5Cursor) { this.pCsr = pCsr; }
+
+    pub safe modifier func close(pCursor: Sqlite3VtabCursor): int { return this.pCsr.close(); }
+    pub safe modifier func filter(pCursor: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], nVal: int,
+                                  apVal: list[Mem]): int {
+        return this.pCsr.filter(idxNum, textOr(idxStr), nVal, apVal);
+    }
+    pub safe modifier func next(pCursor: Sqlite3VtabCursor): int { return this.pCsr.next(); }
+    pub safe modifier func eof(pCursor: Sqlite3VtabCursor): int { return if (this.pCsr.eof()) { 1 } else { 0 }; }
+    pub safe modifier func column(pCursor: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        return this.pCsr.column(ctx, i);
+    }
+    pub safe modifier func rowid(pCursor: Sqlite3VtabCursor, pR0: IntOut): int {
+        let pRowid = pR0;
+        pRowid.v = this.pCsr.rowidMethod();
+        return SQLITE_OK;
+    }
+}
+
+# The module "fts5".
+pub class Fts5Module implements VtabModule {
+    var pGlobal: Fts5Global;
+
+    pub new(pGlobal: Fts5Global) { this.pGlobal = pGlobal; }
+
+    # This function is the implementation of both the xConnect and xCreate methods of the FTS3 virtual table.
+    #
+    # The azArg[] array contains the following:
+    #
+    #   azArg[0]   -> module name  ("fts5")
+    #   azArg[1]   -> database name
+    #   azArg[2]   -> table name
+    #   azArg[...] -> "column name" and other module argument fields.
+    # C: fts5InitVtab
+    safe modifier func initVtab(bCreate: bool, db: Sqlite3, azArg: list[list[uint8]], pO0: VtabOut): int {
+        let pOut = pO0;
+        let pGlobal = this.pGlobal;
+
+        # Parse the configuration
+        let (rcP, pCfg, zErrP) = configParse(pGlobal, db, azArg);
+        if (rcP != SQLITE_OK) {
+            pOut.zErr = zErrP;
+            return rcP;
+        }
+        let pConfig = pCfg.unwrap();
+
+        # Open the index sub-system
+        let (rcI, pIdx, zErrI) = indexOpen(pConfig, bCreate);
+        if (rcI != SQLITE_OK) {
+            pOut.zErr = zErrI;
+            return rcI;
+        }
+        let pIndex = pIdx.unwrap();
+
+        # Open the storage sub-system
+        let (rcS, pSto, zErrS) = storageOpen(pConfig, pIndex, bCreate);
+        if (rcS != SQLITE_OK) {
+            pOut.zErr = zErrS;
+            pIndex.close();
+            return rcS;
+        }
+
+        pGlobal.nTab += 1;
+        let pTab = Fts5FullTable(pConfig, pIndex, pSto.unwrap(), pGlobal, pGlobal.nTab);
+        let pVtab = newVtab(pTab);
+
+        # Call sqlite3_declare_vtab()
+        var rc = configDeclareVtab(pConfig);
+
+        # Load the initial configuration
+        if (rc == SQLITE_OK) {
+            pConfig.pVtabErr = Some(pVtab);
+            rc = indexLoadConfig(pIndex);
+            indexRollback(pIndex);
+            pConfig.pVtabErr = None;
+            pOut.zErr = pVtab.zErrMsg;
+            pVtab.zErrMsg = None;
+        }
+
+        if (rc == SQLITE_OK && pConfig.eContent == FTS5_CONTENT_NORMAL) {
+            rc = vtabConfig(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+        }
+        if (rc == SQLITE_OK) { rc = vtabConfig(db, SQLITE_VTAB_INNOCUOUS, 0); }
+
+        if (rc != SQLITE_OK) {
+            pTab.free();
+        } else {
+            pOut.pVtab = Some(pVtab);
+        }
+        return rc;
+    }
+
+    # The xConnect() and xCreate() methods for the virtual table. All the work is done in method initVtab().
+    # C: fts5CreateMethod
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initVtab(true, db, azArg, pOut);
+    }
+
+    # C: fts5ConnectMethod
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initVtab(false, db, azArg, pOut);
+    }
+
+    # Return true if zName is the extension on one of the shadow tables used by this module.
+    # C: fts5ShadowName
+    pub func shadowName(zName: list[uint8]): int {
+        for (z in ["config", "content", "data", "docsize", "idx"]) {
+            if (strICmp(zName, textBytes(z)) == 0) { return 1; }
+        }
+        return 0;
+    }
+}

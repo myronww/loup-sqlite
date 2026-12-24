@@ -1,0 +1,379 @@
+@mode(host.native)
+
+# Port of the part of fts5_index.c (SQLite 3.46.0) that writes a segment: Fts5SegWriter.
+#
+# Not as in C: the writer has a reference to its Fts5Index, which C passes to each function.
+
+from sqlite.consts import (SQLITE_OK);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, getVarint64);
+from sqlite.ext.fts5.data import (Fts5Index, FTS5_DATA_PADDING, FTS5_MIN_DLIDX_SIZE, dlidxRowid, segmentRowid);
+from sqlite.ext.fts5.fts5int import (sub64);
+from sqlite.ext.fts5.segiter import (Fts5ChunkSink);
+from sqlite.util.bytes import (ByteBuf, put2, put4, putByte);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+
+# C: struct Fts5DlidxWriter
+class Fts5DlidxWriter {
+    pub var pgno: int = 0;                # Page number for this page
+    pub var bPrevValid: bool = false;     # True if iPrev is valid
+    pub var iPrev: int = 0;               # Previous rowid value written to page
+    pub var buf: Fts5Buffer;              # Buffer containing page data
+
+    pub new() { this.buf = Fts5Buffer(); }
+}
+
+# An object of type Fts5SegWriter is used to write to segments.
+# C: struct Fts5SegWriter, struct Fts5PageWriter
+pub class Fts5SegWriter implements Fts5ChunkSink {
+    var p: Fts5Index;
+    var iSegid: int;                      # Segid to write to
+
+    # C: Fts5PageWriter writer
+    pub var pgno: int = 1;                # Page number for this page
+    var iPrevPgidx: int = 0;              # Previous value written into pgidx
+    pub var buf: Fts5Buffer;              # Buffer containing leaf data
+    pub var pgidx: Fts5Buffer;            # Buffer containing page-index
+    var term: Fts5Buffer;                 # Buffer containing previous term on page
+
+    var iPrevRowid: int = 0;              # Previous rowid written to current leaf
+    var bFirstRowidInDoclist: bool = false;   # True if next rowid is first in doclist
+    pub var bFirstRowidInPage: bool = false;  # True if next rowid is first in page
+    # TODO1: Can use (writer.pgidx.n==0) instead of bFirstTermInPage
+    var bFirstTermInPage: bool = true;    # True if next term will be first in leaf
+    pub var nLeafWritten: int = 0;        # Number of leaf pages written
+    var nEmpty: int = 0;                  # Number of contiguous term-less nodes
+
+    var aDlidx: list[Fts5DlidxWriter] = [];   # Array of Fts5DlidxWriter objects (C: also nDlidx)
+
+    # Values to insert into the %_idx table
+    var btterm: Fts5Buffer;               # Next term to insert into %_idx table
+    pub var iBtPage: int = 1;             # Page number corresponding to btterm
+
+    # C: fts5WriteInit
+    pub new(p: Fts5Index, iSegid: int) {
+        this.p = p;
+        this.iSegid = iSegid;
+        this.buf = Fts5Buffer();
+        this.pgidx = Fts5Buffer();
+        this.term = Fts5Buffer();
+        this.btterm = Fts5Buffer();
+        this.start();
+    }
+
+    safe modifier func start(): void {
+        let nBuffer = this.p.pConfig.pgsz + FTS5_DATA_PADDING;
+        this.aDlidx.push(Fts5DlidxWriter());
+
+        # Grow the two buffers to pgsz + padding bytes in size.
+        this.pgidx.size(nBuffer);
+        this.buf.size(nBuffer);
+
+        if (this.p.pIdxWriter == None) {
+            this.p.pIdxWriter = this.p.prepareStmt("INSERT INTO '%q'.'%q_idx'(segid,term,pgno) VALUES(?,?,?)",
+                                                   this.p.names());
+        }
+
+        if (this.p.rc == SQLITE_OK) {
+            # Initialize the 4-byte leaf-page header to 0x00.
+            put4(edits: this.buf.p, 0, 0);
+            this.buf.n = 4;
+
+            # Bind the current output segment id to the index-writer. This is an optimization over binding the same
+            # value over and over as rows are inserted into %_idx by the current writer.
+            match (this.p.pIdxWriter) {
+                Some(pStmt) => { bindInt64(pStmt, 1, this.iSegid); }
+                None => {}
+            }
+        }
+    }
+
+    # If bFlush, write dlidx to disk.
+    # C: fts5WriteDlidxClear
+    safe modifier func dlidxClear(bFlush: bool): void {
+        for (i in 0..this.aDlidx.len()) {
+            let pDlidx = this.aDlidx[i];
+            if (pDlidx.buf.n == 0) { break; }
+            if (bFlush) {
+                this.p.dataWrite(dlidxRowid(this.iSegid, i, pDlidx.pgno), pDlidx.buf.p, pDlidx.buf.n);
+            }
+            pDlidx.buf.zero();
+            pDlidx.bPrevValid = false;
+        }
+    }
+
+    # If the current doclist-index accumulating in pWriter->aDlidx[] is large enough, flush it to disk and return 1.
+    # Otherwise discard it and return zero.
+    # C: fts5WriteFlushDlidx
+    safe modifier func flushDlidx(): bool {
+        # If there were FTS5_MIN_DLIDX_SIZE or more empty leaf pages written to the database, also write the
+        # doclist-index to disk.
+        let bFlag = this.aDlidx[0].buf.n > 0 && this.nEmpty >= FTS5_MIN_DLIDX_SIZE;
+        this.dlidxClear(bFlag);
+        this.nEmpty = 0;
+        return bFlag;
+    }
+
+    # This function is called whenever processing of the doclist for the last term on leaf page (pWriter->iBtPage) is
+    # completed.
+    #
+    # The doclist-index for that term is currently stored in-memory within the Fts5SegWriter.aDlidx[] array. If it is
+    # large enough, this function writes it out to disk. Or, if it is too small to bother with, discards it.
+    #
+    # Fts5SegWriter.btterm currently contains the first term on page iBtPage.
+    # C: fts5WriteFlushBtree
+    safe modifier func flushBtree(): void {
+        if (this.iBtPage == 0) { return; }
+        let bFlag = this.flushDlidx();
+
+        if (this.p.rc == SQLITE_OK) {
+            match (this.p.pIdxWriter) {
+                Some(pStmt) => {
+                    bindBlob64(pStmt, 2, Some(this.btterm.p), 0, this.btterm.n, xdelStatic());
+                    bindInt64(pStmt, 3, (if (bFlag) { 1 } else { 0 }) + (this.iBtPage << 1));
+                    step(pStmt);
+                    this.p.rc = reset(this.p.pIdxWriter);
+                    bindNull(pStmt, 2);
+                }
+                None => {}
+            }
+        }
+        this.iBtPage = 0;
+    }
+
+    # This is called once for each leaf page except the first that contains at least one term. Argument (nTerm/pTerm) is
+    # the split-key - a term that is larger than all terms written to earlier leaves, and equal to or smaller than the
+    # first term on the new leaf.
+    #
+    # If an error occurs, an error code is left in Fts5Index.rc. If an error has already occurred when this function is
+    # called, it is a no-op.
+    # C: fts5WriteBtreeTerm
+    safe modifier func btreeTerm(nTerm: int, pTerm: ByteBuf): void {
+        this.flushBtree();
+        if (this.p.rc == SQLITE_OK) {
+            this.btterm.setTo(nTerm, pTerm, 0);
+            this.iBtPage = this.pgno;
+        }
+    }
+
+    # This function is called when flushing a leaf page that contains no terms at all to disk.
+    # C: fts5WriteBtreeNoTerm
+    safe modifier func btreeNoTerm(): void {
+        # If there were no rowids on the leaf page either and the doclist-index has already been started, append an 0x00
+        # byte to it.
+        if (this.bFirstRowidInPage && this.aDlidx[0].buf.n > 0) { this.aDlidx[0].buf.appendVarint(0); }
+
+        # Increment the "number of sequential leaves without a term" counter.
+        this.nEmpty += 1;
+    }
+
+    # Rowid iRowid has just been appended to the current leaf page. It is the first on the page. This function appends
+    # an appropriate entry to the current doclist-index.
+    # C: fts5WriteDlidxAppend, fts5WriteDlidxGrow
+    pub safe modifier func dlidxAppend(iRowid: int): void {
+        var bDone = false;
+        var i = 0;
+        while (this.p.rc == SQLITE_OK && !bDone) {
+            var iVal = 0;
+            let pDlidx = this.aDlidx[i];
+
+            if (pDlidx.buf.n >= this.p.pConfig.pgsz) {
+                # The current doclist-index page is full. Write it to disk and push a copy of iRowid (which will become
+                # the first rowid on the next doclist-index leaf page) up into the next level of the b-tree hierarchy.
+                # If the node being flushed is currently the root node, also push its first rowid upwards.
+                putByte(edits: pDlidx.buf.p, 0, 0x01);   # Not the root node
+                this.p.dataWrite(dlidxRowid(this.iSegid, i, pDlidx.pgno), pDlidx.buf.p, pDlidx.buf.n);
+                while (this.aDlidx.len() < i + 2) { this.aDlidx.push(Fts5DlidxWriter()); }
+                let pUp = this.aDlidx[i + 1];
+                if (this.p.rc == SQLITE_OK && pUp.buf.n == 0) {
+                    let iFirst = dlidxExtractFirstRowid(pDlidx.buf);
+
+                    # This was the root node. Push its first rowid up to the new root.
+                    pUp.pgno = pDlidx.pgno;
+                    pUp.buf.appendVarint(0);
+                    pUp.buf.appendVarint(pDlidx.pgno);
+                    pUp.buf.appendVarint(iFirst);
+                    pUp.bPrevValid = true;
+                    pUp.iPrev = iFirst;
+                }
+
+                pDlidx.buf.zero();
+                pDlidx.bPrevValid = false;
+                pDlidx.pgno += 1;
+            } else {
+                bDone = true;
+            }
+
+            if (pDlidx.bPrevValid) {
+                iVal = sub64(iRowid, pDlidx.iPrev);
+            } else {
+                let iPgno = if (i == 0) { this.pgno } else { this.aDlidx[i - 1].pgno };
+                pDlidx.buf.appendVarint(if (bDone) { 0 } else { 1 });
+                pDlidx.buf.appendVarint(iPgno);
+                iVal = iRowid;
+            }
+
+            pDlidx.buf.appendVarint(iVal);
+            pDlidx.bPrevValid = true;
+            pDlidx.iPrev = iRowid;
+            i += 1;
+        }
+    }
+
+    # C: fts5WriteFlushLeaf
+    pub safe modifier func flushLeaf(): void {
+        # Set the szLeaf header field.
+        put2(edits: this.buf.p, 2, this.buf.n & 0xFFFF);
+
+        if (this.bFirstTermInPage) {
+            # No term was written to this page.
+            this.btreeNoTerm();
+        } else {
+            # Append the pgidx to the page buffer. Set the szLeaf header field.
+            this.buf.appendBlob(this.pgidx.n, this.pgidx.p, 0);
+        }
+
+        # Write the page out to disk
+        this.p.dataWrite(segmentRowid(this.iSegid, this.pgno), this.buf.p, this.buf.n);
+
+        # Initialize the next page.
+        this.pgidx.zero();
+        put4(edits: this.buf.p, 0, 0);
+        this.buf.n = 4;
+        this.iPrevPgidx = 0;
+        this.pgno += 1;
+
+        # Increase the leaves written counter
+        this.nLeafWritten += 1;
+
+        # The new leaf holds no terms or rowids
+        this.bFirstTermInPage = true;
+        this.bFirstRowidInPage = true;
+    }
+
+    # Append term pTerm/nTerm to the segment being written by the writer.
+    #
+    # If an error occurs, set the Fts5Index.rc error code. If an error has already occurred, this function is a no-op.
+    # C: fts5WriteAppendTerm
+    pub safe modifier func appendTerm(nTerm: int, pTerm: ByteBuf): void {
+        var nPrefix = 0;                  # Bytes of prefix compression for term
+        let nMin = if (this.term.n < nTerm) { this.term.n } else { nTerm };
+
+        # If the current leaf page is full, flush it to disk.
+        if (this.buf.n + this.pgidx.n + nTerm + 2 >= this.p.pConfig.pgsz) {
+            if (this.buf.n > 4) {
+                this.flushLeaf();
+                if (this.p.rc != SQLITE_OK) { return; }
+            }
+            this.buf.grow(nTerm + FTS5_DATA_PADDING);
+        }
+
+        # TODO1: Updating pgidx here.
+        this.pgidx.appendVarint(this.buf.n - this.iPrevPgidx);
+        this.iPrevPgidx = this.buf.n;
+
+        if (this.bFirstTermInPage) {
+            nPrefix = 0;
+            if (this.pgno != 1) {
+                # This is the first term on a leaf that is not the leftmost leaf in the segment b-tree. In this case it
+                # is necessary to add a term to the b-tree hierarchy that is (a) larger than the largest term already
+                # written to the segment and (b) smaller than or equal to this term. In other words, a prefix of
+                # (pTerm/nTerm) that is one byte longer than the longest prefix (pTerm/nTerm) shares with the previous
+                # term.
+                #
+                # Usually, the previous term is available in pPage->term. The exception is if this is the first term
+                # written in an incremental-merge step. In this case the previous term is not available, so just write a
+                # copy of (pTerm/nTerm) into the parent node. This is slightly inefficient, but still correct.
+                let n = if (this.term.n != 0) { 1 + prefixCompress(nMin, this.term.p, pTerm) } else { nTerm };
+                this.btreeTerm(n, pTerm);
+                if (this.p.rc != SQLITE_OK) { return; }
+            }
+        } else {
+            nPrefix = prefixCompress(nMin, this.term.p, pTerm);
+            this.buf.appendVarint(nPrefix);
+        }
+
+        # Append the number of bytes of new data, then the term data itself to the page.
+        this.buf.appendVarint(nTerm - nPrefix);
+        this.buf.appendBlob(nTerm - nPrefix, pTerm, nPrefix);
+
+        # Update the Fts5PageWriter.term field.
+        this.term.setTo(nTerm, pTerm, 0);
+        this.bFirstTermInPage = false;
+
+        this.bFirstRowidInPage = false;
+        this.bFirstRowidInDoclist = true;
+
+        this.aDlidx[0].pgno = this.pgno;
+    }
+
+    # Append a rowid and position-list size field to the writers output.
+    # C: fts5WriteAppendRowid
+    pub safe modifier func appendRowid(iRowid: int): void {
+        if (this.p.rc != SQLITE_OK) { return; }
+        if (this.buf.n + this.pgidx.n >= this.p.pConfig.pgsz) { this.flushLeaf(); }
+
+        # If this is to be the first rowid written to the page, set the rowid-pointer in the page-header. Also append a
+        # value to the dlidx buffer, in case a doclist-index is required.
+        if (this.bFirstRowidInPage) {
+            put2(edits: this.buf.p, 0, this.buf.n & 0xFFFF);
+            this.dlidxAppend(iRowid);
+        }
+
+        # Write the rowid.
+        if (this.bFirstRowidInDoclist || this.bFirstRowidInPage) {
+            this.buf.appendVarint(iRowid);
+        } else {
+            this.buf.appendVarint(sub64(iRowid, this.iPrevRowid));
+        }
+        this.iPrevRowid = iRowid;
+        this.bFirstRowidInDoclist = false;
+        this.bFirstRowidInPage = false;
+    }
+
+    # Append a part of a position list, a[off, off+n).
+    # C: fts5WriteAppendPoslistData, fts5MergeChunkCallback
+    pub safe modifier func chunk(a: ByteBuf, off0: int, n0: int): void {
+        var off = off0;
+        var n = n0;
+        let pgsz = this.p.pConfig.pgsz;
+        while (this.p.rc == SQLITE_OK && this.buf.n + this.pgidx.n + n >= pgsz) {
+            let nReq = pgsz - this.buf.n - this.pgidx.n;
+            var nCopy = 0;
+            while (nCopy < nReq) { nCopy += getVarint64(a, off + nCopy).0; }
+            this.buf.appendBlob(nCopy, a, off);
+            off += nCopy;
+            n -= nCopy;
+            this.flushLeaf();
+        }
+        if (n > 0) { this.buf.appendBlob(n, a, off); }
+    }
+
+    # Flush any data cached by the writer object to the database. The result is the number of leaf pages in b-tree, or
+    # -1 after an error.
+    # C: fts5WriteFinish
+    pub safe modifier func finish(): int {
+        if (this.p.rc != SQLITE_OK) { return -1; }
+        if (this.buf.n > 4) { this.flushLeaf(); }
+        let nLeaf = this.pgno - 1;
+        if (this.pgno > 1) { this.flushBtree(); }
+        return nLeaf;
+    }
+}
+
+# Return the size of the prefix, in bytes, that buffer (pNew/<length-unknown>) shares with buffer (pOld/nOld).
+#
+# Buffer (pNew/<length-unknown>) is guaranteed to be greater than buffer (pOld/nOld).
+# C: fts5PrefixCompress
+func prefixCompress(nOld: int, pOld: ByteBuf, pNew: ByteBuf): int {
+    var i = 0;
+    while (i < nOld && pOld.d[i] == pNew.d[i]) { i += 1; }
+    return i;
+}
+
+# C: fts5DlidxExtractFirstRowid
+func dlidxExtractFirstRowid(pBuf: Fts5Buffer): int {
+    let iOff = 1 + getVarint64(pBuf.p, 1).0;
+    return getVarint64(pBuf.p, iOff).1;
+}

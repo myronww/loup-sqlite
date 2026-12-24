@@ -1,0 +1,898 @@
+@mode(host.native)
+
+# Port of the part of fts5_index.c (SQLite 3.46.0) that iterates through the merged results of several segments:
+# Fts5Iter, which is also what sqlite3Fts5IndexQuery gives (Fts5IndexIter in fts5Int.h), and Fts5TokenDataIter.
+#
+# Not as in C: the output variables pData and nData are a buffer, an offset and a size. An iterator has no need to be
+# freed, but sqlite3Fts5IterClose also closes the reader of the index: iterClose.
+
+from sqlite.consts import (SQLITE_OK);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, Fts5PoslistReader, getVarint32, getVarint64, varintBits, varintValue);
+from sqlite.ext.fts5.data import (Fts5Data, Fts5Index, Fts5Structure, FTS5_CORRUPT, FTS5_MAIN_PREFIX, b8,
+                                  tombstoneRowid);
+from sqlite.ext.fts5.fts5int import (Fts5Colset, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE, FTS5INDEX_QUERY_DESC,
+                                     FTS5INDEX_QUERY_NOOUTPUT, FTS5INDEX_QUERY_SKIPEMPTY, FTS5INDEX_QUERY_SKIPHASH);
+from sqlite.ext.fts5.segiter import (Fts5SegIter);
+from sqlite.util.bytes import (ByteBuf, compare, get4, getBE);
+
+const LARGEST_INT64: int = 9223372036854775807;
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+
+# Values of Fts5Iter.eOut, for the function xSetOutputs of C
+const OUT_NOOP: int = 0;                  # C: fts5IterSetOutputs_Noop
+const OUT_NONE: int = 1;                  # C: fts5IterSetOutputs_None
+const OUT_NOCOLSET: int = 2;              # C: fts5IterSetOutputs_Nocolset
+const OUT_ZEROCOLSET: int = 3;            # C: fts5IterSetOutputs_ZeroColset
+const OUT_COL: int = 4;                   # C: fts5IterSetOutputs_Col
+const OUT_COL100: int = 5;                # C: fts5IterSetOutputs_Col100
+const OUT_FULL: int = 6;                  # C: fts5IterSetOutputs_Full
+
+# Usually, a tokendata=1 iterator (struct Fts5TokenDataIter) accumulates an array of these for each row it visits. Or,
+# for an iterator used by an "ORDER BY rank" query, it accumulates an array of these for the entire query.
+#
+# Each instance in the array indicates the iterator (and therefore term) associated with position iPos of rowid iRowid.
+# This is used by the xInstToken() API.
+# C: struct Fts5TokenDataMap
+class Fts5TokenDataMap {
+    pub var iRowid: int;                  # Row this token is located in
+    pub var iPos: int;                    # Position of token
+    pub var iIter: int;                   # Iterator token was read from
+
+    pub new(iRowid: int, iPos: int, iIter: int) {
+        this.iRowid = iRowid;
+        this.iPos = iPos;
+        this.iIter = iIter;
+    }
+}
+
+# An object used to supplement Fts5Iter for tokendata=1 iterators.
+# C: struct Fts5TokenDataIter
+pub class Fts5TokenDataIter {
+    pub var aMap: list[Fts5TokenDataMap] = [];
+    pub var apIter: list[Fts5Iter] = [];  # C: also nIter
+
+    pub new() {}
+}
+
+# Object for iterating through the merged results of one or more segments, visiting each term/rowid pair in the merged
+# data.
+#
+# nSeg is always a power of two greater than or equal to the number of segments that this object is merging data from.
+# Both the aSeg[] and aFirst[] arrays are sized at nSeg entries. The aSeg[] array is padded with zeroed objects - these
+# are handled as if they were iterators opened on empty segments.
+#
+# The results of comparing segments aSeg[N] and aSeg[N+1], where N is an even number, is stored in aFirst[(nSeg+N)/2].
+# The "result" of the comparison in this context is the index of the iterator that currently points to the smaller
+# term/rowid combination. Iterators at EOF are considered to be greater than all other iterators.
+#
+# aFirst[1] contains the index in aSeg[] of the iterator that points to the smallest key overall. aFirst[0] is unused.
+#
+# poslist:
+#   Used by sqlite3Fts5IterPoslist() when the poslist needs to be buffered. There is no way to tell if this is populated
+#   or not.
+#
+# pColset:
+#   If not NULL, points to an object containing a set of column indices. Only matches that occur in one of these columns
+#   will be returned.
+# C: struct Fts5Iter
+pub class Fts5Iter {
+    # C: struct Fts5IndexIter, the base class containing output vars
+    pub var iRowid: int = 0;
+    pub var pData: ByteBuf;               # The position list is pData[iData, iData+nData)
+    pub var iData: int = 0;
+    pub var nData: int = 0;
+    pub var bEof: bool = false;
+
+    pub var pTokenDataIter: Option[Fts5TokenDataIter] = None;
+    pub var pIndex: Fts5Index;            # Index that owns this iterator
+    var poslistBuf: Fts5Buffer;           # Buffer containing current poslist (C: poslist)
+    pub var pColset: Option[Fts5Colset] = None;   # Restrict matches to these columns
+    var eOut: int = OUT_NOOP;             # What sets output variables.
+
+    pub var nSeg: int = 2;                # Size of aSeg[] array
+    pub var bRev: bool = false;           # True to iterate in reverse order
+    pub var bSkipEmpty: bool = false;     # True to skip deleted entries
+
+    var iSwitchRowid: int = 0;            # Firstest rowid of other than aFirst[1]
+    var aFirst: list[int] = [];           # Current merge state (see above; C: Fts5CResult.iFirst)
+    var aTermEq: list[bool] = [];         # True if the terms are equal (C: Fts5CResult.bTermEq)
+    pub var aSeg: list[Fts5SegIter] = []; # Array of segment iterators
+
+    # C: fts5MultiIterAlloc
+    pub new(p: Fts5Index, nSeg: int) {
+        this.pIndex = p;
+        this.pData = ByteBuf(0);
+        this.poslistBuf = Fts5Buffer();
+        var nSlot = 2;                    # Power of two >= nSeg
+        while (nSlot < nSeg) { nSlot = nSlot * 2; }
+        this.nSeg = nSlot;
+        for (i in 0..nSlot) {
+            this.aSeg.push(Fts5SegIter(p));
+            this.aFirst.push(0);
+            this.aTermEq.push(false);
+        }
+    }
+
+    # The segment iterator that points to the smallest key.
+    # C: &pIter->aSeg[pIter->aFirst[1].iFirst]
+    pub func firstSeg(): Fts5SegIter { return this.aSeg[this.aFirst[1]]; }
+
+    # Return true if the iterator passed as the second argument currently points to a delete marker. A delete marker is
+    # an entry with a 0 byte position-list.
+    # C: fts5MultiIterIsEmpty
+    pub func isEmpty(): bool {
+        let pSeg = this.firstSeg();
+        return this.pIndex.rc == SQLITE_OK && pSeg.bLeaf && pSeg.nPos == 0;
+    }
+
+    # Do the comparison necessary to populate pIter->aFirst[iOut].
+    #
+    # If the returned value is non-zero, then it is the index of an entry in the pIter->aSeg[] array that is (a) not at
+    # EOF, and (b) pointing to a key that is a duplicate of another, higher priority, segment-iterator in the
+    # pSeg->aSeg[] array.
+    # C: fts5MultiIterDoCompare
+    safe modifier func doCompare(iOut: int): int {
+        var i1 = 0;                       # Index of left-hand Fts5SegIter
+        var i2 = 0;                       # Index of right-hand Fts5SegIter
+        var iRes = 0;
+        if (iOut >= this.nSeg / 2) {
+            i1 = (iOut - this.nSeg / 2) * 2;
+            i2 = i1 + 1;
+        } else {
+            i1 = this.aFirst[iOut * 2];
+            i2 = this.aFirst[iOut * 2 + 1];
+        }
+        let p1 = this.aSeg[i1];           # Left-hand Fts5SegIter
+        let p2 = this.aSeg[i2];           # Right-hand Fts5SegIter
+
+        this.aTermEq[iOut] = false;
+        if (!p1.bLeaf) {                  # If p1 is at EOF
+            iRes = i2;
+        } else if (!p2.bLeaf) {           # If p2 is at EOF
+            iRes = i1;
+        } else {
+            var res = bufferCompare(p1.term, p2.term);
+            if (res == 0) {
+                this.aTermEq[iOut] = true;
+                if (p1.iRowid == p2.iRowid) { return i2; }
+                res = if ((p1.iRowid > p2.iRowid) == this.bRev) { -1 } else { 1 };
+            }
+            iRes = if (res < 0) { i1 } else { i2 };
+        }
+        this.aFirst[iOut] = iRes;
+        return 0;
+    }
+
+    # iChanged is the index of sub-iterator just advanced, iMinset the minimum entry in aFirst[] to set.
+    # C: fts5MultiIterAdvanced
+    safe modifier func advanced(iChanged: int, iMinset: int): void {
+        var i = (this.nSeg + iChanged) / 2;
+        while (i >= iMinset && this.pIndex.rc == SQLITE_OK) {
+            let iEq = this.doCompare(i);
+            if (iEq != 0) {
+                this.aSeg[iEq].next();
+                i = this.nSeg + iEq;
+            }
+            i = i / 2;
+        }
+    }
+
+    # Sub-iterator iChanged of iterator pIter has just been advanced. It still points to the same term though - just a
+    # different rowid. This function attempts to update the contents of the pIter->aFirst[] accordingly. If it does so
+    # successfully, 0 is returned. Otherwise 1.
+    #
+    # If non-zero is returned, the caller should call fts5MultiIterAdvanced() on the iterator instead. That function
+    # does the same as this one, except that it deals with more complicated cases as well.
+    # C: fts5MultiIterAdvanceRowid
+    safe modifier func advanceRowid(iChanged: int): bool {
+        var iNew = iChanged;
+        var iNewRowid = this.aSeg[iChanged].iRowid;
+        if (iNewRowid == this.iSwitchRowid || (iNewRowid < this.iSwitchRowid) == this.bRev) {
+            var iOther = iChanged ^ 0x0001;
+            this.iSwitchRowid = if (this.bRev) { SMALLEST_INT64 } else { LARGEST_INT64 };
+            var i = (this.nSeg + iChanged) / 2;
+            while (true) {
+                if (this.aTermEq[i]) {
+                    let iOtherRowid = this.aSeg[iOther].iRowid;
+                    if (iNewRowid == iOtherRowid) {
+                        return true;
+                    } else if ((iOtherRowid > iNewRowid) == this.bRev) {
+                        this.iSwitchRowid = iOtherRowid;
+                        iNew = iOther;
+                        iNewRowid = iOtherRowid;
+                    } else if ((iOtherRowid > this.iSwitchRowid) == this.bRev) {
+                        this.iSwitchRowid = iOtherRowid;
+                    }
+                }
+                this.aFirst[i] = iNew;
+                if (i == 1) { break; }
+                iOther = this.aFirst[i ^ 0x0001];
+                i = i / 2;
+            }
+        }
+        return false;
+    }
+
+    # Set the pIter->bEof variable based on the state of the sub-iterators.
+    # C: fts5MultiIterSetEof
+    safe modifier func setEofState(): void {
+        let pSeg = this.firstSeg();
+        this.bEof = !pSeg.bLeaf;
+        this.iSwitchRowid = pSeg.iRowid;
+    }
+
+    # Return true if the iterator passed as the only argument points to an segment entry for which there is a tombstone.
+    # Return false if there is no tombstone or if the iterator is already at EOF.
+    # C: fts5MultiIterIsDeleted
+    safe modifier func isDeleted(): bool {
+        let pSeg = this.firstSeg();
+        if (pSeg.pTombArray == None || !pSeg.bLeaf) { return false; }
+        match (pSeg.pTombArray) {
+            Some(pA0) => {
+                let pArray = pA0;
+                # Figure out which page the rowid might be present on.
+                let nTomb = pArray.apTombstone.len();
+                let iPg = (varintValue(pSeg.iRowid) % (nTomb as uint64)) as int;
+
+                # If tombstone hash page iPg has not yet been loaded from the database, load it now.
+                if (pArray.apTombstone[iPg] == None) {
+                    pArray.apTombstone[iPg] = this.pIndex.dataRead(tombstoneRowid(pSeg.iSegid, iPg));
+                }
+                match (pArray.apTombstone[iPg]) {
+                    Some(pHash) => { return tombstoneQuery(pHash, nTomb, pSeg.iRowid); }
+                    None => { return false; }
+                }
+            }
+            None => { return false; }
+        }
+    }
+
+    # Move the iterator to the next entry.
+    #
+    # If an error occurs, an error code is left in Fts5Index.rc. It is not considered an error if the iterator reaches
+    # EOF, or if it is already at EOF when this function is called.
+    #
+    # If bFrom, advance at least as far as iFrom.
+    # C: fts5MultiIterNext
+    pub safe modifier func multiNext(bFrom: bool, iFrom: int): void {
+        var bUseFrom = bFrom;
+        while (this.pIndex.rc == SQLITE_OK) {
+            let iFirst = this.aFirst[1];
+            var bNewTerm = false;
+            var pSeg = this.aSeg[iFirst];
+            if (bUseFrom && pSeg.pDlidx != None) {
+                pSeg.nextFrom(iFrom);
+            } else {
+                bNewTerm = pSeg.next();
+            }
+
+            if (!pSeg.bLeaf || bNewTerm || this.advanceRowid(iFirst)) {
+                this.advanced(iFirst, 1);
+                this.setEofState();
+                if (!this.firstSeg().bLeaf) { return; }
+            }
+            pSeg = this.firstSeg();
+
+            if ((!this.bSkipEmpty || pSeg.nPos != 0) && !this.isDeleted()) {
+                this.setOutputs(pSeg);
+                return;
+            }
+            bUseFrom = false;
+        }
+    }
+
+    # As multiNext, for an iterator with bSkipEmpty, but the output variables are not set. The result is true if this
+    # *might* be a new term.
+    # C: fts5MultiIterNext2
+    pub safe modifier func multiNext2(): bool {
+        var bNew = false;
+        while (this.pIndex.rc == SQLITE_OK) {
+            let iFirst = this.aFirst[1];
+            let pSeg = this.aSeg[iFirst];
+            let bNewTerm = pSeg.next();
+            if (!pSeg.bLeaf || bNewTerm || this.advanceRowid(iFirst)) {
+                this.advanced(iFirst, 1);
+                this.setEofState();
+                bNew = true;
+            }
+            if (!this.isEmpty() && !this.isDeleted()) { break; }
+        }
+        return bNew;
+    }
+
+    # Position list pPos[iPos, iPos+nPos) is filtered according to pColset (which must be non-NULL): this sets pData
+    # and nData to the new position list. If memory is required for the new position list, use buffer poslist. Or, if
+    # the new position list is a contiguous subset of the input, set pData/nData to point directly to it.
+    # C: fts5IndexExtractColset
+    safe modifier func extractColset(aiCol: list[int], pPos: ByteBuf, iPos: int, nPos: int): void {
+        var p = iPos;
+        var aCopy = p;
+        let pEnd = iPos + nPos;           # One byte past end of position list
+        var i = 0;
+        var iCurrent = 0;
+        while (true) {
+            while (aiCol[i] < iCurrent) {
+                i += 1;
+                if (i == aiCol.len()) {
+                    this.outputBuffer();
+                    return;
+                }
+            }
+
+            # Advance pointer p until it points to pEnd or an 0x01 byte that is not part of a varint
+            while (p < pEnd && b8(pPos, p) != 0x01) {
+                while ((b8(pPos, p) & 0x80) != 0) { p += 1; }
+                p += 1;
+            }
+
+            if (aiCol[i] == iCurrent) {
+                if (aiCol.len() == 1) {
+                    this.pData = pPos;
+                    this.iData = aCopy;
+                    this.nData = p - aCopy;
+                    return;
+                }
+                this.poslistBuf.appendBlob(p - aCopy, pPos, aCopy);
+            }
+            if (p >= pEnd) {
+                this.outputBuffer();
+                return;
+            }
+            aCopy = p;
+            p += 1;
+            let r = getVarint32(pPos, p);
+            p += r.0;
+            iCurrent = r.1;
+        }
+    }
+
+    safe modifier func outputBuffer(): void {
+        this.pData = this.poslistBuf.p;
+        this.iData = 0;
+        this.nData = this.poslistBuf.n;
+    }
+
+    # Set output variables.
+    # C: Fts5Iter.xSetOutputs
+    pub safe modifier func setOutputs(pSeg: Fts5SegIter): void {
+        match (this.eOut) {
+            OUT_NONE => {
+                # xSetOutputs callback used by detail=none tables.
+                this.iRowid = pSeg.iRowid;
+                this.nData = pSeg.nPos;
+            }
+            OUT_NOCOLSET => {
+                # xSetOutputs callback used by detail=full and detail=col tables when no column filters are specified.
+                this.iRowid = pSeg.iRowid;
+                if (pSeg.iLeafOffset + pSeg.nPos <= pSeg.pLeaf.szLeaf) {
+                    # All data is stored on the current page. Populate the output variables to point into the body of
+                    # the page object.
+                    this.nData = pSeg.nPos;
+                    this.pData = pSeg.pLeaf.p;
+                    this.iData = pSeg.iLeafOffset;
+                } else {
+                    # The data is distributed over two or more pages. Copy it into the Fts5Iter.poslist buffer and then
+                    # set the output pointer to point to this buffer.
+                    this.setOutputsCol(pSeg);
+                    # C does not look how much was copied, which is more or less than this only if a page is corrupt.
+                    if (this.pIndex.rc == SQLITE_OK) {
+                        this.poslistBuf.size(pSeg.nPos);
+                        this.nData = pSeg.nPos;
+                    }
+                }
+            }
+            OUT_ZEROCOLSET => {
+                # xSetOutputs callback used when the Fts5Colset object has nCol==0 (match against no columns at all).
+                this.nData = 0;
+            }
+            OUT_COL => { this.setOutputsCol(pSeg); }
+            OUT_COL100 => { this.setOutputsCol100(pSeg); }
+            OUT_FULL => {
+                # xSetOutputs callback used by detail=full when there is a column filter.
+                this.iRowid = pSeg.iRowid;
+                if (pSeg.iLeafOffset + pSeg.nPos <= pSeg.pLeaf.szLeaf) {
+                    # All data is stored on the current page. Populate the output variables to point into the body of
+                    # the page object.
+                    match (this.pColset) {
+                        Some(pColset) => {
+                            this.poslistBuf.zero();
+                            this.extractColset(pColset.aiCol, pSeg.pLeaf.p, pSeg.iLeafOffset, pSeg.nPos);
+                        }
+                        None => {}
+                    }
+                } else {
+                    # The data is distributed over two or more pages. Copy it into the Fts5Iter.poslist buffer and then
+                    # set the output pointer to point to this buffer.
+                    this.setOutputsCol(pSeg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    # xSetOutputs callback used by detail=col when there is a column filter and there are 100 or more columns. Also
+    # called as a fallback from fts5IterSetOutputs_Col100 if the column-list spans more than one page.
+    # C: fts5IterSetOutputs_Col
+    safe modifier func setOutputsCol(p0: Fts5SegIter): void {
+        let pSeg = p0;
+        this.poslistBuf.zero();
+        pSeg.poslist(this.pColset, this.poslistBuf);
+        this.iRowid = pSeg.iRowid;
+        this.outputBuffer();
+    }
+
+    # xSetOutputs callback used when:
+    #
+    #   * detail=col,
+    #   * there is a column filter, and
+    #   * the table contains 100 or fewer columns.
+    #
+    # The last point is to ensure all column numbers are stored as single-byte varints.
+    # C: fts5IterSetOutputs_Col100
+    safe modifier func setOutputsCol100(pSeg: Fts5SegIter): void {
+        if (pSeg.iLeafOffset + pSeg.nPos > pSeg.pLeaf.szLeaf) {
+            this.setOutputsCol(pSeg);
+        } else {
+            match (this.pColset) {
+                Some(pColset) => {
+                    let p = pSeg.pLeaf.p;
+                    var a = pSeg.iLeafOffset;
+                    let pEnd = a + pSeg.nPos;
+                    var iPrev = 0;
+                    var i = 0;
+                    var iPrevOut = 0;
+                    this.poslistBuf.zero();
+                    this.iRowid = pSeg.iRowid;
+                    var more = true;
+                    while (more && a < pEnd) {
+                        iPrev += b8(p, a) - 2;
+                        a += 1;
+                        while (more && pColset.aiCol[i] < iPrev) {
+                            i += 1;
+                            if (i == pColset.aiCol.len()) { more = false; }
+                        }
+                        if (more && pColset.aiCol[i] == iPrev) {
+                            this.poslistBuf.grow(1);
+                            this.poslistBuf.put(((iPrev - iPrevOut) + 2) & 0xFF);
+                            iPrevOut = iPrev;
+                        }
+                    }
+                    this.outputBuffer();
+                }
+                None => {}
+            }
+        }
+    }
+
+    # C: fts5IterSetOutputCb
+    pub safe modifier func setOutputCb(): void {
+        if (this.pIndex.rc != SQLITE_OK) { return; }
+        let pConfig = this.pIndex.pConfig;
+        if (pConfig.eDetail == FTS5_DETAIL_NONE) {
+            this.eOut = OUT_NONE;
+            return;
+        }
+        match (this.pColset) {
+            None => { this.eOut = OUT_NOCOLSET; }
+            Some(pColset) => {
+                if (pColset.aiCol.len() == 0) {
+                    this.eOut = OUT_ZEROCOLSET;
+                } else if (pConfig.eDetail == FTS5_DETAIL_FULL) {
+                    this.eOut = OUT_FULL;
+                } else if (pConfig.nCol <= 100) {
+                    this.eOut = OUT_COL100;
+                } else {
+                    this.eOut = OUT_COL;
+                }
+            }
+        }
+    }
+
+    # All the component segment-iterators of pIter have been set up. This functions finishes setup for iterator pIter
+    # itself.
+    # C: fts5MultiIterFinishSetup
+    pub safe modifier func finishSetup(): void {
+        var iIter = this.nSeg - 1;
+        while (iIter > 0) {
+            let iEq = this.doCompare(iIter);
+            if (iEq != 0) {
+                if (this.pIndex.rc == SQLITE_OK) { this.aSeg[iEq].next(); }
+                this.advanced(iEq, iIter);
+            }
+            iIter -= 1;
+        }
+        this.setEofState();
+
+        if ((this.bSkipEmpty && this.isEmpty()) || this.isDeleted()) {
+            this.multiNext(false, 0);
+        } else if (!this.bEof) {
+            this.setOutputs(this.firstSeg());
+        }
+    }
+
+    # Initialize each of the component segment iterators, for the new iterator that multiIterNew makes.
+    safe modifier func openSegments(pStruct: Fts5Structure, flags: int, pTerm: ByteBuf, nTerm: int, iLevel: int,
+                                    nSeg: int): void {
+        var iIter = 0;
+        if (iLevel < 0) {
+            if (this.pIndex.pHash != None && (flags & FTS5INDEX_QUERY_SKIPHASH) == 0) {
+                # Add a segment iterator for the current contents of the hash table.
+                this.aSeg[iIter].hashInit(pTerm, nTerm, flags);
+                iIter += 1;
+            }
+            for (pLvl in pStruct.aLevel) {
+                var iSeg = pLvl.aSeg.len() - 1;
+                while (iSeg >= 0) {
+                    if (nTerm == 0) {
+                        this.aSeg[iIter].init(pLvl.aSeg[iSeg]);
+                    } else {
+                        this.aSeg[iIter].seekInit(pTerm, nTerm, flags, pLvl.aSeg[iSeg]);
+                    }
+                    iIter += 1;
+                    iSeg -= 1;
+                }
+            }
+        } else {
+            let pLvl = pStruct.aLevel[iLevel];
+            var iSeg = nSeg - 1;
+            while (iSeg >= 0) {
+                this.aSeg[iIter].init(pLvl.aSeg[iSeg]);
+                iIter += 1;
+                iSeg -= 1;
+            }
+        }
+    }
+
+    # C: a part of fts5MultiIterNew2
+    pub safe modifier func setSecondSeg(bDesc: bool): void {
+        if (this.aSeg[1].bLeaf) {
+            this.aFirst[1] = 1;
+            this.bRev = bDesc;
+        } else {
+            this.bEof = true;
+        }
+    }
+
+    # Return true if the iterator is at EOF or if an error has occurred. False otherwise.
+    # C: fts5MultiIterEof
+    pub func multiEof(): bool { return this.pIndex.rc != SQLITE_OK || this.bEof; }
+
+    # Return the rowid of the entry that the iterator currently points to. If the iterator points to EOF when this
+    # function is called the results are undefined.
+    # C: fts5MultiIterRowid
+    pub func multiRowid(): int { return this.firstSeg().iRowid; }
+
+    # Move the iterator to the next entry at or following iMatch.
+    # C: fts5MultiIterNextFrom
+    pub safe modifier func multiNextFrom(iMatch: int): void {
+        while (true) {
+            this.multiNext(true, iMatch);
+            if (this.multiEof()) { break; }
+            let iRowid = this.multiRowid();
+            if (!this.bRev && iRowid >= iMatch) { break; }
+            if (this.bRev && iRowid <= iMatch) { break; }
+        }
+    }
+
+    # Return the buffer containing the term associated with the entry that the iterator currently points to.
+    # C: fts5MultiIterTerm
+    pub func multiTerm(): Fts5Buffer {
+        let pSeg = this.firstSeg();
+        return pSeg.term;
+    }
+
+    # The iterator must be a tokendata=1 iterator (pIter->pTokenDataIter!=0). This function sets the iterator output
+    # variables (pIter->base.*) according to the contents of the current row.
+    # C: fts5IterSetOutputsTokendata
+    pub safe modifier func setOutputsTokendata(pT0: Fts5TokenDataIter): void {
+        let pT = pT0;
+        var nHit = 0;
+        var iRowid = SMALLEST_INT64;
+        var iMin = 0;
+
+        this.nData = 0;
+        this.pData = ByteBuf(0);
+        this.iData = 0;
+
+        for (ii in 0..pT.apIter.len()) {
+            let p = pT.apIter[ii];
+            if (!p.bEof) {
+                if (nHit == 0 || p.iRowid < iRowid) {
+                    iRowid = p.iRowid;
+                    nHit = 1;
+                    this.pData = p.pData;
+                    this.iData = p.iData;
+                    this.nData = p.nData;
+                    iMin = ii;
+                } else if (p.iRowid == iRowid) {
+                    nHit += 1;
+                }
+            }
+        }
+
+        if (nHit == 0) {
+            this.bEof = true;
+        } else {
+            let eDetail = this.pIndex.pConfig.eDetail;
+            this.bEof = false;
+            this.iRowid = iRowid;
+
+            if (nHit == 1 && eDetail == FTS5_DETAIL_FULL) {
+                pT.aMap.push(Fts5TokenDataMap(iRowid, -1, iMin));
+            } else if (nHit > 1 && eDetail != FTS5_DETAIL_NONE) {
+                var nByte = 0;
+                var iPrev = 0;
+                var aReader: list[Fts5PoslistReader] = [];
+                var aToIter: list[int] = [];
+
+                # Populate an iterator for each poslist that will be merged
+                for (ii in 0..pT.apIter.len()) {
+                    let p = pT.apIter[ii];
+                    if (iRowid == p.iRowid) {
+                        aToIter.push(ii);
+                        aReader.push(Fts5PoslistReader(p.pData, p.iData, p.nData));
+                        nByte += p.nData;
+                    }
+                }
+
+                # Ensure the output buffer is large enough
+                this.poslistBuf.n = 0;
+                this.poslistBuf.grow(nByte + nHit * 10);
+
+                while (true) {
+                    var iMinPos = LARGEST_INT64;
+
+                    # Find smallest position
+                    iMin = 0;
+                    for (ii in 0..aReader.len()) {
+                        if (!aReader[ii].bEof && aReader[ii].iPos < iMinPos) {
+                            iMinPos = aReader[ii].iPos;
+                            iMin = ii;
+                        }
+                    }
+
+                    # If all readers were at EOF, break out of the loop.
+                    if (iMinPos == LARGEST_INT64) { break; }
+
+                    this.poslistBuf.grow(20);
+                    iPrev = this.poslistBuf.poslistSafeAppend(iPrev, iMinPos);
+                    aReader[iMin].next();
+
+                    if (eDetail == FTS5_DETAIL_FULL) {
+                        pT.aMap.push(Fts5TokenDataMap(iRowid, iMinPos, aToIter[iMin]));
+                    }
+                }
+                this.outputBuffer();
+            }
+        }
+    }
+
+    # The iterator must be a tokendata=1 iterator (pIter->pTokenDataIter!=0). This function advances the iterator. If
+    # argument bFrom is false, then the iterator is advanced to the next entry. Or, if bFrom is true, it is advanced to
+    # the first entry with a rowid of iFrom or greater.
+    # C: fts5TokendataIterNext
+    safe modifier func tokendataNext(pT: Fts5TokenDataIter, bFrom: bool, iFrom: int): void {
+        for (p in pT.apIter) {
+            if (!p.bEof && (p.iRowid == this.iRowid || (bFrom && p.iRowid < iFrom))) {
+                p.multiNext(bFrom, iFrom);
+                while (bFrom && !p.bEof && p.iRowid < iFrom && this.pIndex.rc == SQLITE_OK) {
+                    p.multiNext(false, 0);
+                }
+            }
+        }
+        if (this.pIndex.rc == SQLITE_OK) { this.setOutputsTokendata(pT); }
+    }
+
+    # Move to the next matching rowid.
+    # C: sqlite3Fts5IterNext
+    pub safe modifier func iterNext(): int {
+        match (this.pTokenDataIter) {
+            Some(pT) => { this.tokendataNext(pT, false, 0); }
+            None => { this.multiNext(false, 0); }
+        }
+        return this.pIndex.takeRc();
+    }
+
+    # Move to the next matching term/rowid. Used by the fts5vocab module.
+    # C: sqlite3Fts5IterNextScan
+    pub safe modifier func iterNextScan(): int {
+        this.multiNext(false, 0);
+        if (this.pIndex.rc == SQLITE_OK) {
+            let pSeg = this.firstSeg();
+            if (pSeg.bLeaf && b8(pSeg.term.p, 0) != FTS5_MAIN_PREFIX) {
+                pSeg.setEof();
+                this.bEof = true;
+            }
+        }
+        return this.pIndex.takeRc();
+    }
+
+    # Move to the next matching rowid that occurs at or after iMatch. The definition of "at or after" depends on whether
+    # this iterator iterates in ascending or descending rowid order.
+    # C: sqlite3Fts5IterNextFrom
+    pub safe modifier func iterNextFrom(iMatch: int): int {
+        match (this.pTokenDataIter) {
+            Some(pT) => { this.tokendataNext(pT, true, iMatch); }
+            None => { this.multiNextFrom(iMatch); }
+        }
+        return this.pIndex.takeRc();
+    }
+
+    # This is used by xInstToken() to access the token at offset iOff, column iCol of row iRowid. The iterator must be a
+    # tokendata=1 iterator (pIter->pTokenDataIter!=0). The token is all but the first byte of the buffer.
+    # C: sqlite3Fts5IterToken
+    pub safe func iterToken(iRowid: int, iCol: int, iOff: int): Option[Fts5Buffer] {
+        match (this.pTokenDataIter) {
+            None => { return None; }
+            Some(pT) => {
+                let iPos = (iCol << 32) + iOff;
+                var i1 = 0;
+                var i2 = pT.aMap.len();
+                var iTest = 0;
+
+                while (i2 > i1) {
+                    iTest = (i1 + i2) / 2;
+                    let pMap = pT.aMap[iTest];
+                    if (pMap.iRowid < iRowid) {
+                        i1 = iTest + 1;
+                    } else if (pMap.iRowid > iRowid) {
+                        i2 = iTest;
+                    } else {
+                        if (pMap.iPos < iPos) {
+                            if (pMap.iPos < 0) { break; }
+                            i1 = iTest + 1;
+                        } else if (pMap.iPos > iPos) {
+                            i2 = iTest;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if (i2 > i1) { return Some(pT.apIter[pT.aMap[iTest].iIter].aSeg[0].term); }
+                return None;
+            }
+        }
+    }
+
+    # Clear any existing entries from the token-map associated with the iterator.
+    # C: sqlite3Fts5IndexIterClearTokendata
+    pub safe modifier func clearTokendata(): void {
+        match (this.pTokenDataIter) {
+            Some(p0) => {
+                let pT = p0;
+                pT.aMap = [];
+            }
+            None => {}
+        }
+    }
+
+    # Set a token-mapping for the iterator. This is used in detail=column or detail=none mode when a token is requested
+    # using the xInstToken() API. In this case the caller tokenizers the current row and configures the token-mapping
+    # via multiple calls to this function.
+    # C: sqlite3Fts5IndexIterWriteTokendata
+    pub safe modifier func writeTokendata(pToken: ByteBuf, nToken: int, iRowid: int, iCol: int, iOff: int): int {
+        match (this.pTokenDataIter) {
+            Some(p0) => {
+                let pT = p0;
+                for (ii in 0..pT.apIter.len()) {
+                    let pTerm = pT.apIter[ii].aSeg[0].term;
+                    if (nToken == pTerm.n - 1 && compare(pToken, 0, pTerm.p, 1, nToken) == 0) {
+                        pT.aMap.push(Fts5TokenDataMap(iRowid, (iCol << 32) + iOff, ii));
+                        break;
+                    }
+                }
+            }
+            None => {}
+        }
+        return this.pIndex.takeRc();
+    }
+}
+
+# Close an iterator opened by an earlier call to sqlite3Fts5IndexQuery().
+# C: sqlite3Fts5IterClose
+pub safe func iterClose(pIter: Option[Fts5Iter]): void {
+    match (pIter) {
+        Some(p) => {
+            let pIndex = p.pIndex;
+            pIndex.closeReader();
+        }
+        None => {}
+    }
+}
+
+# Compare the contents of the two buffers using memcmp(). If one buffer is a prefix of the other, it is considered the
+# lesser.
+#
+# Return -ve if pLeft is smaller than pRight, 0 if they are equal or +ve if pRight is smaller than pLeft. In other
+# words:
+#
+#     res = *pLeft - *pRight
+# C: fts5BufferCompare
+pub func bufferCompare(pLeft: Fts5Buffer, pRight: Fts5Buffer): int {
+    let nCmp = if (pLeft.n < pRight.n) { pLeft.n } else { pRight.n };
+    let res = compare(pLeft.p, 0, pRight.p, 0, nCmp);
+    return if (res == 0) { pLeft.n - pRight.n } else { res };
+}
+
+# The key-size of a tombstone hash page, and the number of slots of it.
+# C: TOMBSTONE_KEYSIZE, TOMBSTONE_NSLOT
+pub func tombstoneKeysize(pPg: Fts5Data): int { return if (b8(pPg.p, 0) == 4) { 4 } else { 8 }; }
+pub func tombstoneNslot(pPg: Fts5Data): int {
+    return if (pPg.nn > 16) { (pPg.nn - 8) / tombstoneKeysize(pPg) } else { 1 };
+}
+
+# The rowid in slot iSlot of a tombstone hash page, 0 if it is empty.
+pub func tombstoneSlot(pPg: Fts5Data, szKey: int, iSlot: int): int {
+    if (szKey == 4) { return get4(pPg.p, 8 + iSlot * 4); }
+    return varintBits(getBE(pPg.p, 8 + iSlot * 8, 8));
+}
+
+# Query a single tombstone hash table for rowid iRowid. Return true if it is found or false otherwise. The tombstone
+# hash table is one of nHashTable tables.
+# C: fts5IndexTombstoneQuery
+func tombstoneQuery(pHash: Fts5Data, nHashTable: int, iRowid: int): bool {
+    let szKey = tombstoneKeysize(pHash);
+    let nSlot = tombstoneNslot(pHash);
+    var iSlot = ((varintValue(iRowid) / (nHashTable as uint64)) % (nSlot as uint64)) as int;
+    var nCollide = nSlot;
+    if (iRowid == 0) { return b8(pHash.p, 1) != 0; }
+    while (true) {
+        let iVal = tombstoneSlot(pHash, szKey, iSlot);
+        if (iVal == 0) { break; }
+        if (iVal == iRowid) { return true; }
+        if (nCollide == 0) { break; }
+        nCollide -= 1;
+        iSlot = (iSlot + 1) % nSlot;
+    }
+    return false;
+}
+
+# Allocate a new Fts5Iter object.
+#
+# The new object will be used to iterate through data in structure pStruct. If iLevel is -ve, then all data in all
+# segments is merged. Or, if iLevel is zero or greater, data from the first nSegment segments on level iLevel is
+# merged. The term to seek to is pTerm[0, nTerm), nTerm is 0 if there is none.
+#
+# The iterator initially points to the first term/rowid entry in the iterated data. There is none after an error, which
+# is in p.rc.
+# C: fts5MultiIterNew
+pub safe func multiIterNew(p: Fts5Index, pStruct: Fts5Structure, flags: int, pColset: Option[Fts5Colset],
+                           pTerm: ByteBuf, nTerm: int, iLevel: int, nSegment: int): Option[Fts5Iter] {
+    if (p.rc != SQLITE_OK) { return None; }
+
+    # Allocate space for the new multi-seg-iterator.
+    var nSeg = 0;                         # Number of segment-iters in use
+    if (iLevel < 0) {
+        nSeg = pStruct.nSegment;
+        if (p.pHash != None && (flags & FTS5INDEX_QUERY_SKIPHASH) == 0) { nSeg += 1; }
+    } else {
+        nSeg = pStruct.aLevel[iLevel].aSeg.len();
+        if (nSegment < nSeg) { nSeg = nSegment; }
+    }
+    let pNew = Fts5Iter(p, nSeg);
+    pNew.bRev = (flags & FTS5INDEX_QUERY_DESC) != 0;
+    pNew.bSkipEmpty = (flags & FTS5INDEX_QUERY_SKIPEMPTY) != 0;
+    pNew.pColset = pColset;
+    if ((flags & FTS5INDEX_QUERY_NOOUTPUT) == 0) { pNew.setOutputCb(); }
+
+    pNew.openSegments(pStruct, flags, pTerm, nTerm, iLevel, nSeg);
+
+    # If the above was successful, each component iterator now points to the first entry in its segment. In this case
+    # initialize the aFirst[] array. Or, if an error has occurred, free the iterator object and set the output variable
+    # to NULL.
+    if (p.rc != SQLITE_OK) { return None; }
+    pNew.finishSetup();
+    return Some(pNew);
+}
+
+# Create an Fts5Iter that iterates through the doclist provided as the second argument, if bDesc in descending rowid
+# order.
+# C: fts5MultiIterNew2
+pub safe func multiIterNew2(p: Fts5Index, pData: Fts5Data, bDesc: bool): Fts5Iter {
+    let pNew = Fts5Iter(p, 2);
+    let pIter = pNew.aSeg[1];
+    pIter.doclistInit(pData, bDesc);
+    pNew.setSecondSeg(bDesc);
+    return pNew;
+}

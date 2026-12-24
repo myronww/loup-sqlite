@@ -44,7 +44,8 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `ext/` | the extensions in shell.c: ext/misc, ext/intck | E30 |
 | `shell/` | shell.c; the program is `apps/sqlite3` | E30 |
 | `api/` | main.c, table.c, vdbeblob.c, backup.c, the automatic extensions of loadext.c, sqlite3_serialize (memdb.c), the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
-| `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
+| `ext/fts5/` | fts5.c, and its generated tables (`scripts/gen-fts5.py`; decision 0018) | E25 |
+| `ext/rtree/`, `ext/session/`, ... | the other extensions | E26 to E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the

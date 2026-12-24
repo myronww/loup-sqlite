@@ -1,0 +1,606 @@
+@mode(host.native)
+
+# Port of fts5_config.c (SQLite 3.46.0): the arguments of CREATE VIRTUAL TABLE, and the %_config table.
+#
+# A char* into a string is an offset in it here, -1 for NULL.
+
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.compile.vtab import (declareVtab);
+from sqlite.consts import (SQLITE_OK, SQLITE_ERROR, SQLITE_INTEGER, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts5.buffer import (isBareword);
+from sqlite.ext.fts5.fts5int import (Fts5Config, Fts5Global, FTS5_CONTENT_EXTERNAL, FTS5_CONTENT_NONE,
+                                     FTS5_CONTENT_NORMAL, FTS5_CURRENT_VERSION, FTS5_CURRENT_VERSION_SECUREDELETE,
+                                     FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE, FTS5_MAX_PREFIX_INDEXES,
+                                     FTS5_MAX_SEGMENT, FTS5_RANK_NAME, FTS5_ROWID_NAME, at, fts5Mprintf);
+from sqlite.ext.fts5.global import (getTokenizer);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnText, columnValue, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbemem import (Mem, valueNumericType);
+
+const FTS5_DEFAULT_PAGE_SIZE: int = 4050;
+const FTS5_DEFAULT_AUTOMERGE: int = 4;
+const FTS5_DEFAULT_USERMERGE: int = 4;
+const FTS5_DEFAULT_CRISISMERGE: int = 16;
+const FTS5_DEFAULT_HASHSIZE: int = 1024 * 1024;
+const FTS5_DEFAULT_DELETE_AUTOMERGE: int = 10;      # default 10%
+
+# Maximum allowed page size
+const FTS5_MAX_PAGE_SIZE: int = 64 * 1024;
+
+# An error message, or none.
+# C: char **pzErr
+class ErrOut {
+    pub var zErr: Option[list[uint8]] = None;
+
+    pub new() {}
+
+    # Sets the message, and returns SQLITE_ERROR.
+    pub safe modifier func fail(zFmt: string, args: list[PrintfArg]): int {
+        this.zErr = Some(fts5Mprintf(zFmt, args));
+        return SQLITE_ERROR;
+    }
+}
+
+# C: fts5_isopenquote
+func isOpenquote(x: int): bool { return x == 0x22 || x == 0x27 || x == 0x5B || x == 0x60; }
+
+# Argument p is the offset of a character of z. Return that of the first character from there on that is not a
+# white-space character.
+# C: fts5ConfigSkipWhitespace
+func skipWhitespace(z: list[uint8], p0: int): int {
+    var p = p0;
+    if (p >= 0) {
+        while (at(z, p) == 0x20) { p += 1; }
+    }
+    return p;
+}
+
+# Argument p is the offset of a character of z. Return that of the first character from there on that is not a
+# "bareword" character. -1 if there is no bareword.
+# C: fts5ConfigSkipBareword
+func skipBareword(z: list[uint8], pIn: int): int {
+    var p = pIn;
+    while (isBareword(at(z, p))) { p += 1; }
+    return if (p == pIn) { -1 } else { p };
+}
+
+func isDigit(a: int): bool { return a >= 0x30 && a <= 0x39; }
+
+func isXdigit(a: int): bool {
+    return (a >= 0x61 && a <= 0x66) || (a >= 0x41 && a <= 0x46) || isDigit(a);
+}
+
+# The end of the SQL literal that starts at pIn, -1 if there is none.
+# C: fts5ConfigSkipLiteral
+func skipLiteral(z: list[uint8], pIn: int): int {
+    var p = pIn;
+    let c = at(z, p);
+    if (c == 0x6E || c == 0x4E) {
+        # null
+        return if (strNICmp(textBytes("null"), z[p : ], 4) == 0) { p + 4 } else { -1 };
+    }
+    if (c == 0x78 || c == 0x58) {
+        # x'...'
+        p += 1;
+        if (at(z, p) != 0x27) { return -1; }
+        p += 1;
+        while (isXdigit(at(z, p))) { p += 1; }
+        return if (at(z, p) == 0x27 && (p - pIn) % 2 == 0) { p + 1 } else { -1 };
+    }
+    if (c == 0x27) {
+        p += 1;
+        while (true) {
+            if (at(z, p) == 0x27) {
+                p += 1;
+                if (at(z, p) != 0x27) { return p; }
+            }
+            p += 1;
+            if (at(z, p) == 0) { return -1; }
+        }
+    }
+    # maybe a number
+    if (c == 0x2B || c == 0x2D) { p += 1; }
+    while (isDigit(at(z, p))) { p += 1; }
+    # At this point, if the literal was an integer, the parse is finished. Or, if it is a floating point value, it may
+    # continue with either a decimal point or an 'E' character.
+    if (at(z, p) == 0x2E && isDigit(at(z, p + 1))) {
+        p += 2;
+        while (isDigit(at(z, p))) { p += 1; }
+    }
+    return if (p == pIn) { -1 } else { p };
+}
+
+# The first character of the string z is guaranteed to be an open-quote character (see function isOpenquote()).
+#
+# This function searches for the corresponding close-quote character within the string and dequotes the string: (the
+# dequoted string, the byte offset of the character immediately following the close-quote, or of the end of the string).
+# C: fts5Dequote
+func dequoteStr(z: list[uint8]): (list[uint8], int) {
+    var aOut: list[uint8] = [];
+    var iIn = 1;
+    # The close-quote character
+    let q = if (at(z, 0) == 0x5B) { 0x5D } else { at(z, 0) };
+    while (at(z, iIn) != 0) {
+        if (at(z, iIn) == q) {
+            if (at(z, iIn + 1) != q) {
+                # Character iIn was the close quote.
+                iIn += 1;
+                break;
+            } else {
+                # Character iIn and iIn+1 form an escaped quote character. Skip the input cursor past both and copy a
+                # single quote character to the output buffer.
+                iIn += 2;
+                aOut.push(q as uint8);
+            }
+        } else {
+            aOut.push(z[iIn]);
+            iIn += 1;
+        }
+    }
+    return (aOut, iIn);
+}
+
+# Convert an SQL-style quoted string into a normal string by removing the quote characters. If the input does not begin
+# with a quote character, then it is the result.
+#
+# Examples:
+#
+#     "abc"   becomes   abc
+#     'xyz'   becomes   xyz
+#     [pqr]   becomes   pqr
+#     `mno`   becomes   mno
+# C: sqlite3Fts5Dequote
+pub func fts5Dequote(z: list[uint8]): list[uint8] {
+    if (!isOpenquote(at(z, 0))) { return z; }
+    let r = dequoteStr(z);
+    return r.0;
+}
+
+# Parse a "special" CREATE VIRTUAL TABLE directive and update configuration object pConfig as appropriate.
+#
+# If successful, object pConfig is updated and SQLITE_OK returned. If an error occurs, an SQLite error code is returned
+# and an error message may be left in pErr.
+# C: fts5ConfigParseSpecial
+safe func parseSpecial(pGlobal: Fts5Global, pConfig0: Fts5Config, zCmd: list[uint8], zArg: list[uint8],
+                       pErr0: ErrOut): int {
+    let pConfig = pConfig0;
+    let pErr = pErr0;
+    let nCmd = zCmd.len();
+    # The options 0 and 1
+    let is01 = zArg.len() == 1 && (at(zArg, 0) == 0x30 || at(zArg, 0) == 0x31);
+    let bArg = at(zArg, 0) == 0x31;
+
+    if (strNICmp(textBytes("prefix"), zCmd, nCmd) == 0) {
+        var bFirst = true;
+        var p = 0;
+        while (true) {
+            var nPre = 0;
+            p = skipWhitespace(zArg, p);
+            if (!bFirst && at(zArg, p) == 0x2C) {
+                p = skipWhitespace(zArg, p + 1);
+            } else if (at(zArg, p) == 0) {
+                break;
+            }
+            if (!isDigit(at(zArg, p))) { return pErr.fail("malformed prefix=... directive", []); }
+            if (pConfig.aPrefix.len() == FTS5_MAX_PREFIX_INDEXES) {
+                return pErr.fail("too many prefix indexes (max %d)", [PrintfArg.Int(FTS5_MAX_PREFIX_INDEXES)]);
+            }
+            while (isDigit(at(zArg, p)) && nPre < 1000) {
+                nPre = nPre * 10 + (at(zArg, p) - 0x30);
+                p += 1;
+            }
+            if (nPre <= 0 || nPre >= 1000) { return pErr.fail("prefix length out of range (max 999)", []); }
+            pConfig.aPrefix.push(nPre);
+            bFirst = false;
+        }
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("tokenize"), zCmd, nCmd) == 0) {
+        if (pConfig.pTok != None) { return pErr.fail("multiple tokenize=... directives", []); }
+        var azArg: list[list[uint8]] = [];
+        var p = 0;
+        while (p >= 0 && at(zArg, p) != 0) {
+            let p2 = skipWhitespace(zArg, p);
+            p = if (at(zArg, p2) == 0x27) { skipLiteral(zArg, p2) } else { skipBareword(zArg, p2) };
+            if (p >= 0) {
+                azArg.push(fts5Dequote(zArg[p2 : p]));
+                p = skipWhitespace(zArg, p);
+            }
+        }
+        if (p < 0) { return pErr.fail("parse error in tokenize directive", []); }
+        let r = getTokenizer(pGlobal, azArg, pConfig);
+        pErr.zErr = r.1;
+        return r.0;
+    }
+
+    if (strNICmp(textBytes("content"), zCmd, nCmd) == 0) {
+        if (pConfig.eContent != FTS5_CONTENT_NORMAL) { return pErr.fail("multiple content=... directives", []); }
+        if (zArg.len() > 0) {
+            pConfig.eContent = FTS5_CONTENT_EXTERNAL;
+            pConfig.zContent = Some(fts5Mprintf("%Q.%Q", [PrintfArg.Text(pConfig.zDb), PrintfArg.Text(zArg)]));
+        } else {
+            pConfig.eContent = FTS5_CONTENT_NONE;
+        }
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("contentless_delete"), zCmd, nCmd) == 0) {
+        if (!is01) { return pErr.fail("malformed contentless_delete=... directive", []); }
+        pConfig.bContentlessDelete = bArg;
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("content_rowid"), zCmd, nCmd) == 0) {
+        if (pConfig.zContentRowid != None) { return pErr.fail("multiple content_rowid=... directives", []); }
+        pConfig.zContentRowid = Some(zArg);
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("columnsize"), zCmd, nCmd) == 0) {
+        if (!is01) { return pErr.fail("malformed columnsize=... directive", []); }
+        pConfig.bColumnsize = bArg;
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("detail"), zCmd, nCmd) == 0) {
+        let eDetail = detailOf(zArg);
+        if (eDetail < 0) { return pErr.fail("malformed detail=... directive", []); }
+        pConfig.eDetail = eDetail;
+        return SQLITE_OK;
+    }
+
+    if (strNICmp(textBytes("tokendata"), zCmd, nCmd) == 0) {
+        if (!is01) { return pErr.fail("malformed tokendata=... directive", []); }
+        pConfig.bTokendata = bArg;
+        return SQLITE_OK;
+    }
+
+    return pErr.fail("unrecognized option: \"%.*s\"", [PrintfArg.Int(nCmd), PrintfArg.Text(zCmd)]);
+}
+
+# The FTS5_DETAIL value whose name starts with zEnum, -1 if there is none or more than one.
+# C: fts5ConfigSetEnum
+func detailOf(zEnum: list[uint8]): int {
+    let azName = ["none", "full", "columns"];
+    let aVal = [FTS5_DETAIL_NONE, FTS5_DETAIL_FULL, FTS5_DETAIL_COLUMNS];
+    var iVal = -1;
+    for (i in 0..3) {
+        if (strNICmp(textBytes(azName[i]), zEnum, zEnum.len()) == 0) {
+            if (iVal >= 0) { return -1; }
+            iVal = aVal[i];
+        }
+    }
+    return iVal;
+}
+
+# Gobble up the first bareword or quoted word from the input buffer z, at zIn: (the offset of the character immediately
+# following the last in the gobbled word, the dequoted word, whether it was quoted). The offset is -1 if there is none.
+# C: fts5ConfigGobbleWord
+func gobbleWord(z: list[uint8], zIn: int): (int, list[uint8], bool) {
+    let zWord = z[zIn : ];
+    if (isOpenquote(at(zWord, 0))) {
+        let r = dequoteStr(zWord);
+        return (zIn + r.1, r.0, true);
+    }
+    let n = skipBareword(zWord, 0);
+    if (n < 0) { return (-1, [], false); }
+    return (zIn + n, zWord[0 : n], false);
+}
+
+# C: fts5ConfigParseColumn
+safe func parseColumn(p0: Fts5Config, zCol: list[uint8], zArg: Option[list[uint8]], pErr0: ErrOut): int {
+    let p = p0;
+    let pErr = pErr0;
+    var bUnindexed = false;
+    if (strICmp(zCol, textBytes(FTS5_RANK_NAME)) == 0 || strICmp(zCol, textBytes(FTS5_ROWID_NAME)) == 0) {
+        return pErr.fail("reserved fts5 column name: %s", [PrintfArg.Text(zCol)]);
+    }
+    match (zArg) {
+        Some(z) => {
+            if (strICmp(z, textBytes("unindexed")) != 0) {
+                return pErr.fail("unrecognized column option: %s", [PrintfArg.Text(z)]);
+            }
+            bUnindexed = true;
+        }
+        None => {}
+    }
+    p.azCol.push(zCol);
+    p.abUnindexed.push(bUnindexed);
+    p.nCol += 1;
+    return SQLITE_OK;
+}
+
+# Populate the Fts5Config.zContentExprlist string.
+# C: fts5ConfigMakeExprlist
+safe func makeExprlist(p0: Fts5Config): void {
+    let p = p0;
+    var z = fts5Mprintf("T.%Q", [textArg(p.zContentRowid)]);
+    if (p.eContent != FTS5_CONTENT_NONE) {
+        for (i in 0..p.nCol) {
+            if (p.eContent == FTS5_CONTENT_EXTERNAL) {
+                z = fts5Mprintf("%s, T.%Q", [PrintfArg.Text(z), PrintfArg.Text(p.azCol[i])]);
+            } else {
+                z = fts5Mprintf("%s, T.c%d", [PrintfArg.Text(z), PrintfArg.Int(i)]);
+            }
+        }
+    }
+    p.zContentExprlist = z;
+}
+
+# The string arguments passed to the xCreate or xConnect method of the virtual table are azArg: (the return code, an
+# Fts5Config object that contains the results of parsing them, an error message).
+# C: sqlite3Fts5ConfigParse
+pub safe func configParse(pGlobal: Fts5Global, db: Sqlite3, azArg: list[list[uint8]]):
+        (int, Option[Fts5Config], Option[list[uint8]]) {
+    let pRet = Fts5Config(db);
+    let pErr = ErrOut();
+    var rc = SQLITE_OK;
+    pRet.zDb = azArg[1];
+    pRet.zName = azArg[2];
+    if (strICmp(pRet.zName, textBytes(FTS5_RANK_NAME)) == 0) {
+        rc = pErr.fail("reserved fts5 table name: %s", [PrintfArg.Text(pRet.zName)]);
+    }
+
+    var i = 3;
+    while (rc == SQLITE_OK && i < azArg.len()) {
+        let zOrig = azArg[i];
+        i += 1;
+        var zTwo: Option[list[uint8]] = None;
+        var bOption = false;
+
+        let rOne = gobbleWord(zOrig, 0);
+        let zOne = rOne.1;
+        var z = skipWhitespace(zOrig, rOne.0);
+        if (z >= 0 && at(zOrig, z) == 0x3D) {
+            bOption = true;
+            z = if (rOne.2) { -1 } else { z + 1 };
+        }
+        z = skipWhitespace(zOrig, z);
+        if (z >= 0 && at(zOrig, z) != 0) {
+            let rTwo = gobbleWord(zOrig, z);
+            z = rTwo.0;
+            if (z >= 0) {
+                zTwo = Some(rTwo.1);
+                if (at(zOrig, z) != 0) { z = -1; }
+            }
+        }
+
+        if (z < 0) {
+            rc = pErr.fail("parse error in \"%s\"", [PrintfArg.Text(zOrig)]);
+        } else if (bOption) {
+            var zVal: list[uint8] = [];
+            match (zTwo) {
+                Some(x) => { zVal = x; }
+                None => {}
+            }
+            rc = parseSpecial(pGlobal, pRet, zOne, zVal, pErr);
+        } else {
+            rc = parseColumn(pRet, zOne, zTwo, pErr);
+        }
+    }
+
+    # We only allow contentless_delete=1 if the table is indeed contentless.
+    if (rc == SQLITE_OK && pRet.bContentlessDelete && pRet.eContent != FTS5_CONTENT_NONE) {
+        rc = pErr.fail("contentless_delete=1 requires a contentless table", []);
+    }
+
+    # We only allow contentless_delete=1 if columnsize=0 is not present.
+    #
+    # This restriction may be removed at some point.
+    if (rc == SQLITE_OK && pRet.bContentlessDelete && !pRet.bColumnsize) {
+        rc = pErr.fail("contentless_delete=1 is incompatible with columnsize=0", []);
+    }
+
+    # If a tokenizer= option was successfully parsed, the tokenizer has already been allocated. Otherwise, allocate an
+    # instance of the default tokenizer (unicode61) now.
+    # C: fts5ConfigDefaultTokenizer
+    if (rc == SQLITE_OK && pRet.pTok == None) {
+        let r = getTokenizer(pGlobal, [], pRet);
+        rc = r.0;
+    }
+
+    # If no zContent option was specified, fill in the default values.
+    if (rc == SQLITE_OK && pRet.zContent == None) {
+        var zTail = "";
+        if (pRet.eContent == FTS5_CONTENT_NORMAL) {
+            zTail = "content";
+        } else if (pRet.bColumnsize) {
+            zTail = "docsize";
+        }
+        if (zTail != "") {
+            pRet.zContent = Some(fts5Mprintf("%Q.'%q_%s'", [PrintfArg.Text(pRet.zDb), PrintfArg.Text(pRet.zName),
+                                                          PrintfArg.Text(textBytes(zTail))]));
+        }
+    }
+
+    if (rc == SQLITE_OK && pRet.zContentRowid == None) { pRet.zContentRowid = Some(textBytes("rowid")); }
+
+    # Formulate the zContentExprlist text
+    if (rc != SQLITE_OK) { return (rc, None, pErr.zErr); }
+    makeExprlist(pRet);
+    return (rc, Some(pRet), pErr.zErr);
+}
+
+# Call sqlite3_declare_vtab() based on the contents of the configuration object passed as the only argument. Return
+# SQLITE_OK if successful, or an SQLite error code if an error occurs.
+# C: sqlite3Fts5ConfigDeclareVtab
+pub safe func configDeclareVtab(pConfig: Fts5Config): int {
+    var zSql = textBytes("CREATE TABLE x(");
+    for (i in 0..pConfig.nCol) {
+        let zSep = if (i == 0) { "" } else { ", " };
+        zSql = fts5Mprintf("%s%s%Q", [PrintfArg.Text(zSql), PrintfArg.Text(textBytes(zSep)),
+                                     PrintfArg.Text(pConfig.azCol[i])]);
+    }
+    zSql = fts5Mprintf("%s, %Q HIDDEN, %s HIDDEN)", [PrintfArg.Text(zSql), PrintfArg.Text(pConfig.zName),
+                                                     PrintfArg.Text(textBytes(FTS5_RANK_NAME))]);
+    return declareVtab(pConfig.db, zSql);
+}
+
+# Argument pIn is the offset of the first character in what is expected to be a comma-separated list of SQL literals
+# followed by a ')' character. If it actually is this, return the offset of the ')'. Otherwise, return -1 to indicate a
+# parse error.
+# C: fts5ConfigSkipArgs
+func skipArgs(z: list[uint8], pIn: int): int {
+    var p = pIn;
+    while (true) {
+        p = skipWhitespace(z, p);
+        p = skipLiteral(z, p);
+        p = skipWhitespace(z, p);
+        if (p < 0 || at(z, p) == 0x29) { return p; }
+        if (at(z, p) != 0x2C) { return -1; }
+        p += 1;
+    }
+    return -1;
+}
+
+# Parameter zIn contains a rank() function specification. The format of this is:
+#
+#   + Bareword (function name)
+#   + Open parenthesis - "("
+#   + Zero or more SQL literals in a comma separated list
+#   + Close parenthesis - ")"
+#
+# The result is None if it does not, or else the name of the function and its arguments.
+# C: sqlite3Fts5ConfigParseRank
+pub func configParseRank(zIn: Option[list[uint8]]): Option[(list[uint8], Option[list[uint8]])] {
+    match (zIn) {
+        None => { return None; }
+        Some(z) => {
+            let pRank = skipWhitespace(z, 0);
+            var p = skipBareword(z, pRank);
+            if (p < 0) { return None; }
+            let zRank = z[pRank : p];
+            p = skipWhitespace(z, p);
+            if (at(z, p) != 0x28) { return None; }
+            let pArgs = skipWhitespace(z, p + 1);
+            if (at(z, pArgs) == 0x29) { return Some((zRank, None)); }
+            p = skipArgs(z, pArgs);
+            if (p < 0) { return None; }
+            return Some((zRank, Some(z[pArgs : p])));
+        }
+    }
+}
+
+# The value of an integer option, iDflt if pVal is not an integer.
+safe func intOption(pVal0: Mem, iDflt: int): int {
+    let pVal = pVal0;
+    return if (valueNumericType(edits: pVal) == SQLITE_INTEGER) { valueInt(pVal) } else { iDflt };
+}
+
+# Sets the option zKey to pVal. False if there is no such option, or if it cannot have the value.
+# C: sqlite3Fts5ConfigSetValue, whose *pbBadkey is the opposite
+pub safe func configSetValue(pConfig0: Fts5Config, zKey: list[uint8], pVal: Mem): bool {
+    let pConfig = pConfig0;
+    if (strICmp(zKey, textBytes("pgsz")) == 0) {
+        let pgsz = intOption(pVal, 0);
+        if (pgsz < 32 || pgsz > FTS5_MAX_PAGE_SIZE) { return false; }
+        pConfig.pgsz = pgsz;
+    } else if (strICmp(zKey, textBytes("hashsize")) == 0) {
+        let nHashSize = intOption(pVal, -1);
+        if (nHashSize <= 0) { return false; }
+        pConfig.nHashSize = nHashSize;
+    } else if (strICmp(zKey, textBytes("automerge")) == 0) {
+        let nAutomerge = intOption(pVal, -1);
+        if (nAutomerge < 0 || nAutomerge > 64) { return false; }
+        pConfig.nAutomerge = if (nAutomerge == 1) { FTS5_DEFAULT_AUTOMERGE } else { nAutomerge };
+    } else if (strICmp(zKey, textBytes("usermerge")) == 0) {
+        let nUsermerge = intOption(pVal, -1);
+        if (nUsermerge < 2 || nUsermerge > 16) { return false; }
+        pConfig.nUsermerge = nUsermerge;
+    } else if (strICmp(zKey, textBytes("crisismerge")) == 0) {
+        var nCrisisMerge = intOption(pVal, -1);
+        if (nCrisisMerge < 0) { return false; }
+        if (nCrisisMerge <= 1) { nCrisisMerge = FTS5_DEFAULT_CRISISMERGE; }
+        if (nCrisisMerge >= FTS5_MAX_SEGMENT) { nCrisisMerge = FTS5_MAX_SEGMENT - 1; }
+        pConfig.nCrisisMerge = nCrisisMerge;
+    } else if (strICmp(zKey, textBytes("deletemerge")) == 0) {
+        # As in C, a value that is no integer sets the default, and is an error.
+        let pNum = pVal;
+        let isInt = valueNumericType(edits: pNum) == SQLITE_INTEGER;
+        var nVal = if (isInt) { valueInt(pNum) } else { -1 };
+        if (nVal < 0) { nVal = FTS5_DEFAULT_DELETE_AUTOMERGE; }
+        if (nVal > 100) { nVal = 0; }
+        pConfig.nDeleteMerge = nVal;
+        return isInt;
+    } else if (strICmp(zKey, textBytes("rank")) == 0) {
+        match (configParseRank(valueTextBytes(pVal))) {
+            Some(r) => {
+                pConfig.zRank = Some(r.0);
+                pConfig.zRankArgs = r.1;
+            }
+            None => { return false; }
+        }
+    } else if (strICmp(zKey, textBytes("secure-delete")) == 0) {
+        let bVal = intOption(pVal, -1);
+        if (bVal < 0) { return false; }
+        pConfig.bSecureDelete = bVal != 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+# Load the contents of the %_config table into memory.
+# C: sqlite3Fts5ConfigLoad
+pub safe func configLoad(pConfig0: Fts5Config, iCookie: int): int {
+    let pConfig = pConfig0;
+
+    # Set default values
+    pConfig.pgsz = FTS5_DEFAULT_PAGE_SIZE;
+    pConfig.nAutomerge = FTS5_DEFAULT_AUTOMERGE;
+    pConfig.nUsermerge = FTS5_DEFAULT_USERMERGE;
+    pConfig.nCrisisMerge = FTS5_DEFAULT_CRISISMERGE;
+    pConfig.nHashSize = FTS5_DEFAULT_HASHSIZE;
+    pConfig.nDeleteMerge = FTS5_DEFAULT_DELETE_AUTOMERGE;
+
+    let zSql = fts5Mprintf("SELECT k, v FROM %Q.'%q_config'", [PrintfArg.Text(pConfig.zDb),
+                                                              PrintfArg.Text(pConfig.zName)]);
+    let pOut = PrepareOut();
+    var rc = prepareV2(pConfig.db, fromList(zSql), 0, zSql.len(), pOut);
+    var iVersion = 0;
+    if (rc == SQLITE_OK) {
+        match (pOut.pStmt) {
+            Some(p) => {
+                while (step(p) == SQLITE_ROW) {
+                    var zK: list[uint8] = [];
+                    match (columnText(p, 0)) {
+                        Some(z) => { zK = z; }
+                        None => {}
+                    }
+                    let pVal = columnValue(p, 1);
+                    if (strICmp(zK, textBytes("version")) == 0) {
+                        iVersion = valueInt(pVal);
+                    } else {
+                        configSetValue(pConfig, zK, pVal);
+                    }
+                }
+            }
+            None => {}
+        }
+        rc = finalize(pOut.pStmt);
+    }
+
+    if (rc == SQLITE_OK && iVersion != FTS5_CURRENT_VERSION && iVersion != FTS5_CURRENT_VERSION_SECUREDELETE) {
+        rc = SQLITE_ERROR;
+        match (pConfig.pVtabErr) {
+            Some(pVtab0) => {
+                let pVtab = pVtab0;
+                pVtab.zErrMsg = Some(fts5Mprintf(
+                    "invalid fts5 file format (found %d, expected %d or %d) - run 'rebuild'",
+                    [PrintfArg.Int(iVersion), PrintfArg.Int(FTS5_CURRENT_VERSION),
+                     PrintfArg.Int(FTS5_CURRENT_VERSION_SECUREDELETE)]));
+            }
+            None => {}
+        }
+    } else {
+        pConfig.iVersion = iVersion;
+    }
+
+    if (rc == SQLITE_OK) { pConfig.iCookie = iCookie; }
+    return rc;
+}

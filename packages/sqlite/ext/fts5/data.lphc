@@ -1,0 +1,847 @@
+@mode(host.native)
+
+# Port of the first part of fts5_index.c (SQLite 3.46.0): the access to the %_data and %_idx tables, and the structure
+# record. sqlite.ext.fts5.segiter, .multiiter, .segwriter and .index are the other parts.
+#
+# Overview:
+#
+# The %_data table contains all the FTS indexes for an FTS5 virtual table. As well as the main term index, there may be
+# up to 31 prefix indexes. The format is similar to FTS3/4, except that:
+#
+#   * all segment b-tree leaf data is stored in fixed size page records (e.g. 1000 bytes). A single doclist may span
+#     multiple pages. Care is taken to ensure it is possible to iterate in either direction through the entries in a
+#     doclist, or to seek to a specific entry within a doclist, without loading it into memory.
+#
+#   * large doclists that span many pages have associated "doclist index" records that contain a copy of the first rowid
+#     on each page spanned by the doclist. This is used to speed up seek operations, and merges of large doclists with
+#     very small doclists.
+#
+#   * extra fields in the "structure record" record the state of ongoing incremental merge operations.
+#
+# The %_data table managed by this module,
+#
+#     CREATE TABLE %_data(id INTEGER PRIMARY KEY, block BLOB);
+#
+# , contains the following 6 types of records. See the comments surrounding the xxxRowid functions below for a
+# description of how %_data rowids are assigned to each fo them.
+#
+# 1. Structure Records:
+#
+#   The set of segments that make up an index - the index structure - are recorded in a single record within the %_data
+#   table. The record consists of a single 32-bit configuration cookie value followed by a list of SQLite varints.
+#
+#   If the structure record is a V2 record, the configuration cookie is followed by the following 4 bytes: [0xFF 0x00
+#   0x00 0x01].
+#
+#   Next, the record continues with three varints:
+#
+#     + number of levels,
+#     + total number of segments on all levels,
+#     + value of write counter.
+#
+#   Then, for each level from 0 to nMax:
+#
+#     + number of input segments in ongoing merge.
+#     + total number of segments in level.
+#     + for each segment from oldest to newest:
+#         + segment id (always > 0)
+#         + first leaf page number (often 1, always greater than 0)
+#         + final leaf page number
+#
+#      Then, for V2 structures only:
+#
+#         + lower origin counter value,
+#         + upper origin counter value,
+#         + the number of tombstone hash pages.
+#
+# 2. The Averages Record:
+#
+#   A single record within the %_data table. The data is a list of varints. The first value is the number of rows in the
+#   index. Then, for each column from left to right, the total number of tokens in the column for all rows of the table.
+#
+# 3. Segment leaves:
+#
+#   TERM/DOCLIST FORMAT:
+#
+#     Most of each segment leaf is taken up by term/doclist data. The general format of term/doclist, starting with the
+#     first term on the leaf page, is:
+#
+#         varint : size of first term
+#         blob:    first term data
+#         doclist: first doclist
+#         zero-or-more {
+#           varint:  number of bytes in common with previous term
+#           varint:  number of bytes of new term data (nNew)
+#           blob:    nNew bytes of new term data
+#           doclist: next doclist
+#         }
+#
+#     doclist format:
+#
+#         varint:  first rowid
+#         poslist: first poslist
+#         zero-or-more {
+#           varint:  rowid delta (always > 0)
+#           poslist: next poslist
+#         }
+#
+#     poslist format:
+#
+#         varint: size of poslist in bytes multiplied by 2, not including this field. Plus 1 if this entry carries the
+#                 "delete" flag.
+#         collist: collist for column 0
+#         zero-or-more {
+#           0x01 byte
+#           varint: column number (I)
+#           collist: collist for column I
+#         }
+#
+#     collist format:
+#
+#         varint: first offset + 2
+#         zero-or-more {
+#           varint: offset delta + 2
+#         }
+#
+#   PAGE FORMAT
+#
+#     Each leaf page begins with a 4-byte header containing 2 16-bit unsigned integer fields in big-endian format. They
+#     are:
+#
+#       * The byte offset of the first rowid on the page, if it exists and occurs before the first term (otherwise 0).
+#
+#       * The byte offset of the start of the page footer. If the page footer is 0 bytes in size, then this field is the
+#         same as the size of the leaf page in bytes.
+#
+#     The page footer consists of a single varint for each term located on the page. Each varint is the byte offset of
+#     the current term within the page, delta-compressed against the previous value. In other words, the first varint in
+#     the footer is the byte offset of the first term, the second is the byte offset of the second less that of the
+#     first, and so on.
+#
+#     The term/doclist format described above is accurate if the entire term/doclist data fits on a single leaf page. If
+#     this is not the case, the format is changed in two ways:
+#
+#       + if the first rowid on a page occurs before the first term, it is stored as a literal value:
+#
+#             varint:  first rowid
+#
+#       + the first term on each page is stored in the same way as the very first term of the segment:
+#
+#             varint : size of first term
+#             blob:    first term data
+#
+# 5. Segment doclist indexes:
+#
+#   Doclist indexes are themselves b-trees, however they usually consist of a single leaf record only. The format of
+#   each doclist index leaf page is:
+#
+#     * Flags byte. Bits are:
+#         0x01: Clear if leaf is also the root page, otherwise set.
+#
+#     * Page number of fts index leaf page. As a varint.
+#
+#     * First rowid on page indicated by previous field. As a varint.
+#
+#     * A list of varints, one for each subsequent termless page. A positive delta if the termless page contains at
+#       least one rowid, or an 0x00 byte otherwise.
+#
+#   Internal doclist index nodes are:
+#
+#     * Flags byte. Bits are:
+#         0x01: Clear for root page, otherwise set.
+#
+#     * Page number of first child page. As a varint.
+#
+#     * Copy of first rowid on page indicated by previous field. As a varint.
+#
+#     * A list of delta-encoded varints - the first rowid on each subsequent child page.
+#
+# 6. Tombstone Hash Page
+#
+#   These records are only ever present in contentless_delete=1 tables. There are zero or more of these associated with
+#   each segment. They are used to store the tombstone rowids for rows contained in the associated segments.
+#
+#   The set of nHashPg tombstone hash pages associated with a single segment together form a single hash table
+#   containing tombstone rowids. To find the page of the hash on which a key might be stored:
+#
+#       iPg = (rowid % nHashPg)
+#
+#   Then, within page iPg, which has nSlot slots:
+#
+#       iSlot = (rowid / nHashPg) % nSlot
+#
+#   Each tombstone hash page begins with an 8 byte header:
+#
+#     1-byte:  Key-size (the size in bytes of each slot). Either 4 or 8.
+#     1-byte:  rowid-0-tombstone flag. This flag is only valid on the first tombstone hash page for each segment
+#              (iPg=0). If set, the hash table contains rowid 0. If clear, it does not. Rowid 0 is handled specially.
+#     2-bytes: unused.
+#     4-bytes: Big-endian integer containing number of entries on page.
+#
+#   Following this are nSlot 4 or 8 byte slots (depending on the key-size in the first byte of the page header). The
+#   number of slots may be determined based on the size of the page record and the key-size:
+#
+#     nSlot = (nByte - 8) / key-size
+#
+# Not as in C: an Fts5Structure has no count of its references, and so there is no fts5StructureMakeWritable. Who
+# changes a structure has either taken it out of Fts5Index.pStruct first (structureInvalidate) or changes the one there
+# on purpose; a cursor that refers to a structure only asks whether it is still the current one, which is a question
+# about its id. A read behind the end of a corrupt record gives zeros, where C has the padding of its buffers.
+
+from sqlite.api.blob import (Incrblob, blobBytes, blobClose, blobOpen, blobRead, blobReopen);
+from sqlite.compile.prepare import (PrepareOut, prepareV3);
+from sqlite.consts import (SQLITE_ABORT, SQLITE_CORRUPT_VTAB, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK,
+                           SQLITE_PREPARE_NO_VTAB, SQLITE_PREPARE_PERSISTENT, SQLITE_ROW);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, getVarint32, getVarint64, varintValue);
+from sqlite.ext.fts5.config import (configLoad);
+from sqlite.ext.fts5.fts5int import (Fts5Config, FTS5_MAX_SEGMENT, add64, fts5Mprintf);
+from sqlite.ext.fts5.hash import (Fts5Hash);
+from sqlite.util.bytes import (ByteBuf, copy, fromList, get2, get4, put4, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, columnInt64);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+
+pub const FTS5_OPT_WORK_UNIT: int = 1000;     # Number of leaf pages per optimize step
+pub const FTS5_WORK_UNIT: int = 64;           # Number of leaf pages in unit of work
+pub const FTS5_MIN_DLIDX_SIZE: int = 4;       # Add dlidx if this many empty pages
+pub const FTS5_MAIN_PREFIX: int = 0x30;       # '0'
+pub const FTS5_MAX_LEVEL: int = 64;
+
+pub const FTS5_CORRUPT: int = SQLITE_CORRUPT_VTAB;
+
+# There are two versions of the format used for the structure record:
+#
+#   1. the legacy format, that may be read by all fts5 versions, and
+#
+#   2. the V2 format, which is used by contentless_delete=1 databases.
+#
+# Both begin with a 4-byte "configuration cookie" value. Then, a legacy format structure record contains a varint - the
+# number of levels in the structure. Whereas a V2 structure record contains the constant 4 bytes [0xff 0x00 0x00 0x01].
+# This is unambiguous as the value of a varint has to be at least 16256 to begin with "0xFF". And the default maximum
+# number of levels is 64.
+pub const FTS5_STRUCTURE_V2: int = 0xFF000001;
+
+# Rowids for the averages and structure records in the %_data table.
+pub const FTS5_AVERAGES_ROWID: int = 1;       # Rowid used for the averages record
+pub const FTS5_STRUCTURE_ROWID: int = 10;     # The structure record
+
+# The rowids used by segment leaves and dlidx leaves and nodes. All nodes and leaves are stored in the %_data table with
+# large positive rowids.
+#
+# Each segment has a unique non-zero 16-bit id.
+#
+# The rowid for each segment leaf is found by passing the segment id and the leaf page number to segmentRowid. Leaves
+# are numbered sequentially starting from 1.
+#
+# From the lowest bit on: 31 bits for the page number, 5 for the height of the dlidx tree, 1 for the doclist-index flag
+# and 16 for the segment id. (An id that has more bits is in a corrupt record.)
+# C: FTS5_SEGMENT_ROWID, FTS5_DLIDX_ROWID, FTS5_TOMBSTONE_ROWID
+pub func segmentRowid(segid: int, pgno: int): int { return ((segid & 0x3FFFFFF) << 37) + pgno; }
+pub func dlidxRowid(segid: int, height: int, pgno: int): int {
+    return ((segid & 0x3FFFFFF) << 37) + (1 << 36) + (height << 31) + pgno;
+}
+pub func tombstoneRowid(segid: int, ipg: int): int { return segmentRowid(segid + (1 << 16), ipg); }
+
+# Each time a blob is read from the %_data table, it is padded with this many zero bytes. This makes it easier to decode
+# the various record formats without overreading if the records are corrupt.
+pub const FTS5_DATA_ZERO_PADDING: int = 8;
+pub const FTS5_DATA_PADDING: int = 20;
+
+# C: struct Fts5Data
+pub class Fts5Data {
+    pub var p: ByteBuf;                   # Buffer containing record
+    pub var nn: int;                      # Size of record in bytes
+    pub var szLeaf: int;                  # Size of leaf without page-index
+
+    pub new(p: ByteBuf, nn: int, szLeaf: int) {
+        this.p = p;
+        this.nn = nn;
+        this.szLeaf = szLeaf;
+    }
+
+    # True if the leaf contains no terms, or false if it contains at least one term.
+    # C: fts5LeafIsTermless
+    pub func isTermless(): bool { return this.szLeaf >= this.nn; }
+
+    # C: fts5LeafFirstRowidOff
+    pub func firstRowidOff(): int { return get2(this.p, 0); }
+
+    # C: fts5LeafFirstTermOff
+    pub func firstTermOff(): int { return getVarint32(this.p, this.szLeaf).1; }
+}
+
+# The byte p[i], and 0 outside of the buffer.
+pub func b8(p: ByteBuf, i: int): int { return if (i < p.d.len() && i >= 0) { p.d[i] as int } else { 0 }; }
+
+# C: struct Fts5StructureSegment
+pub class Fts5StructureSegment {
+    pub var iSegid: int = 0;              # Segment id
+    pub var pgnoFirst: int = 0;           # First leaf page number in segment
+    pub var pgnoLast: int = 0;            # Last leaf page number in segment
+
+    # contentlessdelete=1 tables only:
+    pub var iOrigin1: int = 0;
+    pub var iOrigin2: int = 0;
+    pub var nPgTombstone: int = 0;        # Number of tombstone hash table pages
+    pub var nEntryTombstone: int = 0;     # Number of tombstone entries that "count"
+    pub var nEntry: int = 0;              # Number of rows in this segment
+
+    pub new() {}
+}
+
+# C: struct Fts5StructureLevel
+pub class Fts5StructureLevel {
+    pub var nMerge: int = 0;              # Number of segments in incr-merge
+    pub var aSeg: list[Fts5StructureSegment] = [];   # Array of segments. aSeg[0] is oldest. (C: also nSeg)
+
+    pub new() {}
+}
+
+# The contents of the "structure" record for each index are represented using an Fts5Structure record in memory. Which
+# uses instances of the other Fts5StructureXXX types as components.
+#
+# nOriginCntr:
+#   This value is set to non-zero for structure records created for contentlessdelete=1 tables only. In that case it
+#   represents the origin value to apply to the next top-level segment created.
+# C: struct Fts5Structure
+pub class Fts5Structure {
+    pub var id: int = 0;                  # Which one Fts5Index has read this is; 0 if none
+    pub var nWriteCounter: int = 0;       # Total leaves written to level 0
+    pub var nOriginCntr: int = 0;         # Origin value for next top-level segment
+    pub var nSegment: int = 0;            # Total segments in this structure
+    pub var aLevel: list[Fts5StructureLevel] = [];   # The levels in this index (C: also nLevel)
+
+    pub new() {}
+
+    # Deserialize the structure record currently stored in serialized form within buffer pData[0, nData) into this new
+    # object: (an SQLite error code, the configuration cookie value).
+    # C: fts5StructureDecode
+    pub safe modifier func decode(pData: ByteBuf, nData: int): (int, int) {
+        var rc = SQLITE_OK;
+        var i = 0;
+        var bStructureV2 = false;         # True for FTS5_STRUCTURE_V2
+        var nOriginCntr = 0;              # Largest origin value seen so far
+
+        # Grab the cookie value
+        let iCookie = signed32(get4(pData, 0));
+        i = 4;
+
+        # Check if this is a V2 structure record. Set bStructureV2 if it is.
+        if (get4(pData, i) == FTS5_STRUCTURE_V2) {
+            i += 4;
+            bStructureV2 = true;
+        }
+
+        # Read the total number of levels and segments from the start of the structure record.
+        var r = getVarint32(pData, i);
+        i += r.0;
+        let nLevel = r.1;
+        r = getVarint32(pData, i);
+        i += r.0;
+        var nSegment = r.1;
+        if (nLevel > FTS5_MAX_SEGMENT || nSegment > FTS5_MAX_SEGMENT) { return (FTS5_CORRUPT, iCookie); }
+        this.nSegment = nSegment;
+        r = getVarint64(pData, i);
+        i += r.0;
+        this.nWriteCounter = r.1;
+
+        for (iLvl in 0..nLevel) {
+            let pLvl = Fts5StructureLevel();
+            this.aLevel.push(pLvl);
+            var nTotal = 0;
+            if (i >= nData) { return (FTS5_CORRUPT, iCookie); }
+            r = getVarint32(pData, i);
+            i += r.0;
+            pLvl.nMerge = r.1;
+            r = getVarint32(pData, i);
+            i += r.0;
+            nTotal = r.1;
+            if (nTotal < pLvl.nMerge) { return (FTS5_CORRUPT, iCookie); }
+            # What C could not allocate
+            if (nTotal * 56 > 0x7FFFFF00) { return (SQLITE_NOMEM, iCookie); }
+            nSegment -= nTotal;
+            for (iSeg in 0..nTotal) {
+                if (i >= nData) { return (FTS5_CORRUPT, iCookie); }
+                let pSeg = Fts5StructureSegment();
+                pLvl.aSeg.push(pSeg);
+                r = getVarint32(pData, i);
+                i += r.0;
+                pSeg.iSegid = r.1;
+                r = getVarint32(pData, i);
+                i += r.0;
+                pSeg.pgnoFirst = r.1;
+                r = getVarint32(pData, i);
+                i += r.0;
+                pSeg.pgnoLast = r.1;
+                if (bStructureV2) {
+                    r = getVarint64(pData, i);
+                    i += r.0;
+                    pSeg.iOrigin1 = r.1;
+                    r = getVarint64(pData, i);
+                    i += r.0;
+                    pSeg.iOrigin2 = r.1;
+                    r = getVarint32(pData, i);
+                    i += r.0;
+                    pSeg.nPgTombstone = r.1;
+                    r = getVarint64(pData, i);
+                    i += r.0;
+                    pSeg.nEntryTombstone = r.1;
+                    r = getVarint64(pData, i);
+                    i += r.0;
+                    pSeg.nEntry = r.1;
+                    if (varintValue(pSeg.iOrigin2) > varintValue(nOriginCntr)) { nOriginCntr = pSeg.iOrigin2; }
+                }
+                if (pSeg.pgnoLast < pSeg.pgnoFirst) { return (FTS5_CORRUPT, iCookie); }
+            }
+            if (iLvl > 0 && this.aLevel[iLvl - 1].nMerge != 0 && nTotal == 0) { rc = FTS5_CORRUPT; }
+            if (iLvl == nLevel - 1 && pLvl.nMerge != 0) { rc = FTS5_CORRUPT; }
+            if (rc != SQLITE_OK) { return (rc, iCookie); }
+        }
+        if (nSegment != 0) { rc = FTS5_CORRUPT; }
+        if (bStructureV2) { this.nOriginCntr = add64(nOriginCntr, 1); }
+        return (rc, iCookie);
+    }
+
+    # Add a level to the aLevel[] array.
+    # C: fts5StructureAddLevel
+    pub safe modifier func addLevel(): void { this.aLevel.push(Fts5StructureLevel()); }
+
+    # Return a copy of index structure pStruct. Except, promote as many segments as possible to level iPromote.
+    # C: fts5StructurePromoteTo, fts5StructureExtendLevel
+    safe modifier func promoteTo(iPromote: int, szPromote: int): void {
+        let pOut = this.aLevel[iPromote];
+        if (pOut.nMerge != 0) { return; }
+        for (il in iPromote + 1..this.aLevel.len()) {
+            let pLvl = this.aLevel[il];
+            if (pLvl.nMerge != 0) { return; }
+            while (pLvl.aSeg.len() > 0) {
+                let pSeg = pLvl.aSeg[pLvl.aSeg.len() - 1];
+                if (segmentSize(pSeg) > szPromote) { return; }
+                pOut.aSeg = [pSeg] + pOut.aSeg;
+                pLvl.aSeg.pop();
+            }
+        }
+    }
+
+    # A new segment has just been written to level iLvl of the index structure. This function determines if any segments
+    # should be promoted as a result. Segments are promoted in two scenarios:
+    #
+    #   a) If the segment just written is smaller than one or more segments within the previous populated level, it is
+    #      promoted to the previous populated level.
+    #
+    #   b) If the segment just written is larger than the newest segment on the next populated level, then that segment,
+    #      and any other adjacent segments that are also smaller than the one just written, are promoted.
+    #
+    # If one or more segments are promoted, the structure object is updated to reflect this.
+    # C: fts5StructurePromote
+    pub safe modifier func promote(iLvl: int): void {
+        var iPromote = -1;
+        var szPromote = 0;                # Promote anything this size or smaller
+        let aSeg = this.aLevel[iLvl].aSeg;
+        if (aSeg.len() == 0) { return; }
+        let szSeg = segmentSize(aSeg[aSeg.len() - 1]);   # Size of segment just written
+
+        # Check for condition (a)
+        var iTst = iLvl - 1;
+        while (iTst >= 0 && this.aLevel[iTst].aSeg.len() == 0) { iTst -= 1; }
+        if (iTst >= 0) {
+            var szMax = 0;
+            for (pSeg in this.aLevel[iTst].aSeg) {
+                let sz = segmentSize(pSeg);
+                if (sz > szMax) { szMax = sz; }
+            }
+            if (szMax >= szSeg) {
+                # Condition (a) is true. Promote the newest segment on level iLvl to level iTst.
+                iPromote = iTst;
+                szPromote = szMax;
+            }
+        }
+
+        # If condition (a) is not met, assume (b) is true. StructurePromoteTo() is a no-op if it is not.
+        if (iPromote < 0) {
+            iPromote = iLvl;
+            szPromote = szSeg;
+        }
+        this.promoteTo(iPromote, szPromote);
+    }
+}
+
+# C: fts5SegmentSize
+func segmentSize(pSeg: Fts5StructureSegment): int { return 1 + pSeg.pgnoLast - pSeg.pgnoFirst; }
+
+func signed32(v: int): int { return if (v >= 0x80000000) { v - 0x100000000 } else { v }; }
+
+# One object per %_data table.
+#
+# nContentlessDelete:
+#   The number of contentless delete operations since the most recent call to fts5IndexFlush() or
+#   fts5IndexDiscardData(). This is tracked so that extra auto-merge work can be done by fts5IndexFlush() to account for
+#   the delete operations.
+# C: struct Fts5Index
+pub class Fts5Index {
+    pub var pConfig: Fts5Config;          # Virtual table configuration
+    pub var zDataTbl: list[uint8];        # Name of %_data table
+    pub var nWorkUnit: int = FTS5_WORK_UNIT;   # Leaf pages in a "unit" of work
+
+    # Variables related to the accumulation of tokens and doclists within the in-memory hash tables before they are
+    # flushed to disk.
+    pub var pHash: Option[Fts5Hash] = None;    # Hash table for in-memory data; its nByte is nPendingData
+    pub var iWriteRowid: int = 0;         # Rowid for current doc being written
+    pub var bDelete: bool = false;        # Current write is a delete
+    pub var nContentlessDelete: int = 0;  # Number of contentless delete ops
+    pub var nPendingRow: int = 0;         # Number of INSERT in hash table
+
+    # Error state.
+    pub var rc: int = SQLITE_OK;          # Current error code
+    pub var flushRc: int = SQLITE_OK;
+
+    # State used by the dataXXX() functions.
+    pub var pReader: Option[Incrblob] = None;      # RO incr-blob open on %_data table
+    pub var nRead: int = 0;                        # Total number of blocks read (C: sqlite3Fts5IndexReads)
+    var pWriter: Option[Vdbe] = None;              # "INSERT ... %_data VALUES(?,?)"
+    var pDeleter: Option[Vdbe] = None;             # "DELETE FROM %_data ... id>=? AND id<=?"
+    pub var pIdxWriter: Option[Vdbe] = None;       # "INSERT ... %_idx VALUES(?,?,?,?)"
+    var pIdxDeleter: Option[Vdbe] = None;          # "DELETE FROM %_idx WHERE segid=?"
+    pub var pIdxSelect: Option[Vdbe] = None;
+    pub var pIdxNextSelect: Option[Vdbe] = None;
+
+    pub var pDeleteFromIdx: Option[Vdbe] = None;
+
+    var pDataVersion: Option[Vdbe] = None;
+    pub var iStructVersion: int = 0;      # data_version when pStruct read
+    pub var pStruct: Option[Fts5Structure] = None;   # Current db structure (or NULL)
+    var nStruct: int = 0;                 # The last Fts5Structure.id
+
+    pub new(pConfig: Fts5Config) {
+        this.pConfig = pConfig;
+        this.zDataTbl = pConfig.zName + textBytes("_data");
+    }
+
+    # The error code, which is reset.
+    # C: fts5IndexReturn
+    pub safe modifier func takeRc(): int {
+        let rc = this.rc;
+        this.rc = SQLITE_OK;
+        return rc;
+    }
+
+    # C: Fts5Index.nPendingData
+    pub func nPendingData(): int {
+        match (this.pHash) {
+            Some(pHash) => { return pHash.nByte; }
+            None => { return 0; }
+        }
+    }
+
+    # Close the read-only blob handle, if it is open.
+    # C: sqlite3Fts5IndexCloseReader
+    pub safe modifier func closeReader(): void {
+        if (this.pReader != None) {
+            let pReader = this.pReader;
+            this.pReader = None;
+            blobClose(pReader);
+        }
+    }
+
+    # Retrieve a record from the %_data table.
+    #
+    # If an error occurs, NULL is returned and an error left in the Fts5Index object.
+    # C: fts5DataRead
+    pub safe modifier func dataRead(iRowid: int): Option[Fts5Data] {
+        if (this.rc != SQLITE_OK) { return None; }
+        var pRet: Option[Fts5Data] = None;
+        var rc = SQLITE_OK;
+        match (this.pReader) {
+            Some(pBlob) => {
+                # This call may return SQLITE_ABORT if there has been a savepoint rollback since it was last used. In
+                # this case a new blob handle is required.
+                this.pReader = None;
+                rc = blobReopen(pBlob, iRowid);
+                this.pReader = Some(pBlob);
+                if (rc != SQLITE_OK) { this.closeReader(); }
+                if (rc == SQLITE_ABORT) { rc = SQLITE_OK; }
+            }
+            None => {}
+        }
+
+        # If the blob handle is not open at this point, open it and seek to the requested entry.
+        if (this.pReader == None && rc == SQLITE_OK) {
+            let pConfig = this.pConfig;
+            let (rcO, pBlob) = blobOpen(pConfig.db, Some(pConfig.zDb), this.zDataTbl, textBytes("block"), iRowid,
+                                        false);
+            rc = rcO;
+            this.pReader = pBlob;
+        }
+
+        # If either of the sqlite3_blob_open() or sqlite3_blob_reopen() calls above returned SQLITE_ERROR, return
+        # SQLITE_CORRUPT_VTAB instead. All the reasons those functions might return SQLITE_ERROR - missing table,
+        # missing row, non-blob/text in block column - indicate backing store corruption.
+        if (rc == SQLITE_ERROR) { rc = FTS5_CORRUPT; }
+
+        if (rc == SQLITE_OK) {
+            match (this.pReader) {
+                Some(pBlob) => {
+                    let nByte = blobBytes(pBlob);
+                    let aOut = ByteBuf(nByte + FTS5_DATA_PADDING);
+                    rc = blobRead(pBlob, aOut, 0, nByte, 0);
+                    if (rc == SQLITE_OK) { pRet = Some(Fts5Data(aOut, nByte, get2(aOut, 2))); }
+                }
+                None => {}
+            }
+        }
+        this.rc = rc;
+        this.nRead += 1;
+        return pRet;
+    }
+
+    # C: fts5LeafRead
+    pub safe modifier func leafRead(iRowid: int): Option[Fts5Data] {
+        let pRet = this.dataRead(iRowid);
+        match (pRet) {
+            Some(p) => {
+                if (p.nn < 4 || p.szLeaf > p.nn) {
+                    this.rc = FTS5_CORRUPT;
+                    return None;
+                }
+            }
+            None => {}
+        }
+        return pRet;
+    }
+
+    # Prepares a statement on the tables, unless there has been an error.
+    # C: fts5IndexPrepareStmt
+    pub safe modifier func prepareStmt(zFmt: string, args: list[PrintfArg]): Option[Vdbe] {
+        if (this.rc != SQLITE_OK) { return None; }
+        let zSql = fts5Mprintf(zFmt, args);
+        let pOut = PrepareOut();
+        this.rc = prepareV3(this.pConfig.db, fromList(zSql), 0, zSql.len(),
+                            SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NO_VTAB, pOut);
+        return pOut.pStmt;
+    }
+
+    # The names of the database and of the table, the arguments of most statements.
+    pub safe func names(): list[PrintfArg] {
+        return [PrintfArg.Text(this.pConfig.zDb), PrintfArg.Text(this.pConfig.zName)];
+    }
+
+    # INSERT OR REPLACE a record into the %_data table.
+    # C: fts5DataWrite
+    pub safe modifier func dataWrite(iRowid: int, pData: ByteBuf, nData: int): void {
+        if (this.rc != SQLITE_OK) { return; }
+        if (this.pWriter == None) {
+            this.pWriter = this.prepareStmt("REPLACE INTO '%q'.'%q_data'(id, block) VALUES(?,?)", this.names());
+            if (this.rc != SQLITE_OK) { return; }
+        }
+        match (this.pWriter) {
+            Some(pWriter) => {
+                bindInt64(pWriter, 1, iRowid);
+                bindBlob64(pWriter, 2, Some(pData), 0, nData, xdelStatic());
+                step(pWriter);
+                this.rc = reset(this.pWriter);
+                bindNull(pWriter, 2);
+            }
+            None => {}
+        }
+    }
+
+    # Execute the following SQL:
+    #
+    #     DELETE FROM %_data WHERE id BETWEEN $iFirst AND $iLast
+    # C: fts5DataDelete
+    pub safe modifier func dataDelete(iFirst: int, iLast: int): void {
+        if (this.rc != SQLITE_OK) { return; }
+        if (this.pDeleter == None) {
+            this.pDeleter = this.prepareStmt("DELETE FROM '%q'.'%q_data' WHERE id>=? AND id<=?", this.names());
+            if (this.rc != SQLITE_OK) { return; }
+        }
+        match (this.pDeleter) {
+            Some(pDeleter) => {
+                bindInt64(pDeleter, 1, iFirst);
+                bindInt64(pDeleter, 2, iLast);
+                step(pDeleter);
+                this.rc = reset(this.pDeleter);
+            }
+            None => {}
+        }
+    }
+
+    # Remove all records associated with segment iSegid.
+    # C: fts5DataRemoveSegment
+    pub safe modifier func removeSegment(pSeg: Fts5StructureSegment): void {
+        let iSegid = pSeg.iSegid;
+        this.dataDelete(segmentRowid(iSegid, 0), segmentRowid(iSegid + 1, 0) - 1);
+        if (pSeg.nPgTombstone != 0) {
+            this.dataDelete(tombstoneRowid(iSegid, 0), tombstoneRowid(iSegid, pSeg.nPgTombstone - 1));
+        }
+        if (this.pIdxDeleter == None) {
+            this.pIdxDeleter = this.prepareStmt("DELETE FROM '%q'.'%q_idx' WHERE segid=?", this.names());
+        }
+        if (this.rc == SQLITE_OK) {
+            match (this.pIdxDeleter) {
+                Some(pDel) => {
+                    bindInt64(pDel, 1, iSegid);
+                    step(pDel);
+                    this.rc = reset(this.pIdxDeleter);
+                }
+                None => {}
+            }
+        }
+    }
+
+    # True if the structure with this id is the current one still.
+    # C: sqlite3Fts5StructureTest
+    pub func structureTest(id: int): int {
+        match (this.pStruct) {
+            Some(pStruct) => { return if (pStruct.id == id) { SQLITE_OK } else { SQLITE_ABORT }; }
+            None => { return SQLITE_ABORT; }
+        }
+    }
+
+    # The id of the current structure.
+    # C: sqlite3Fts5StructureRef
+    pub func structureId(): int {
+        match (this.pStruct) {
+            Some(pStruct) => { return pStruct.id; }
+            None => { return 0; }
+        }
+    }
+
+    # C: fts5StructureReadUncached
+    safe modifier func structureReadUncached(): Option[Fts5Structure] {
+        let pConfig = this.pConfig;
+        match (this.dataRead(FTS5_STRUCTURE_ROWID)) {
+            Some(pData) => {
+                let pRet = Fts5Structure();
+                let r = pRet.decode(pData.p, pData.nn);
+                this.rc = r.0;
+                if (this.rc == SQLITE_OK && (pConfig.pgsz == 0 || pConfig.iCookie != r.1)) {
+                    this.rc = configLoad(pConfig, r.1);
+                }
+                if (this.rc != SQLITE_OK) { return None; }
+                this.nStruct += 1;
+                pRet.id = this.nStruct;
+                return Some(pRet);
+            }
+            None => { return None; }
+        }
+    }
+
+    # C: fts5IndexDataVersion
+    pub safe modifier func dataVersion(): int {
+        var iVersion = 0;
+        if (this.rc == SQLITE_OK) {
+            if (this.pDataVersion == None) {
+                this.pDataVersion = this.prepareStmt("PRAGMA %Q.data_version", [PrintfArg.Text(this.pConfig.zDb)]);
+                if (this.rc != SQLITE_OK) { return 0; }
+            }
+            match (this.pDataVersion) {
+                Some(pStmt) => {
+                    if (step(pStmt) == SQLITE_ROW) { iVersion = columnInt64(pStmt, 0); }
+                    this.rc = reset(this.pDataVersion);
+                }
+                None => {}
+            }
+        }
+        return iVersion;
+    }
+
+    # Read, deserialize and return the structure record.
+    #
+    # If an error occurs, NULL is returned and an error code left in the Fts5Index handle. If an error has already
+    # occurred when this function is called, it is a no-op.
+    # C: fts5StructureRead
+    pub safe modifier func structureRead(): Option[Fts5Structure] {
+        if (this.pStruct == None) {
+            this.iStructVersion = this.dataVersion();
+            if (this.rc == SQLITE_OK) { this.pStruct = this.structureReadUncached(); }
+        }
+        if (this.rc != SQLITE_OK) { return None; }
+        return this.pStruct;
+    }
+
+    # C: fts5StructureInvalidate
+    pub safe modifier func structureInvalidate(): void { this.pStruct = None; }
+
+    # Serialize and store the "structure" record.
+    #
+    # If an error occurs, leave an error code in the Fts5Index object. If an error has already occurred, this function
+    # is a no-op.
+    # C: fts5StructureWrite
+    pub safe modifier func structureWrite(pStruct: Fts5Structure): void {
+        if (this.rc != SQLITE_OK) { return; }
+        let buf = Fts5Buffer();           # Buffer to serialize record into
+
+        # Append the current configuration cookie
+        let iCookie = if (this.pConfig.iCookie < 0) { 0 } else { this.pConfig.iCookie };
+        buf.size(4 + 4 + 9 + 9 + 9);
+        put4(edits: buf.p, 0, iCookie);
+        buf.n = 4;
+        if (pStruct.nOriginCntr > 0) {
+            put4(edits: buf.p, 4, FTS5_STRUCTURE_V2);
+            buf.n = 8;
+        }
+        buf.appendVarint(pStruct.aLevel.len());
+        buf.appendVarint(pStruct.nSegment);
+        buf.appendVarint(pStruct.nWriteCounter);
+
+        for (pLvl in pStruct.aLevel) {
+            buf.appendVarint(pLvl.nMerge);
+            buf.appendVarint(pLvl.aSeg.len());
+            for (pSeg in pLvl.aSeg) {
+                buf.appendVarint(pSeg.iSegid);
+                buf.appendVarint(pSeg.pgnoFirst);
+                buf.appendVarint(pSeg.pgnoLast);
+                if (pStruct.nOriginCntr > 0) {
+                    buf.appendVarint(pSeg.iOrigin1);
+                    buf.appendVarint(pSeg.iOrigin2);
+                    buf.appendVarint(pSeg.nPgTombstone);
+                    buf.appendVarint(pSeg.nEntryTombstone);
+                    buf.appendVarint(pSeg.nEntry);
+                }
+            }
+        }
+        this.dataWrite(FTS5_STRUCTURE_ROWID, buf.p, buf.n);
+    }
+
+    # Close a handle opened by an earlier call to sqlite3Fts5IndexOpen().
+    # C: sqlite3Fts5IndexClose
+    pub safe modifier func close(): void {
+        this.structureInvalidate();
+        finalize(this.pWriter);
+        finalize(this.pDeleter);
+        finalize(this.pIdxWriter);
+        finalize(this.pIdxDeleter);
+        finalize(this.pIdxSelect);
+        finalize(this.pIdxNextSelect);
+        finalize(this.pDataVersion);
+        finalize(this.pDeleteFromIdx);
+        this.pWriter = None;
+        this.pDeleter = None;
+        this.pIdxWriter = None;
+        this.pIdxDeleter = None;
+        this.pIdxSelect = None;
+        this.pIdxNextSelect = None;
+        this.pDataVersion = None;
+        this.pDeleteFromIdx = None;
+        this.pHash = None;
+    }
+
+    # Discard all data currently cached in the hash-tables.
+    # C: fts5IndexDiscardData
+    pub safe modifier func discardData(): void {
+        match (this.pHash) {
+            Some(p0) => {
+                let pHash = p0;
+                pHash.clear();
+                pHash.nByte = 0;
+                this.nPendingRow = 0;
+                this.flushRc = SQLITE_OK;
+            }
+            None => {}
+        }
+        this.nContentlessDelete = 0;
+    }
+}

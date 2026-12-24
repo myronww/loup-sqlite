@@ -1,0 +1,2377 @@
+@mode(host.native)
+
+# Port of fts5_index.c (SQLite 3.46.0): the part that merges segments, writes what is in the hash table to the disk,
+# answers queries, deletes from contentless_delete=1 tables and checks the integrity of the index. The first part of the
+# file is in sqlite.ext.fts5.data, .segiter, .multiiter and .segwriter.
+#
+# sqlite3Fts5CreateTable and fts5ExecPrintf, which this file calls, are here and not in sqlite.ext.fts5.storage, which
+# imports this one.
+#
+# Left out: what is for SQLITE_DEBUG, SQLITE_TEST and SQLITE_FTS5_DEBUG alone - the tests of terms and doclist indexes
+# in the integrity check, the functions fts5_decode, fts5_decode_none and fts5_rowid, the table fts5_structure - and so
+# sqlite3Fts5IndexInit, which does nothing without them; sqlite3Fts5IndexReads.
+#
+# Not as in C: the first argument of the functions, the index, is the object that the others are given by; where C
+# has an Fts5Index and a pointer to a structure of its own to change, there is just the structure. fts5DoSecureDelete
+# works on a copy of the page.
+
+from sqlite.api.blob import (blobClose, blobOpen, blobWrite);
+from sqlite.compile.prepare import (exec);
+from sqlite.consts import (SQLITE_FULL, SQLITE_OK, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, getVarint32, getVarint64, poslistNext64, putVarint64, varintValue);
+from sqlite.ext.fts5.data import (Fts5Data, Fts5Index, Fts5Structure, Fts5StructureLevel, Fts5StructureSegment,
+                                  FTS5_AVERAGES_ROWID, FTS5_CORRUPT, FTS5_DATA_PADDING, FTS5_DATA_ZERO_PADDING,
+                                  FTS5_MAIN_PREFIX, FTS5_MAX_LEVEL, FTS5_OPT_WORK_UNIT, FTS5_STRUCTURE_ROWID, b8,
+                                  segmentRowid, tombstoneRowid);
+from sqlite.ext.fts5.fts5int import (Fts5Colset, Fts5Config, FTS5_CURRENT_VERSION_SECUREDELETE, FTS5_DETAIL_NONE,
+                                     FTS5_MAX_SEGMENT, FTS5INDEX_QUERY_DESC, FTS5INDEX_QUERY_NOOUTPUT,
+                                     FTS5INDEX_QUERY_NOTOKENDATA, FTS5INDEX_QUERY_PREFIX, FTS5INDEX_QUERY_SCAN,
+                                     FTS5INDEX_QUERY_SCANONETERM, FTS5INDEX_QUERY_SKIPEMPTY,
+                                     FTS5INDEX_QUERY_SKIPHASH, add64, fts5Mprintf, mul64, pos2column, pos2offset,
+                                     sub64);
+from sqlite.ext.fts5.hash import (Fts5Hash);
+from sqlite.ext.fts5.multiiter import (Fts5Iter, Fts5TokenDataIter, bufferCompare, iterClose, multiIterNew,
+                                       multiIterNew2, tombstoneKeysize, tombstoneNslot, tombstoneSlot);
+from sqlite.ext.fts5.segiter import (Fts5DlidxIter, Fts5SegIter);
+from sqlite.ext.fts5.segwriter import (Fts5SegWriter);
+from sqlite.util.bytes import (ByteBuf, compare, copy, fill, fromList, get2, get4, move, put2, put4, putBE, putByte,
+                               textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnBlob, columnInt);
+
+func noRow(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }
+
+# C: fts5ExecPrintf (fts5_storage.c)
+pub safe func execPrintf(db: Sqlite3, zFormat: string, args: list[PrintfArg]): (int, Option[list[uint8]]) {
+    return exec(db, fts5Mprintf(zFormat, args), noRow, false);
+}
+
+# Create the shadow table named zPost, with definition zDefn. Return SQLITE_OK if successful, or an SQLite error code
+# otherwise.
+# C: sqlite3Fts5CreateTable (fts5_storage.c)
+pub safe func createTable(pConfig: Fts5Config, zPost: string, zDefn: list[uint8], bWithout: bool):
+        (int, Option[list[uint8]]) {
+    let (rc, zErr) = execPrintf(pConfig.db, "CREATE TABLE %Q.'%q_%q'(%s)%s", [
+        PrintfArg.Text(pConfig.zDb), PrintfArg.Text(pConfig.zName), PrintfArg.Text(textBytes(zPost)),
+        PrintfArg.Text(zDefn), PrintfArg.Text(textBytes(if (bWithout) { " WITHOUT ROWID" } else { "" }))]);
+    match (zErr) {
+        Some(z) => {
+            return (rc, Some(fts5Mprintf("fts5: error creating shadow table %q_%s: %s", [
+                PrintfArg.Text(pConfig.zName), PrintfArg.Text(textBytes(zPost)), PrintfArg.Text(z)])));
+        }
+        None => { return (rc, None); }
+    }
+}
+
+# Allocate a new segment-id for the structure pStruct. The new segment id must be between 1 and 65335 inclusive, and
+# must not be used by any currently existing segment. If a free segment id cannot be found, SQLITE_FULL is returned.
+#
+# If an error has already occurred, this function is a no-op. 0 is returned in this case.
+# C: fts5AllocateSegid
+safe func allocateSegid(p0: Fts5Index, pStruct: Fts5Structure): int {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return 0; }
+    if (pStruct.nSegment >= FTS5_MAX_SEGMENT) {
+        p.rc = SQLITE_FULL;
+        return 0;
+    }
+    var aUsed: list[bool] = [];
+    for (i in 0..FTS5_MAX_SEGMENT + 1) { aUsed.push(false); }
+    for (pLvl in pStruct.aLevel) {
+        for (pSeg in pLvl.aSeg) {
+            if (pSeg.iSegid <= FTS5_MAX_SEGMENT && pSeg.iSegid > 0) { aUsed[pSeg.iSegid] = true; }
+        }
+    }
+    var iSegid = 1;
+    while (aUsed[iSegid]) { iSegid += 1; }
+    return iSegid;
+}
+
+# Iterator pIter was used to iterate through the input segments of on an incremental merge operation. This function is
+# called if the incremental merge step has finished but the input has not been completely exhausted.
+# C: fts5TrimSegments
+safe func trimSegments(p0: Fts5Index, pIter: Fts5Iter): void {
+    let p = p0;
+    for (pS in pIter.aSeg) {
+        if (p.rc != SQLITE_OK) { return; }
+        match (pS.pSeg) {
+            None => {}
+            Some(pSeg0) => {
+                let pSeg = pSeg0;
+                if (!pS.bLeaf) {
+                    # All keys from this input segment have been transfered to the output. Set both the first and last
+                    # page-numbers to 0 to indicate that the segment is now empty.
+                    pSeg.pgnoLast = 0;
+                    pSeg.pgnoFirst = 0;
+                } else {
+                    let iOff = pS.iTermLeafOffset;   # Offset on new first leaf page
+                    let iId = pSeg.iSegid;
+                    let iLeafRowid = segmentRowid(iId, pS.iTermLeafPgno);
+                    match (p.leafRead(iLeafRowid)) {
+                        None => {}
+                        Some(pData) => {
+                            if (iOff > pData.szLeaf) {
+                                # This can occur if the pages that the segments occupy overlap - if a single page has
+                                # been assigned to more than one segment. In this case a prior iteration of this loop
+                                # may have corrupted the segment currently being trimmed.
+                                p.rc = FTS5_CORRUPT;
+                            } else {
+                                let buf = Fts5Buffer();
+                                buf.grow(pData.nn + 4);
+                                buf.n = 4;
+                                buf.appendVarint(pS.term.n);
+                                buf.appendBlob(pS.term.n, pS.term.p, 0);
+                                buf.appendBlob(pData.szLeaf - iOff, pData.p, iOff);
+                                # Set the szLeaf field
+                                put2(edits: buf.p, 2, buf.n & 0xFFFF);
+
+                                # Set up the new page-index array
+                                buf.appendVarint(4);
+                                if (pS.iLeafPgno == pS.iTermLeafPgno && pS.iEndofDoclist < pData.szLeaf
+                                    && pS.iPgidxOff <= pData.nn) {
+                                    let nDiff = pData.szLeaf - pS.iEndofDoclist;
+                                    buf.appendVarint(buf.n - 1 - nDiff - 4);
+                                    buf.appendBlob(pData.nn - pS.iPgidxOff, pData.p, pS.iPgidxOff);
+                                }
+
+                                pSeg.pgnoFirst = pS.iTermLeafPgno;
+                                p.dataDelete(segmentRowid(iId, 1), iLeafRowid);
+                                p.dataWrite(iLeafRowid, buf.p, buf.n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# Merges the segments of level iLvl, or goes on with that. If bRem, write up to nRem output leaves. The result is how
+# many of them are left.
+# C: fts5IndexMergeLevel
+safe func mergeLevel(p0: Fts5Index, pStruct0: Fts5Structure, iLvl: int, bRem: bool, nRem: int): int {
+    let p = p0;
+    let pStruct = pStruct0;
+    let pLvl = pStruct.aLevel[iLvl];
+    var nInput = 0;                       # Number of input segments
+    var writer: Fts5SegWriter;            # Writer object
+    var pSeg: Fts5StructureSegment;       # Output segment
+    let term = Fts5Buffer();
+    let eDetail = p.pConfig.eDetail;
+    var bTermWritten = false;             # True if current term already output
+
+    if (pLvl.nMerge != 0) {
+        let aOut = pStruct.aLevel[iLvl + 1].aSeg;
+        nInput = pLvl.nMerge;
+        pSeg = aOut[aOut.len() - 1];
+        writer = Fts5SegWriter(p, pSeg.iSegid);
+        writer.pgno = pSeg.pgnoLast + 1;
+        writer.iBtPage = 0;
+    } else {
+        let iSegid = allocateSegid(p, pStruct);
+
+        # Extend the Fts5Structure object as required to ensure the output segment exists.
+        if (iLvl == pStruct.aLevel.len() - 1) { pStruct.addLevel(); }
+        if (p.rc != SQLITE_OK) { return nRem; }
+        writer = Fts5SegWriter(p, iSegid);
+
+        # Add the new segment to the output level
+        pSeg = Fts5StructureSegment();
+        pStruct.aLevel[iLvl + 1].aSeg.push(pSeg);
+        pSeg.pgnoFirst = 1;
+        pSeg.iSegid = iSegid;
+        pStruct.nSegment += 1;
+
+        # Read input from all segments in the input level
+        nInput = pLvl.aSeg.len();
+
+        # Set the range of origins that will go into the output segment.
+        if (pStruct.nOriginCntr > 0) {
+            pSeg.iOrigin1 = pLvl.aSeg[0].iOrigin1;
+            pSeg.iOrigin2 = pLvl.aSeg[pLvl.aSeg.len() - 1].iOrigin2;
+        }
+    }
+    let pLvlOut = pStruct.aLevel[iLvl + 1];
+    let bOldest = pLvlOut.aSeg.len() == 1 && pStruct.aLevel.len() == iLvl + 2;   # True if the output segment is the
+                                                                                 # oldest
+
+    let pOpt = multiIterNew(p, pStruct, FTS5INDEX_QUERY_NOOUTPUT, None, ByteBuf(0), 0, iLvl, nInput);
+    match (pOpt) {
+        None => {}
+        Some(pIter0) => {
+            let pIter = pIter0;
+            while (!pIter.multiEof()) {
+                let pSegIter = pIter.firstSeg();
+                let pTerm = pSegIter.term;
+                if (pTerm.n != term.n || compare(pTerm.p, 0, term.p, 0, pTerm.n) != 0) {
+                    if (bRem && writer.nLeafWritten > nRem) { break; }
+                    term.setTo(pTerm.n, pTerm.p, 0);
+                    bTermWritten = false;
+                }
+
+                # Check for key annihilation.
+                if (pSegIter.nPos != 0 || (!bOldest && pSegIter.bDel)) {
+                    if (p.rc == SQLITE_OK && !bTermWritten) {
+                        # This is a new term. Append a term to the output segment.
+                        writer.appendTerm(pTerm.n, pTerm.p);
+                        bTermWritten = true;
+                    }
+
+                    # Append the rowid to the output
+                    # WRITEPOSLISTSIZE
+                    writer.appendRowid(pSegIter.iRowid);
+
+                    if (eDetail == FTS5_DETAIL_NONE) {
+                        if (pSegIter.bDel) {
+                            writer.buf.appendVarint(0);
+                            if (pSegIter.nPos > 0) { writer.buf.appendVarint(0); }
+                        }
+                    } else {
+                        # Append the position-list data to the output
+                        writer.buf.appendVarint(pSegIter.nPos * 2 + (if (pSegIter.bDel) { 1 } else { 0 }));
+                        pSegIter.chunkIterate(writer);
+                    }
+                }
+                pIter.multiNext(false, 0);
+            }
+        }
+    }
+
+    # Flush the last leaf page to disk. Set the output segment b-tree height and last leaf page number at the same time.
+    let nLeaf = writer.finish();
+    if (nLeaf >= 0) { pSeg.pgnoLast = nLeaf; }
+
+    var bEof = true;
+    match (pOpt) {
+        Some(pIter) => {
+            if (!pIter.multiEof()) {
+                bEof = false;
+                trimSegments(p, pIter);
+                pLvl.nMerge = nInput;
+            }
+        }
+        None => {}
+    }
+    if (bEof) {
+        # Remove the redundant segments from the %_data table
+        for (i in 0..nInput) {
+            let pOld = pLvl.aSeg[i];
+            pSeg.nEntry = add64(pSeg.nEntry, sub64(pOld.nEntry, pOld.nEntryTombstone));
+            p.removeSegment(pOld);
+        }
+
+        # Remove the redundant segments from the input level
+        pLvl.aSeg = pLvl.aSeg[nInput : pLvl.aSeg.len()];
+        pStruct.nSegment -= nInput;
+        pLvl.nMerge = 0;
+        if (pSeg.pgnoLast == 0) {
+            pLvlOut.aSeg.pop();
+            pStruct.nSegment -= 1;
+        }
+    }
+    return nRem - writer.nLeafWritten;
+}
+
+# If this is not a contentless_delete=1 table, or if the 'deletemerge' configuration option is set to 0, then this
+# function always returns -1. Otherwise, it searches the structure object passed as the second argument for a level
+# suitable for merging due to having a large number of tombstones in the tombstone hash. If one is found, its index is
+# returned. Otherwise, if there is no suitable level, -1.
+# C: fts5IndexFindDeleteMerge
+func findDeleteMerge(p: Fts5Index, pStruct: Fts5Structure): int {
+    let pConfig = p.pConfig;
+    var iRet = -1;
+    if (pConfig.bContentlessDelete && pConfig.nDeleteMerge > 0) {
+        var nBest = 0;
+        for (ii in 0..pStruct.aLevel.len()) {
+            var nEntry = 0;
+            var nTomb = 0;
+            for (pSeg in pStruct.aLevel[ii].aSeg) {
+                nEntry = add64(nEntry, pSeg.nEntry);
+                nTomb = add64(nTomb, pSeg.nEntryTombstone);
+            }
+            if (nEntry > 0) {
+                let nPercent = mul64(nTomb, 100) / nEntry;
+                if (nPercent >= pConfig.nDeleteMerge && nPercent > nBest) {
+                    iRet = ii;
+                    nBest = nPercent;
+                }
+            }
+        }
+    }
+    return iRet;
+}
+
+# Do up to nPg pages of automerge work on the index. nMin is the minimum number of segments to merge.
+#
+# Return true if any changes were actually made, or false otherwise.
+# C: fts5IndexMerge
+safe func mergeSegments(p: Fts5Index, pStruct0: Fts5Structure, nPg: int, nMin0: int): bool {
+    let pStruct = pStruct0;
+    var nMin = nMin0;
+    var nRem = nPg;
+    var bRet = false;
+    while (nRem > 0 && p.rc == SQLITE_OK) {
+        var iBestLvl = 0;                 # Level offering the most input segments
+        var nBest = 0;                    # Number of input segments on best level
+
+        # Set iBestLvl to the level to read input segments from. Or to -1 if there is no level suitable to merge
+        # segments from.
+        for (iLvl in 0..pStruct.aLevel.len()) {
+            let pLvl = pStruct.aLevel[iLvl];
+            if (pLvl.nMerge != 0) {
+                if (pLvl.nMerge > nBest) {
+                    iBestLvl = iLvl;
+                    nBest = nMin;
+                }
+                break;
+            }
+            if (pLvl.aSeg.len() > nBest) {
+                nBest = pLvl.aSeg.len();
+                iBestLvl = iLvl;
+            }
+        }
+        if (nBest < nMin) { iBestLvl = findDeleteMerge(p, pStruct); }
+
+        if (iBestLvl < 0) { break; }
+        bRet = true;
+        nRem = mergeLevel(p, pStruct, iBestLvl, true, nRem);
+        if (p.rc == SQLITE_OK && pStruct.aLevel[iBestLvl].nMerge == 0) { pStruct.promote(iBestLvl + 1); }
+
+        if (nMin == 1) { nMin = 2; }
+    }
+    return bRet;
+}
+
+# A total of nLeaf leaf pages of data has just been flushed to a level-0 segment. This function updates the
+# write-counter accordingly and, if necessary, performs incremental merge work.
+#
+# If an error occurs, set the Fts5Index.rc error code. If an error has already occurred, this function is a no-op.
+# C: fts5IndexAutomerge
+safe func automerge(p: Fts5Index, pStruct0: Fts5Structure, nLeaf: int): void {
+    let pStruct = pStruct0;
+    if (p.rc == SQLITE_OK && p.pConfig.nAutomerge > 0) {
+        # Update the write-counter. While doing so, set nWork.
+        let nWrite = pStruct.nWriteCounter;   # Initial value of write-counter
+        let nNew = add64(nWrite, nLeaf);
+        let nUnit = p.nWorkUnit as uint64;
+        # Number of work-quanta to perform
+        let nWork = ((varintValue(nNew) / nUnit) as int) - ((varintValue(nWrite) / nUnit) as int);
+        pStruct.nWriteCounter = nNew;
+        let nRem = p.nWorkUnit * nWork * pStruct.aLevel.len();   # Number of leaf pages left to write
+
+        mergeSegments(p, pStruct, nRem, p.pConfig.nAutomerge);
+    }
+}
+
+# C: fts5IndexCrisismerge
+safe func crisismerge(p: Fts5Index, pStruct0: Fts5Structure): void {
+    let pStruct = pStruct0;
+    let nCrisis = p.pConfig.nCrisisMerge;
+    if (pStruct.aLevel.len() > 0) {
+        var iLvl = 0;
+        while (p.rc == SQLITE_OK && pStruct.aLevel[iLvl].aSeg.len() >= nCrisis) {
+            mergeLevel(p, pStruct, iLvl, false, 0);
+            if (p.rc == SQLITE_OK) { pStruct.promote(iLvl + 1); }
+            iLvl += 1;
+        }
+    }
+}
+
+# Buffer aBuf[] contains a list of varints from off on, all small enough to fit in a 32-bit integer. Return the size of
+# the largest prefix of this list nMax bytes or less in size.
+# C: fts5PoslistPrefix
+func poslistPrefix(aBuf: ByteBuf, off: int, nMax: int): int {
+    var ret = getVarint32(aBuf, off).0;
+    if (ret < nMax) {
+        while (true) {
+            let i = getVarint32(aBuf, off + ret).0;
+            if (ret + i > nMax) { break; }
+            ret += i;
+        }
+    }
+    return ret;
+}
+
+# Execute the SQL statement:
+#
+#    DELETE FROM %_idx WHERE (segid, (pgno/2)) = ($iSegid, $iPgno);
+#
+# This is used when a secure-delete operation removes the last term from a segment leaf page. In that case the %_idx
+# entry is removed too. This is done to ensure that if all instances of a token are removed from an fts5 database in
+# secure-delete mode, no trace of the token itself remains in the database.
+# C: fts5SecureDeleteIdxEntry
+safe func secureDeleteIdxEntry(p0: Fts5Index, iSegid: int, iPgno: int): void {
+    let p = p0;
+    if (iPgno != 1) {
+        if (p.pDeleteFromIdx == None) {
+            p.pDeleteFromIdx = p.prepareStmt("DELETE FROM '%q'.'%q_idx' WHERE (segid, (pgno/2)) = (?1, ?2)",
+                                             p.names());
+        }
+        if (p.rc == SQLITE_OK) {
+            match (p.pDeleteFromIdx) {
+                Some(pStmt) => {
+                    bindInt64(pStmt, 1, iSegid);
+                    bindInt64(pStmt, 2, iPgno);
+                    step(pStmt);
+                    p.rc = reset(p.pDeleteFromIdx);
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+# This is called when a secure-delete operation removes a position-list that overflows onto segment page iPgno of
+# segment pSeg. This function rewrites node iPgno, and possibly one or more of its right-hand peers, to remove this
+# portion of the position list.
+#
+# The result is true if the position-list removed is followed by a new term or the end-of-segment, or false if it is
+# followed by another rowid/position list.
+# C: fts5SecureDeleteOverflow
+safe func secureDeleteOverflow(p0: Fts5Index, pSeg: Fts5StructureSegment, iPgno: int): bool {
+    let p = p0;
+    let bDetailNone = p.pConfig.eDetail == FTS5_DETAIL_NONE;
+    var bLastInDoclist = true;
+    var pgno = iPgno;
+    while (p.rc == SQLITE_OK && pgno <= pSeg.pgnoLast) {
+        let iRowid = segmentRowid(pSeg.iSegid, pgno);
+        match (p.dataRead(iRowid)) {
+            None => { return bLastInDoclist; }
+            Some(pLeaf) => {
+                let aPg = pLeaf.p;
+                var iNext = get2(aPg, 0);
+                if (iNext != 0) { bLastInDoclist = false; }
+                if (iNext == 0 && pLeaf.szLeaf != pLeaf.nn) { iNext = getVarint32(aPg, pLeaf.szLeaf).1; }
+
+                if (iNext == 0) {
+                    # The page contains no terms or rowids. Replace it with an empty page and move on to the right-hand
+                    # peer.
+                    if (!bDetailNone) {
+                        let aEmpty = ByteBuf(4);
+                        put4(edits: aEmpty, 0, 4);
+                        p.dataWrite(iRowid, aEmpty, 4);
+                    }
+                } else if (bDetailNone) {
+                    return bLastInDoclist;
+                } else if (iNext >= pLeaf.szLeaf || pLeaf.nn < pLeaf.szLeaf || iNext < 4) {
+                    p.rc = FTS5_CORRUPT;
+                    return bLastInDoclist;
+                } else {
+                    let nShift = iNext - 4;
+                    let aIdx = Fts5Buffer();
+
+                    # Unless the current page footer is 0 bytes in size (in which case the new page footer will be as
+                    # well), allocate and populate a buffer containing the new page footer. Set stack variables aIdx
+                    # and nIdx accordingly.
+                    if (pLeaf.nn > pLeaf.szLeaf) {
+                        let r = getVarint32(aPg, pLeaf.szLeaf);
+                        let i1 = pLeaf.szLeaf + r.0;
+                        let iFirst = r.1;
+                        if (iFirst < iNext) {
+                            p.rc = FTS5_CORRUPT;
+                            return bLastInDoclist;
+                        }
+                        aIdx.appendVarint(iFirst - nShift);
+                        aIdx.appendBlob(pLeaf.nn - i1, aPg, i1);
+                    }
+
+                    # Modify the contents of buffer aPg[]. Set nPg to the new size in bytes. The new page is always
+                    # smaller than the old.
+                    var nPg = pLeaf.szLeaf - nShift;
+                    move(edits: aPg, 4, 4 + nShift, nPg - 4);
+                    put2(edits: aPg, 2, nPg);
+                    if (get2(aPg, 0) != 0) { put2(edits: aPg, 0, 4); }
+                    if (aIdx.n > 0) {
+                        copy(edits: aPg, nPg, aIdx.p, 0, aIdx.n);
+                        nPg += aIdx.n;
+                    }
+
+                    # Write the new page to disk and exit the loop
+                    p.dataWrite(iRowid, aPg, nPg);
+                    return bLastInDoclist;
+                }
+            }
+        }
+        pgno += 1;
+    }
+    return bLastInDoclist;
+}
+
+# Completely remove the entry that pSeg currently points to from the database.
+# C: fts5DoSecureDelete
+safe func doSecureDelete(p0: Fts5Index, pSeg: Fts5SegIter): void {
+    let p = p0;
+    let bDetailNone = p.pConfig.eDetail == FTS5_DETAIL_NONE;
+    let iSegid = pSeg.iSegid;
+    var nPg = pSeg.pLeaf.nn;
+    var iPgIdx = pSeg.pLeaf.szLeaf;
+    let aPg = ByteBuf(2 * nPg + 64);
+    copy(edits: aPg, 0, pSeg.pLeaf.p, 0, nPg);
+
+    var iDelta = 0;
+    var iNextOff = 0;
+    var iOff = 0;
+    var bLastInDoclist = false;
+    var iIdx = 0;
+    var iStart = 0;
+    var iDelKeyOff = 0;                   # Offset of deleted key, if any
+
+    let nIdx = nPg - iPgIdx;
+    let aIdx = ByteBuf(nIdx + 16);
+    copy(edits: aIdx, 0, aPg, iPgIdx, nIdx);
+
+    # At this point segment iterator pSeg points to the entry this function should remove from the b-tree segment.
+    #
+    # In detail=full or detail=column mode, pSeg->iLeafOffset is the offset of the first byte in the position-list for
+    # the entry to remove. Immediately before this comes two varints that will also need to be removed:
+    #
+    #     + the rowid or delta rowid value for the entry, and
+    #     + the size of the position list in bytes.
+    #
+    # Or, in detail=none mode, there is a single varint prior to pSeg->iLeafOffset - the rowid or delta rowid value.
+    #
+    # This block sets the following variables:
+    #
+    #   iStart:
+    #     The offset of the first byte of the rowid or delta-rowid value for the doclist entry being removed.
+    #
+    #   iDelta:
+    #     The value of the rowid or delta-rowid value for the doclist entry being removed.
+    #
+    #   iNextOff:
+    #     The offset of the next entry following the position list for the one being removed. If the position list for
+    #     this entry overflows onto the next leaf page, this value will be greater than pLeaf->szLeaf.
+    iStart = if (pSeg.iLeafPgno == pSeg.iTermLeafPgno) { pSeg.iTermLeafOffset } else { get2(aPg, 0) };
+    var r = getVarint64(aPg, iStart);
+    var iSOP = iStart + r.0;              # Start-Of-Position-list
+    iDelta = r.1;
+    if (bDetailNone) {
+        while (iSOP < pSeg.iLeafOffset) {
+            if (b8(aPg, iSOP) == 0x00) { iSOP += 1; }
+            if (b8(aPg, iSOP) == 0x00) { iSOP += 1; }
+            iStart = iSOP;
+            r = getVarint64(aPg, iStart);
+            iSOP = iStart + r.0;
+            iDelta = r.1;
+        }
+        iNextOff = iSOP;
+        if (iNextOff < pSeg.iEndofDoclist && b8(aPg, iNextOff) == 0x00) { iNextOff += 1; }
+        if (iNextOff < pSeg.iEndofDoclist && b8(aPg, iNextOff) == 0x00) { iNextOff += 1; }
+    } else {
+        r = getVarint32(aPg, iSOP);
+        iSOP += r.0;
+        var nPos = r.1;
+        while (iSOP < pSeg.iLeafOffset) {
+            iStart = iSOP + (nPos / 2);
+            r = getVarint64(aPg, iStart);
+            iSOP = iStart + r.0;
+            iDelta = r.1;
+            r = getVarint32(aPg, iSOP);
+            iSOP += r.0;
+            nPos = r.1;
+        }
+        iNextOff = pSeg.iLeafOffset + pSeg.nPos;
+    }
+
+    iOff = iStart;
+
+    # If the position-list for the entry being removed flows over past the end of this page, delete the portion of the
+    # position-list on the next page and beyond.
+    #
+    # Set variable bLastInDoclist to true if this entry happens to be the last rowid in the doclist for its term.
+    if (iNextOff >= iPgIdx) {
+        match (pSeg.pSeg) {
+            Some(pS) => { bLastInDoclist = secureDeleteOverflow(p, pS, pSeg.iLeafPgno + 1); }
+            None => {}
+        }
+        iNextOff = iPgIdx;
+    }
+
+    if (!pSeg.bDel) {
+        if (iNextOff != iPgIdx) {
+            # Loop through the page-footer. If iNextOff (offset of the entry following the one we are removing) is
+            # equal to the offset of a key on this page, then the entry is the last in its doclist.
+            var iKeyOff = 0;
+            iIdx = 0;
+            while (iIdx < nIdx) {
+                r = getVarint32(aIdx, iIdx);
+                iIdx += r.0;
+                iKeyOff += r.1;
+                if (iKeyOff == iNextOff) { bLastInDoclist = true; }
+            }
+        }
+
+        # If this is (a) the first rowid on a page and (b) is not followed by another position list on the same page,
+        # set the "first-rowid" field of the header to 0.
+        if (get2(aPg, 0) == iStart && (bLastInDoclist || iNextOff == iPgIdx)) { put2(edits: aPg, 0, 0); }
+    }
+
+    if (pSeg.bDel) {
+        iOff += putVarint64(edits: aPg, iOff, iDelta);
+        putByte(edits: aPg, iOff, 0x01);
+        iOff += 1;
+    } else if (!bLastInDoclist) {
+        if (iNextOff != iPgIdx) {
+            r = getVarint64(aPg, iNextOff);
+            iNextOff += r.0;
+            iOff += putVarint64(edits: aPg, iOff, add64(iDelta, r.1));
+        }
+    } else if (pSeg.iLeafPgno == pSeg.iTermLeafPgno && iStart == pSeg.iTermLeafOffset) {
+        # The entry being removed was the only position list in its doclist. Therefore the term needs to be removed as
+        # well.
+        var iKey = 0;
+        var iKeyOff = 0;
+
+        # Set iKeyOff to the offset of the term that will be removed - the last offset in the footer that is not greater
+        # than iStart.
+        iIdx = 0;
+        while (iIdx < nIdx) {
+            r = getVarint32(aIdx, iIdx);
+            iIdx += r.0;
+            if (iKeyOff + r.1 > iStart) { break; }
+            iKeyOff += r.1;
+            iKey += 1;
+        }
+
+        # Set iDelKeyOff to the value of the footer entry to remove from the page.
+        iOff = iKeyOff;
+        iDelKeyOff = iKeyOff;
+
+        if (iNextOff != iPgIdx) {
+            # This is the only position-list associated with the term, and there is another term following it on this
+            # page. So the subsequent term needs to be moved to replace the term associated with the entry being
+            # removed.
+            var nPrefix = 0;
+            iDelKeyOff = iNextOff;
+            r = getVarint32(aPg, iNextOff);
+            iNextOff += r.0;
+            let nPrefix2 = r.1;
+            r = getVarint32(aPg, iNextOff);
+            iNextOff += r.0;
+            let nSuffix2 = r.1;
+
+            if (iKey != 1) {
+                r = getVarint32(aPg, iKeyOff);
+                iKeyOff += r.0;
+                nPrefix = r.1;
+            }
+            iKeyOff += getVarint32(aPg, iKeyOff).0;
+
+            if (nPrefix2 < nPrefix) { nPrefix = nPrefix2; }
+            let nSuffix = (nPrefix2 + nSuffix2) - nPrefix;
+
+            if (iKeyOff + nSuffix > iPgIdx || iNextOff + nSuffix2 > iPgIdx) {
+                p.rc = FTS5_CORRUPT;
+            } else {
+                if (iKey != 1) { iOff += putVarint64(edits: aPg, iOff, nPrefix); }
+                iOff += putVarint64(edits: aPg, iOff, nSuffix);
+                if (nPrefix2 > pSeg.term.n) {
+                    p.rc = FTS5_CORRUPT;
+                } else if (nPrefix2 > nPrefix) {
+                    copy(edits: aPg, iOff, pSeg.term.p, nPrefix, nPrefix2 - nPrefix);
+                    iOff += nPrefix2 - nPrefix;
+                }
+                move(edits: aPg, iOff, iNextOff, nSuffix2);
+                iOff += nSuffix2;
+                iNextOff += nSuffix2;
+            }
+        }
+    } else if (iStart == 4) {
+        # The entry being removed may be the only position list in its doclist.
+        var iPgno = pSeg.iLeafPgno - 1;
+        while (iPgno > pSeg.iTermLeafPgno) {
+            var bEmpty = false;
+            match (p.dataRead(segmentRowid(iSegid, iPgno))) {
+                Some(pPg) => { bEmpty = pPg.nn == 4; }
+                None => {}
+            }
+            if (!bEmpty) { break; }
+            iPgno -= 1;
+        }
+
+        if (iPgno == pSeg.iTermLeafPgno) {
+            let iId = segmentRowid(iSegid, pSeg.iTermLeafPgno);
+            match (p.dataRead(iId)) {
+                Some(pTerm) => {
+                    if (pTerm.szLeaf == pSeg.iTermLeafOffset) {
+                        let aTerm = pTerm.p;
+                        var nTermIdx = pTerm.nn - pTerm.szLeaf;
+                        var iTermIdx = 0;
+                        var iTermOff = 0;
+
+                        while (true) {
+                            r = getVarint32(aTerm, pTerm.szLeaf + iTermIdx);
+                            iTermOff += r.1;
+                            if (iTermIdx + r.0 >= nTermIdx) { break; }
+                            iTermIdx += r.0;
+                        }
+                        nTermIdx = iTermIdx;
+
+                        if (iTermOff + nTermIdx <= pTerm.nn) {
+                            move(edits: aTerm, iTermOff, pTerm.szLeaf, nTermIdx);
+                            put2(edits: aTerm, 2, iTermOff);
+                            p.dataWrite(iId, aTerm, iTermOff + nTermIdx);
+                            if (nTermIdx == 0) { secureDeleteIdxEntry(p, iSegid, pSeg.iTermLeafPgno); }
+                        } else {
+                            # C, where the page is corrupt, writes behind its buffer.
+                            p.rc = FTS5_CORRUPT;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # Assuming no error has occurred, this block does final edits to the leaf page before writing it back to disk. Input
+    # variables are:
+    #
+    #   nPg: Total initial size of leaf page.
+    #   iPgIdx: Initial offset of page footer.
+    #
+    #   iOff: Offset to move data to
+    #   iNextOff: Offset to move data from
+    if (p.rc == SQLITE_OK) {
+        let nMove = nPg - iNextOff;       # Number of bytes to move
+        let nShift = iNextOff - iOff;     # Distance to move them
+
+        var iPrevKeyOut = 0;
+        var iKeyIn = 0;
+
+        if (nMove > 0) { move(edits: aPg, iOff, iNextOff, nMove); }
+        iPgIdx -= nShift;
+        nPg = iPgIdx;
+        put2(edits: aPg, 2, iPgIdx & 0xFFFF);
+
+        iIdx = 0;
+        while (iIdx < nIdx) {
+            r = getVarint32(aIdx, iIdx);
+            iIdx += r.0;
+            iKeyIn += r.1;
+            if (iKeyIn != iDelKeyOff) {
+                let iKeyOut = iKeyIn - (if (iKeyIn > iOff) { nShift } else { 0 });
+                nPg += putVarint64(edits: aPg, nPg, iKeyOut - iPrevKeyOut);
+                iPrevKeyOut = iKeyOut;
+            }
+        }
+
+        if (iPgIdx == nPg && nIdx > 0 && pSeg.iLeafPgno != 1) { secureDeleteIdxEntry(p, iSegid, pSeg.iLeafPgno); }
+
+        p.dataWrite(segmentRowid(iSegid, pSeg.iLeafPgno), aPg, nPg);
+    }
+}
+
+# This is called as part of flushing a delete to disk in 'secure-delete' mode. It edits the segments within the database
+# described by argument pStruct to remove the entries for term zTerm, rowid iRowid.
+# C: fts5FlushSecureDelete
+safe func flushSecureDelete(p: Fts5Index, pStruct: Fts5Structure, zTerm: ByteBuf, nTerm: int, iRowid: int): void {
+    # Used to find term instance
+    match (multiIterNew(p, pStruct, FTS5INDEX_QUERY_SKIPHASH, None, zTerm, nTerm, -1, 0)) {
+        None => {}
+        Some(p0) => {
+            let pIter = p0;
+            if (!pIter.multiEof()) {
+                if (pIter.multiRowid() < iRowid) { pIter.multiNextFrom(iRowid); }
+                if (p.rc == SQLITE_OK && !pIter.multiEof() && iRowid == pIter.multiRowid()) {
+                    doSecureDelete(p, pIter.firstSeg());
+                }
+            }
+        }
+    }
+}
+
+# Writes the doclist a[iOff0, nDoclist) of the term a[0, nTerm), that does not fit on the current leaf, or that has
+# entries to delete at once.
+# C: a part of fts5FlushOneHash
+safe func flushDoclist(p: Fts5Index, pStruct: Fts5Structure, writer0: Fts5SegWriter, a: ByteBuf, nTerm: int,
+                       nDoclist0: int): void {
+    let writer = writer0;
+    let pBuf = writer.buf;
+    let pPgidx = writer.pgidx;
+    let pgsz = p.pConfig.pgsz;
+    let eDetail = p.pConfig.eDetail;
+    let bSecureDelete = p.pConfig.bSecureDelete;
+    var nDoclist = nDoclist0;
+    var bTermWritten = !bSecureDelete;
+    var iRowid = 0;
+    var iPrev = 0;
+    var iOff = nTerm;
+
+    # The entire doclist will not fit on this leaf. The following loop iterates through the poslists that make up the
+    # current doclist.
+    while (p.rc == SQLITE_OK && iOff < nDoclist) {
+        var r = getVarint64(a, iOff);
+        iOff += r.0;
+        iRowid = add64(iRowid, r.1);
+
+        # If in secure delete mode, and if this entry in the poslist is in fact a delete, then edit the existing
+        # segments directly using fts5FlushSecureDelete().
+        if (bSecureDelete) {
+            if (eDetail == FTS5_DETAIL_NONE) {
+                if (iOff < nDoclist && b8(a, iOff) == 0x00) {
+                    flushSecureDelete(p, pStruct, a, nTerm, iRowid);
+                    iOff += 1;
+                    if (iOff < nDoclist && b8(a, iOff) == 0x00) {
+                        iOff += 1;
+                        nDoclist = 0;
+                    } else {
+                        continue;
+                    }
+                }
+            } else if ((b8(a, iOff) & 0x01) != 0) {
+                flushSecureDelete(p, pStruct, a, nTerm, iRowid);
+                if (p.rc != SQLITE_OK || b8(a, iOff) == 0x01) {
+                    iOff += 1;
+                    continue;
+                }
+            }
+        }
+
+        if (p.rc == SQLITE_OK && !bTermWritten) {
+            writer.appendTerm(nTerm, a);
+            bTermWritten = true;
+        }
+
+        if (writer.bFirstRowidInPage) {
+            put2(edits: pBuf.p, 0, pBuf.n & 0xFFFF);   # first rowid on page
+            pBuf.appendVarint(iRowid);
+            writer.bFirstRowidInPage = false;
+            writer.dlidxAppend(iRowid);
+        } else {
+            pBuf.appendVarint(sub64(iRowid, iPrev));
+        }
+        if (p.rc != SQLITE_OK) { break; }
+        iPrev = iRowid;
+
+        if (eDetail == FTS5_DETAIL_NONE) {
+            if (iOff < nDoclist && b8(a, iOff) == 0) {
+                pBuf.appendVarint(0);
+                iOff += 1;
+                if (iOff < nDoclist && b8(a, iOff) == 0) {
+                    pBuf.appendVarint(0);
+                    iOff += 1;
+                }
+            }
+            if (pBuf.n + pPgidx.n >= pgsz) { writer.flushLeaf(); }
+        } else {
+            r = getVarint32(a, iOff);     # C: fts5GetPoslistSize
+            var nCopy = r.0;
+            let nPos = r.1 / 2;
+            if ((r.1 & 0x0001) != 0 && bSecureDelete) {
+                pBuf.appendVarint(nPos * 2);
+                iOff += nCopy;
+                nCopy = nPos;
+            } else {
+                nCopy += nPos;
+            }
+            if (pBuf.n + pPgidx.n + nCopy <= pgsz) {
+                # The entire poslist will fit on the current leaf. So copy it in one go.
+                pBuf.appendBlob(nCopy, a, iOff);
+            } else {
+                # The entire poslist will not fit on this leaf. So it needs to be broken into sections. The only
+                # qualification being that each varint must be stored contiguously.
+                var iPos = 0;
+                while (p.rc == SQLITE_OK) {
+                    let nSpace = pgsz - pBuf.n - pPgidx.n;
+                    let n = if (nCopy - iPos <= nSpace) { nCopy - iPos } else {
+                        poslistPrefix(a, iOff + iPos, nSpace) };
+                    pBuf.appendBlob(n, a, iOff + iPos);
+                    iPos += n;
+                    if (pBuf.n + pPgidx.n >= pgsz) { writer.flushLeaf(); }
+                    if (iPos >= nCopy) { break; }
+                }
+            }
+            iOff += nCopy;
+        }
+    }
+}
+
+# Flush the contents of in-memory hash table iHash to a new level-0 segment on disk. Also update the corresponding
+# structure record.
+#
+# If an error occurs, set the Fts5Index.rc error code. If an error has already occurred, this function is a no-op.
+# C: fts5FlushOneHash
+safe func flushOneHash(p0: Fts5Index, pHash0: Fts5Hash): void {
+    let p = p0;
+    let pHash = pHash0;
+    var pgnoLast = 0;                     # Last leaf page number in segment
+
+    # Obtain a reference to the index structure and allocate a new segment-id for the new level-0 segment.
+    let pOpt = p.structureRead();
+    p.structureInvalidate();
+    match (pOpt) {
+        None => {}
+        Some(pS0) => {
+            let pStruct = pS0;
+            if (!pHash.isEmpty()) {
+                let iSegid = allocateSegid(p, pStruct);
+                if (iSegid != 0) {
+                    let pgsz = p.pConfig.pgsz;
+                    let bSecureDelete = p.pConfig.bSecureDelete;
+                    let writer = Fts5SegWriter(p, iSegid);
+                    let pBuf = writer.buf;        # Buffer in which to assemble leaf page
+                    let pPgidx = writer.pgidx;    # Buffer in which to assemble pgidx
+
+                    # Begin scanning through hash table entries. This loop runs once for each term/doclist currently
+                    # stored within the hash table.
+                    if (p.rc == SQLITE_OK) { pHash.scanInit(ByteBuf(0), 0); }
+                    while (p.rc == SQLITE_OK && !pHash.scanEof()) {
+                        # Get the term and doclist for this entry.
+                        let (a, nTerm, n) = pHash.scanEntry();
+                        if (!bSecureDelete) {
+                            writer.appendTerm(nTerm, a);
+                            if (p.rc != SQLITE_OK) { break; }
+                        }
+
+                        if (!bSecureDelete && pgsz >= pBuf.n + pPgidx.n + (n - nTerm) + 1) {
+                            # The entire doclist will fit on the current leaf.
+                            pBuf.appendBlob(n - nTerm, a, nTerm);
+                        } else {
+                            flushDoclist(p, pStruct, writer, a, nTerm, n);
+                        }
+
+                        # TODO2: Doclist terminator written here.
+                        if (p.rc == SQLITE_OK) { pHash.scanNext(); }
+                    }
+                    let nLeaf = writer.finish();
+                    if (nLeaf > 0) {
+                        pgnoLast = nLeaf;
+                        # Update the Fts5Structure. It is written back to the database by the fts5StructureRelease()
+                        # call below.
+                        if (pStruct.aLevel.len() == 0) { pStruct.addLevel(); }
+                        if (p.rc == SQLITE_OK) {
+                            let pSeg = Fts5StructureSegment();   # New segment within pStruct
+                            pStruct.aLevel[0].aSeg.push(pSeg);
+                            pSeg.iSegid = iSegid;
+                            pSeg.pgnoFirst = 1;
+                            pSeg.pgnoLast = pgnoLast;
+                            if (pStruct.nOriginCntr > 0) {
+                                pSeg.iOrigin1 = pStruct.nOriginCntr;
+                                pSeg.iOrigin2 = pStruct.nOriginCntr;
+                                pSeg.nEntry = p.nPendingRow;
+                                pStruct.nOriginCntr += 1;
+                            }
+                            pStruct.nSegment += 1;
+                            pStruct.promote(0);
+                        }
+                    }
+                }
+            }
+
+            automerge(p, pStruct, pgnoLast + p.nContentlessDelete);
+            crisismerge(p, pStruct);
+            p.structureWrite(pStruct);
+        }
+    }
+}
+
+# Flush any data stored in the in-memory hash tables to the database.
+# C: fts5IndexFlush
+pub safe func indexFlush(p0: Fts5Index): void {
+    let p = p0;
+    # Unless it is empty, flush the hash table to disk
+    if (p.flushRc != SQLITE_OK) {
+        p.rc = p.flushRc;
+        return;
+    }
+    match (p.pHash) {
+        None => {}
+        Some(pH0) => {
+            let pHash = pH0;
+            if (pHash.nByte != 0 || p.nContentlessDelete != 0) {
+                flushOneHash(p, pHash);
+                if (p.rc == SQLITE_OK) {
+                    pHash.clear();
+                    pHash.nByte = 0;
+                    p.nPendingRow = 0;
+                    p.nContentlessDelete = 0;
+                } else if (pHash.nByte != 0 || p.nContentlessDelete != 0) {
+                    p.flushRc = p.rc;
+                }
+            }
+        }
+    }
+}
+
+# C: fts5IndexOptimizeStruct
+safe func optimizeStruct(pStruct: Fts5Structure): Option[Fts5Structure] {
+    let nSeg = pStruct.nSegment;
+
+    # Figure out if this structure requires optimization. A structure does not require optimization if either:
+    #
+    #  1. it consists of fewer than two segments, or
+    #  2. all segments are on the same level, or
+    #  3. all segments except one are currently inputs to a merge operation.
+    #
+    # In the first case, if there are no tombstone hash pages, return NULL. In the second, increment the ref-count on
+    # *pStruct and return a copy of the pointer to it.
+    if (nSeg == 0) { return None; }
+    for (pLvl in pStruct.aLevel) {
+        let nThis = pLvl.aSeg.len();
+        if (nThis > 0 && (nThis == nSeg || (nThis == nSeg - 1 && pLvl.nMerge == nThis))) {
+            if (nSeg == 1 && nThis == 1 && pLvl.aSeg[0].nPgTombstone == 0) { return None; }
+            return Some(pStruct);
+        }
+    }
+
+    let pNew = Fts5Structure();
+    let nLevel = if (pStruct.aLevel.len() + 1 < FTS5_MAX_LEVEL) { pStruct.aLevel.len() + 1 } else { FTS5_MAX_LEVEL };
+    for (i in 0..nLevel) { pNew.addLevel(); }
+    pNew.nWriteCounter = pStruct.nWriteCounter;
+    pNew.nOriginCntr = pStruct.nOriginCntr;
+    let pLvl = pNew.aLevel[nLevel - 1];
+
+    # Iterate through all segments, from oldest to newest. Add them to the new Fts5Level object so that pLvl->aSeg[0] is
+    # the oldest segment in the data structure.
+    var iLvl = pStruct.aLevel.len() - 1;
+    while (iLvl >= 0) {
+        for (pSeg in pStruct.aLevel[iLvl].aSeg) { pLvl.aSeg.push(pSeg); }
+        iLvl -= 1;
+    }
+    pNew.nSegment = nSeg;
+    return Some(pNew);
+}
+
+# C: sqlite3Fts5IndexOptimize
+pub safe func indexOptimize(p0: Fts5Index): int {
+    let p = p0;
+    indexFlush(p);
+    let pOpt = p.structureRead();
+    p.structureInvalidate();
+    match (pOpt) {
+        None => {}
+        Some(pStruct) => {
+            match (optimizeStruct(pStruct)) {
+                None => {}
+                Some(pNew) => {
+                    var iLvl = 0;
+                    while (pNew.aLevel[iLvl].aSeg.len() == 0) { iLvl += 1; }
+                    while (p.rc == SQLITE_OK && pNew.aLevel[iLvl].aSeg.len() > 0) {
+                        mergeLevel(p, pNew, iLvl, true, FTS5_OPT_WORK_UNIT);
+                    }
+                    p.structureWrite(pNew);
+                }
+            }
+        }
+    }
+    return p.takeRc();
+}
+
+# This is called to implement the special "VALUES('merge', $nMerge)" INSERT command.
+# C: sqlite3Fts5IndexMerge
+pub safe func indexMerge(p0: Fts5Index, nMerge0: int): int {
+    let p = p0;
+    var nMerge = nMerge0;
+    indexFlush(p);
+    var pStruct = p.structureRead();
+    if (pStruct != None) {
+        var nMin = p.pConfig.nUsermerge;
+        p.structureInvalidate();
+        if (nMerge < 0) {
+            match (pStruct) {
+                Some(pS) => { pStruct = optimizeStruct(pS); }
+                None => {}
+            }
+            nMin = 1;
+            nMerge = -nMerge;
+        }
+        match (pStruct) {
+            Some(pS) => {
+                if (pS.aLevel.len() > 0 && mergeSegments(p, pS, nMerge, nMin)) { p.structureWrite(pS); }
+            }
+            None => {}
+        }
+    }
+    return p.takeRc();
+}
+
+# Iterates through a doclist in memory.
+# C: struct Fts5DoclistIter
+class Fts5DoclistIter {
+    pub var a: ByteBuf;                   # The doclist
+    var iEof: int;                        # Offset of the byte past end of doclist
+
+    # Output variables.
+    pub var bEof: bool = false;           # C: aPoslist==0
+    pub var iRowid: int = 0;
+    pub var iPoslist: int = 0;            # Offset of the position list with its size (C: aPoslist)
+    pub var nPoslist: int = 0;
+    pub var nSize: int = 0;
+
+    # C: fts5DoclistIterInit
+    pub new(pBuf: Fts5Buffer) {
+        this.a = pBuf.p;
+        this.iEof = pBuf.n;
+        this.next();
+    }
+
+    # C: fts5DoclistIterNext
+    pub safe modifier func next(): void {
+        var i = this.iPoslist + this.nSize + this.nPoslist;
+        if (i >= this.iEof) {
+            this.bEof = true;
+        } else {
+            var r = getVarint64(this.a, i);
+            i += r.0;
+            this.iRowid = add64(this.iRowid, r.1);
+
+            # Read position list size
+            r = getVarint32(this.a, i);
+            this.nSize = r.0;
+            this.nPoslist = r.1 >> 1;
+            this.iPoslist = i;
+            if (i + this.nPoslist > this.iEof) { this.bEof = true; }
+        }
+    }
+}
+
+# This is the equivalent of fts5MergePrefixLists() for detail=none mode. In this case the buffers consist of a
+# delta-encoded list of rowids only.
+# C: fts5MergeRowidLists, fts5NextRowid
+safe func mergeRowidLists(pB1: Fts5Buffer, p2: Fts5Buffer): void {
+    let p1 = pB1;
+    var i1 = 0;
+    var i2 = 0;
+    var iRowid1 = 0;
+    var iRowid2 = 0;
+    var iOut = 0;
+    let out = Fts5Buffer();
+    out.size(p1.n + p2.n);
+
+    var b1 = i1 < p1.n;
+    if (b1) {
+        let r = getVarint64(p1.p, i1);
+        i1 += r.0;
+        iRowid1 = r.1;
+    }
+    var b2 = i2 < p2.n;
+    if (b2) {
+        let r = getVarint64(p2.p, i2);
+        i2 += r.0;
+        iRowid2 = r.1;
+    }
+    while (b1 || b2) {
+        var bNext1 = false;
+        var bNext2 = false;
+        if (b1 && (!b2 || iRowid1 < iRowid2)) {
+            out.appendVarint(sub64(iRowid1, iOut));
+            iOut = iRowid1;
+            bNext1 = true;
+        } else {
+            out.appendVarint(sub64(iRowid2, iOut));
+            iOut = iRowid2;
+            bNext1 = b1 && iRowid1 == iRowid2;
+            bNext2 = true;
+        }
+        if (bNext1) {
+            b1 = i1 < p1.n;
+            if (b1) {
+                let r = getVarint64(p1.p, i1);
+                i1 += r.0;
+                iRowid1 = add64(iRowid1, r.1);
+            }
+        }
+        if (bNext2) {
+            b2 = i2 < p2.n;
+            if (b2) {
+                let r = getVarint64(p2.p, i2);
+                i2 += r.0;
+                iRowid2 = add64(iRowid2, r.1);
+            }
+        }
+    }
+    p1.swap(out);
+}
+
+# C: struct PrefixMerger
+class PrefixMerger {
+    pub var iter: Fts5DoclistIter;        # Doclist iterator
+    pub var iPos: int = 0;                # For iterating through a position list
+    pub var iOff: int = 0;
+
+    pub new(pBuf: Fts5Buffer) { this.iter = Fts5DoclistIter(pBuf); }
+
+    # The end of the position list
+    # C: iter.nPoslist
+    pub func end(): int { return this.iter.iPoslist + this.iter.nSize + this.iter.nPoslist; }
+
+    # C: fts5PrefixMergerNextPosition
+    pub safe modifier func nextPosition(): void {
+        let r = poslistNext64(this.iter.a, this.end(), this.iOff, this.iPos);
+        this.iOff = r.1;
+        this.iPos = r.2;
+    }
+}
+
+# The lists of PrefixMerger objects are in descending order of the rowid or the position, so that the first in C's
+# linked lists is the last here. A new one comes before the others with the same rowid or position.
+# C: fts5PrefixMergerInsertByRowid
+safe func insertByRowid(edits a: list[PrefixMerger], p: PrefixMerger): void {
+    if (p.iter.bEof) { return; }
+    a.push(p);
+    var i = a.len() - 1;
+    while (i > 0 && p.iter.iRowid > a[i - 1].iter.iRowid) {
+        a[i] = a[i - 1];
+        i -= 1;
+    }
+    a[i] = p;
+}
+
+# C: fts5PrefixMergerInsertByPosition
+safe func insertByPosition(edits a: list[PrefixMerger], p: PrefixMerger): void {
+    if (p.iPos < 0) { return; }
+    a.push(p);
+    var i = a.len() - 1;
+    while (i > 0 && p.iPos > a[i - 1].iPos) {
+        a[i] = a[i - 1];
+        i -= 1;
+    }
+    a[i] = p;
+}
+
+const FTS5_MERGE_NLIST: int = 16;
+
+# Array aBuf[iBuf, iBuf+nBuf) contains doclists. These are all merged in with the doclist in buffer p1.
+# C: fts5MergePrefixLists
+safe func mergePrefixLists(p0: Fts5Index, pB1: Fts5Buffer, iBuf: int, nBuf: int, aBuf: list[Fts5Buffer]): void {
+    let p = p0;
+    let p1 = pB1;
+    var aMerger: list[PrefixMerger] = [];
+    var aHead: list[PrefixMerger] = [];
+    var nOut = 0;
+    let out = Fts5Buffer();
+    let tmp = Fts5Buffer();
+    var iLastRowid = 0;
+
+    # Initialize a doclist-iterator for each input buffer. Arrange them in a linked-list starting at pHead in ascending
+    # order of rowid. Avoid linking any iterators already at EOF into the linked list at all.
+    let pFirst = PrefixMerger(p1);
+    insertByRowid(edits: aHead, pFirst);
+    for (i in 0..nBuf) {
+        let pM = PrefixMerger(aBuf[iBuf + i]);
+        aMerger.push(pM);
+        insertByRowid(edits: aHead, pM);
+        nOut += aBuf[iBuf + i].n;
+    }
+    aMerger.push(pFirst);
+    if (nOut == 0) { return; }
+    nOut += p1.n + 9 + 10 * nBuf;
+
+    # The maximum size of the output is equal to the sum of the input sizes + 1 varint (9 bytes). The extra varint is
+    # because if the first rowid in one input is a large negative number, and the first in the other a non-negative
+    # number, the delta for the non-negative number will be larger on disk than the literal integer value was.
+    #
+    # Or, if the input position-lists are corrupt, then the output might include up to (nBuf+1) extra 10-byte positions
+    # created by interpreting -1 (the value PoslistNext64() uses for EOF) as a position and appending it to the output.
+    # This can happen at most once for each input position-list, hence (nBuf+1) 10 byte paddings.
+    out.size(nOut);
+
+    while (aHead.len() > 0) {
+        let pHead = aHead[aHead.len() - 1];
+        out.appendVarint(sub64(pHead.iter.iRowid, iLastRowid));
+        iLastRowid = pHead.iter.iRowid;
+
+        if (aHead.len() > 1 && iLastRowid == aHead[aHead.len() - 2].iter.iRowid) {
+            # Merge data from two or more poslists
+            var iPrev = 0;
+            var nTmp = FTS5_DATA_ZERO_PADDING;
+            var nMerge = 0;
+            var aPos: list[PrefixMerger] = [];
+            while (aHead.len() > 0 && aHead[aHead.len() - 1].iter.iRowid == iLastRowid) {
+                let pSave = aHead[aHead.len() - 1];
+                aHead.pop();
+                pSave.iPos = 0;
+                pSave.iOff = pSave.iter.iPoslist + pSave.iter.nSize;
+                pSave.nextPosition();
+                nTmp += pSave.iter.nPoslist + 10;
+                nMerge += 1;
+                insertByPosition(edits: aPos, pSave);
+            }
+
+            if (aPos.len() < 2) {
+                p.rc = FTS5_CORRUPT;
+                break;
+            }
+
+            # See the earlier comment in this function for an explanation of why corrupt input position lists might
+            # cause the output to consume at most nMerge*10 bytes of unexpected space.
+            tmp.size(nTmp + nMerge * 10 + 20);
+            tmp.zero();
+
+            var pThis = aPos[aPos.len() - 1];
+            aPos.pop();
+            iPrev = tmp.poslistSafeAppend(iPrev, pThis.iPos);
+            pThis.nextPosition();
+            insertByPosition(edits: aPos, pThis);
+
+            while (aPos.len() > 1) {
+                pThis = aPos[aPos.len() - 1];
+                if (pThis.iPos != iPrev) { iPrev = tmp.poslistSafeAppend(iPrev, pThis.iPos); }
+                pThis.nextPosition();
+                aPos.pop();
+                insertByPosition(edits: aPos, pThis);
+            }
+
+            let pLast = aPos[aPos.len() - 1];
+            if (pLast.iPos != iPrev) { iPrev = tmp.poslistSafeAppend(iPrev, pLast.iPos); }
+            let nTail = pLast.end() - pLast.iOff;
+
+            # WRITEPOSLISTSIZE
+            if (tmp.n + nTail > nTmp - FTS5_DATA_ZERO_PADDING) {
+                if (p.rc == SQLITE_OK) { p.rc = FTS5_CORRUPT; }
+                break;
+            }
+            out.appendVarint((tmp.n + nTail) * 2);
+            out.appendBlob(tmp.n, tmp.p, 0);
+            out.appendBlob(nTail, pLast.iter.a, pLast.iOff);
+
+            for (pX in aMerger) {
+                if (!pX.iter.bEof && pX.iter.iRowid == iLastRowid) {
+                    pX.iter.next();
+                    insertByRowid(edits: aHead, pX);
+                }
+            }
+        } else {
+            # Copy poslist from pHead to output
+            let pI = pHead.iter;
+            out.appendBlob(pI.nPoslist + pI.nSize, pI.a, pI.iPoslist);
+            pI.next();
+            aHead.pop();
+            insertByRowid(edits: aHead, pHead);
+        }
+    }
+
+    out.grow(FTS5_DATA_ZERO_PADDING);
+    fill(edits: out.p, out.n, FTS5_DATA_ZERO_PADDING, 0);
+    p1.swap(out);
+}
+
+# Appends the current row of pMulti to a doclist.
+# C: fts5AppendRowid, fts5AppendPoslist
+safe func appendRow(bNone: bool, iDelta: int, pMulti: Fts5Iter, pB0: Fts5Buffer): void {
+    let pBuf = pB0;
+    if (bNone) {
+        pBuf.appendVarint(iDelta);
+    } else {
+        pBuf.grow(pMulti.nData + 9 + 9 + FTS5_DATA_ZERO_PADDING);
+        pBuf.appendVarint(iDelta);
+        pBuf.appendVarint(pMulti.nData * 2);
+        pBuf.appendBlob(pMulti.nData, pMulti.pData, pMulti.iData);
+    }
+}
+
+# An iterator through what has a token with the prefix pToken[0, nToken), if bDesc for "ORDER BY rowid DESC", in index
+# iIdx.
+# C: fts5SetupPrefixIter
+safe func setupPrefixIter(p0: Fts5Index, bDesc: bool, iIdx: int, pT0: ByteBuf, nToken: int,
+                          pColset: Option[Fts5Colset]): Option[Fts5Iter] {
+    let p = p0;
+    let pToken = pT0;
+    let bNone = p.pConfig.eDetail == FTS5_DETAIL_NONE;
+    let nMerge = if (bNone) { 1 } else { FTS5_MERGE_NLIST - 1 };
+    let nBuf = if (bNone) { 32 } else { nMerge * 8 };   # Sufficient to merge (16^8)==(2^32) lists
+    let pStruct = p.structureRead();
+    if (p.rc != SQLITE_OK || pStruct == None) { return None; }
+    var aBuf: list[Fts5Buffer] = [];
+    for (i in 0..nBuf) { aBuf.push(Fts5Buffer()); }
+
+    var iLastRowid = 0;
+    let doclist = Fts5Buffer();
+
+    # If iIdx is non-zero, then it is the number of a prefix-index for prefixes 1 character longer than the prefix being
+    # queried for. That index contains all the doclists required, except for the one corresponding to the prefix itself.
+    # That one is extracted from the main term index here.
+    if (iIdx != 0) {
+        putByte(edits: pToken, 0, FTS5_MAIN_PREFIX);
+        # Iterator used to gather data from index
+        match (multiIterNew(p, pStruct.unwrap(), FTS5INDEX_QUERY_SKIPEMPTY | FTS5INDEX_QUERY_NOOUTPUT, pColset, pToken,
+                            nToken, -1, 0)) {
+            None => {}
+            Some(pI0) => {
+                let p1 = pI0;
+                p1.setOutputCb();
+                while (!p1.multiEof()) {
+                    p1.setOutputs(p1.firstSeg());
+                    if (p1.nData != 0) {
+                        appendRow(bNone, sub64(p1.iRowid, iLastRowid), p1, doclist);
+                        iLastRowid = p1.iRowid;
+                    }
+                    p1.multiNext2();
+                }
+            }
+        }
+    }
+
+    putByte(edits: pToken, 0, FTS5_MAIN_PREFIX + iIdx);
+    match (multiIterNew(p, pStruct.unwrap(), FTS5INDEX_QUERY_SCAN | FTS5INDEX_QUERY_SKIPEMPTY
+                        | FTS5INDEX_QUERY_NOOUTPUT, pColset, pToken, nToken, -1, 0)) {
+        None => {}
+        Some(pI0) => {
+            let p1 = pI0;
+            p1.setOutputCb();
+            var bNewTerm = true;
+            while (!p1.multiEof()) {
+                let pSeg = p1.firstSeg();
+                let pTerm = pSeg.term;
+                p1.setOutputs(pSeg);
+
+                if (bNewTerm) {
+                    if (pTerm.n < nToken || compare(pToken, 0, pTerm.p, 0, nToken) != 0) { break; }
+                }
+
+                if (p1.nData != 0) {
+                    if (p1.iRowid <= iLastRowid && doclist.n > 0) {
+                        var i = 0;
+                        while (p.rc == SQLITE_OK && doclist.n != 0) {
+                            let i1 = i * nMerge;
+                            var iStore = i1;
+                            while (iStore < i1 + nMerge) {
+                                if (aBuf[iStore].n == 0) {
+                                    doclist.swap(aBuf[iStore]);
+                                    doclist.zero();
+                                    break;
+                                }
+                                iStore += 1;
+                            }
+                            if (iStore == i1 + nMerge) {
+                                if (bNone) {
+                                    mergeRowidLists(doclist, aBuf[i1]);
+                                } else {
+                                    mergePrefixLists(p, doclist, i1, nMerge, aBuf);
+                                }
+                                for (k in i1..i1 + nMerge) { aBuf[k].zero(); }
+                            }
+                            i += 1;
+                        }
+                        iLastRowid = 0;
+                    }
+
+                    appendRow(bNone, sub64(p1.iRowid, iLastRowid), p1, doclist);
+                    iLastRowid = p1.iRowid;
+                }
+                bNewTerm = p1.multiNext2();
+            }
+        }
+    }
+
+    var i = 0;
+    while (i < nBuf) {
+        if (p.rc == SQLITE_OK) {
+            if (bNone) {
+                mergeRowidLists(doclist, aBuf[i]);
+            } else {
+                mergePrefixLists(p, doclist, i, nMerge, aBuf);
+            }
+        }
+        for (k in i..i + nMerge) { aBuf[k].free(); }
+        i += nMerge;
+    }
+
+    doclist.grow(FTS5_DATA_ZERO_PADDING);
+    fill(edits: doclist.p, doclist.n, FTS5_DATA_ZERO_PADDING, 0);
+    return Some(multiIterNew2(p, Fts5Data(doclist.p, doclist.n, doclist.n), bDesc));
+}
+
+# Indicate that all subsequent calls to sqlite3Fts5IndexWrite() pertain to the document with rowid iRowid.
+# C: sqlite3Fts5IndexBeginWrite
+pub safe func indexBeginWrite(p0: Fts5Index, bDelete: bool, iRowid: int): int {
+    let p = p0;
+    # Allocate the hash table if it has not already been allocated
+    if (p.pHash == None) { p.pHash = Some(Fts5Hash(p.pConfig)); }
+
+    # Flush the hash table to disk if required
+    if (iRowid < p.iWriteRowid || (iRowid == p.iWriteRowid && !p.bDelete)
+        || p.nPendingData() > p.pConfig.nHashSize) {
+        indexFlush(p);
+    }
+
+    p.iWriteRowid = iRowid;
+    p.bDelete = bDelete;
+    if (!bDelete) { p.nPendingRow += 1; }
+    return p.takeRc();
+}
+
+# Commit data to disk.
+# C: sqlite3Fts5IndexSync
+pub safe func indexSync(p0: Fts5Index): int {
+    let p = p0;
+    indexFlush(p);
+    p.closeReader();
+    return p.takeRc();
+}
+
+# Discard any data stored in the in-memory hash tables. Do not write it to the database. Additionally, assume that the
+# contents of the %_data table may have changed on disk. So any in-memory caches of %_data records must be invalidated.
+# C: sqlite3Fts5IndexRollback
+pub safe func indexRollback(p0: Fts5Index): int {
+    let p = p0;
+    p.closeReader();
+    p.discardData();
+    p.structureInvalidate();
+    return SQLITE_OK;
+}
+
+# The %_data table is completely empty when this function is called. This function populates it with the initial
+# structure objects for each index, and the initial version of the "averages" record (a zero-byte blob).
+# C: sqlite3Fts5IndexReinit
+pub safe func indexReinit(p0: Fts5Index): int {
+    let p = p0;
+    p.structureInvalidate();
+    p.discardData();
+    let s = Fts5Structure();
+    if (p.pConfig.bContentlessDelete) { s.nOriginCntr = 1; }
+    p.dataWrite(FTS5_AVERAGES_ROWID, ByteBuf(0), 0);
+    p.structureWrite(s);
+    return p.takeRc();
+}
+
+# Open a new Fts5Index handle. If the bCreate argument is true, create and initialize the underlying %_data table.
+#
+# The result is SQLITE_OK and the new object, or else an SQLite error code and a message.
+# C: sqlite3Fts5IndexOpen
+pub safe func indexOpen(pConfig: Fts5Config, bCreate: bool): (int, Option[Fts5Index], Option[list[uint8]]) {
+    let p = Fts5Index(pConfig);
+    if (bCreate) {
+        var r = createTable(pConfig, "data", textBytes("id INTEGER PRIMARY KEY, block BLOB"), false);
+        if (r.0 == SQLITE_OK) {
+            r = createTable(pConfig, "idx", textBytes("segid, term, pgno, PRIMARY KEY(segid, term)"), true);
+        }
+        var rc = r.0;
+        if (rc == SQLITE_OK) { rc = indexReinit(p); }
+        if (rc != SQLITE_OK) {
+            p.close();
+            return (rc, None, r.1);
+        }
+    }
+    return (SQLITE_OK, Some(p), None);
+}
+
+# Argument p points to a buffer containing utf-8 text that is n bytes in size. Return the number of bytes in the nChar
+# character prefix of the buffer, or 0 if there are less than nChar characters in total.
+# C: sqlite3Fts5IndexCharlenToBytelen
+pub func charlenToBytelen(p: ByteBuf, nByte: int, nChar: int): int {
+    var n = 0;
+    for (i in 0..nChar) {
+        if (n >= nByte) { return 0; }     # Input contains fewer than nChar chars
+        n += 1;
+        if (b8(p, n - 1) >= 0xc0) {
+            if (n >= nByte) { return 0; }
+            while ((b8(p, n) & 0xc0) == 0x80) {
+                n += 1;
+                if (n >= nByte) {
+                    if (i + 1 == nChar) { break; }
+                    return 0;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+# pIn is a UTF-8 encoded string, nIn bytes in size. Return the number of unicode characters in the string.
+# C: fts5IndexCharlen
+func charlen(pIn: ByteBuf, nIn: int): int {
+    var nChar = 0;
+    var i = 0;
+    while (i < nIn) {
+        i += 1;
+        if (b8(pIn, i - 1) >= 0xc0) {
+            while (i < nIn && (b8(pIn, i) & 0xc0) == 0x80) { i += 1; }
+        }
+        nChar += 1;
+    }
+    return nChar;
+}
+
+# Insert or remove data to or from the index. Each time a document is added to or removed from the index, this function
+# is called one or more times.
+#
+# For an insert, it must be called once for each token in the new document. If the operation is a delete, it must be
+# called (at least) once for each unique token in the document with an iCol value less than zero. The iPos argument is
+# ignored for a delete.
+# C: sqlite3Fts5IndexWrite
+pub safe func indexWrite(p: Fts5Index, iCol: int, iPos: int, pToken: ByteBuf, nToken: int): int {
+    match (p.pHash) {
+        None => {}
+        Some(pH0) => {
+            let pHash = pH0;
+            let pConfig = p.pConfig;
+
+            # Add the entry to the main terms index.
+            pHash.write(p.iWriteRowid, iCol, iPos, FTS5_MAIN_PREFIX, pToken, nToken);
+
+            for (i in 0..pConfig.aPrefix.len()) {
+                let nByte = charlenToBytelen(pToken, nToken, pConfig.aPrefix[i]);
+                if (nByte != 0) { pHash.write(p.iWriteRowid, iCol, iPos, FTS5_MAIN_PREFIX + i + 1, pToken, nByte); }
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# pToken points to a buffer of size nToken bytes containing a search term, including the index number at the start, used
+# on a tokendata=1 table. This function returns true if the term in buffer pBuf matches token pToken/nToken.
+# C: fts5IsTokendataPrefix
+func isTokendataPrefix(pBuf: Fts5Buffer, pToken: ByteBuf, nToken: int): bool {
+    return pBuf.n >= nToken && compare(pBuf.p, 0, pToken, 0, nToken) == 0
+        && (pBuf.n == nToken || b8(pBuf.p, nToken) == 0x00);
+}
+
+# This function sets up an iterator to use for a non-prefix query on a tokendata=1 table.
+# C: fts5SetupTokendataIter, fts5TokendataSetTermIfEof, fts5AppendTokendataIter
+safe func setupTokendataIter(p0: Fts5Index, pToken: ByteBuf, nToken: int, pColset: Option[Fts5Colset]):
+        Option[Fts5Iter] {
+    let p = p0;
+    let flags = FTS5INDEX_QUERY_SCANONETERM | FTS5INDEX_QUERY_SCAN;
+    let pSet = Fts5TokenDataIter();
+    let bSeek = Fts5Buffer();
+    var pSmall: Option[Fts5Buffer] = None;
+
+    indexFlush(p);
+    let pOpt = p.structureRead();
+
+    while (p.rc == SQLITE_OK) {
+        let pStruct = pOpt.unwrap();
+        let bPrev = pSet.apIter.len() > 0;
+        let pNew = Fts5Iter(p, pStruct.nSegment);
+        let pPrev = if (bPrev) { pSet.apIter[pSet.apIter.len() - 1] } else { pNew };
+        var pSmallBuf = Fts5Buffer();
+        match (pSmall) {
+            Some(pS) => {
+                pSmallBuf = pS;
+                bSeek.setTo(pS.n, pS.p, 0);
+                bSeek.appendBlob(1, ByteBuf(1), 0);
+            }
+            None => { bSeek.setTo(nToken, pToken, 0); }
+        }
+
+        var ii = 0;
+        for (pLvl in pStruct.aLevel) {
+            var iSeg = pLvl.aSeg.len() - 1;
+            while (iSeg >= 0) {
+                let pSeg = pLvl.aSeg[iSeg];
+                var bDone = false;
+
+                if (bPrev) {
+                    let pPrevIter = pPrev.aSeg[ii];
+                    if (bufferCompare(pSmallBuf, pPrevIter.term) != 0) {
+                        pNew.aSeg[ii] = pPrevIter;
+                        pPrev.aSeg[ii] = Fts5SegIter(p);
+                        bDone = true;
+                    } else if (pPrevIter.iEndofDoclist > pPrevIter.pLeaf.szLeaf) {
+                        pNew.aSeg[ii].nextInit(bSeek.p, bSeek.n - 1, pSeg);
+                        bDone = true;
+                    }
+                }
+
+                if (!bDone) { pNew.aSeg[ii].seekInit(bSeek.p, bSeek.n, flags, pSeg); }
+
+                if (bPrev) {
+                    if (pPrev.aSeg[ii].pTombArray != None) { pNew.aSeg[ii].pTombArray = pPrev.aSeg[ii].pTombArray; }
+                } else {
+                    pNew.aSeg[ii].allocTombstone();
+                }
+
+                ii += 1;
+                if (p.rc != SQLITE_OK) { break; }
+                iSeg -= 1;
+            }
+        }
+        # If the segment-iterator is at EOF, then set its term to a copy of pSmall.
+        if (bPrev && !pPrev.aSeg[0].bLeaf) { pPrev.aSeg[0].term.setTo(pSmallBuf.n, pSmallBuf.p, 0); }
+
+        pNew.bSkipEmpty = true;
+        pNew.pColset = pColset;
+        pNew.setOutputCb();
+
+        # Loop through all segments in the new iterator. Find the smallest term that any segment-iterator points to.
+        # Iterator pNew will be used for this term. Also, set any iterator that points to a term that does not match
+        # pToken/nToken to point to EOF
+        pSmall = None;
+        var bSmall = false;
+        for (pII in pNew.aSeg) {
+            if (!isTokendataPrefix(pII.term, pToken, nToken)) { pII.setEof(); }
+            if (pII.bLeaf && (!bSmall || bufferCompare(pSmallBuf, pII.term) > 0)) {
+                bSmall = true;
+                pSmallBuf = pII.term;
+                pSmall = Some(pII.term);
+            }
+        }
+
+        # If pSmall is still NULL at this point, then the new iterator does not point to any terms that match the query.
+        # So delete it and break out of the loop - all required iterators have been collected.
+        if (!bSmall) {
+            p.closeReader();
+            break;
+        }
+
+        # Append this iterator to the set and continue.
+        if (p.rc == SQLITE_OK) { pSet.apIter.push(pNew); }
+    }
+
+    if (p.rc != SQLITE_OK) { return None; }
+    for (pIter in pSet.apIter) {
+        for (pSegIter in pIter.aSeg) { pSegIter.setOneTerm(); }
+        pIter.finishSetup();
+    }
+    if (p.rc != SQLITE_OK) { return None; }
+
+    let pRet = Fts5Iter(p, 0);
+    pRet.pTokenDataIter = Some(pSet);
+    if (pSet.apIter.len() > 0) {
+        pRet.setOutputsTokendata(pSet);
+    } else {
+        pRet.bEof = true;
+    }
+    return Some(pRet);
+}
+
+# Open a new iterator to iterate though all rowid that match the specified token or token prefix: (an error code, the
+# iterator). It matches columns pColset only, flags is a mask of FTS5INDEX_QUERY_X flags.
+# C: sqlite3Fts5IndexQuery
+pub safe func indexQuery(p0: Fts5Index, pToken: ByteBuf, nToken: int, flags: int, pColset: Option[Fts5Colset]):
+        (int, Option[Fts5Iter]) {
+    let p = p0;
+    let pConfig = p.pConfig;
+    var pRet: Option[Fts5Iter] = None;
+    let buf = ByteBuf(nToken + 1 + FTS5_DATA_ZERO_PADDING);
+    var iIdx = 0;                         # Index to search
+    var iPrefixIdx = 0;                   # +1 prefix index
+    let nPrefix = pConfig.aPrefix.len();
+    copy(edits: buf, 1, pToken, 0, nToken);
+
+    let bTokendata = pConfig.bTokendata && (flags & (FTS5INDEX_QUERY_NOTOKENDATA | FTS5INDEX_QUERY_SCAN)) == 0;
+
+    # Figure out which index to search and set iIdx accordingly. If this is a prefix query for which there is no prefix
+    # index, set iIdx to greater than pConfig->nPrefix to indicate that the query will be satisfied by scanning multiple
+    # terms in the main index.
+    if ((flags & FTS5INDEX_QUERY_PREFIX) != 0) {
+        let nChar = charlen(pToken, nToken);
+        iIdx = 1;
+        while (iIdx <= nPrefix) {
+            let nIdxChar = pConfig.aPrefix[iIdx - 1];
+            if (nIdxChar == nChar) { break; }
+            if (nIdxChar == nChar + 1) { iPrefixIdx = iIdx; }
+            iIdx += 1;
+        }
+    }
+
+    if (bTokendata && iIdx == 0) {
+        putByte(edits: buf, 0, FTS5_MAIN_PREFIX);
+        pRet = setupTokendataIter(p, buf, nToken + 1, pColset);
+    } else if (iIdx <= nPrefix) {
+        # Straight index lookup
+        putByte(edits: buf, 0, FTS5_MAIN_PREFIX + iIdx);
+        match (p.structureRead()) {
+            Some(pStruct) => {
+                pRet = multiIterNew(p, pStruct, flags | FTS5INDEX_QUERY_SKIPEMPTY, pColset, buf, nToken + 1, -1, 0);
+            }
+            None => {}
+        }
+    } else {
+        # Scan multiple terms in the main index
+        let bDesc = (flags & FTS5INDEX_QUERY_DESC) != 0;
+        pRet = setupPrefixIter(p, bDesc, iPrefixIdx, buf, nToken + 1, pColset);
+        match (pRet) {
+            None => {}
+            Some(pR0) => {
+                let pR = pR0;
+                pR.setOutputCb();
+                if (p.rc == SQLITE_OK) {
+                    let pSeg = pR.firstSeg();
+                    if (pSeg.bLeaf) { pR.setOutputs(pSeg); }
+                }
+            }
+        }
+    }
+
+    if (p.rc != SQLITE_OK) {
+        pRet = None;
+        p.closeReader();
+    }
+    return (p.takeRc(), pRet);
+}
+
+# Read and decode the "averages" record from the database: (an error code, the number of rows). anSize gets the sizes
+# of all the columns.
+# C: sqlite3Fts5IndexGetAverages
+pub safe func indexGetAverages(p0: Fts5Index, edits anSize: list[int]): (int, int) {
+    let p = p0;
+    let nCol = p.pConfig.nCol;
+    var nRow = 0;
+    for (i in 0..nCol) { anSize[i] = 0; }
+    match (p.dataRead(FTS5_AVERAGES_ROWID)) {
+        Some(pData) => {
+            if (pData.nn != 0) {
+                var r = getVarint64(pData.p, 0);
+                var i = r.0;
+                nRow = r.1;
+                var iCol = 0;
+                while (i < pData.nn && iCol < nCol) {
+                    r = getVarint64(pData.p, i);
+                    i += r.0;
+                    anSize[iCol] = r.1;
+                    iCol += 1;
+                }
+            }
+        }
+        None => {}
+    }
+    return (p.takeRc(), nRow);
+}
+
+# Replace the current "averages" record with the contents of the buffer supplied as the second argument.
+# C: sqlite3Fts5IndexSetAverages
+pub safe func indexSetAverages(p0: Fts5Index, pData: ByteBuf, nData: int): int {
+    let p = p0;
+    p.dataWrite(FTS5_AVERAGES_ROWID, pData, nData);
+    return p.takeRc();
+}
+
+# Set the 32-bit cookie value stored at the start of all structure records to the value passed as the second argument.
+#
+# Return SQLITE_OK if successful, or an SQLite error code if an error occurs.
+# C: sqlite3Fts5IndexSetCookie
+pub safe func indexSetCookie(p: Fts5Index, iNew: int): int {
+    let pConfig = p.pConfig;
+    let aCookie = ByteBuf(4);             # Binary representation of iNew
+    put4(edits: aCookie, 0, iNew & 0xFFFFFFFF);
+    let (rc, pBlob) = blobOpen(pConfig.db, Some(pConfig.zDb), p.zDataTbl, textBytes("block"), FTS5_STRUCTURE_ROWID,
+                               true);
+    if (rc != SQLITE_OK) { return rc; }
+    match (pBlob) {
+        Some(pB) => { blobWrite(pB, aCookie, 0, 4, 0); }
+        None => {}
+    }
+    return blobClose(pBlob);
+}
+
+# C: sqlite3Fts5IndexLoadConfig
+pub safe func indexLoadConfig(p0: Fts5Index): int {
+    let p = p0;
+    p.structureRead();
+    return p.takeRc();
+}
+
+# Retrieve the origin value that will be used for the segment currently being accumulated in the in-memory hash table
+# when it is flushed to disk: (SQLITE_OK or an SQLite error code, the origin).
+# C: sqlite3Fts5IndexGetOrigin
+pub safe func indexGetOrigin(p0: Fts5Index): (int, int) {
+    let p = p0;
+    var iOrigin = 0;
+    match (p.structureRead()) {
+        Some(pStruct) => { iOrigin = pStruct.nOriginCntr; }
+        None => {}
+    }
+    return (p.takeRc(), iOrigin);
+}
+
+# True if a rowid needs more than 4 bytes.
+func isBigRowid(iRowid: int): bool { return iRowid < 0 || iRowid > 0xFFFFFFFF; }
+
+# iRowid % n, for the rowid as an unsigned number
+func rowidMod(iRowid: int, n: int): int { return (varintValue(iRowid) % (n as uint64)) as int; }
+
+# Buffer pPg contains a page of a tombstone hash table - one of nPg pages associated with the same segment. This
+# function adds rowid iRowid to the hash table. The caller is required to guarantee that there is at least one free slot
+# on the page.
+#
+# If parameter bForce is false and the hash table is deemed to be full (more than half of the slots are occupied), then
+# non-zero is returned and iRowid not inserted. Or, if bForce is true or if the hash table page is not full, iRowid is
+# inserted and zero returned.
+# C: fts5IndexTombstoneAddToPage
+safe func tombstoneAddToPage(pPg: Fts5Data, bForce: bool, nPg: int, iRowid: int): int {
+    let a = pPg.p;
+    let szKey = tombstoneKeysize(pPg);
+    let nSlot = tombstoneNslot(pPg);
+    let nElem = get4(a, 4);
+    var iSlot = ((varintValue(iRowid) / (nPg as uint64)) % (nSlot as uint64)) as int;
+    var nCollide = nSlot;
+
+    if (szKey == 4 && isBigRowid(iRowid)) { return 2; }
+    if (iRowid == 0) {
+        putByte(edits: a, 1, 0x01);
+        return 0;
+    }
+
+    if (!bForce && nElem >= nSlot / 2) { return 1; }
+
+    put4(edits: a, 4, (nElem + 1) & 0xFFFFFFFF);
+    while (tombstoneSlot(pPg, szKey, iSlot) != 0) {
+        iSlot = (iSlot + 1) % nSlot;
+        if (nCollide == 0) { return 0; }
+        nCollide -= 1;
+    }
+    putBE(edits: a, 8 + iSlot * szKey, szKey, varintValue(iRowid));
+    return 0;
+}
+
+# This function attempts to build a new hash containing all the keys currently in the tombstone hash table for segment
+# pSeg. The new hash will be stored in the nOut buffers passed in array apOut[]. All pages of the new hash use key-size
+# szKey (4 or 8).
+#
+# Return 0 if the hash is successfully rebuilt into the nOut pages. Or non-zero if it is not (because one page became
+# overfull). In this case the caller should retry with a larger nOut parameter.
+#
+# Parameter pData1 is page iPg1 of the hash table being rebuilt.
+# C: fts5IndexTombstoneRehash
+safe func tombstoneRehash(p0: Fts5Index, pSeg: Fts5StructureSegment, pData1: Option[Fts5Data], iPg1: int, szKey: int,
+                          apOut: list[Fts5Data]): int {
+    let p = p0;
+    let nOut = apOut.len();
+    var res = 0;
+
+    # Initialize the headers of all the output pages
+    for (pOut in apOut) {
+        let a = pOut.p;
+        putByte(edits: a, 0, szKey);
+        put4(edits: a, 4, 0);
+    }
+
+    # Loop through the current pages of the hash table.
+    for (ii in 0..pSeg.nPgTombstone) {
+        # Page ii of the current hash table
+        let pOpt = if (iPg1 == ii) { pData1 } else { p.dataRead(tombstoneRowid(pSeg.iSegid, ii)) };
+        match (pOpt) {
+            None => {}
+            Some(pData) => {
+                let szKeyIn = tombstoneKeysize(pData);
+                let nSlotIn = (pData.nn - 8) / szKeyIn;
+                for (iIn in 0..nSlotIn) {
+                    # Read the value from slot iIn of the input page into iVal.
+                    let iVal = tombstoneSlot(pData, szKeyIn, iIn);
+
+                    # If iVal is not 0 at this point, insert it into the new hash table
+                    if (iVal != 0) {
+                        res = tombstoneAddToPage(apOut[rowidMod(iVal, nOut)], false, nOut, iVal);
+                        if (res != 0) { break; }
+                    }
+                }
+
+                # If this is page 0 of the old hash, copy the rowid-0-flag from the old hash to the new.
+                if (ii == 0) {
+                    let a = apOut[0].p;
+                    putByte(edits: a, 1, b8(pData.p, 1));
+                }
+            }
+        }
+        if (res != 0) { break; }
+    }
+    return res;
+}
+
+# This is called to rebuild the hash table belonging to segment pSeg. If parameter pData1 is not NULL, then one page of
+# the existing hash table has already been loaded - pData1, which is page iPg1. The key-size for the new hash table is
+# szKey (4 or 8).
+#
+# If successful, the new hash table is not written to disk. Instead, the result is an array of buffers containing the
+# new page data.
+#
+# If an error occurs, an error code is left in the Fts5Index object and the array is empty.
+# C: fts5IndexTombstoneRebuild
+safe func tombstoneRebuild(p: Fts5Index, pSeg: Fts5StructureSegment, pData1: Option[Fts5Data], iPg1: int,
+                           szKey: int): list[Fts5Data] {
+    let MINSLOT = 32;
+    let nPerPage = (p.pConfig.pgsz - 8) / szKey;
+    let nSlotPerPage = if (nPerPage > MINSLOT) { nPerPage } else { MINSLOT };
+    var nSlot = 0;                        # Number of slots in each output page
+    var nOut = 0;
+
+    # Figure out how many output pages (nOut) and how many slots per page (nSlot). There are three possibilities:
+    #
+    #   1. The hash table does not yet exist. In this case the new hash table will consist of a single page with MINSLOT
+    #      slots.
+    #
+    #   2. The hash table exists but is currently a single page. In this case an attempt is made to grow the page to
+    #      accommodate the new entry. The page is allowed to grow up to nSlotPerPage (see above) slots.
+    #
+    #   3. The hash table already consists of more than one page, or of a single page already so large that it cannot be
+    #      grown. In this case the new hash consists of (nPg*2+1) pages of nSlotPerPage slots each, where nPg is the
+    #      current number of pages in the hash table.
+    if (pSeg.nPgTombstone == 0) {
+        # Case 1.
+        nOut = 1;
+        nSlot = MINSLOT;
+    } else if (pSeg.nPgTombstone == 1) {
+        # Case 2.
+        var nElem = 0;
+        match (pData1) {
+            Some(pD) => { nElem = get4(pD.p, 4); }
+            None => {}
+        }
+        nOut = 1;
+        nSlot = if (nElem * 4 > MINSLOT) { nElem * 4 } else { MINSLOT };
+        if (nSlot > nSlotPerPage) { nOut = 0; }
+    }
+    if (nOut == 0) {
+        # Case 3.
+        nOut = pSeg.nPgTombstone * 2 + 1;
+        nSlot = nSlotPerPage;
+    }
+
+    # Allocate the required array and output pages
+    while (true) {
+        # Allocate space for the new hash table
+        var apOut: list[Fts5Data] = [];
+        let szPage = 8 + nSlot * szKey;
+        for (ii in 0..nOut) { apOut.push(Fts5Data(ByteBuf(szPage + FTS5_DATA_PADDING), szPage, 0)); }
+
+        # Rebuild the hash table.
+        let res = tombstoneRehash(p, pSeg, pData1, iPg1, szKey, apOut);
+        if (p.rc != SQLITE_OK) { return []; }
+        if (res == 0) { return apOut; }
+
+        # If control flows to here, it was not possible to rebuild the hash table. Free all buffers and then try again
+        # with more pages.
+        nSlot = nSlotPerPage;
+        nOut = nOut * 2 + 1;
+    }
+    return [];
+}
+
+# Add a tombstone for rowid iRowid to segment pSeg.
+# C: fts5IndexTombstoneAdd
+safe func tombstoneAdd(p0: Fts5Index, pS0: Fts5StructureSegment, iRowid: int): void {
+    let p = p0;
+    let pSeg = pS0;
+    var pPg: Option[Fts5Data] = None;
+    var iPg = -1;
+    var szKey = 4;
+
+    p.nContentlessDelete += 1;
+
+    if (pSeg.nPgTombstone > 0) {
+        iPg = rowidMod(iRowid, pSeg.nPgTombstone);
+        pPg = p.dataRead(tombstoneRowid(pSeg.iSegid, iPg));
+        match (pPg) {
+            None => { return; }
+            Some(pP) => {
+                if (tombstoneAddToPage(pP, false, pSeg.nPgTombstone, iRowid) == 0) {
+                    p.dataWrite(tombstoneRowid(pSeg.iSegid, iPg), pP.p, pP.nn);
+                    return;
+                }
+                szKey = tombstoneKeysize(pP);
+            }
+        }
+    }
+
+    # Have to rebuild the hash table. First figure out the key-size (4 or 8).
+    if (isBigRowid(iRowid)) { szKey = 8; }
+
+    # Rebuild the hash table
+    let apHash = tombstoneRebuild(p, pSeg, pPg, iPg, szKey);
+
+    # If all has succeeded, write the new rowid into one of the new hash table pages, then write them all out to disk.
+    let nHash = apHash.len();
+    if (nHash != 0) {
+        tombstoneAddToPage(apHash[rowidMod(iRowid, nHash)], true, nHash, iRowid);
+        for (ii in 0..nHash) { p.dataWrite(tombstoneRowid(pSeg.iSegid, ii), apHash[ii].p, apHash[ii].nn); }
+
+        pSeg.nPgTombstone = nHash;
+        match (p.pStruct) {
+            Some(pStruct) => { p.structureWrite(pStruct); }
+            None => {}
+        }
+    }
+}
+
+# Add iRowid to the tombstone list of the segment or segments that contain rows from origin iOrigin. Return SQLITE_OK if
+# successful, or an SQLite error code otherwise.
+# C: sqlite3Fts5IndexContentlessDelete
+pub safe func indexContentlessDelete(p0: Fts5Index, iOrigin: int, iRowid: int): int {
+    let p = p0;
+    match (p.structureRead()) {
+        None => {}
+        Some(pStruct) => {
+            var bFound = false;           # True after pSeg->nEntryTombstone incr.
+            let uOrigin = varintValue(iOrigin);
+            var iLvl = pStruct.aLevel.len() - 1;
+            while (iLvl >= 0) {
+                let aSeg = pStruct.aLevel[iLvl].aSeg;
+                var iSeg = aSeg.len() - 1;
+                while (iSeg >= 0) {
+                    let pSeg = aSeg[iSeg];
+                    if (varintValue(pSeg.iOrigin1) <= uOrigin && varintValue(pSeg.iOrigin2) >= uOrigin) {
+                        if (!bFound) {
+                            pSeg.nEntryTombstone = add64(pSeg.nEntryTombstone, 1);
+                            bFound = true;
+                        }
+                        tombstoneAdd(p, pSeg, iRowid);
+                    }
+                    iSeg -= 1;
+                }
+                iLvl -= 1;
+            }
+        }
+    }
+    return p.takeRc();
+}
+
+# Below this point is the implementation of the integrity-check functionality.
+
+# Return a simple checksum value based on the arguments. The term is pTerm[0, nTerm).
+# C: sqlite3Fts5IndexEntryCksum
+pub func indexEntryCksum(iRowid: int, iCol: int, iPos: int, iIdx: int, pTerm: ByteBuf, nTerm: int): int {
+    var ret = iRowid as wrapping int64;
+    let c8 = 8 as wrapping int64;
+    ret += ret * c8 + (iCol as wrapping int64);
+    ret += ret * c8 + (iPos as wrapping int64);
+    if (iIdx >= 0) { ret += ret * c8 + ((FTS5_MAIN_PREFIX + iIdx) as wrapping int64); }
+    for (i in 0..nTerm) {
+        let c = pTerm.d[i] as int;        # In C a char, which has a sign
+        ret += ret * c8 + ((if (c >= 0x80) { c - 0x100 } else { c }) as wrapping int64);
+    }
+    return ret as int;
+}
+
+# Check that:
+#
+#   1) All leaves of pSeg between iFirst and iLast (inclusive) exist and contain zero terms.
+#   2) All leaves of pSeg between iNoRowid and iLast (inclusive) exist and contain zero rowids.
+# C: fts5IndexIntegrityCheckEmpty
+safe func checkEmpty(p0: Fts5Index, pSeg: Fts5StructureSegment, iFirst: int, iNoRowid: int, iLast: int): void {
+    let p = p0;
+    # Now check that the iter.nEmpty leaves following the current leaf (a) exist and (b) contain no terms.
+    var i = iFirst;
+    while (p.rc == SQLITE_OK && i <= iLast) {
+        match (p.dataRead(segmentRowid(pSeg.iSegid, i))) {
+            Some(pLeaf) => {
+                if (!pLeaf.isTermless()) { p.rc = FTS5_CORRUPT; }
+                if (i >= iNoRowid && pLeaf.firstRowidOff() != 0) { p.rc = FTS5_CORRUPT; }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+}
+
+# C: fts5IntegrityCheckPgidx
+safe func checkPgidx(p0: Fts5Index, pLeaf: Fts5Data): void {
+    let p = p0;
+    var iTermOff = 0;
+    let buf1 = Fts5Buffer();
+    let buf2 = Fts5Buffer();
+    let a = pLeaf.p;
+    var ii = pLeaf.szLeaf;
+    while (ii < pLeaf.nn && p.rc == SQLITE_OK) {
+        var r = getVarint32(a, ii);
+        ii += r.0;
+        let nIncr = r.1;
+        iTermOff += nIncr;
+        var iOff = iTermOff;
+
+        if (iOff >= pLeaf.szLeaf) {
+            p.rc = FTS5_CORRUPT;
+        } else if (iTermOff == nIncr) {
+            r = getVarint32(a, iOff);
+            iOff += r.0;
+            if (iOff + r.1 > pLeaf.szLeaf) {
+                p.rc = FTS5_CORRUPT;
+            } else {
+                buf1.setTo(r.1, a, iOff);
+            }
+        } else {
+            r = getVarint32(a, iOff);
+            iOff += r.0;
+            let nKeep = r.1;
+            r = getVarint32(a, iOff);
+            iOff += r.0;
+            if (nKeep > buf1.n || iOff + r.1 > pLeaf.szLeaf) {
+                p.rc = FTS5_CORRUPT;
+            } else {
+                buf1.n = nKeep;
+                buf1.appendBlob(r.1, a, iOff);
+            }
+
+            if (p.rc == SQLITE_OK && bufferCompare(buf1, buf2) <= 0) { p.rc = FTS5_CORRUPT; }
+        }
+        buf2.setTo(buf1.n, buf1.p, 0);
+    }
+}
+
+# C: fts5IndexIntegrityCheckSegment
+safe func checkSegment(p0: Fts5Index, pSeg: Fts5StructureSegment): void {
+    let p = p0;
+    let pConfig = p.pConfig;
+    let bSecureDelete = pConfig.iVersion == FTS5_CURRENT_VERSION_SECUREDELETE;
+    var iIdxPrevLeaf = pSeg.pgnoFirst - 1;
+    var iDlidxPrevLeaf = pSeg.pgnoLast;
+
+    if (pSeg.pgnoFirst == 0) { return; }
+
+    let pOpt = p.prepareStmt(
+        "SELECT segid, term, (pgno>>1), (pgno&1) FROM %Q.'%q_idx' WHERE segid=%d ORDER BY 1, 2",
+        [PrintfArg.Text(pConfig.zDb), PrintfArg.Text(pConfig.zName), PrintfArg.Int(pSeg.iSegid)]);
+
+    # Iterate through the b-tree hierarchy.
+    while (p.rc == SQLITE_OK) {
+        let pStmt = pOpt.unwrap();
+        if (step(pStmt) != SQLITE_ROW) { break; }
+        var zIdxTerm: list[uint8] = [];
+        match (columnBlob(pStmt, 1)) {
+            Some(z) => { zIdxTerm = z; }
+            None => {}
+        }
+        let nIdxTerm = zIdxTerm.len();
+        let iIdxLeaf = columnInt(pStmt, 2);
+        let bIdxDlidx = columnInt(pStmt, 3) != 0;
+
+        # If the leaf in question has already been trimmed from the segment, ignore this b-tree entry. Otherwise, load
+        # it into memory.
+        if (iIdxLeaf < pSeg.pgnoFirst) { continue; }
+        match (p.leafRead(segmentRowid(pSeg.iSegid, iIdxLeaf))) {
+            None => { break; }
+            Some(pLeaf) => {
+                # Check that the leaf contains at least one term, and that it is equal to or larger than the split-key
+                # in zIdxTerm. Also check that if there is also a rowid pointer within the leaf page header, it points
+                # to a location before the term.
+                if (pLeaf.nn <= pLeaf.szLeaf) {
+                    if (nIdxTerm == 0 && bSecureDelete && pLeaf.nn == pLeaf.szLeaf && pLeaf.nn == 4) {
+                        # special case - the very first page in a segment keeps its %_idx entry even if all the terms
+                        # are removed from it by secure-delete operations.
+                    } else {
+                        p.rc = FTS5_CORRUPT;
+                    }
+                } else {
+                    var iOff = pLeaf.firstTermOff();          # Offset of first term on leaf
+                    let iRowidOff = pLeaf.firstRowidOff();    # Offset of first rowid on leaf
+                    if (iRowidOff >= iOff || iOff >= pLeaf.szLeaf) {
+                        p.rc = FTS5_CORRUPT;
+                    } else {
+                        let r = getVarint32(pLeaf.p, iOff);
+                        iOff += r.0;
+                        let nTerm = r.1;  # Size of term on leaf in bytes
+                        # Comparison of term and split-key
+                        var res = compare(pLeaf.p, iOff, fromList(zIdxTerm), 0,
+                                          if (nTerm < nIdxTerm) { nTerm } else { nIdxTerm });
+                        if (res == 0) { res = nTerm - nIdxTerm; }
+                        if (res < 0) { p.rc = FTS5_CORRUPT; }
+                    }
+                    checkPgidx(p, pLeaf);
+                }
+            }
+        }
+        if (p.rc != SQLITE_OK) { break; }
+
+        # Now check that the iter.nEmpty leaves following the current leaf (a) exist and (b) contain no terms.
+        checkEmpty(p, pSeg, iIdxPrevLeaf + 1, iDlidxPrevLeaf + 1, iIdxLeaf - 1);
+        if (p.rc != SQLITE_OK) { break; }
+
+        # If there is a doclist-index, check that it looks right.
+        if (bIdxDlidx) {
+            var iPrevLeaf = iIdxLeaf;
+            let iSegid = pSeg.iSegid;
+            var iPg = 0;
+
+            # For iterating through doclist index
+            let pDlidx = Fts5DlidxIter(p, false, iSegid, iIdxLeaf);
+            while (!pDlidx.eof()) {
+                # Check any rowid-less pages that occur before the current leaf.
+                iPg = iPrevLeaf + 1;
+                while (iPg < pDlidx.pgno()) {
+                    match (p.dataRead(segmentRowid(iSegid, iPg))) {
+                        Some(pLeaf) => {
+                            if (pLeaf.firstRowidOff() != 0) { p.rc = FTS5_CORRUPT; }
+                        }
+                        None => { break; }
+                    }
+                    iPg += 1;
+                }
+                iPrevLeaf = pDlidx.pgno();
+
+                # Check that the leaf page indicated by the iterator really does contain the rowid suggested by the
+                # same.
+                match (p.dataRead(segmentRowid(iSegid, iPrevLeaf))) {
+                    Some(pLeaf) => {
+                        let iRowidOff = pLeaf.firstRowidOff();
+                        if (iRowidOff >= pLeaf.szLeaf) {
+                            p.rc = FTS5_CORRUPT;
+                        } else if (!bSecureDelete || iRowidOff > 0) {
+                            let iDlRowid = pDlidx.rowid();
+                            let iRowid = getVarint64(pLeaf.p, iRowidOff).1;
+                            if (iRowid < iDlRowid || (!bSecureDelete && iRowid != iDlRowid)) { p.rc = FTS5_CORRUPT; }
+                        }
+                    }
+                    None => {}
+                }
+                pDlidx.next();
+            }
+            iDlidxPrevLeaf = iPg;
+        } else {
+            iDlidxPrevLeaf = pSeg.pgnoLast;
+            # TODO: Check there is no doclist index
+        }
+        iIdxPrevLeaf = iIdxLeaf;
+    }
+
+    let rc2 = finalize(pOpt);
+    if (p.rc == SQLITE_OK) { p.rc = rc2; }
+}
+
+# Run internal checks to ensure that the FTS index (a) is internally consistent and (b) contains entries for which the
+# XOR of the checksums as calculated by sqlite3Fts5IndexEntryCksum() is cksum.
+#
+# Return SQLITE_CORRUPT if any of the internal checks fail, or if the checksum does not match. Return SQLITE_OK if all
+# checks pass without error, or some other SQLite error code if another error (e.g. OOM) occurs.
+# C: sqlite3Fts5IndexIntegrityCheck
+pub safe func indexIntegrityCheck(p0: Fts5Index, cksum: int, bUseCksum: bool): int {
+    let p = p0;
+    let eDetail = p.pConfig.eDetail;
+    var cksum2 = 0;                       # Checksum based on contents of indexes
+
+    # Load the FTS index structure
+    match (p.structureRead()) {
+        None => { return p.takeRc(); }
+        Some(pStruct) => {
+            # Check that the internal nodes of each segment match the leaves
+            for (pLvl in pStruct.aLevel) {
+                for (pSeg in pLvl.aSeg) { checkSegment(p, pSeg); }
+            }
+
+            # The cksum argument passed to this function is a checksum calculated based on all expected entries in the
+            # FTS index (including prefix index entries). This block checks that a checksum calculated based on the
+            # actual contents of FTS index is identical.
+            match (multiIterNew(p, pStruct, FTS5INDEX_QUERY_NOOUTPUT, None, ByteBuf(0), 0, -1, 0)) {
+                None => {}
+                Some(pI0) => {
+                    let pIter = pI0;      # Used to iterate through entire index
+                    let poslist = Fts5Buffer();       # Buffer used to hold a poslist
+                    let aZero = ByteBuf(4);
+                    while (!pIter.multiEof()) {
+                        let iRowid = pIter.multiRowid();
+                        let z = pIter.multiTerm();
+
+                        if (eDetail == FTS5_DETAIL_NONE) {
+                            if (!pIter.isEmpty()) {
+                                cksum2 = cksum2 ^ indexEntryCksum(iRowid, 0, 0, -1, z.p, z.n);
+                            }
+                        } else {
+                            poslist.n = 0;
+                            let pSeg = pIter.firstSeg();
+                            pSeg.poslist(None, poslist);
+                            poslist.appendBlob(4, aZero, 0);
+                            var r = poslistNext64(poslist.p, poslist.n, 0, 0);
+                            while (!r.0) {
+                                cksum2 = cksum2 ^ indexEntryCksum(iRowid, pos2column(r.2), pos2offset(r.2), -1, z.p,
+                                                                  z.n);
+                                r = poslistNext64(poslist.p, poslist.n, r.1, r.2);
+                            }
+                        }
+                        pIter.multiNext(false, 0);
+                    }
+                }
+            }
+        }
+    }
+    if (p.rc == SQLITE_OK && bUseCksum && cksum != cksum2) { p.rc = FTS5_CORRUPT; }
+    return p.takeRc();
+}
+
+# C: sqlite3Fts5IndexReset
+pub safe func indexReset(p0: Fts5Index): int {
+    let p = p0;
+    if (p.dataVersion() != p.iStructVersion) { p.structureInvalidate(); }
+    return p.takeRc();
+}

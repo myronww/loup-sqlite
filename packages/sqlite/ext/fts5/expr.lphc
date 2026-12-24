@@ -1,0 +1,1195 @@
+@mode(host.native)
+
+# Port of fts5_expr.c (SQLite 3.46.0): the expression tree of a MATCH, and how it goes from one matching row to the
+# next. What makes the tree from the text of the expression is in sqlite.ext.fts5.parse.
+#
+# Left out: the functions fts5_expr, fts5_expr_tcl, fts5_isalnum and fts5_fold, which are for tests (SQLITE_TEST or
+# SQLITE_FTS5_DEBUG), and so sqlite3Fts5ExprInit.
+#
+# Not as in C:
+#   - A phrase has no pointer to its node, as the two would keep each other in memory: Fts5Expr.aNode has the nodes of
+#     the phrases.
+#   - A term and its synonyms are the elements of Fts5ExprTerm.aTok. In C the first of them is the head of a linked
+#     list.
+#   - xNext is not a pointer to a function: the type of the node says what to do. It is null in C if the type is
+#     FTS5_EOF.
+#   - The position list of a phrase that is a single term is in the memory of the iterator, from iPoslist on.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_RANGE);
+from sqlite.ext.fts5.buffer import (Fts5Buffer, Fts5PoslistReader, poslistNext64, poslistWriterAppend);
+from sqlite.ext.fts5.data import (Fts5Index);
+from sqlite.ext.fts5.fts5int import (Fts5Colset, Fts5Config, Fts5TokenSink, FTS5_DETAIL_FULL, FTS5_MAX_TOKEN_SIZE,
+                                     FTS5_TOKEN_COLOCATED, FTS5_TOKENIZE_DOCUMENT, FTS5INDEX_QUERY_DESC,
+                                     FTS5INDEX_QUERY_PREFIX, pos2offset);
+from sqlite.ext.fts5.index import (indexQuery);
+from sqlite.ext.fts5.multiiter import (Fts5Iter, iterClose);
+from sqlite.util.bytes import (ByteBuf, compare, copy);
+
+# Token types of the grammar, some of which are also those of the nodes. (fts5parse.h)
+pub const FTS5_EOF: int = 0;
+pub const FTS5_OR: int = 1;
+pub const FTS5_AND: int = 2;
+pub const FTS5_NOT: int = 3;
+pub const FTS5_TERM: int = 4;
+pub const FTS5_COLON: int = 5;
+pub const FTS5_MINUS: int = 6;
+pub const FTS5_LCP: int = 7;
+pub const FTS5_RCP: int = 8;
+pub const FTS5_STRING: int = 9;
+pub const FTS5_LP: int = 10;
+pub const FTS5_RP: int = 11;
+pub const FTS5_CARET: int = 12;
+pub const FTS5_COMMA: int = 13;
+pub const FTS5_PLUS: int = 14;
+pub const FTS5_STAR: int = 15;
+
+const FTS5_LARGEST_INT64: int = 9223372036854775807;
+const FTS5_LOOKAHEAD_EOF: int = 1 << 62;
+
+# A term, or a synonym of one.
+# C: the other half of struct Fts5ExprTerm
+pub class Fts5ExprToken {
+    pub var pTerm: ByteBuf;               # Term data
+    pub var nQueryTerm: int;              # Effective size of term in bytes
+    pub var nFullTerm: int;               # Size of term in bytes incl. tokendata
+    pub var pIter: Option[Fts5Iter] = None;   # Iterator for this term
+
+    pub new(pTerm: ByteBuf, nQueryTerm: int, nFullTerm: int) {
+        this.pTerm = pTerm;
+        this.nQueryTerm = nQueryTerm;
+        this.nFullTerm = nFullTerm;
+    }
+
+    pub func iter(): Fts5Iter { return this.pIter.unwrap(); }
+}
+
+# An instance of the following structure represents a single search term or term prefix.
+# C: struct Fts5ExprTerm
+pub class Fts5ExprTerm {
+    pub var bPrefix: bool = false;        # True for a prefix term
+    pub var bFirst: bool = false;         # True if token must be first in column
+    pub var aTok: list[Fts5ExprToken];    # The term, then its synonyms
+
+    pub new(pTok: Fts5ExprToken) { this.aTok = [pTok]; }
+
+    # C: pSynonym!=0
+    pub func hasSynonym(): bool { return this.aTok.len() > 1; }
+
+    # The term has synonyms. Return the current rowid that it points to: (is there one, the rowid).
+    # C: fts5ExprSynonymRowid
+    func synonymRowid(bDesc: bool): (bool, int) {
+        var iRet = 0;
+        var bRetValid = false;
+        for (pTok in this.aTok) {
+            let pIter = pTok.iter();
+            if (!pIter.bEof) {
+                let iRowid = pIter.iRowid;
+                if (!bRetValid || bDesc != (iRowid < iRet)) {
+                    iRet = iRowid;
+                    bRetValid = true;
+                }
+            }
+        }
+        return (bRetValid, iRet);
+    }
+
+    # The term has synonyms. The position list for all of them of row iRowid: (buffer, offset, size).
+    # C: fts5ExprSynonymList
+    pub safe func synonymList(iRowid: int): (ByteBuf, int, int) {
+        var aIter: list[Fts5PoslistReader] = [];
+        var iOne = -1;
+        for (i in 0..this.aTok.len()) {
+            let pIter = this.aTok[i].iter();
+            if (!pIter.bEof && pIter.iRowid == iRowid) {
+                if (pIter.nData == 0) { continue; }
+                aIter.push(Fts5PoslistReader(pIter.pData, pIter.iData, pIter.nData));
+                iOne = i;
+            }
+        }
+        if (aIter.len() == 1) {
+            let pIter = this.aTok[iOne].iter();
+            return (pIter.pData, pIter.iData, pIter.nData);
+        }
+        let pBuf = Fts5Buffer();
+        var iWriter = 0;
+        var iPrev = -1;
+        while (true) {
+            var iMin = FTS5_LARGEST_INT64;
+            for (pIt in aIter) {
+                if (!pIt.bEof) {
+                    if (pIt.iPos == iPrev) {
+                        if (pIt.next()) { continue; }
+                    }
+                    if (pIt.iPos < iMin) { iMin = pIt.iPos; }
+                }
+            }
+            if (iMin == FTS5_LARGEST_INT64) { break; }
+            iWriter = poslistWriterAppend(pBuf, iWriter, iMin);
+            iPrev = iMin;
+        }
+        return (pBuf.p, 0, pBuf.n);
+    }
+}
+
+# A phrase. One or more terms that must appear in a contiguous sequence within a document for it to match.
+# C: struct Fts5ExprPhrase
+pub class Fts5ExprPhrase {
+    pub var poslist: Fts5Buffer;          # Current position list
+    pub var iPoslist: int = 0;            # Where it is in the buffer. poslist.n is its size
+    pub var aTerm: list[Fts5ExprTerm] = [];   # Terms that make up this phrase (C: also nTerm)
+
+    pub new() { this.poslist = Fts5Buffer(); }
+}
+
+# One or more phrases that must appear within a certain token distance of each other within each matching document.
+# C: struct Fts5ExprNearset
+pub class Fts5ExprNearset {
+    pub var nNear: int = 0;               # NEAR parameter
+    pub var pColset: Option[Fts5Colset] = None;   # Columns to search (NULL -> all columns)
+    pub var apPhrase: list[Fts5ExprPhrase] = [];  # Array of phrases (C: also nPhrase)
+
+    pub new() {}
+}
+
+# eType:
+#   Expression node type. Always one of:
+#
+#       FTS5_AND                 (apChild valid)
+#       FTS5_OR                  (apChild valid)
+#       FTS5_NOT                 (apChild valid)
+#       FTS5_STRING              (pNear valid)
+#       FTS5_TERM                (pNear valid)
+#
+#   or FTS5_EOF, for one that matches nothing.
+#
+# iHeight:
+#   Distance from this node to furthest leaf. This is always 0 for nodes of type FTS5_STRING and FTS5_TERM. For all
+#   other nodes it is one greater than the largest child value.
+# C: struct Fts5ExprNode
+pub class Fts5ExprNode {
+    pub var eType: int;                   # Node type
+    pub var bEof: bool = false;           # True at EOF
+    pub var bNomatch: bool = false;       # True if entry is not a match
+    pub var bRoot: bool = false;          # True for the root of the expression, once it is in use
+    pub var iHeight: int = 0;             # Distance to tree leaf nodes
+    pub var iRowid: int = 0;              # Current rowid
+    pub var pNear: Option[Fts5ExprNearset] = None;   # For FTS5_STRING - cluster of phrases
+
+    # Child nodes. For a NOT node, this array always contains 2 entries. For AND or OR nodes, it contains 2 or more
+    # entries. (C: also nChild)
+    pub var apChild: list[Fts5ExprNode] = [];
+
+    pub new(eType: int) { this.eType = eType; }
+
+    # C: Fts5NodeIsString
+    pub func isString(): bool { return this.eType == FTS5_TERM || this.eType == FTS5_STRING; }
+
+    pub func near(): Fts5ExprNearset { return this.pNear.unwrap(); }
+
+    # C: fts5ExprSetEof
+    safe modifier func setEof(): void {
+        this.bEof = true;
+        this.bNomatch = false;
+        for (p in this.apChild) { p.setEof(); }
+    }
+
+    # C: fts5ExprNodeZeroPoslist
+    safe modifier func zeroPoslist(): void {
+        if (this.isString()) {
+            for (pPhrase in this.near().apPhrase) { pPhrase.poslist.n = 0; }
+        } else {
+            for (p in this.apChild) { p.zeroPoslist(); }
+        }
+    }
+
+    # C: fts5ExprClearPoslists
+    safe modifier func clearPoslists(): void {
+        if (this.isString()) {
+            this.near().apPhrase[0].poslist.n = 0;
+        } else {
+            for (p in this.apChild) { p.clearPoslists(); }
+        }
+    }
+
+    # C: fts5ExprCheckPoslists
+    pub safe modifier func checkPoslists(iRowid: int): bool {
+        this.iRowid = iRowid;
+        this.bEof = false;
+        if (this.isString()) {
+            return this.near().apPhrase[0].poslist.n > 0;
+        } else if (this.eType == FTS5_AND) {
+            for (p in this.apChild) {
+                if (!p.checkPoslists(iRowid)) {
+                    this.clearPoslists();
+                    return false;
+                }
+            }
+        } else if (this.eType == FTS5_OR) {
+            var bRet = false;
+            for (p in this.apChild) {
+                if (p.checkPoslists(iRowid)) { bRet = true; }
+            }
+            return bRet;
+        } else if (this.eType == FTS5_NOT) {
+            if (!this.apChild[0].checkPoslists(iRowid) || this.apChild[1].checkPoslists(iRowid)) {
+                this.clearPoslists();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    # Adds the phrases of the tree, from left to right, and the node of each.
+    safe func phrases(edits aPhrase: list[Fts5ExprPhrase], edits aNode: list[Fts5ExprNode]): void {
+        match (this.pNear) {
+            Some(pNear) => {
+                for (pPhrase in pNear.apPhrase) {
+                    aPhrase.push(pPhrase);
+                    aNode.push(this);
+                }
+            }
+            None => {
+                for (p in this.apChild) { p.phrases(edits: aPhrase, edits: aNode); }
+            }
+        }
+    }
+}
+
+# All individual term iterators in pPhrase are guaranteed to be valid and pointing to the same rowid, iRowid, when this
+# function is called. This function checks if the current rowid really is a match, and if so populates the
+# pPhrase->poslist buffer accordingly. The result is true if this is really a match, or false otherwise.
+# C: fts5ExprPhraseIsMatch
+safe func phraseIsMatch(iRowid: int, pP0: Fts5ExprPhrase): bool {
+    let pPhrase = pP0;
+    let nTerm = pPhrase.aTerm.len();
+    let bFirst = pPhrase.aTerm[0].bFirst;
+    var iWriter = 0;
+    pPhrase.poslist.zero();
+    pPhrase.iPoslist = 0;
+
+    # Initialize a term iterator for each term in the phrase
+    var aIter: list[Fts5PoslistReader] = [];
+    for (pTerm in pPhrase.aTerm) {
+        let pRd = if (pTerm.hasSynonym()) {
+            let (a, off, n) = pTerm.synonymList(iRowid);
+            Fts5PoslistReader(a, off, n)
+        } else {
+            let pIter = pTerm.aTok[0].iter();
+            Fts5PoslistReader(pIter.pData, pIter.iData, pIter.nData)
+        };
+        if (pRd.bEof) { return false; }
+        aIter.push(pRd);
+    }
+
+    while (true) {
+        var iPos = aIter[0].iPos;
+        var bMatch = false;
+        while (!bMatch) {
+            bMatch = true;
+            for (i in 0..nTerm) {
+                let pPos = aIter[i];
+                let iAdj = iPos + i;
+                if (pPos.iPos != iAdj) {
+                    bMatch = false;
+                    while (pPos.iPos < iAdj) {
+                        if (pPos.next()) { return pPhrase.poslist.n > 0; }
+                    }
+                    if (pPos.iPos > iAdj) { iPos = pPos.iPos - i; }
+                }
+            }
+        }
+
+        # Append position iPos to the output
+        if (!bFirst || pos2offset(iPos) == 0) { iWriter = poslistWriterAppend(pPhrase.poslist, iWriter, iPos); }
+
+        for (pPos in aIter) {
+            if (pPos.next()) { return pPhrase.poslist.n > 0; }
+        }
+    }
+    return false;
+}
+
+# C: struct Fts5LookaheadReader, and the writer of struct Fts5NearTrimmer
+class Fts5LookaheadReader {
+    var a: ByteBuf;                       # Buffer containing position list
+    var n: int;                           # Size of buffer a[] in bytes
+    var i: int = 0;                       # Current offset in position list
+    pub var iPos: int = 0;                # Current position
+    pub var iLookahead: int = 0;          # Next position
+    pub var iWriter: int = 0;             # C: Fts5NearTrimmer.writer
+
+    # C: fts5LookaheadReaderInit
+    pub new(a: ByteBuf, n: int) {
+        this.a = a;
+        this.n = n;
+        this.next();
+        this.next();
+    }
+
+    # C: fts5LookaheadReaderNext
+    pub safe modifier func next(): bool {
+        this.iPos = this.iLookahead;
+        let r = poslistNext64(this.a, this.n, this.i, this.iLookahead);
+        this.i = r.1;
+        this.iLookahead = if (r.0) { FTS5_LOOKAHEAD_EOF } else { r.2 };
+        return this.iPos == FTS5_LOOKAHEAD_EOF;
+    }
+}
+
+# The near-set object passed as the first argument contains more than one phrase. All phrases currently point to the
+# same row. The Fts5ExprPhrase.poslist buffers are populated accordingly. This function tests if the current row
+# contains instances of each phrase sufficiently close together to meet the NEAR constraint. True is returned if it
+# does, or false otherwise.
+#
+# If true (a match) is returned, the position-list of each phrase object is edited to contain only those entries that
+# meet the constraint before returning.
+# C: fts5ExprNearIsMatch
+safe func nearIsMatch(pNear: Fts5ExprNearset): bool {
+    let nPhrase = pNear.apPhrase.len();
+    let pOut0 = pNear.apPhrase[0].poslist;
+
+    # Initialize a lookahead iterator for each phrase. After passing the buffer and buffer size to the lookaside-reader
+    # init function, zero the phrase poslist buffer. The new poslist for the phrase (containing the same entries as the
+    # original with some entries removed on account of the NEAR constraint) is written over the original even as it is
+    # being read. This is safe as the entries for the new poslist are a subset of the old, so it is not possible for
+    # data yet to be read to be overwritten.
+    var a: list[Fts5LookaheadReader] = [];
+    for (pPhrase in pNear.apPhrase) {
+        a.push(Fts5LookaheadReader(pPhrase.poslist.p, pPhrase.poslist.n));
+        pPhrase.poslist.n = 0;
+    }
+
+    while (true) {
+        # This block advances the phrase iterators until they point to a set of entries that together comprise a match.
+        var iMin = 0;
+        var iMax = a[0].iPos;
+        var bMatch = false;
+        while (!bMatch) {
+            bMatch = true;
+            for (i in 0..nPhrase) {
+                let pPos = a[i];
+                iMin = iMax - pNear.apPhrase[i].aTerm.len() - pNear.nNear;
+                if (pPos.iPos < iMin || pPos.iPos > iMax) {
+                    bMatch = false;
+                    while (pPos.iPos < iMin) {
+                        if (pPos.next()) { return pOut0.n > 0; }
+                    }
+                    if (pPos.iPos > iMax) { iMax = pPos.iPos; }
+                }
+            }
+        }
+
+        # Add an entry to each output position list
+        for (i in 0..nPhrase) {
+            let pOut = pNear.apPhrase[i].poslist;
+            let iPos = a[i].iPos;
+            if (pOut.n == 0 || iPos != a[i].iWriter) { a[i].iWriter = poslistWriterAppend(pOut, a[i].iWriter, iPos); }
+        }
+
+        var iAdv = 0;
+        iMin = a[0].iLookahead;
+        for (i in 0..nPhrase) {
+            if (a[i].iLookahead < iMin) {
+                iMin = a[i].iLookahead;
+                iAdv = i;
+            }
+        }
+        if (a[iAdv].next()) { return pOut0.n > 0; }
+    }
+    return false;
+}
+
+# C: struct Fts5PoslistPopulator
+pub class Fts5PoslistPopulator {
+    pub var iWriter: int = 0;             # C: writer
+    pub var bOk: bool = false;            # True if ok to populate
+    pub var bMiss: bool = false;
+
+    pub new() {}
+}
+
+# C: struct Fts5Expr
+pub class Fts5Expr {
+    var pIndex: Option[Fts5Index] = None;
+    pub var pConfig: Fts5Config;
+    pub var pRoot: Fts5ExprNode;
+    var bDesc: bool = false;              # Iterate in descending rowid order
+    pub var apExprPhrase: list[Fts5ExprPhrase] = [];   # Array of phrase objects (C: also nPhrase)
+    pub var aNode: list[Fts5ExprNode] = [];            # The node of each phrase (C: Fts5ExprPhrase.pNode)
+
+    pub new(pConfig: Fts5Config, pRoot: Fts5ExprNode) {
+        this.pConfig = pConfig;
+        this.pRoot = pRoot;
+        this.collect();
+    }
+
+    safe modifier func collect(): void {
+        var aPhrase: list[Fts5ExprPhrase] = [];
+        var aNode: list[Fts5ExprNode] = [];
+        this.pRoot.phrases(edits: aPhrase, edits: aNode);
+        this.apExprPhrase = aPhrase;
+        this.aNode = aNode;
+    }
+
+    # C: sqlite3Fts5ExprFree
+    pub safe modifier func free(): void {
+        for (pPhrase in this.apExprPhrase) {
+            for (pTerm in pPhrase.aTerm) {
+                for (pTok in pTerm.aTok) {
+                    iterClose(pTok.pIter);
+                    pTok.pIter = None;
+                }
+            }
+        }
+    }
+
+    # Advance iterator pIter until it points to a value equal to or laster than iLast: (an error code, whether the
+    # iterator reaches EOF or an error occurs, the lastest rowid, which is that of the iterator or iLast).
+    # C: fts5ExprAdvanceto
+    safe func advanceTo(p0: Fts5Iter, iLast: int): (int, bool, int) {
+        let pIter = p0;
+        if ((!this.bDesc && iLast > pIter.iRowid) || (this.bDesc && iLast < pIter.iRowid)) {
+            let rc = pIter.iterNextFrom(iLast);
+            if (rc != SQLITE_OK || pIter.bEof) { return (rc, true, iLast); }
+        }
+        return (SQLITE_OK, false, pIter.iRowid);
+    }
+
+    # C: fts5ExprSynonymAdvanceto
+    safe func synonymAdvanceTo(pTerm: Fts5ExprTerm, iLast: int): (int, bool, int) {
+        for (pTok in pTerm.aTok) {
+            let pIter = pTok.iter();
+            if (!pIter.bEof) {
+                if ((!this.bDesc && iLast > pIter.iRowid) || (this.bDesc && iLast < pIter.iRowid)) {
+                    let rc = pIter.iterNextFrom(iLast);
+                    if (rc != SQLITE_OK) { return (rc, true, iLast); }
+                }
+            }
+        }
+        let (bValid, iRowid) = pTerm.synonymRowid(this.bDesc);
+        return (SQLITE_OK, !bValid, iRowid);
+    }
+
+    # C: fts5ExprNearTest
+    safe func nearTest(pNode: Fts5ExprNode): bool {
+        let pNear = pNode.near();
+        if (this.pConfig.eDetail != FTS5_DETAIL_FULL) {
+            let pPhrase = pNear.apPhrase[0];
+            pPhrase.poslist.n = 0;
+            for (pTok in pPhrase.aTerm[0].aTok) {
+                let pIter = pTok.iter();
+                if (!pIter.bEof && pIter.iRowid == pNode.iRowid && pIter.nData > 0) { pPhrase.poslist.n = 1; }
+            }
+            return pPhrase.poslist.n != 0;
+        }
+
+        # Check that each phrase in the nearset matches the current row. Populate the pPhrase->poslist buffers at the
+        # same time. If any phrase is not a match, break out of the loop early.
+        for (pPhrase in pNear.apPhrase) {
+            let pTerm = pPhrase.aTerm[0];
+            if (pPhrase.aTerm.len() > 1 || pTerm.hasSynonym() || pNear.pColset != None || pTerm.bFirst) {
+                if (!phraseIsMatch(pNode.iRowid, pPhrase)) { return false; }
+            } else {
+                let pIter = pTerm.aTok[0].iter();
+                pPhrase.poslist.setTo(pIter.nData, pIter.pData, pIter.iData);
+            }
+        }
+        return pNear.apPhrase.len() == 1 || nearIsMatch(pNear);
+    }
+
+    # Initialize all term iterators in the near set of the node. If any term is found to match no documents at all,
+    # return immediately without initializing any further iterators.
+    #
+    # If an error occurs, return an SQLite error code. Otherwise, return SQLITE_OK. It is not considered an error if
+    # some term matches zero documents.
+    # C: fts5ExprNearInitAll
+    safe func nearInitAll(pN0: Fts5ExprNode): int {
+        let pNode = pN0;
+        let pNear = pNode.near();
+        for (pPhrase in pNear.apPhrase) {
+            if (pPhrase.aTerm.len() == 0) {
+                pNode.bEof = true;
+                return SQLITE_OK;
+            }
+            for (pTerm in pPhrase.aTerm) {
+                var bHit = false;
+                for (pTok in pTerm.aTok) {
+                    if (pTok.pIter != None) {
+                        iterClose(pTok.pIter);
+                        pTok.pIter = None;
+                    }
+                    let flags = (if (pTerm.bPrefix) { FTS5INDEX_QUERY_PREFIX } else { 0 })
+                        | (if (this.bDesc) { FTS5INDEX_QUERY_DESC } else { 0 });
+                    let (rc, pIter) = indexQuery(this.pIndex.unwrap(), pTok.pTerm, pTok.nQueryTerm, flags,
+                                                 pNear.pColset);
+                    if (rc != SQLITE_OK) { return rc; }
+                    pTok.pIter = pIter;
+                    if (!pTok.iter().bEof) { bHit = true; }
+                }
+
+                if (!bHit) {
+                    pNode.bEof = true;
+                    return SQLITE_OK;
+                }
+            }
+        }
+        pNode.bEof = false;
+        return SQLITE_OK;
+    }
+
+    # If this is an ASC iterator, this function returns a value with the same sign as:
+    #
+    #   (iLhs - iRhs)
+    #
+    # Otherwise, if this is a DESC iterator, the opposite is returned:
+    #
+    #   (iRhs - iLhs)
+    # C: fts5RowidCmp
+    func rowidCmp(iLhs: int, iRhs: int): int {
+        if (iLhs == iRhs) { return 0; }
+        return if ((iLhs < iRhs) != this.bDesc) { -1 } else { 1 };
+    }
+
+    # Compare the values currently indicated by the two nodes as follows:
+    #
+    #    res = (*p1) - (*p2)
+    #
+    # Nodes that point to values that come later in the iteration order are considered to be larger. Nodes at EOF are
+    # the largest of all.
+    #
+    # This means that if the iteration order is ASC, then numerically larger rowids are considered larger. Or if it is
+    # the default DESC, numerically smaller rowids are larger.
+    # C: fts5NodeCompare
+    func nodeCompare(p1: Fts5ExprNode, p2: Fts5ExprNode): int {
+        if (p2.bEof) { return -1; }
+        if (p1.bEof) { return 1; }
+        return this.rowidCmp(p1.iRowid, p2.iRowid);
+    }
+
+    # All individual term iterators in pNear are guaranteed to be valid when this function is called. This function
+    # checks if all term iterators point to the same rowid, and if not, advances them until they do. If an EOF is
+    # reached before this happens, pNode.bEof is set to true before returning.
+    #
+    # SQLITE_OK is returned, or an SQLite error code. It is not considered an error code if an iterator reaches EOF.
+    # C: fts5ExprNodeTest_STRING
+    safe func testString(pN0: Fts5ExprNode): int {
+        let pNode = pN0;
+        let pNear = pNode.near();
+        let pLeft = pNear.apPhrase[0].aTerm[0];
+
+        # Initialize iLast, the "lastest" rowid any iterator points to. If the iterator skips through rowids in the
+        # default ascending order, this means the maximum rowid. Or, if the iterator is "ORDER BY rowid DESC", then it
+        # means the minimum rowid.
+        var iLast = if (pLeft.hasSynonym()) { pLeft.synonymRowid(this.bDesc).1 } else { pLeft.aTok[0].iter().iRowid };
+
+        var bMatch = false;               # True if all terms are at the same rowid
+        while (!bMatch) {
+            bMatch = true;
+            for (pPhrase in pNear.apPhrase) {
+                for (pTerm in pPhrase.aTerm) {
+                    if (pTerm.hasSynonym()) {
+                        let iRowid = pTerm.synonymRowid(this.bDesc).1;
+                        if (iRowid == iLast) { continue; }
+                        bMatch = false;
+                        let r = this.synonymAdvanceTo(pTerm, iLast);
+                        iLast = r.2;
+                        if (r.1) {
+                            pNode.bNomatch = false;
+                            pNode.bEof = true;
+                            return r.0;
+                        }
+                    } else {
+                        let pIter = pTerm.aTok[0].iter();
+                        if (pIter.iRowid == iLast || pIter.bEof) { continue; }
+                        bMatch = false;
+                        let r = this.advanceTo(pIter, iLast);
+                        iLast = r.2;
+                        if (r.1) {
+                            pNode.bEof = true;
+                            return r.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        pNode.iRowid = iLast;
+        pNode.bNomatch = !this.nearTest(pNode);
+        return SQLITE_OK;
+    }
+
+    # Advance the first term iterator in the first phrase of pNear. pNode.bEof becomes true if it reaches EOF or if an
+    # error occurs.
+    #
+    # Return SQLITE_OK if successful, or an SQLite error code if an error occurs.
+    # C: fts5ExprNodeNext_STRING
+    safe func nextString(pN0: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        let pNode = pN0;
+        let pTerm = pNode.near().apPhrase[0].aTerm[0];
+        var rc = SQLITE_OK;
+
+        pNode.bNomatch = false;
+        if (pTerm.hasSynonym()) {
+            var bEof = true;
+
+            # Find the firstest rowid any synonym points to.
+            let iRowid = pTerm.synonymRowid(this.bDesc).1;
+
+            # Advance each iterator that currently points to iRowid. Or, if iFrom is valid - each iterator that points
+            # to a rowid before iFrom.
+            for (pTok in pTerm.aTok) {
+                let pIter = pTok.iter();
+                if (!pIter.bEof) {
+                    let ii = pIter.iRowid;
+                    if (ii == iRowid || (bFromValid && ii != iFrom && (ii > iFrom) == this.bDesc)) {
+                        rc = if (bFromValid) { pIter.iterNextFrom(iFrom) } else { pIter.iterNext() };
+                        if (rc != SQLITE_OK) { break; }
+                        if (!pIter.bEof) { bEof = false; }
+                    } else {
+                        bEof = false;
+                    }
+                }
+            }
+
+            # Set the EOF flag if either all synonym iterators are at EOF or an error has occurred.
+            pNode.bEof = rc != SQLITE_OK || bEof;
+        } else {
+            let pIter = pTerm.aTok[0].iter();
+            rc = if (bFromValid) { pIter.iterNextFrom(iFrom) } else { pIter.iterNext() };
+            pNode.bEof = rc != SQLITE_OK || pIter.bEof;
+        }
+
+        if (!pNode.bEof) { rc = this.testString(pNode); }
+        return rc;
+    }
+
+    # C: fts5ExprNodeTest_TERM
+    safe func testTerm(pN0: Fts5ExprNode): int {
+        let pNode = pN0;
+        # As this "NEAR" object is actually a single phrase that consists of a single term only, grab pointers into the
+        # poslist managed by the fts5_index.c iterator object. This is much faster than synthesizing a new poslist the
+        # way we have to for more complicated phrase or NEAR expressions.
+        let pPhrase = pNode.near().apPhrase[0];
+        let pIter = pPhrase.aTerm[0].aTok[0].iter();
+
+        pPhrase.poslist.n = pIter.nData;
+        if (this.pConfig.eDetail == FTS5_DETAIL_FULL) {
+            pPhrase.poslist.p = pIter.pData;
+            pPhrase.iPoslist = pIter.iData;
+        }
+        pNode.iRowid = pIter.iRowid;
+        pNode.bNomatch = pPhrase.poslist.n == 0;
+        return SQLITE_OK;
+    }
+
+    # xNext() method for a node of type FTS5_TERM.
+    # C: fts5ExprNodeNext_TERM
+    safe func nextTerm(pN0: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        let pNode = pN0;
+        let pIter = pNode.near().apPhrase[0].aTerm[0].aTok[0].iter();
+        let rc = if (bFromValid) { pIter.iterNextFrom(iFrom) } else { pIter.iterNext() };
+        if (rc == SQLITE_OK && !pIter.bEof) { return this.testTerm(pNode); }
+        pNode.bEof = true;
+        pNode.bNomatch = false;
+        return rc;
+    }
+
+    # C: fts5ExprNodeTest_OR
+    safe func testOr(pN0: Fts5ExprNode): void {
+        let pNode = pN0;
+        var pNext = pNode.apChild[0];
+        for (i in 1..pNode.apChild.len()) {
+            let pChild = pNode.apChild[i];
+            let cmp = this.nodeCompare(pNext, pChild);
+            if (cmp > 0 || (cmp == 0 && !pChild.bNomatch)) { pNext = pChild; }
+        }
+        pNode.iRowid = pNext.iRowid;
+        pNode.bEof = pNext.bEof;
+        pNode.bNomatch = pNext.bNomatch;
+    }
+
+    # C: fts5ExprNodeNext_OR
+    safe func nextOr(pN0: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        let pNode = pN0;
+        let iLast = pNode.iRowid;
+        for (p1 in pNode.apChild) {
+            if (!p1.bEof) {
+                if (p1.iRowid == iLast || (bFromValid && this.rowidCmp(p1.iRowid, iFrom) < 0)) {
+                    let rc = this.nodeNext(p1, bFromValid, iFrom);
+                    if (rc != SQLITE_OK) {
+                        pNode.bNomatch = false;
+                        return rc;
+                    }
+                }
+            }
+        }
+        this.testOr(pNode);
+        return SQLITE_OK;
+    }
+
+    # Argument pAnd is an FTS5_AND node.
+    # C: fts5ExprNodeTest_AND
+    safe func testAnd(pN0: Fts5ExprNode): int {
+        let pAnd = pN0;
+        var iLast = pAnd.iRowid;
+        var bMatch = false;
+        while (!bMatch) {
+            pAnd.bNomatch = false;
+            bMatch = true;
+            for (pChild in pAnd.apChild) {
+                if (this.rowidCmp(iLast, pChild.iRowid) > 0) {
+                    # Advance pChild until it points to iLast or laster
+                    let rc = this.nodeNext(pChild, true, iLast);
+                    if (rc != SQLITE_OK) {
+                        pAnd.bNomatch = false;
+                        return rc;
+                    }
+                }
+
+                # If the child node is now at EOF, so is the parent AND node. Otherwise, the child node is guaranteed to
+                # have advanced at least as far as rowid iLast. So if it is not at exactly iLast, pChild->iRowid is the
+                # new lastest rowid seen so far.
+                if (pChild.bEof) {
+                    pAnd.setEof();
+                    bMatch = true;
+                    break;
+                } else if (iLast != pChild.iRowid) {
+                    bMatch = false;
+                    iLast = pChild.iRowid;
+                }
+
+                if (pChild.bNomatch) { pAnd.bNomatch = true; }
+            }
+        }
+
+        if (pAnd.bNomatch && !pAnd.bRoot) { pAnd.zeroPoslist(); }
+        pAnd.iRowid = iLast;
+        return SQLITE_OK;
+    }
+
+    # C: fts5ExprNodeNext_AND
+    safe func nextAnd(pN0: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        let pNode = pN0;
+        let rc = this.nodeNext(pNode.apChild[0], bFromValid, iFrom);
+        if (rc == SQLITE_OK) { return this.testAnd(pNode); }
+        pNode.bNomatch = false;
+        return rc;
+    }
+
+    # C: fts5ExprNodeTest_NOT
+    safe func testNot(pN0: Fts5ExprNode): int {
+        let pNode = pN0;
+        var rc = SQLITE_OK;
+        let p1 = pNode.apChild[0];
+        let p2 = pNode.apChild[1];
+
+        while (rc == SQLITE_OK && !p1.bEof) {
+            var cmp = this.nodeCompare(p1, p2);
+            if (cmp > 0) {
+                rc = this.nodeNext(p2, true, p1.iRowid);
+                cmp = this.nodeCompare(p1, p2);
+            }
+            if (cmp != 0 || p2.bNomatch) { break; }
+            rc = this.nodeNext(p1, false, 0);
+        }
+        pNode.bEof = p1.bEof;
+        pNode.bNomatch = p1.bNomatch;
+        pNode.iRowid = p1.iRowid;
+        if (p1.bEof) { p2.zeroPoslist(); }
+        return rc;
+    }
+
+    # C: fts5ExprNodeNext_NOT
+    safe func nextNot(pN0: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        let pNode = pN0;
+        var rc = this.nodeNext(pNode.apChild[0], bFromValid, iFrom);
+        if (rc == SQLITE_OK) { rc = this.testNot(pNode); }
+        if (rc != SQLITE_OK) { pNode.bNomatch = false; }
+        return rc;
+    }
+
+    # Go to the next entry of a node, if bFromValid to the first at or after iFrom.
+    # C: Fts5ExprNode.xNext, fts5ExprNodeNext
+    safe func nodeNext(pNode: Fts5ExprNode, bFromValid: bool, iFrom: int): int {
+        match (pNode.eType) {
+            FTS5_TERM => { return this.nextTerm(pNode, bFromValid, iFrom); }
+            FTS5_STRING => { return this.nextString(pNode, bFromValid, iFrom); }
+            FTS5_AND => { return this.nextAnd(pNode, bFromValid, iFrom); }
+            FTS5_OR => { return this.nextOr(pNode, bFromValid, iFrom); }
+            _ => { return this.nextNot(pNode, bFromValid, iFrom); }
+        }
+    }
+
+    # If pNode currently points to a match, this function returns SQLITE_OK without modifying it. Otherwise, pNode is
+    # advanced until it does point to a match or EOF is reached.
+    # C: fts5ExprNodeTest
+    safe func nodeTest(pNode: Fts5ExprNode): int {
+        if (pNode.bEof) { return SQLITE_OK; }
+        match (pNode.eType) {
+            FTS5_STRING => { return this.testString(pNode); }
+            FTS5_TERM => { return this.testTerm(pNode); }
+            FTS5_AND => { return this.testAnd(pNode); }
+            FTS5_OR => {
+                this.testOr(pNode);
+                return SQLITE_OK;
+            }
+            _ => { return this.testNot(pNode); }
+        }
+    }
+
+    # Set node pNode to point to the first match. If there are no matches, set the Node.bEof flag to indicate EOF.
+    #
+    # Return an SQLite error code if an error occurs, or SQLITE_OK otherwise. It is not an error if there are no
+    # matches.
+    # C: fts5ExprNodeFirst
+    safe func nodeFirst(pN0: Fts5ExprNode): int {
+        let pNode = pN0;
+        var rc = SQLITE_OK;
+        pNode.bEof = false;
+        pNode.bNomatch = false;
+
+        if (pNode.isString()) {
+            # Initialize all term iterators in the NEAR object.
+            rc = this.nearInitAll(pNode);
+        } else if (pNode.eType == FTS5_EOF) {
+            pNode.bEof = true;
+        } else {
+            var nEof = 0;
+            for (pChild in pNode.apChild) {
+                rc = this.nodeFirst(pChild);
+                if (pChild.bEof) { nEof += 1; }
+                if (rc != SQLITE_OK) { break; }
+            }
+            pNode.iRowid = pNode.apChild[0].iRowid;
+
+            if (pNode.eType == FTS5_AND) {
+                if (nEof > 0) { pNode.setEof(); }
+            } else if (pNode.eType == FTS5_OR) {
+                if (pNode.apChild.len() == nEof) { pNode.setEof(); }
+            } else {
+                pNode.bEof = pNode.apChild[0].bEof;
+            }
+        }
+
+        if (rc == SQLITE_OK) { rc = this.nodeTest(pNode); }
+        return rc;
+    }
+
+    # Begin iterating through the set of documents in index pIdx matched by the MATCH expression. If the "bDesc"
+    # parameter is true, iteration is in descending rowid order. Or, if it is false, in ascending order.
+    #
+    # If iterating in ascending rowid order (bDesc==0), the first document visited is that with the smallest rowid that
+    # is larger than or equal to parameter iFirst. Or, if iterating in ascending order (bDesc==1), then the first
+    # document visited must have a rowid smaller than or equal to iFirst.
+    #
+    # Return SQLITE_OK if successful, or an SQLite error code otherwise. It is not considered an error if the query does
+    # not match any documents.
+    # C: sqlite3Fts5ExprFirst
+    pub safe modifier func first(pIdx: Fts5Index, iFirst: int, bDesc: bool): int {
+        let pRoot = this.pRoot;
+        this.pIndex = Some(pIdx);
+        this.bDesc = bDesc;
+        pRoot.bRoot = true;
+        var rc = this.nodeFirst(pRoot);
+
+        # If not at EOF but the current rowid occurs earlier than iFirst in the iteration order, move to document iFirst
+        # or later.
+        if (rc == SQLITE_OK && !pRoot.bEof && this.rowidCmp(pRoot.iRowid, iFirst) < 0) {
+            rc = this.nodeNext(pRoot, true, iFirst);
+        }
+
+        # If the iterator is not at a real match, skip forward until it is.
+        while (pRoot.bNomatch && rc == SQLITE_OK) { rc = this.nodeNext(pRoot, false, 0); }
+        return rc;
+    }
+
+    # Move to the next document
+    #
+    # Return SQLITE_OK if successful, or an SQLite error code otherwise. It is not considered an error if the query does
+    # not match any documents.
+    # C: sqlite3Fts5ExprNext
+    pub safe modifier func next(iLast: int): int {
+        let pRoot = this.pRoot;
+        var rc = this.nodeNext(pRoot, false, 0);
+        while (pRoot.bNomatch) { rc = this.nodeNext(pRoot, false, 0); }
+        if (this.rowidCmp(pRoot.iRowid, iLast) > 0) { pRoot.bEof = true; }
+        return rc;
+    }
+
+    # C: sqlite3Fts5ExprEof
+    pub func eof(): bool { return this.pRoot.bEof; }
+
+    # C: sqlite3Fts5ExprRowid
+    pub func rowid(): int { return this.pRoot.iRowid; }
+
+    # Create a new FTS5 expression by cloning phrase iPhrase of the expression: (an error code, the new one).
+    # C: sqlite3Fts5ExprClonePhrase
+    pub safe func clonePhrase(iPhrase: int): (int, Option[Fts5Expr]) {
+        if (iPhrase < 0 || iPhrase >= this.apExprPhrase.len()) { return (SQLITE_RANGE, None); }
+        let pOrig = this.apExprPhrase[iPhrase];   # The phrase extracted from the expression
+        let pNear = Fts5ExprNearset();
+        let pNearOrig = this.aNode[iPhrase].near();
+        match (pNearOrig.pColset) {
+            Some(pColset) => { pNear.pColset = Some(cloneColset(pColset)); }
+            None => {}
+        }
+
+        let sCtx = TokenCtx(this.pConfig, None);
+        for (i in 0..pOrig.aTerm.len()) {
+            var tflags = 0;
+            for (p in pOrig.aTerm[i].aTok) {
+                sCtx.token(tflags, p.pTerm, p.nFullTerm, 0, 0);
+                tflags = FTS5_TOKEN_COLOCATED;
+            }
+            let pTerm = sCtx.phrase().aTerm[i];
+            pTerm.bPrefix = pOrig.aTerm[i].bPrefix;
+            pTerm.bFirst = pOrig.aTerm[i].bFirst;
+        }
+
+        # A phrase without terms happens when parsing a token or quoted phrase that contains no token characters at all.
+        # (e.g ... MATCH '""').
+        pNear.apPhrase = [sCtx.phrase()];
+        let bTerm = pOrig.aTerm.len() == 1 && !pOrig.aTerm[0].hasSynonym() && !pOrig.aTerm[0].bFirst;
+        let pNode = Fts5ExprNode(if (bTerm) { FTS5_TERM } else { FTS5_STRING });
+        pNode.pNear = Some(pNear);
+        let pNew = Fts5Expr(this.pConfig, pNode);
+        pNew.pIndex = this.pIndex;
+        return (SQLITE_OK, Some(pNew));
+    }
+
+    # Return the number of phrases in the expression.
+    # C: sqlite3Fts5ExprPhraseCount
+    pub func phraseCount(): int { return this.apExprPhrase.len(); }
+
+    # Return the number of terms in the iPhrase'th phrase.
+    # C: sqlite3Fts5ExprPhraseSize
+    pub func phraseSize(iPhrase: int): int {
+        if (iPhrase < 0 || iPhrase >= this.apExprPhrase.len()) { return 0; }
+        return this.apExprPhrase[iPhrase].aTerm.len();
+    }
+
+    # This function is used to access the current position list for phrase iPhrase: (buffer, offset, size).
+    # C: sqlite3Fts5ExprPoslist
+    pub func poslist(iPhrase: int): (ByteBuf, int, int) {
+        let pPhrase = this.apExprPhrase[iPhrase];
+        let pNode = this.aNode[iPhrase];
+        if (!pNode.bEof && pNode.iRowid == this.pRoot.iRowid) {
+            return (pPhrase.poslist.p, pPhrase.iPoslist, pPhrase.poslist.n);
+        }
+        return (pPhrase.poslist.p, 0, 0);
+    }
+
+    # Clear the position lists associated with all phrases in the expression. Argument bLive is true if the expression
+    # might be pointing to a real entry, otherwise it has just been reset.
+    #
+    # At present this function is only used for detail=col and detail=none fts5 tables. This implies that all phrases
+    # must be at most 1 token in size, as phrase matches are not supported without detail=full.
+    # C: sqlite3Fts5ExprClearPoslists
+    pub safe modifier func clearPoslists(bLive: bool): list[Fts5PoslistPopulator] {
+        var aRet: list[Fts5PoslistPopulator] = [];
+        for (i in 0..this.apExprPhrase.len()) {
+            let pRet = Fts5PoslistPopulator();
+            let pBuf = this.apExprPhrase[i].poslist;
+            let pNode = this.aNode[i];
+            if (bLive && (pBuf.n == 0 || pNode.iRowid != this.pRoot.iRowid || pNode.bEof)) {
+                pRet.bMiss = true;
+            } else {
+                pBuf.n = 0;
+            }
+            aRet.push(pRet);
+        }
+        return aRet;
+    }
+
+    # C: sqlite3Fts5ExprPopulatePoslists
+    pub safe modifier func populatePoslists(aPop: list[Fts5PoslistPopulator], iCol: int, z: Option[ByteBuf],
+                                            n: int): int {
+        for (i in 0..this.apExprPhrase.len()) {
+            var bIn = true;
+            let pNear = this.aNode[i].near();
+            match (pNear.pColset) {
+                Some(pColset) => { bIn = exprColsetTest(pColset, iCol); }
+                None => {}
+            }
+            aPop[i].bOk = bIn && !aPop[i].bMiss;
+        }
+        return this.pConfig.tokenize(FTS5_TOKENIZE_DOCUMENT, z, n, Fts5ExprCtx(this, aPop, (iCol << 32) - 1));
+    }
+
+    # C: sqlite3Fts5ExprCheckPoslists
+    pub safe modifier func checkPoslists(iRowid: int): void { this.pRoot.checkPoslists(iRowid); }
+
+    # This function is only called for detail=columns tables: (buffer, offset, size).
+    # C: sqlite3Fts5ExprPhraseCollist
+    pub safe func phraseCollist(iPhrase: int): (ByteBuf, int, int) {
+        let pPhrase = this.apExprPhrase[iPhrase];
+        let pNode = this.aNode[iPhrase];
+        if (!pNode.bEof && pNode.iRowid == this.pRoot.iRowid && pPhrase.poslist.n > 0) {
+            let pTerm = pPhrase.aTerm[0];
+            if (pTerm.hasSynonym()) { return pTerm.synonymList(pNode.iRowid); }
+            let pIter = pTerm.aTok[0].iter();
+            return (pIter.pData, pIter.iData, pIter.nData);
+        }
+        return (pPhrase.poslist.p, 0, 0);
+    }
+
+    # Does the work of the fts5_api.xQueryToken() API method.
+    # C: sqlite3Fts5ExprQueryToken
+    pub func queryToken(iPhrase: int, iToken: int): (int, Option[list[uint8]]) {
+        if (iPhrase < 0 || iPhrase >= this.apExprPhrase.len()) { return (SQLITE_RANGE, None); }
+        let pPhrase = this.apExprPhrase[iPhrase];
+        if (iToken < 0 || iToken >= pPhrase.aTerm.len()) { return (SQLITE_RANGE, None); }
+        let pTok = pPhrase.aTerm[iToken].aTok[0];
+        return (SQLITE_OK, Some(pTok.pTerm.d[0 : pTok.nFullTerm]));
+    }
+
+    # Does the work of the fts5_api.xInstToken() API method.
+    # C: sqlite3Fts5ExprInstToken
+    pub safe func instToken(iRowid: int, iPhrase: int, iCol: int, iOff: int, iToken: int): (int, Option[list[uint8]]) {
+        if (iPhrase < 0 || iPhrase >= this.apExprPhrase.len()) { return (SQLITE_RANGE, None); }
+        let pPhrase = this.apExprPhrase[iPhrase];
+        if (iToken < 0 || iToken >= pPhrase.aTerm.len()) { return (SQLITE_RANGE, None); }
+        let pTerm = pPhrase.aTerm[iToken];
+        if (!pTerm.bPrefix) {
+            let pTok = pTerm.aTok[0];
+            if (this.pConfig.bTokendata) {
+                match (pTok.iter().iterToken(iRowid, iCol, iOff + iToken)) {
+                    Some(pBuf) => { return (SQLITE_OK, Some(pBuf.p.d[1 : pBuf.n])); }
+                    None => {}
+                }
+            } else {
+                return (SQLITE_OK, Some(pTok.pTerm.d[0 : pTok.nFullTerm]));
+            }
+        }
+        return (SQLITE_OK, None);
+    }
+
+    # Clear the token mappings for all Fts5IndexIter objects mannaged by the expression.
+    # C: sqlite3Fts5ExprClearTokens
+    pub safe modifier func clearTokens(): void {
+        for (pPhrase in this.apExprPhrase) {
+            if (pPhrase.aTerm.len() > 0) {
+                for (pTok in pPhrase.aTerm[0].aTok) {
+                    match (pTok.pIter) {
+                        Some(p0) => {
+                            let pIter = p0;
+                            pIter.clearTokendata();
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+# C: fts5CloneColset
+pub func cloneColset(pOrig: Fts5Colset): Fts5Colset {
+    let pRet = Fts5Colset();
+    safe { pRet.aiCol = pOrig.aiCol; }
+    return pRet;
+}
+
+# Makes a phrase of the tokens of a text.
+# C: struct TokenCtx, fts5ParseTokenize
+pub class TokenCtx implements Fts5TokenSink {
+    var pPhrase: Option[Fts5ExprPhrase];
+    var pConfig: Fts5Config;
+
+    pub new(pConfig: Fts5Config, pPhrase: Option[Fts5ExprPhrase]) {
+        this.pConfig = pConfig;
+        this.pPhrase = pPhrase;
+    }
+
+    # The phrase, which is new and empty if there was none before.
+    pub safe modifier func phrase(): Fts5ExprPhrase {
+        if (this.pPhrase == None) { this.pPhrase = Some(Fts5ExprPhrase()); }
+        return this.pPhrase.unwrap();
+    }
+
+    # Callback for tokenizing terms used by ParseTerm().
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken0: int, iUnused1: int, iUnused2: int): int {
+        let nToken = if (nToken0 > FTS5_MAX_TOKEN_SIZE) { FTS5_MAX_TOKEN_SIZE } else { nToken0 };
+        let pPhrase = this.phrase();
+        let pTerm = ByteBuf(nToken);
+        copy(edits: pTerm, 0, pToken, 0, nToken);
+        let nTerm = pPhrase.aTerm.len();
+        if (nTerm > 0 && (tflags & FTS5_TOKEN_COLOCATED) != 0) {
+            # C takes the length of the text of a synonym before it is there, so that it is 0 with tokendata=1.
+            let pSyn = Fts5ExprToken(pTerm, if (this.pConfig.bTokendata) { 0 } else { nToken }, nToken);
+            let pLast = pPhrase.aTerm[nTerm - 1];
+            pLast.aTok = [pLast.aTok[0], pSyn] + pLast.aTok[1 : pLast.aTok.len()];
+        } else {
+            let nQuery = if (this.pConfig.bTokendata) { queryTerm(pTerm, nToken) } else { nToken };
+            pPhrase.aTerm.push(Fts5ExprTerm(Fts5ExprToken(pTerm, nQuery, nToken)));
+        }
+        return SQLITE_OK;
+    }
+}
+
+# TODO: Make this more efficient!
+# C: fts5ExprColsetTest
+func exprColsetTest(pColset: Fts5Colset, iCol: int): bool {
+    for (i in pColset.aiCol) {
+        if (i == iCol) { return true; }
+    }
+    return false;
+}
+
+# pToken is a buffer nToken bytes in size that may or may not contain an embedded 0x00 byte. If it does, return the
+# number of bytes in the buffer before the 0x00. If it does not, return nToken.
+# C: fts5QueryTerm
+func queryTerm(pToken: ByteBuf, nToken: int): int {
+    var ii = 0;
+    while (ii < nToken && pToken.d[ii] != 0) { ii += 1; }
+    return ii;
+}
+
+# C: struct Fts5ExprCtx, fts5ExprPopulatePoslistsCb
+class Fts5ExprCtx implements Fts5TokenSink {
+    var pExpr: Fts5Expr;
+    var aPopulator: list[Fts5PoslistPopulator];
+    var iOff: int;
+
+    pub new(pExpr: Fts5Expr, aPopulator: list[Fts5PoslistPopulator], iOff: int) {
+        this.pExpr = pExpr;
+        this.aPopulator = aPopulator;
+        this.iOff = iOff;
+    }
+
+    pub safe modifier func token(tflags: int, pToken: ByteBuf, nToken: int, iUnused1: int, iUnused2: int): int {
+        let bTokendata = this.pExpr.pConfig.bTokendata;
+        var nQuery = if (nToken > FTS5_MAX_TOKEN_SIZE) { FTS5_MAX_TOKEN_SIZE } else { nToken };
+        let iRowid = this.pExpr.pRoot.iRowid;
+        if (bTokendata) { nQuery = queryTerm(pToken, nQuery); }
+        if ((tflags & FTS5_TOKEN_COLOCATED) == 0) { this.iOff += 1; }
+        for (i in 0..this.aPopulator.len()) {
+            let pPop = this.aPopulator[i];
+            if (!pPop.bOk) { continue; }
+            let pPhrase = this.pExpr.apExprPhrase[i];
+            if (pPhrase.aTerm.len() == 0) { continue; }
+            let pTerm = pPhrase.aTerm[0];
+            for (k in 0..pTerm.aTok.len()) {
+                let pT = pTerm.aTok[k];
+                let bPrefix = k == 0 && pTerm.bPrefix;
+                if ((pT.nQueryTerm == nQuery || (pT.nQueryTerm < nQuery && bPrefix))
+                    && compare(pT.pTerm, 0, pToken, 0, pT.nQueryTerm) == 0) {
+                    pPop.iWriter = poslistWriterAppend(pPhrase.poslist, pPop.iWriter, this.iOff);
+                    if (bTokendata && !bPrefix) {
+                        match (pT.pIter) {
+                            Some(pI0) => {
+                                let pIter = pI0;
+                                let rc = pIter.writeTokendata(pToken, nToken, iRowid, this.iOff >> 32,
+                                                              pos2offset(this.iOff));
+                                if (rc != SQLITE_OK) { return rc; }
+                            }
+                            None => {}
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return SQLITE_OK;
+    }
+}
