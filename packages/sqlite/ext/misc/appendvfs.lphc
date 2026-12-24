@@ -1,0 +1,426 @@
+@mode(host.native)
+
+# Port of ext/misc/appendvfs.c (SQLite 3.46.0), a VFS shim that allows an SQLite database to be appended onto the end of
+# some other file, such as an executable.
+#
+# A special record must appear at the end of the file that identifies the file as an appended database and provides the
+# offset to the first page of the exposed content. (Or, it is the length of the content prefix.) For best performance
+# page 1 should be located at a disk page boundary, though that is not required.
+#
+# When opening a database using this VFS, the connection might treat the file as an ordinary SQLite database, or it
+# might treat it as a database appended onto some other file.  The decision is made by applying the following rules in
+# order:
+#
+#  (1)  An empty file is an ordinary database.
+#
+#  (2)  If the file ends with the appendvfs trailer string "Start-Of-SQLite3-NNNNNNNN" that file is an appended
+#       database.
+#
+#  (3)  If the file begins with the standard SQLite prefix string "SQLite format 3", that file is an ordinary database.
+#
+#  (4)  If none of the above apply and the SQLITE_OPEN_CREATE flag is set, then a new database is appended to the
+#       already existing file.
+#
+#  (5)  Otherwise, SQLITE_CANTOPEN is returned.
+#
+# To avoid unnecessary complications with the PENDING_BYTE, the size of the file containing the database is limited to
+# 1GiB. (1073741824 bytes) This VFS will not read or write past the 1GiB mark.
+#
+# If the file being opened is a plain database (not an appended one), then this shim is a pass-through into the default
+# underlying VFS. (rule 3)
+#
+# The structure of an AppendVFS database is like this:
+#
+#   +-------------+---------+----------+-------------+
+#   | prefix-file | padding | database | append-mark |
+#   +-------------+---------+----------+-------------+
+#                           ^          ^
+#                           |          |
+#                         iPgOne      iMark
+#
+# "prefix file" -  file onto which the database has been appended.
+# "padding"     -  zero or more bytes inserted so that "database" starts on an APND_ROUNDUP boundary
+# "database"    -  The SQLite database file
+# "append-mark" -  The 25-byte "Start-Of-SQLite3-NNNNNNNN" that indicates the offset from the start of prefix-file to
+#                  the start of "database".
+#
+# The size of the database is iMark - iPgOne. The NNNNNNNN in the "Start-Of-SQLite3-NNNNNNNN" suffix is the value of
+# iPgOne stored as a big-ending 64-bit integer.
+#
+# The file below, which C keeps right after the ApndFile, is an object of its own (decision 0008).
+
+from sqlite.consts import (SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_FCNTL_SIZE_HINT, SQLITE_FCNTL_VFSNAME, SQLITE_FULL,
+                           SQLITE_IOERR, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_MAIN_DB);
+from sqlite.os.os import (BufOut, FcntlArg, FloatOut, IntOut, OsFile, ShmOut, Sqlite3File, Sqlite3Vfs, TextOut,
+                          VfsMethods, vfsFind, vfsRegister);
+from sqlite.util.bytes import (ByteBuf, compare, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+
+# The append mark at the end of the database is:
+#
+#     Start-Of-SQLite3-NNNNNNNN
+#     123456789 123456789 12345
+#
+# The NNNNNNNN represents a 64-bit big-endian unsigned integer which is the offset to page 1, and also the length of the
+# prefix content.
+const APND_MARK_PREFIX: string = "Start-Of-SQLite3-";
+const APND_MARK_PREFIX_SZ: int = 17;
+const APND_MARK_FOS_SZ: int = 8;
+const APND_MARK_SIZE: int = 25;
+
+# Maximum size of the combined prefix + database + append-mark.  This must be less than 0x40000000 to avoid locking
+# issues on Windows.
+const APND_MAX_SIZE: int = 0x40000000;
+
+# Try to align the database to an even multiple of APND_ROUNDUP bytes.
+const APND_ROUNDUP: int = 4096;
+
+# C: sizeof(ApndFile) on the oracle build
+const SIZEOF_APNDFILE: int = 24;
+
+# An open appendvfs file: the database in it, and the file as a whole.
+# C: ApndFile
+class ApndFile implements OsFile {
+    pub var file: OsFile;         # The entire file, including the prefix, the database, and the append-mark
+    pub var iPgOne: int = 0;      # Offset to the start of the database
+    pub var iMark: int = -1;      # Offset of the append mark.  -1 if unwritten
+
+    pub new(file: OsFile) { this.file = file; }
+
+    pub func version(): int { return 3; }
+
+    # Close an apnd-file.
+    # C: apndClose
+    pub modifier func close(): int { return this.file.close(); }
+
+    # Read data from an apnd-file.
+    # C: apndRead
+    pub modifier func read(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        return this.file.read(buf, off, iAmt, this.iPgOne + iOfst);
+    }
+
+    # Add the append-mark onto what should become the end of the file. If and only if this succeeds, internal
+    # ApndFile.iMark is updated. Parameter iWriteEnd is the appendvfs-relative offset of the new mark.
+    # C: apndWriteMark
+    modifier func writeMark(iWriteEnd: int): int {
+        var a: list[uint8] = textBytes(APND_MARK_PREFIX);
+        for (i in 0..APND_MARK_FOS_SZ) {
+            a.push(((this.iPgOne >> (8 * (APND_MARK_FOS_SZ - 1 - i))) & 0xff) as uint8);
+        }
+        let iMark = iWriteEnd + this.iPgOne;
+        let rc = this.file.write(fromList(a), 0, APND_MARK_SIZE, iMark);
+        if (rc == SQLITE_OK) { this.iMark = iMark; }
+        return rc;
+    }
+
+    # Write data to an apnd-file.
+    # C: apndWrite
+    pub modifier func write(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        let iWriteEnd = iOfst + iAmt;
+        if (iWriteEnd >= APND_MAX_SIZE) { return SQLITE_FULL; }
+        # If append-mark is absent or will be overwritten, write it.
+        if (this.iMark < 0 || this.iPgOne + iWriteEnd > this.iMark) {
+            let rc = this.writeMark(iWriteEnd);
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        return this.file.write(buf, off, iAmt, this.iPgOne + iOfst);
+    }
+
+    # Truncate an apnd-file.
+    # C: apndTruncate
+    pub modifier func truncate(size: int): int {
+        # The append mark goes out first so truncate failure does not lose it.
+        if (this.writeMark(size) != SQLITE_OK) { return SQLITE_IOERR; }
+        # Truncate underlying file just past append mark
+        return this.file.truncate(this.iMark + APND_MARK_SIZE);
+    }
+
+    # Sync an apnd-file.
+    # C: apndSync
+    pub modifier func sync(flags: int): int { return this.file.sync(flags); }
+
+    # Return the current file-size of an apnd-file. If the append mark is not yet there, the file-size is 0.
+    # C: apndFileSize
+    pub modifier func fileSize(pSize0: IntOut): int {
+        safe {
+            let pSize = pSize0;
+            pSize.v = if (this.iMark >= 0) { this.iMark - this.iPgOne } else { 0 };
+        }
+        return SQLITE_OK;
+    }
+
+    # Lock an apnd-file.
+    # C: apndLock
+    pub modifier func lock(eLock: int): int { return this.file.lock(eLock); }
+
+    # Unlock an apnd-file.
+    # C: apndUnlock
+    pub modifier func unlock(eLock: int): int { return this.file.unlock(eLock); }
+
+    # Check if another file-handle holds a RESERVED lock on an apnd-file.
+    # C: apndCheckReservedLock
+    pub modifier func checkReservedLock(pResOut: IntOut): int { return this.file.checkReservedLock(pResOut); }
+
+    # File control method. For custom operations on an apnd-file.
+    # C: apndFileControl
+    pub modifier func fileControl(op: int, pArg0: FcntlArg): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let pArg = pArg0;
+            if (op == SQLITE_FCNTL_SIZE_HINT) { pArg.i += this.iPgOne; }
+            rc = this.file.fileControl(op, pArg);
+            if (rc == SQLITE_OK && op == SQLITE_FCNTL_VFSNAME) {
+                pArg.z = mprintf("apnd(%lld)/%z", [PrintfArg.Int(this.iPgOne), textArg(pArg.z)]);
+            }
+        }
+        return rc;
+    }
+
+    # Return the sector-size in bytes for an apnd-file.
+    # C: apndSectorSize
+    pub modifier func sectorSize(): int { return this.file.sectorSize(); }
+
+    # Return the device characteristic flags supported by an apnd-file.
+    # C: apndDeviceCharacteristics
+    pub modifier func deviceCharacteristics(): int { return this.file.deviceCharacteristics(); }
+
+    pub modifier func hasShm(): bool { return this.file.hasShm(); }
+
+    # Create a shared memory file mapping
+    # C: apndShmMap
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: ShmOut): int {
+        return this.file.shmMap(iPg, pgsz, bExtend, pp);
+    }
+
+    # Perform locking on a shared-memory segment
+    # C: apndShmLock
+    pub modifier func shmLock(offset: int, n: int, flags: int): int { return this.file.shmLock(offset, n, flags); }
+
+    # Memory barrier operation on shared memory
+    # C: apndShmBarrier
+    pub modifier func shmBarrier(): void { this.file.shmBarrier(); }
+
+    # Unmap a shared memory segment
+    # C: apndShmUnmap
+    pub modifier func shmUnmap(deleteFlag: int): int { return this.file.shmUnmap(deleteFlag); }
+
+    # Fetch a page of a memory-mapped file
+    # C: apndFetch
+    pub modifier func fetch(iOfst: int, iAmt: int, pp: BufOut): int {
+        if (this.iMark < 0 || iOfst + iAmt > this.iMark) {
+            return SQLITE_IOERR; # Cannot read what is not yet there.
+        }
+        return this.file.fetch(iOfst + this.iPgOne, iAmt, pp);
+    }
+
+    # Release a memory-mapped page
+    # C: apndUnfetch
+    pub modifier func unfetch(iOfst: int, pPage: Option[ByteBuf]): int {
+        return this.file.unfetch(iOfst + this.iPgOne, pPage);
+    }
+
+    pub func isMemJournal(): bool { return false; }
+}
+
+# Try to read the append-mark off the end of a file.  Return the start of the appended database if the append-mark is
+# present. If there is no valid append-mark, return -1;
+#
+# An append-mark is only valid if the NNNNNNNN start-of-database offset indicates that the appended database contains at
+# least one page.  The start-of-database value must be a multiple of 512.
+# C: apndReadMark
+safe func apndReadMark(sz: int, file0: OsFile): int {
+    let file = file0;
+    if ((sz & 0x1ff) != APND_MARK_SIZE) { return -1; }
+    let a = ByteBuf(APND_MARK_SIZE);
+    if (file.read(a, 0, APND_MARK_SIZE, sz - APND_MARK_SIZE) != SQLITE_OK) { return -1; }
+    if (compare(a, 0, fromList(textBytes(APND_MARK_PREFIX)), 0, APND_MARK_PREFIX_SZ) != 0) { return -1; }
+    var iMark = (a.d[APND_MARK_PREFIX_SZ] as int) & 0x7f;
+    for (i in 1..APND_MARK_FOS_SZ) { iMark = (iMark << 8) | a.d[APND_MARK_PREFIX_SZ + i] as int; }
+    if (iMark > sz - APND_MARK_SIZE - 512) { return -1; }
+    if ((iMark & 0x1ff) != 0) { return -1; }
+    return iMark;
+}
+
+# Whether the file has the header of a database, "SQLite format 3" and a zero byte, at iOfst. Not in C.
+safe func hasHeader(file0: OsFile, iOfst: int): bool {
+    let file = file0;
+    let zHdr = ByteBuf(16);
+    if (file.read(zHdr, 0, 16, iOfst) != SQLITE_OK) { return false; }
+    return zHdr.d[15] == 0 as uint8 && compare(zHdr, 0, fromList(textBytes("SQLite format 3")), 0, 15) == 0;
+}
+
+# Check to see if the file is an appendvfs SQLite database file. Return true iff it is such. Parameter sz is the file's
+# size.
+# C: apndIsAppendvfsDatabase
+safe func apndIsAppendvfsDatabase(sz: int, file: OsFile): bool {
+    let iMark = apndReadMark(sz, file);
+    # If file has the correct end-marker, the expected odd size, and the SQLite DB type marker where the end-marker puts
+    # it, then it is an appendvfs database.
+    return iMark >= 0 && hasHeader(file, iMark) && (sz & 0x1ff) == APND_MARK_SIZE && sz >= 512 + APND_MARK_SIZE;
+}
+
+# Check to see if the file is an ordinary SQLite database file. Return true iff so. Parameter sz is the file's size.
+# C: apndIsOrdinaryDatabaseFile
+safe func apndIsOrdinaryDatabaseFile(sz: int, file: OsFile): bool {
+    if (apndIsAppendvfsDatabase(sz, file)) { return false; }    # rule 2
+    return (sz & 0x1ff) == 0 && hasHeader(file, 0);
+}
+
+# Open an apnd file handle.
+# C: apndOpen
+safe func apndOpen(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFile0: Sqlite3File, flags: int,
+                   pOutFlags: IntOut): int {
+    let pFile = pFile0;
+    let pBaseVfs = origVfs(pVfs);
+    # The appendvfs is not to be used for transient or temporary databases. Then what the base VFS opens is the file.
+    let rc = pBaseVfs.methods.open(pBaseVfs, zName, pFile, flags, pOutFlags);
+    if ((flags & SQLITE_OPEN_MAIN_DB) == 0) { return rc; }
+    if (rc != SQLITE_OK) {
+        pFile.pMethods = None;
+        return rc;
+    }
+    match (pFile.pMethods) {
+        Some(file0) => {
+            let file = file0;
+            let pSize = IntOut();
+            let rcSize = file.fileSize(pSize);
+            if (rcSize != SQLITE_OK) {
+                file.close();
+                pFile.pMethods = None;
+                return rcSize;
+            }
+            let sz = pSize.v;
+            # If the file being opened appears to be just an ordinary DB, the base VFS's file stays the file.
+            if (apndIsOrdinaryDatabaseFile(sz, file)) { return SQLITE_OK; }
+            let paf = ApndFile(file);
+            paf.iPgOne = apndReadMark(sz, file);
+            if (paf.iPgOne >= 0) {
+                paf.iMark = sz - APND_MARK_SIZE; # Append mark found
+            } else if ((flags & SQLITE_OPEN_CREATE) == 0) {
+                file.close();
+                pFile.pMethods = None;
+                return SQLITE_CANTOPEN;
+            } else {
+                # Round newly added appendvfs location to #define'd page boundary. Note that nothing has yet been
+                # written to the underlying file. The append mark will be written along with first content write. Until
+                # then, paf->iMark value indicates it is not yet written.
+                paf.iPgOne = (sz + APND_ROUNDUP - 1) / APND_ROUNDUP * APND_ROUNDUP;
+            }
+            pFile.pMethods = Some(paf);
+            return SQLITE_OK;
+        }
+        None => { return SQLITE_CANTOPEN; }
+    }
+}
+
+# The methods of the VFS. All but open are pass-thrus. (For an appendvfs, delete could mean delete the appendvfs
+# portion, leaving the appendee as it was before it gained an appendvfs. For now, this code deletes the underlying file
+# too.)
+# C: apnd_vfs
+class ApndVfs implements VfsMethods {
+    pub new() {}
+
+    pub modifier func open(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFile: Sqlite3File, flags: int,
+                           pOutFlags: IntOut): int {
+        var rc: int = SQLITE_OK;
+        safe { rc = apndOpen(pVfs, zName, pFile, flags, pOutFlags); }
+        return rc;
+    }
+    pub modifier func delete(pVfs: Sqlite3Vfs, zPath: list[uint8], dirSync: int): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.delete(o, zPath, dirSync);
+        }
+        return rc;
+    }
+    pub modifier func access(pVfs: Sqlite3Vfs, zPath: list[uint8], flags: int, pResOut: IntOut): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.access(o, zPath, flags, pResOut);
+        }
+        return rc;
+    }
+    pub modifier func fullPathname(pVfs: Sqlite3Vfs, zPath: list[uint8], nOut: int, zOut: TextOut): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.fullPathname(o, zPath, nOut, zOut);
+        }
+        return rc;
+    }
+    pub modifier func randomness(pVfs: Sqlite3Vfs, nByte: int, zBufOut: ByteBuf): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.randomness(o, nByte, zBufOut);
+        }
+        return rc;
+    }
+    pub modifier func sleep(pVfs: Sqlite3Vfs, nMicro: int): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.sleep(o, nMicro);
+        }
+        return rc;
+    }
+    pub modifier func currentTime(pVfs: Sqlite3Vfs, pTimeOut: FloatOut): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.currentTime(o, pTimeOut);
+        }
+        return rc;
+    }
+    pub modifier func getLastError(pVfs: Sqlite3Vfs): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.getLastError(o);
+        }
+        return rc;
+    }
+    pub modifier func currentTimeInt64(pVfs: Sqlite3Vfs, p: IntOut): int {
+        var rc: int = SQLITE_OK;
+        safe {
+            let o = origVfs(pVfs);
+            rc = o.methods.currentTimeInt64(o, p);
+        }
+        return rc;
+    }
+}
+
+# C: ORIGVFS
+safe func origVfs(pVfs: Sqlite3Vfs): Sqlite3Vfs {
+    match (pVfs.pAppData) {
+        Some(o) => { return o; }
+        None => { panic("sqlite.ext.misc.appendvfs: no VFS below"); }
+    }
+}
+
+# The VFS once it is registered
+var gApndVfs: Option[Sqlite3Vfs] = None;
+
+# This routine is called when the extension is loaded. Register the new VFS.
+# C: sqlite3_appendvfs_init
+pub safe func appendvfsInit(): int {
+    let v = match (gApndVfs) {
+        Some(x) => { x }
+        None => { Sqlite3Vfs(ApndVfs()) }
+    };
+    match (vfsFind(None)) {
+        Some(pOrig) => {
+            v.iVersion = pOrig.iVersion;
+            v.pAppData = Some(pOrig);
+            v.szOsFile = pOrig.szOsFile + SIZEOF_APNDFILE;
+            v.mxPathname = 1024;
+            v.zName = textBytes("apndvfs");
+            v.hasCurrentTimeInt64 = pOrig.hasCurrentTimeInt64;
+            gApndVfs = Some(v);
+            return vfsRegister(v, false);
+        }
+        None => { return SQLITE_ERROR; }
+    }
+}

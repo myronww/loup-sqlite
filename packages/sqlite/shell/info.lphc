@@ -1,0 +1,489 @@
+@mode(host.native)
+
+# Port of shell.c (SQLite 3.46.0), what tells of the database and tests it: .dbinfo, .intck, .lint, the patterns of
+# .check, the warning of .dump, and the faults of .testctrl fault_install.
+
+from sqlite.api.connection import (ColumnMetadata, tableColumnMetadata);
+from sqlite.api.extend import (FunctionImpl, createFunction);
+from sqlite.api.main import (fileControl);
+from sqlite.compile.prepare import (cText, errMsg);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_FCNTL_DATA_VERSION, SQLITE_OK, SQLITE_ROW, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.intck.intck import (Intck, intckOpen);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.funcs.core import (strGlob);
+from sqlite.os.os import (FcntlArg);
+from sqlite.shell.open import (dbInt, openDb, shellFinalize, shellPrepare);
+from sqlite.shell.state import (ShellState);
+from sqlite.shell.stdio import (argI, argS, argT, cstrArg, eputf, eputz, format, oputf, oputz);
+from sqlite.shell.util import (argText, at, integerValue, isPrefix, isSpace, isText, orEmpty, prepareSql, stepOpt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindText, columnBlob, columnBytes, columnText, contextDbHandle);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# The fields of the database header that .dbinfo shows, with their offsets
+const aField: list[(string, int)] = [("file change counter:", 24), ("database page count:", 28),
+    ("freelist page count:", 36), ("schema cookie:", 40), ("schema format:", 44), ("default cache size:", 48),
+    ("autovacuum top root:", 52), ("incremental vacuum:", 64), ("text encoding:", 56), ("user version:", 60),
+    ("application id:", 68), ("software version:", 96)];
+
+const aQuery: list[(string, string)] = [
+    ("number of tables:", "SELECT count(*) FROM %s WHERE type='table'"),
+    ("number of indexes:", "SELECT count(*) FROM %s WHERE type='index'"),
+    ("number of triggers:", "SELECT count(*) FROM %s WHERE type='trigger'"),
+    ("number of views:", "SELECT count(*) FROM %s WHERE type='view'"),
+    ("schema size:", "SELECT total(length(sql)) FROM %s")];
+
+# Convert a 2-byte or 4-byte big-endian integer into a native integer
+# C: get2byteInt, get4byteInt
+func bigEndian(a: list[uint8], i: int, n: int): int {
+    var v = 0;
+    for (k in i..i + n) { v = v << 8 | (a[k] as int); }
+    return v;
+}
+
+# Implementation of the ".dbinfo" command.
+#
+# Return 1 on error, 2 to exit, and 0 otherwise.
+# C: shell_dbinfo_command
+pub safe func shellDbinfoCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    let zDb = if (azArg.len() >= 2) { azArg[1] } else { textBytes("main") };
+    openDb(p, 0);
+    let db = p.conn();
+    let r = prepareSql(db, textBytes("SELECT data FROM sqlite_dbpage(?1) WHERE pgno=1"));
+    var aHdr: list[uint8] = [];
+    match (r.1) {
+        Some(pStmt) => {
+            bindText(pStmt, 1, zDb);
+            if (step(pStmt) == SQLITE_ROW && columnBytes(pStmt, 0) > 100) {
+                aHdr = orEmpty(columnBlob(pStmt, 0))[0 : 100];
+            }
+            finalize(r.1);
+        }
+        None => {
+            eputf("error: %s\n", [argT(errMsg(db))]);
+            return 1;
+        }
+    }
+    if (aHdr.len() == 0) {
+        eputz("unable to read database header\n");
+        return 1;
+    }
+    let pgsz = bigEndian(aHdr, 16, 2);
+    oputf("%-20s %d\n", [argS("database page size:"), argI(if (pgsz == 1) { 65536 } else { pgsz })]);
+    oputf("%-20s %d\n", [argS("write format:"), argI(aHdr[18] as int)]);
+    oputf("%-20s %d\n", [argS("read format:"), argI(aHdr[19] as int)]);
+    oputf("%-20s %d\n", [argS("reserved bytes:"), argI(aHdr[20] as int)]);
+    for (f in aField) {
+        let val = bigEndian(aHdr, f.1, 4);
+        oputf("%-20s %u", [argS(f.0), argI(val)]);
+        if (f.1 == 56) {
+            if (val == 1) { oputz(" (utf8)"); }
+            if (val == 2) { oputz(" (utf16le)"); }
+            if (val == 3) { oputz(" (utf16be)"); }
+        }
+        oputz("\n");
+    }
+    let zSchemaTab = if (isText(zDb, "temp")) {
+        textBytes("sqlite_temp_schema")
+    } else {
+        format("\"%w\".sqlite_schema", [argT(zDb)])
+    };
+    for (q in aQuery) {
+        oputf("%-20s %d\n", [argS(q.0), argI(dbInt(db, format(q.1, [argT(zSchemaTab)])))]);
+    }
+    let arg = FcntlArg();
+    fileControl(db, Some(zDb), SQLITE_FCNTL_DATA_VERSION, arg);
+    oputf("%-20s %u\n", [argS("data version"), argI(arg.i)]);
+    return 0;
+}
+
+func isDigit(c: int): bool { return c >= 0x30 && c <= 0x39; }
+
+# Compare the pattern in zGlob[] against the text in z[].  Return TRUE if they match and FALSE (0) if they do not match.
+#
+# Globbing rules:
+#
+#      '*'       Matches any sequence of zero or more characters.
+#
+#      '?'       Matches exactly one character.
+#
+#     [...]      Matches one character from the enclosed list of characters.
+#
+#     [^...]     Matches one character not in the enclosed list.
+#
+#      '#'       Matches any sequence of one or more digits with an optional + or - sign in front
+#
+#      ' '       Any span of whitespace matches any other span of whitespace.
+#
+# Extra whitespace at the end of z[] is ignored.
+# C: testcase_glob
+pub func testcaseGlob(zGlob: list[uint8], iGlob: int, z: list[uint8], iText: int): bool {
+    var g = iGlob;
+    var i = iText;
+    while (at(zGlob, g) != 0) {
+        var c = at(zGlob, g);
+        g += 1;
+        if (isSpace(c)) {
+            if (!isSpace(at(z, i))) { return false; }
+            while (isSpace(at(zGlob, g))) { g += 1; }
+            while (isSpace(at(z, i))) { i += 1; }
+        } else if (c == 0x2a) {
+            c = at(zGlob, g);
+            g += 1;
+            while (c == 0x2a || c == 0x3f) {
+                if (c == 0x3f) {
+                    if (at(z, i) == 0) { return false; }
+                    i += 1;
+                }
+                c = at(zGlob, g);
+                g += 1;
+            }
+            if (c == 0) { return true; }
+            if (c == 0x5b) {
+                while (at(z, i) != 0 && !testcaseGlob(zGlob, g - 1, z, i)) { i += 1; }
+                return at(z, i) != 0;
+            }
+            while (at(z, i) != 0) {
+                while (at(z, i) != c) {
+                    i += 1;
+                    if (at(z, i) == 0) { return false; }
+                }
+                i += 1;
+                if (testcaseGlob(zGlob, g, z, i)) { return true; }
+            }
+            return false;
+        } else if (c == 0x3f) {
+            if (at(z, i) == 0) { return false; }
+            i += 1;
+        } else if (c == 0x5b) {
+            var priorC = 0;
+            var seen = false;
+            var invert = false;
+            c = at(z, i);
+            i += 1;
+            if (c == 0) { return false; }
+            var c2 = at(zGlob, g);
+            g += 1;
+            if (c2 == 0x5e) {
+                invert = true;
+                c2 = at(zGlob, g);
+                g += 1;
+            }
+            if (c2 == 0x5d) {
+                if (c == 0x5d) { seen = true; }
+                c2 = at(zGlob, g);
+                g += 1;
+            }
+            while (c2 != 0 && c2 != 0x5d) {
+                if (c2 == 0x2d && at(zGlob, g) != 0x5d && at(zGlob, g) != 0 && priorC > 0) {
+                    c2 = at(zGlob, g);
+                    g += 1;
+                    if (c >= priorC && c <= c2) { seen = true; }
+                    priorC = 0;
+                } else {
+                    if (c == c2) { seen = true; }
+                    priorC = c2;
+                }
+                c2 = at(zGlob, g);
+                g += 1;
+            }
+            if (c2 == 0 || seen == invert) { return false; }
+        } else if (c == 0x23) {
+            if ((at(z, i) == 0x2d || at(z, i) == 0x2b) && isDigit(at(z, i + 1))) { i += 1; }
+            if (!isDigit(at(z, i))) { return false; }
+            while (isDigit(at(z, i))) { i += 1; }
+        } else {
+            if (c != at(z, i)) { return false; }
+            i += 1;
+        }
+    }
+    while (isSpace(at(z, i))) { i += 1; }
+    return at(z, i) == 0;
+}
+
+# The implementation of SQL scalar function fkey_collate_clause(), used by the ".lint fkey-indexes" command. This scalar
+# function is always called with four arguments - the parent table name, the parent column name, the child table name
+# and the child column name.
+#
+#   fkey_collate_clause('parent-tab', 'parent-col', 'child-tab', 'child-col')
+#
+# If either of the named tables or columns do not exist, this function returns an empty string. An empty string is also
+# returned if both tables and columns exist but have the same default collation sequence. Or, if both exist but the
+# default collation sequences are different, this function returns the string " COLLATE <parent-collation>", where
+# <parent-collation> is the default collation sequence of the parent column.
+# C: shellFkeyCollateClause
+safe func shellFkeyCollateClause(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    let db = contextDbHandle(pCtx);
+    let zMain = Some(textBytes("main"));
+    let parent = ColumnMetadata();
+    let child = ColumnMetadata();
+    var rc = tableColumnMetadata(db, zMain, orEmpty(argText(apVal[0])), argText(apVal[1]), parent);
+    if (rc == SQLITE_OK) {
+        rc = tableColumnMetadata(db, zMain, orEmpty(argText(apVal[2])), argText(apVal[3]), child);
+    }
+    var z: list[uint8] = [];
+    if (rc == SQLITE_OK && strICmp(orEmpty(parent.zCollSeq), orEmpty(child.zCollSeq)) != 0) {
+        z = format(" COLLATE %s", [cstrArg(parent.zCollSeq)]);
+    }
+    resultTextOf(pCtx, z, 0);
+}
+
+# This SELECT statement returns one row for each foreign key constraint in the schema of the main database. The column
+# values are:
+#
+# 0. The text of an SQL statement similar to:
+#
+#      "EXPLAIN QUERY PLAN SELECT 1 FROM child_table WHERE child_key=?"
+#
+#    This SELECT is similar to the one that the foreign keys implementation needs to run internally on child tables. If
+#    there is an index that can be used to optimize this query, then it can also be used by the FK implementation to
+#    optimize DELETE or UPDATE statements on the parent table.
+#
+# 1. A GLOB pattern suitable for sqlite3_strglob(). If the plan output by the EXPLAIN QUERY PLAN command matches this
+#    pattern, then the schema contains an index that can be used to optimize the query.
+#
+# 2. Human readable text that describes the child table and columns. e.g.
+#
+#       "child_table(child_key1, child_key2)"
+#
+# 3. Human readable text that describes the parent table and columns. e.g.
+#
+#       "parent_table(parent_key1, parent_key2)"
+#
+# 4. A full CREATE INDEX statement for an index that could be used to optimize DELETE or UPDATE statements on the parent
+#    table. e.g.
+#
+#       "CREATE INDEX child_table_child_key ON child_table(child_key)"
+#
+# 5. The name of the parent table.
+#
+# These six values are used by the C logic below to generate the report.
+const zFkeyIndexes: string = "SELECT " +
+    "     'EXPLAIN QUERY PLAN SELECT 1 FROM ' || quote(s.name) || ' WHERE '" +
+    "  || group_concat(quote(s.name) || '.' || quote(f.[from]) || '=?' " +
+    "  || fkey_collate_clause(" +
+    "       f.[table], COALESCE(f.[to], p.[name]), s.name, f.[from]),' AND ')" +
+    ", " +
+    "     'SEARCH ' || s.name || ' USING COVERING INDEX*('" +
+    "  || group_concat('*=?', ' AND ') || ')'" +
+    ", " +
+    "     s.name  || '(' || group_concat(f.[from],  ', ') || ')'" +
+    ", " +
+    "     f.[table] || '(' || group_concat(COALESCE(f.[to], p.[name])) || ')'" +
+    ", " +
+    "     'CREATE INDEX ' || quote(s.name ||'_'|| group_concat(f.[from], '_'))" +
+    "  || ' ON ' || quote(s.name) || '('" +
+    "  || group_concat(quote(f.[from]) ||" +
+    "        fkey_collate_clause(" +
+    "          f.[table], COALESCE(f.[to], p.[name]), s.name, f.[from]), ', ')" +
+    "  || ');'" +
+    ", " +
+    "     f.[table] " +
+    "FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f " +
+    "LEFT JOIN pragma_table_info AS p ON (pk-1=seq AND p.arg=f.[table]) " +
+    "GROUP BY s.name, f.id " +
+    "ORDER BY (CASE WHEN ? THEN f.[table] ELSE s.name END)";
+
+# The implementation of dot-command ".lint fkey-indexes".
+# C: lintFkeyIndexes
+safe func lintFkeyIndexes(p: ShellState, azArg: list[list[uint8]]): int {
+    let db = p.conn();
+    var bVerbose = false;                  # If -verbose is present
+    var bGroupByParent = false;            # If -groupbyparent is present
+    var zIndent = "";                      # How much to indent CREATE INDEX by
+    let zGlobIPK = Some(textBytes("SEARCH * USING INTEGER PRIMARY KEY (rowid=?)"));
+    for (i in 2..azArg.len()) {
+        let n = azArg[i].len();
+        if (n > 1 && strNICmp(textBytes("-verbose"), azArg[i], n) == 0) {
+            bVerbose = true;
+        } else if (n > 1 && strNICmp(textBytes("-groupbyparent"), azArg[i], n) == 0) {
+            bGroupByParent = true;
+            zIndent = "    ";
+        } else {
+            eputf("Usage: %s %s ?-verbose? ?-groupbyparent?\n", [argT(azArg[0]), argT(azArg[1])]);
+            return SQLITE_ERROR;
+        }
+    }
+
+    # Register the fkey_collate_clause() SQL function
+    let impl = FunctionImpl();
+    impl.setFunc(shellFkeyCollateClause);
+    var rc = createFunction(db, textBytes("fkey_collate_clause"), 4, SQLITE_UTF8, impl);
+    if (rc != SQLITE_OK) {
+        eputf("%s\n", [argT(errMsg(db))]);
+        return rc;
+    }
+    let q = prepareSql(db, textBytes(zFkeyIndexes));
+    rc = q.0;
+    let pSql = match (q.1) {
+        Some(x) => { x }
+        None => {
+            eputf("%s\n", [argT(errMsg(db))]);
+            return rc;
+        }
+    };
+    bindInt64(pSql, 1, if (bGroupByParent) { 1 } else { 0 });
+    var zPrev: Option[list[uint8]] = None;
+    while (step(pSql) == SQLITE_ROW) {
+        let zGlob = columnText(pSql, 1);
+        let zFrom = cstrArg(columnText(pSql, 2));
+        let zTarget = cstrArg(columnText(pSql, 3));
+        let zCI = cstrArg(columnText(pSql, 4));
+        let zParent = orEmpty(columnText(pSql, 5));
+        let zEQP = match (columnText(pSql, 0)) {
+            Some(z) => { cText(z) }
+            None => { continue; }
+        };
+        if (zGlob == None) { continue; }
+        var res = -1;
+        let e = prepareSql(db, zEQP);
+        rc = e.0;
+        match (e.1) {
+            Some(pExplain) => {
+                if (step(pExplain) == SQLITE_ROW) {
+                    let zPlan = columnText(pExplain, 3);
+                    res = if (zPlan != None && (strGlob(zGlob, zPlan) == 0 || strGlob(zGlobIPK, zPlan) == 0)) { 1 }
+                          else { 0 };
+                }
+                rc = finalize(e.1);
+            }
+            None => {}
+        }
+        if (rc != SQLITE_OK) { break; }
+        if (res < 0) {
+            eputz("Error: internal error");
+            break;
+        }
+        if (bGroupByParent && (bVerbose || res == 0)
+            && (zPrev == None || strICmp(zParent, orEmpty(zPrev)) != 0)) {
+            oputf("-- Parent table %s\n", [argT(zParent)]);
+            zPrev = Some(zParent);
+        }
+        if (res == 0) {
+            oputf("%s%s --> %s\n", [argS(zIndent), zCI, zTarget]);
+        } else if (bVerbose) {
+            oputf("%s/* no extra indexes required for %s -> %s */\n", [argS(zIndent), zFrom, zTarget]);
+        }
+    }
+    if (rc != SQLITE_OK) { eputf("%s\n", [argT(errMsg(db))]); }
+    let rc2 = finalize(q.1);
+    if (rc == SQLITE_OK && rc2 != SQLITE_OK) {
+        rc = rc2;
+        eputf("%s\n", [argT(errMsg(db))]);
+    }
+    return rc;
+}
+
+# Implementation of ".lint" dot command.
+# C: lintDotCommand
+pub safe func lintDotCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    if (azArg.len() >= 2 && azArg[1].len() >= 1
+        && strNICmp(azArg[1], textBytes("fkey-indexes"), azArg[1].len()) == 0) {
+        return lintFkeyIndexes(p, azArg);
+    }
+    eputf("Usage %s sub-command ?switches...?\n", [argT(azArg[0])]);
+    eputz("Where sub-commands are:\n");
+    eputz("    fkey-indexes\n");
+    return SQLITE_ERROR;
+}
+
+# Check if the sqlite_schema table contains one or more virtual tables. If parameter zLike is not None, then it is an
+# SQL expression that the sqlite_schema row must also match. If one or more such rows are found, print the following
+# warning to the output:
+#
+# WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled
+# C: outputDumpWarning
+pub safe func outputDumpWarning(p: ShellState, zLike: Option[list[uint8]]): int {
+    let db = p.conn();
+    let r = shellPrepare(db, format("SELECT 1 FROM sqlite_schema o WHERE sql LIKE 'CREATE VIRTUAL TABLE%%' AND %s",
+                                    [if (zLike == None) { argS("true") } else { cstrArg(zLike) }]));
+    if (r.0 == SQLITE_OK && stepOpt(r.1) == SQLITE_ROW) {
+        oputz("/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */\n");
+    }
+    return shellFinalize(db, r.0, r.1);
+}
+
+# Fault-Simulator state and logic.
+# C: faultsim_state
+pub class FaultSim {
+    pub var iId: int = -1;           # ID that triggers a simulated fault.  -1 means "any"
+    pub var iErr: int = 0;           # The error code to return on a fault
+    pub var iCnt: int = 0;           # Trigger the fault only if iCnt is already zero
+    pub var iInterval: int = 0;      # Reset iCnt to this value after each fault
+    pub var eVerbose: int = 0;       # When to print output
+    pub var nHit: int = 0;           # Number of hits seen so far
+    pub var nRepeat: int = 0;        # Turn off after this many hits.  0 for never
+    pub var nSkip: int = 0;          # Skip this many before first fault
+
+    pub new() {}
+
+    # This is the fault-sim callback
+    # C: faultsim_callback
+    pub safe modifier func call(iArg: int): int {
+        if (this.iId > 0 && this.iId != iArg) { return SQLITE_OK; }
+        if (this.iCnt != 0) {
+            if (this.iCnt > 0) { this.iCnt -= 1; }
+            if (this.eVerbose >= 2) { oputf("FAULT-SIM id=%d no-fault (cnt=%d)\n", [argI(iArg), argI(this.iCnt)]); }
+            return SQLITE_OK;
+        }
+        if (this.eVerbose >= 1) { oputf("FAULT-SIM id=%d returns %d\n", [argI(iArg), argI(this.iErr)]); }
+        this.iCnt = this.iInterval;
+        this.nHit += 1;
+        if (this.nRepeat > 0 && this.nRepeat <= this.nHit) { this.iCnt = -1; }
+        return this.iErr;
+    }
+}
+
+pub let faultsimState: FaultSim = FaultSim();
+
+# Implementation of ".intck STEPS_PER_UNLOCK" command.
+# C: intckDatabaseCmd
+safe func intckDatabaseCmd(p: ShellState, nStepPerUnlock: int): int {
+    let r = intckOpen(p.conn(), textBytes("main"));
+    match (r.1) {
+        Some(q0) => {
+            let q = q0;
+            var nStep = 0;
+            var nError = 0;
+            while (q.step() == SQLITE_OK) {
+                match (q.message()) {
+                    Some(zMsg) => {
+                        oputf("%s\n", [argT(zMsg)]);
+                        nError += 1;
+                    }
+                    None => {}
+                }
+                nStep += 1;
+                if (nStepPerUnlock != 0 && nStep % nStepPerUnlock == 0) { q.unlock(); }
+            }
+            let e = q.error();
+            match (e.1) {
+                Some(zErr) => { eputf("%s\n", [argT(zErr)]); }
+                None => {}
+            }
+            q.close();
+            oputf("%lld steps, %lld errors\n", [argI(nStep), argI(nError)]);
+            return e.0;
+        }
+        None => { return r.0; }
+    }
+}
+
+# .intck ?STEPS_PER_UNLOCK?
+pub safe func intckCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    var iArg = 0;
+    if (azArg.len() == 2) {
+        iArg = integerValue(azArg[1]);
+        if (iArg == 0) { iArg = -1; }
+    }
+    if ((azArg.len() != 1 && azArg.len() != 2) || iArg < 0) {
+        eputz("Usage: .intck STEPS_PER_UNLOCK\n");
+        return 1;
+    }
+    openDb(p, 0);
+    return intckDatabaseCmd(p, iArg);
+}

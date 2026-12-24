@@ -1,0 +1,648 @@
+@mode(host.native)
+
+# Port of shell.c (SQLite 3.46.0), the utilities at its beginning: the timer, the prompts, the reading of lines, numbers
+# on the command line, ShellText, and the SQL functions about schemas. (sqlite.shell.stdio has its input and output,
+# and sqlite.shell.state the state.)
+#
+# A char* is a list of bytes without its zero byte: at() reads it as C does.
+
+from sqlite.compile.prepare import (PrepareOut, cText, prepareV2);
+from sqlite.consts import (SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.os.os import (vfsFind, osCurrentTimeInt64, IntOut);
+from sqlite.os.unixproc import (interruptCount);
+from sqlite.os.unixsys import (Stat, isReg, sysCpuTimes, sysNanosleep, sysStat);
+from sqlite.parse.keywordhash import (keywordCheck);
+from sqlite.shell.stdio import (CFile, argF, argI, argS, argT, eputz, fopen, format, oputb, oputf, shellExit, sputf,
+                                stdin, stdout);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.ctype import (isDigit);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnText, contextDbHandle, resultDouble, resultText, resultValue, valueDouble,
+                                 valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (Mem, xdelTransient);
+
+# The byte z[i], 0 after the last one.
+pub func at(z: list[uint8], i: int): int {
+    return if (i < z.len()) { z[i] as int } else { 0 };
+}
+
+# The rest of z from i on.
+pub func from_(z: list[uint8], i: int): list[uint8] {
+    return if (i >= z.len()) { [] } else if (i == 0) { z } else { z[i : z.len()] };
+}
+
+# True if z is the text zText.
+# C: cli_strcmp(z, zText)==0
+pub func isText(z: list[uint8], zText: string): bool {
+    return z == textBytes(zText);
+}
+
+# True if the first n bytes of a and b are the same.
+# C: cli_strncmp(a, b, n)==0
+pub func isPrefix(a: list[uint8], b: list[uint8], n: int): bool {
+    for (i in 0..n) {
+        let c = at(a, i);
+        if (c != at(b, i)) { return false; }
+        if (c == 0) { break; }
+    }
+    return true;
+}
+
+# C: IsSpace, isspace
+pub func isSpace(c: int): bool { return c == 0x20 || (c >= 9 && c <= 13); }
+
+# The place of the first byte c in z, or -1.
+# C: strchr
+pub func indexOf(z: list[uint8], c: int): int {
+    for (i in 0..z.len()) {
+        if (z[i] as int == c) { return i; }
+    }
+    return -1;
+}
+
+# The value of a TEXT that the shell prints: up to its first zero byte.
+pub func cOpt(z: Option[list[uint8]]): Option[list[uint8]] {
+    match (z) {
+        Some(x) => { return Some(cText(x)); }
+        None => { return None; }
+    }
+}
+
+# The text, or an empty one for NULL.
+pub func orEmpty(z: Option[list[uint8]]): list[uint8] {
+    match (z) {
+        Some(x) => { return x; }
+        None => { return []; }
+    }
+}
+
+# Compiles the first statement of zSql: the result code and the statement.
+# C: sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)
+pub safe func prepareSql(db: Sqlite3, zSql: list[uint8]): (int, Option[Vdbe]) {
+    let pOut = PrepareOut();
+    let rc = prepareV2(db, fromList(zSql), 0, -1, pOut);
+    return (rc, pOut.pStmt);
+}
+
+# sqlite3_step of a statement that may be NULL.
+pub safe func stepOpt(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        Some(p) => { return step(p); }
+        None => { return 21; }   # SQLITE_MISUSE
+    }
+}
+
+# Return the current wall-clock time
+# C: timeOfDay
+pub safe func timeOfDay(): int {
+    let t = IntOut();
+    match (vfsFind(None)) {
+        Some(pVfs) => { osCurrentTimeInt64(pVfs, t); }
+        None => {}
+    }
+    return t.v;
+}
+
+# The timer of .timer.
+pub class Timer {
+    pub var enabled: bool = false;        # C: enableTimer
+    var sUser: int = 0;                   # CPU time at start (C: sBegin)
+    var sSys: int = 0;
+    var iBegin: int = 0;                  # Wall-clock time at start
+
+    pub new() {}
+
+    # Begin timing an operation
+    # C: beginTimer
+    pub safe modifier func begin(): void {
+        if (!this.enabled) { return; }
+        let t = sysCpuTimes();
+        this.sUser = t.0;
+        this.sSys = t.1;
+        this.iBegin = timeOfDay();
+    }
+
+    # Print the timing results.
+    # C: endTimer
+    pub safe modifier func end(): void {
+        if (!this.enabled) { return; }
+        let iEnd = timeOfDay();
+        let t = sysCpuTimes();
+        sputf(stdout(), "Run Time: real %.3f user %f sys %f\n",
+              [argF((iEnd - this.iBegin) as float * 0.001), argF((t.0 - this.sUser) as float * 0.000001),
+               argF((t.1 - this.sSys) as float * 0.000001)]);
+    }
+}
+
+# ---- Prompts
+
+# C: PROMPT_LEN_MAX
+pub const PROMPT_LEN_MAX: int = 20;
+
+# The prompts, and what the text typed so far is in the middle of.
+#
+# Unless disabled, the continuation prompt shows open SQL lexemes if any, or open parentheses level if non-zero, or
+# continuation prompt as set. This facility interacts with the scanner and process_input().
+# C: mainPrompt, continuePrompt, struct DynaPrompt
+pub class Prompts {
+    pub var main: list[uint8] = [];
+    pub var cont: list[uint8] = [];
+    pub var interactive: bool = true;     # C: stdin_is_interactive, without which nothing is noted
+    var inParenLevel: int = 0;
+    var zScannerAwaits: list[uint8] = []; # Empty for C's NULL
+
+    pub new() {}
+
+    # C: CONTINUE_PROMPT_RESET
+    pub modifier func reset(): void {
+        this.inParenLevel = 0;
+        this.zScannerAwaits = [];
+    }
+
+    # Record parenthesis nesting level change
+    # C: trackParenLevel, CONTINUE_PAREN_INCR
+    pub modifier func parens(ni: int): void {
+        if (!this.interactive) { return; }
+        this.inParenLevel += ni;
+        this.zScannerAwaits = [];
+    }
+
+    # Record that a lexeme is opened, or closed with an empty z.
+    # C: setLexemeOpen, CONTINUE_PROMPT_AWAITS, CONTINUE_PROMPT_AWAITC
+    pub modifier func awaits(z: list[uint8]): void {
+        if (this.interactive) { this.zScannerAwaits = z; }
+    }
+
+    # Upon demand, derive the continuation prompt to display.
+    # C: dynamicContinuePrompt
+    pub func continuation(): list[uint8] {
+        let n = this.zScannerAwaits.len();
+        if (this.cont.len() == 0 || (n == 0 && this.inParenLevel == 0)) { return this.cont; }
+        var z: list[uint8] = [];
+        if (n != 0) {
+            # (C compares with an unsigned difference, which is large for a prompt of less than 3 bytes)
+            if (this.cont.len() >= 3 && n > this.cont.len() - 3) { return this.cont; }
+            z = this.zScannerAwaits;
+            while (z.len() < 3) { z.push(0x20 as uint8); }
+        } else if (this.inParenLevel > 9) {
+            z = textBytes("(..");
+        } else if (this.inParenLevel < 0) {
+            z = textBytes(")x!");
+        } else {
+            z = textBytes("(x.");
+            z[2] = (0x30 + this.inParenLevel) as uint8;
+        }
+        return z + from_(this.cont, 3);
+    }
+}
+
+# ----
+
+# Indicate out-of-memory and exit.
+# C: shell_out_of_memory
+pub safe func shellOutOfMemory(): void {
+    eputz("Error: out of memory\n");
+    shellExit(1);
+}
+
+# Output string zUtf to Out stream as w characters.  If w is negative, then right-justify the text.  W is the width in
+# UTF-8 characters, not in bytes.  This is different from the %*.*s specification in printf since with %*.*s the width
+# is measured in bytes, not characters.
+# C: utf8_width_print
+pub safe func utf8WidthPrint(w: int, zUtf: list[uint8]): void {
+    let aw = if (w < 0) { -w } else { w };
+    var n = 0;
+    var i = 0;
+    while (i < zUtf.len()) {
+        if ((zUtf[i] as int & 0xc0) != 0x80) {
+            n += 1;
+            if (n == aw) {
+                i += 1;
+                while (i < zUtf.len() && (zUtf[i] as int & 0xc0) == 0x80) { i += 1; }
+                break;
+            }
+        }
+        i += 1;
+    }
+    if (n >= aw) {
+        oputb(zUtf[0 : i]);
+    } else if (w < 0) {
+        oputb(spaces(aw - n) + zUtf);
+    } else {
+        oputb(zUtf + spaces(aw - n));
+    }
+}
+
+# n spaces.
+pub func spaces(n: int): list[uint8] {
+    var z: list[uint8] = [];
+    for (i in 0..n) { z.push(0x20 as uint8); }
+    return z;
+}
+
+# Determines if a string is a number or not: 0 if it is not, 1 for an integer, 2 for a real number.
+# C: isNumber
+pub func isNumber(z: list[uint8]): int {
+    var i = 0;
+    var e = 1;
+    if (at(z, i) == 0x2d || at(z, i) == 0x2b) { i += 1; }
+    if (!isDigit(at(z, i))) { return 0; }
+    while (isDigit(at(z, i))) { i += 1; }
+    if (at(z, i) == 0x2e) {
+        i += 1;
+        if (!isDigit(at(z, i))) { return 0; }
+        while (isDigit(at(z, i))) { i += 1; }
+        e = 2;
+    }
+    if (at(z, i) == 0x65 || at(z, i) == 0x45) {
+        i += 1;
+        if (at(z, i) == 0x2d || at(z, i) == 0x2b) { i += 1; }
+        if (!isDigit(at(z, i))) { return 0; }
+        while (isDigit(at(z, i))) { i += 1; }
+        e = 2;
+    }
+    return if (i >= z.len()) { e } else { 0 };
+}
+
+# Return the length of a string in characters.  Multibyte UTF8 characters count as a single character.
+# C: strlenChar
+pub func strlenChar(z: list[uint8]): int {
+    var n = 0;
+    for (c in z) {
+        if ((c as int & 0xc0) != 0x80) { n += 1; }
+    }
+    return n;
+}
+
+# Return open file if zFile exists, can be opened for read and is an ordinary file or a character stream source.
+# Otherwise return None.
+# C: openChrSource
+pub safe func openChrSource(zFile: list[uint8]): Option[CFile] {
+    let x = Stat();
+    if (sysStat(zFile, x) != 0) { return None; }
+    let eType = x.st_mode & 0xf000;
+    if (isReg(x.st_mode) || eType == 0x1000 || eType == 0x2000) { return fopen(zFile, false); }
+    return None;
+}
+
+# Reads a line of text, without its end. None is returned at end of file. A line is cut at a zero byte, after which the
+# next one continues it: C reads it in pieces, each of which ends there.
+# C: local_getline
+pub safe func localGetline(in0: CFile): Option[list[uint8]] {
+    let pIn = in0;
+    var nLine = 100;
+    var z: list[uint8] = [];
+    while (true) {
+        if (z.len() + 100 > nLine) { nLine = nLine * 2 + 100; }
+        match (pIn.gets(nLine - z.len())) {
+            None => {
+                if (z.len() == 0) { return None; }
+                break;
+            }
+            Some(x) => {
+                let part = cText(x);
+                z = if (z.len() == 0) { part } else { z + part };
+            }
+        }
+        let n = z.len();
+        if (n > 0 && z[n - 1] == 0x0a as uint8) {
+            return Some(z[0 : if (n > 1 && z[n - 2] == 0x0d as uint8) { n - 2 } else { n - 1 }]);
+        }
+    }
+    return Some(z);
+}
+
+# Retrieve a single line of input text.
+#
+# If pIn is None then read from standard input and prompt before each line. If isContinuation is true, then a
+# continuation prompt is appropriate, else the main prompt should be used.
+# C: one_input_line
+pub safe func oneInputLine(pIn: Option[CFile], pr: Prompts, isContinuation: bool): Option[list[uint8]] {
+    match (pIn) {
+        Some(f) => { return localGetline(f); }
+        None => {}
+    }
+    let pOut = stdout();
+    pOut.write(if (isContinuation) { pr.continuation() } else { pr.main });
+    pOut.flush();
+    while (true) {
+        let z = localGetline(stdin());
+        if (z != None) { return z; }
+        # ^C trap creates a false EOF, so let "interrupt" thread catch up.
+        sysNanosleep(0, 50000000);
+        if (interruptCount() == 0) { break; }
+    }
+    return None;
+}
+
+# Return the value of a hexadecimal digit.  Return -1 if the input is not a hex digit.
+# C: hexDigitValue
+pub func hexDigitValue(c: int): int {
+    if (c >= 0x30 && c <= 0x39) { return c - 0x30; }
+    if (c >= 0x61 && c <= 0x66) { return c - 0x61 + 10; }
+    if (c >= 0x41 && c <= 0x46) { return c - 0x41 + 10; }
+    return -1;
+}
+
+# v as the 64 bits that C's overflowing arithmetic leaves.
+func wrap64(v: wrapping uint64): int {
+    return (v as wrapping int64) as int;
+}
+
+# Interpret zArg as an integer value, possibly with suffixes.
+# C: integerValue
+pub func integerValue(zArg: list[uint8]): int {
+    var v: wrapping uint64 = 0;
+    var i = 0;
+    var isNeg = false;
+    if (at(zArg, 0) == 0x2d) {
+        isNeg = true;
+        i = 1;
+    } else if (at(zArg, 0) == 0x2b) {
+        i = 1;
+    }
+    if (at(zArg, i) == 0x30 && at(zArg, i + 1) == 0x78) {
+        i += 2;
+        while (hexDigitValue(at(zArg, i)) >= 0) {
+            v = v * 16 + hexDigitValue(at(zArg, i)) as wrapping uint64;
+            i += 1;
+        }
+    } else {
+        while (isDigit(at(zArg, i))) {
+            v = v * 10 + (at(zArg, i) - 0x30) as wrapping uint64;
+            i += 1;
+        }
+    }
+    let zSuffix = from_(zArg, i);
+    let aMult: list[(string, int)] = [("KiB", 1024), ("MiB", 1048576), ("GiB", 1073741824), ("KB", 1000),
+                                      ("MB", 1000000), ("GB", 1000000000), ("K", 1000), ("M", 1000000),
+                                      ("G", 1000000000)];
+    for (m in aMult) {
+        if (strICmp(textBytes(m.0), zSuffix) == 0) {
+            v = v * m.1 as wrapping uint64;
+            break;
+        }
+    }
+    if (isNeg) { v = (0 as wrapping uint64) - v; }
+    return wrap64(v);
+}
+
+# A variable length string to which one can append text.
+# C: struct ShellText
+pub class ShellText {
+    pub var z: list[uint8] = [];
+
+    pub new() {}
+
+    # The text zAppend is added.
+    #
+    # If the second argument, quote, is not 0, then it is used as a quote character for zAppend.
+    # C: appendText
+    pub modifier func append(zAppend: list[uint8], quote: int): void {
+        if (quote == 0) {
+            this.z = this.z + zAppend;
+            return;
+        }
+        var r: list[uint8] = [quote as uint8];
+        for (c in zAppend) {
+            r.push(c);
+            if (c as int == quote) { r.push(c); }
+        }
+        r.push(quote as uint8);
+        this.z = this.z + r;
+    }
+
+    pub modifier func appendS(zAppend: string): void {
+        this.z = this.z + textBytes(zAppend);
+    }
+}
+
+# Attempt to determine if identifier zName needs to be quoted, either because it contains non-alphanumeric characters,
+# or because it is an SQLite keyword.  Be conservative in this estimate:  When in doubt assume that quoting is required.
+#
+# Return '"' if quoting is required.  Return 0 if no quoting is required.
+# C: quoteChar
+pub func quoteChar(zName: list[uint8]): int {
+    let isAlpha = func(c: int): bool { return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c == 0x5f; };
+    if (!isAlpha(at(zName, 0))) { return 0x22; }
+    for (c in zName) {
+        if (!isAlpha(c as int) && !isDigit(c as int)) { return 0x22; }
+    }
+    return if (keywordCheck(fromList(zName), 0, zName.len())) { 0x22 } else { 0 };
+}
+
+# Construct a fake object name and column list to describe the structure of the view, virtual table, or table valued
+# function zSchema.zName.
+# C: shellFakeSchema
+pub safe func shellFakeSchema(db: Sqlite3, zSchema: Option[list[uint8]], zName: list[uint8]): Option[list[uint8]] {
+    let zDb = match (zSchema) {
+        Some(z) => { z }
+        None => { textBytes("main") }
+    };
+    let zSql = format("PRAGMA \"%w\".table_info=%Q;", [argT(zDb), argT(zName)]);
+    let (rc, pStmt) = prepareSql(db, zSql);
+    let s = ShellText();
+    match (zSchema) {
+        Some(z) => {
+            var cQuote = quoteChar(z);
+            if (cQuote != 0 && strICmp(z, textBytes("temp")) == 0) { cQuote = 0; }
+            s.append(z, cQuote);
+            s.appendS(".");
+        }
+        None => {}
+    }
+    s.append(zName, quoteChar(zName));
+    var nRow = 0;
+    match (pStmt) {
+        Some(p) => {
+            while (step(p) == SQLITE_ROW) {
+                let zCol = orEmpty(cOpt(columnText(p, 1)));
+                nRow += 1;
+                s.appendS(if (nRow == 1) { "(" } else { "," });
+                s.append(zCol, quoteChar(zCol));
+            }
+        }
+        None => {}
+    }
+    s.appendS(")");
+    finalize(pStmt);
+    if (nRow == 0) { return None; }
+    return Some(s.z);
+}
+
+# ---- SQL functions
+
+pub safe func resultList(pCtx: Sqlite3Context, z: list[uint8]): void {
+    resultText(pCtx, Some(fromList(z)), 0, z.len(), xdelTransient());
+}
+
+# An argument as a char*.
+pub safe func argText(p: Mem): Option[list[uint8]] {
+    return cOpt(valueTextBytes(p));
+}
+
+# SQL function:  strtod(X)
+#
+# Use the C-library strtod() function to convert string X into a double. Used for comparing the accuracy of SQLite's
+# internal text-to-float conversion routines against the C-library.
+#
+# (Loup's own conversion takes the place of the C library's. Both round correctly.)
+# C: shellStrtod
+pub safe func shellStrtod(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    match (argText(apVal[0])) {
+        Some(z) => { resultDouble(pCtx, strtod(z)); }
+        None => {}
+    }
+}
+
+# The digit c as a text.
+func digitText(c: int): string { return "0123456789".slice(c - 0x30, c - 0x2f); }
+
+# The number at the beginning of z, 0.0 if there is none.
+# C: strtod
+pub func strtod(z: list[uint8]): float {
+    var i = 0;
+    while (isSpace(at(z, i))) { i += 1; }
+    let iStart = i;
+    var s = "";
+    if (at(z, i) == 0x2d || at(z, i) == 0x2b) {
+        if (at(z, i) == 0x2d) { s = "-"; }
+        i += 1;
+    }
+    let zRest = from_(z, i);
+    let bNeg = s == "-";
+    let isWord = func(w: string): bool {
+        let n = w.len();
+        return zRest.len() >= n && strICmp(zRest[0 : n], textBytes(w)) == 0;
+    };
+    if (isWord("inf")) { return if (bNeg) { -1.0 / 0.0 } else { 1.0 / 0.0 }; }
+    if (isWord("nan")) { return 0.0 / 0.0; }
+    var nDigit = 0;
+    var bDot = false;
+    while (isDigit(at(z, i)) || (at(z, i) == 0x2e && !bDot)) {
+        if (at(z, i) == 0x2e) {
+            bDot = true;
+            s = s + (if (nDigit == 0) { "0." } else { "." });
+        } else {
+            nDigit += 1;
+            s = s + digitText(at(z, i));
+        }
+        i += 1;
+    }
+    if (nDigit == 0) { return 0.0; }
+    if (bDot) { s = s + "0"; }
+    if (at(z, i) == 0x65 || at(z, i) == 0x45) {
+        var j = i + 1;
+        var e = "e";
+        if (at(z, j) == 0x2d || at(z, j) == 0x2b) {
+            if (at(z, j) == 0x2d) { e = "e-"; }
+            j += 1;
+        }
+        if (isDigit(at(z, j))) {
+            while (isDigit(at(z, j))) {
+                e = e + digitText(at(z, j));
+                j += 1;
+            }
+            s = s + e;
+        }
+    }
+    return s.toFloat();
+}
+
+# SQL function:  dtostr(X)
+#
+# Use the C-library printf() function to convert real value X into a string. Used for comparing the accuracy of SQLite's
+# internal float-to-text conversion routines against the C-library.
+#
+# (In 3.46.0 it is SQLite's own function that is called.)
+# C: shellDtostr
+pub safe func shellDtostr(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    let r = valueDouble(apVal[0]);
+    var n = if (nVal >= 2) { valueInt(apVal[1]) } else { 26 };
+    if (n < 1) { n = 1; }
+    if (n > 350) { n = 350; }
+    resultList(pCtx, format("%#+.*e", [argI(n), argF(r)]));
+}
+
+# SQL function:  shell_module_schema(X)
+#
+# Return a fake schema for the table-valued function or eponymous virtual table X.
+# C: shellModuleSchema
+pub safe func shellModuleSchema(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    match (argText(apVal[0])) {
+        Some(zName) => {
+            match (shellFakeSchema(contextDbHandle(pCtx), None, zName)) {
+                Some(zFake) => { resultList(pCtx, format("/* %s */", [argT(zFake)])); }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# SQL function:  shell_add_schema(S,X)
+#
+# Add the schema name X to the CREATE statement in S and return the result. Examples:
+#
+#    CREATE TABLE t1(x)   ->   CREATE TABLE xyz.t1(x);
+#
+# Also works on
+#
+#    CREATE INDEX
+#    CREATE UNIQUE INDEX
+#    CREATE VIEW
+#    CREATE TRIGGER
+#    CREATE VIRTUAL TABLE
+#
+# This UDF is used by the .schema command to insert the schema name of attached databases into the middle of the
+# sqlite_schema.sql field.
+# C: shellAddSchemaName
+pub safe func shellAddSchemaName(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    let aPrefix = ["TABLE", "INDEX", "UNIQUE INDEX", "VIEW", "TRIGGER", "VIRTUAL TABLE"];
+    let zIn = orEmpty(argText(apVal[0]));
+    let zSchema = argText(apVal[1]);
+    let zName = argText(apVal[2]);
+    if (isPrefix(zIn, textBytes("CREATE "), 7)) {
+        for (p in aPrefix) {
+            let n = p.len();
+            if (!isPrefix(from_(zIn, 7), textBytes(p), n) || at(zIn, n + 7) != 0x20) { continue; }
+            var z: Option[list[uint8]] = None;
+            let zHead = zIn[0 : n + 7];
+            let zTail = from_(zIn, n + 8);
+            match (zSchema) {
+                Some(zS) => {
+                    if (quoteChar(zS) != 0 && strICmp(zS, textBytes("temp")) != 0) {
+                        z = Some(format("%s \"%w\".%s", [argT(zHead), argT(zS), argT(zTail)]));
+                    } else {
+                        z = Some(format("%s %s.%s", [argT(zHead), argT(zS), argT(zTail)]));
+                    }
+                }
+                None => {}
+            }
+            if (zName != None && p.startsWith("V")) {
+                match (shellFakeSchema(contextDbHandle(pCtx), zSchema, orEmpty(zName))) {
+                    Some(zFake) => {
+                        let zSql = match (z) {
+                            Some(x) => { x }
+                            None => { zIn }
+                        };
+                        z = Some(format("%s\n/* %s */", [argT(zSql), argT(zFake)]));
+                    }
+                    None => {}
+                }
+            }
+            match (z) {
+                Some(x) => {
+                    resultList(pCtx, x);
+                    return;
+                }
+                None => {}
+            }
+        }
+    }
+    resultValue(pCtx, apVal[0]);
+}

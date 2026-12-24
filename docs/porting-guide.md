@@ -41,6 +41,8 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `compile/` | resolve.c, walker.c, expr.c, callback.c, auth.c, build.c, prepare.c, alter.c, attach.c, insert.c, update.c, delete.c, upsert.c, select.c, window.c, where*.c, trigger.c, fkey.c, analyze.c, vacuum.c, pragma.c | E12 to E22 |
 | `funcs/` | func.c (as `core`), date.c, json.c (`func` is a Loup keyword, so it can name neither a directory nor a module) | E19, E20 |
 | `vtab/` | vtab.c, dbstat.c, dbpage.c, vdbevtab.c | E22, E23 |
+| `ext/` | the extensions in shell.c: ext/misc, ext/intck | E30 |
+| `shell/` | shell.c; the program is `apps/sqlite3` | E30 |
 | `api/` | main.c, table.c, vdbeblob.c, backup.c, the automatic extensions of loadext.c, sqlite3_serialize (memdb.c), the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
 | `ext/fts5/`, `ext/rtree/`, `ext/session/`, ... | the extensions | E25 to E29 |
 

@@ -1,0 +1,728 @@
+@mode(host.native)
+
+# Port of shell.c (SQLite 3.46.0), what brings data in: .import with its readers of CSV and of ASCII-delimited text and
+# the naming of columns, and .clone.
+
+from sqlite.api.connection import (ColumnMetadata, extendedErrcode, getAutocommit, tableColumnMetadata);
+from sqlite.api.open import (close, open);
+from sqlite.compile.prepare import (cText, errMsg, exec);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DONE, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_TEXT);
+from sqlite.db import (Sqlite3);
+from sqlite.os.unixproc import (clearInterrupts, interruptCount);
+from sqlite.os.unixsys import (F_OK, sysAccess);
+from sqlite.shell.exec import (execQuiet);
+from sqlite.shell.help import (showHelp);
+from sqlite.shell.open import (closeDb, dbInt, openDb);
+from sqlite.shell.state import (MODE_Ascii, MODE_Csv, SEP_CrLf, SEP_Record, SEP_Row, SEP_Unit, ShellState,
+                                failIfSafeMode, outputCString);
+from sqlite.shell.stdio import (CFile, EOF, argI, argS, argT, cstrArg, eputf, eputz, fopen, format, oputf, oputz, popen,
+                                sameFile, sputf, sputz, stderr, stdin, stdout);
+from sqlite.shell.util import (at, from_, integerValue, isText, orEmpty, prepareSql, stepOpt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (textArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob, bindDouble, bindInt64, bindNull, bindText, columnBlob, columnCount,
+                                 columnDouble, columnInt, columnInt64, columnText, columnType);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# What a dot-command returns to leave do_meta_command at once with the code in its low byte, without what is done at the
+# end of a command.
+pub const AT_ONCE: int = 0x100;
+
+# An object used to read a CSV and other files for import.
+# C: ImportCtx
+class ImportCtx {
+    pub var zFile: list[uint8];       # Name of the input file
+    pub var pIn: CFile;               # Read the CSV text from this input stream
+    pub var bAscii: bool;             # Read with asciiReadOneField, not csvReadOneField (C: xRead)
+    pub var nLine: int = 1;           # Current line number
+    pub var nRow: int = 0;            # Number of rows imported
+    pub var nErr: int = 0;            # Number of errors encountered
+    pub var bNotFirst: bool = false;  # True if one or more bytes already read
+    pub var cTerm: int = 0;           # Character that terminated the most recent field
+    pub var cColSep: int;             # The column separator character.  (Usually ",")
+    pub var cRowSep: int;             # The row separator character.  (Usually "\n")
+
+    pub new(zFile: list[uint8], pIn: CFile, bAscii: bool, cColSep: int, cRowSep: int) {
+        this.zFile = zFile;
+        this.pIn = pIn;
+        this.bAscii = bAscii;
+        this.cColSep = cColSep;
+        this.cRowSep = cRowSep;
+    }
+
+    # The next field, or None at the end of the input.
+    # C: xRead
+    pub safe modifier func read(): Option[list[uint8]] {
+        return if (this.bAscii) { this.asciiReadOneField() } else { this.csvReadOneField() };
+    }
+
+    # True if the last field was not the last one of its row.
+    pub func more(): bool { return this.cTerm == this.cColSep; }
+
+    # Read a single field of CSV text.  Compatible with rfc4180 and extended with the option of having a separator other
+    # than ",".
+    #
+    #   +  Use cColSep as the column separator.  The default is ",".
+    #   +  Use cRowSep as the row separator.  The default is "\n".
+    #   +  Keep track of the line number in nLine.
+    #   +  Store the character that terminates the field in cTerm.  Store EOF on end-of-file.
+    #   +  Report syntax errors on stderr
+    # C: csv_read_one_field
+    safe modifier func csvReadOneField(): Option[list[uint8]] {
+        let pIn = this.pIn;
+        let cSep = this.cColSep;
+        let rSep = this.cRowSep;
+        var z: list[uint8] = [];
+        var c = pIn.getc();
+        if (c == EOF || interruptCount() > 0) {
+            this.cTerm = EOF;
+            return None;
+        }
+        if (c == 0x22) {
+            let cQuote = c;
+            var pc = 0;
+            var ppc = 0;
+            let startLine = this.nLine;
+            while (true) {
+                c = pIn.getc();
+                if (c == rSep) { this.nLine += 1; }
+                if (c == cQuote && pc == cQuote) {
+                    pc = 0;
+                    continue;
+                }
+                if ((c == cSep && pc == cQuote) || (c == rSep && pc == cQuote)
+                    || (c == rSep && pc == 0x0d && ppc == cQuote) || (c == EOF && pc == cQuote)) {
+                    # Drop the quote at the end, and what follows it
+                    var n = z.len() - 1;
+                    while (z[n] as int != cQuote) { n -= 1; }
+                    z = z[0 : n];
+                    this.cTerm = c;
+                    break;
+                }
+                if (pc == cQuote && c != 0x0d) {
+                    eputf("%s:%d: unescaped %c character\n", [argT(this.zFile), argI(this.nLine), argI(0x22)]);
+                }
+                if (c == EOF) {
+                    eputf("%s:%d: unterminated %c-quoted field\n", [argT(this.zFile), argI(startLine), argI(0x22)]);
+                    this.cTerm = c;
+                    break;
+                }
+                z.push(c as uint8);
+                ppc = pc;
+                pc = c;
+            }
+        } else {
+            # If this is the first field being parsed and it begins with the UTF-8 BOM  (0xEF BB BF) then skip the BOM
+            if (c == 0xef && !this.bNotFirst) {
+                z.push(c as uint8);
+                c = pIn.getc();
+                if (c == 0xbb) {
+                    z.push(c as uint8);
+                    c = pIn.getc();
+                    if (c == 0xbf) {
+                        this.bNotFirst = true;
+                        return this.csvReadOneField();
+                    }
+                }
+            }
+            while (c != EOF && c != cSep && c != rSep) {
+                z.push(c as uint8);
+                c = pIn.getc();
+            }
+            if (c == rSep) {
+                this.nLine += 1;
+                if (z.len() > 0 && z[z.len() - 1] == 0x0d as uint8) { z = z[0 : z.len() - 1]; }
+            }
+            this.cTerm = c;
+        }
+        this.bNotFirst = true;
+        return Some(cText(z));
+    }
+
+    # Read a single field of ASCII delimited text.
+    #
+    #   +  Use cColSep as the column separator.  The default is "\x1F".
+    #   +  Use cRowSep as the row separator.  The default is "\x1E".
+    #   +  Keep track of the row number in nLine.
+    #   +  Store the character that terminates the field in cTerm.  Store EOF on end-of-file.
+    #   +  Report syntax errors on stderr
+    # C: ascii_read_one_field
+    safe modifier func asciiReadOneField(): Option[list[uint8]] {
+        let pIn = this.pIn;
+        var z: list[uint8] = [];
+        var c = pIn.getc();
+        if (c == EOF || interruptCount() > 0) {
+            this.cTerm = EOF;
+            return None;
+        }
+        while (c != EOF && c != this.cColSep && c != this.cRowSep) {
+            z.push(c as uint8);
+            c = pIn.getc();
+        }
+        if (c == this.cRowSep) { this.nLine += 1; }
+        this.cTerm = c;
+        return Some(cText(z));
+    }
+}
+
+# Tells of an error of db in the statement zSql.
+safe func cloneError(db: Sqlite3, zFormat: string, zSql: list[uint8]): void {
+    eputf(zFormat, [argI(extendedErrcode(db)), argT(errMsg(db)), argT(zSql)]);
+}
+
+# Try to transfer data for table zTable.  If an error is seen while moving forward, try to go backwards.  The backwards
+# movement won't work for WITHOUT ROWID tables.
+# C: tryToCloneData
+safe func tryToCloneData(p: ShellState, newDb: Sqlite3, zTable: list[uint8]): void {
+    let db = p.conn();
+    let spinRate = 10000;
+    var cnt = 0;
+    let zQuery = format("SELECT * FROM \"%w\"", [argT(zTable)]);
+    let q = prepareSql(db, zQuery);
+    var pQuery = q.1;
+    if (q.0 != SQLITE_OK) {
+        cloneError(db, "Error %d: %s on [%s]\n", zQuery);
+        finalize(pQuery);
+        return;
+    }
+    let n = columnCount(pQuery);
+    let zMore = textBytes(",?");
+    var zInsert = format("INSERT OR IGNORE INTO \"%s\" VALUES(?", [argT(zTable)]);
+    for (j in 1..n) { zInsert = zInsert + zMore; }
+    zInsert = zInsert + textBytes(");");
+    let ins = prepareSql(newDb, zInsert);
+    match (ins.1) {
+        Some(pInsert) => {
+            for (k in 0..2) {
+                var rc = stepOpt(pQuery);
+                while (rc == SQLITE_ROW) {
+                    match (pQuery) {
+                        Some(pRow) => { copyRow(pRow, pInsert, n); }
+                        None => {}
+                    }
+                    rc = step(pInsert);
+                    if (rc != SQLITE_OK && rc != SQLITE_ROW && rc != SQLITE_DONE) {
+                        eputf("Error %d: %s\n", [argI(extendedErrcode(newDb)), argT(errMsg(newDb))]);
+                    }
+                    reset(ins.1);
+                    cnt += 1;
+                    if (cnt % spinRate == 0) {
+                        let out = stdout();
+                        let zSpin = textBytes("|/-\\");
+                        out.write([zSpin[cnt / spinRate % 4], 8 as uint8]);
+                        out.flush();
+                    }
+                    rc = stepOpt(pQuery);
+                }
+                if (rc == SQLITE_DONE) { break; }
+                finalize(pQuery);
+                let back = prepareSql(db, format("SELECT * FROM \"%w\" ORDER BY rowid DESC;", [argT(zTable)]));
+                pQuery = back.1;
+                if (back.0 != SQLITE_OK) {
+                    eputf("Warning: cannot step \"%s\" backwards", [argT(zTable)]);
+                    break;
+                }
+            }
+        }
+        None => { cloneError(newDb, "Error %d: %s on [%s]\n", zInsert); }
+    }
+    finalize(pQuery);
+    finalize(ins.1);
+}
+
+# Binds the n columns of the current row of pQuery to the parameters of pInsert.
+safe func copyRow(pQuery: Vdbe, pInsert: Vdbe, n: int): void {
+    for (i in 0..n) {
+        let eType = columnType(pQuery, i);
+        if (eType == SQLITE_NULL) {
+            bindNull(pInsert, i + 1);
+        } else if (eType == SQLITE_INTEGER) {
+            bindInt64(pInsert, i + 1, columnInt64(pQuery, i));
+        } else if (eType == SQLITE_FLOAT) {
+            bindDouble(pInsert, i + 1, columnDouble(pQuery, i));
+        } else if (eType == SQLITE_TEXT) {
+            bindText(pInsert, i + 1, cText(orEmpty(columnText(pQuery, i))));
+        } else if (eType == SQLITE_BLOB) {
+            bindBlob(pInsert, i + 1, orEmpty(columnBlob(pQuery, i)));
+        }
+    }
+}
+
+# Clones the object of the current row of tryToCloneSchema's query.
+safe func cloneObject(p: ShellState, newDb: Sqlite3, pQuery: Vdbe, bData: bool, bBackwards: bool): void {
+    let zName = match (columnText(pQuery, 0)) {
+        Some(z) => { cText(z) }
+        None => { return; }
+    };
+    let zSql = match (columnText(pQuery, 1)) {
+        Some(z) => { cText(z) }
+        None => { return; }
+    };
+    let out = stdout();
+    if (strICmp(zName, textBytes("sqlite_sequence")) != 0) {
+        sputf(out, "%s... ", [argT(zName)]);
+        out.flush();
+        let r = exec(newDb, zSql, func(azArg: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; },
+                     false);
+        match (r.1) {
+            Some(zErr) => { eputf("Error: %s\nSQL: [%s]\n", [argT(zErr), argT(zSql)]); }
+            None => {}
+        }
+    } else if (bBackwards) {
+        return;
+    }
+    if (bData) { tryToCloneData(p, newDb, zName); }
+    sputz(out, "done\n");
+}
+
+# Try to transfer all rows of the schema that match zWhere.  For each row, clone the object defined by that row, with
+# its data if bData.
+# If an error is encountered while moving forward through the sqlite_schema table, try again moving backwards.
+# C: tryToCloneSchema
+safe func tryToCloneSchema(p: ShellState, newDb: Sqlite3, zWhere: string, bData: bool): void {
+    let db = p.conn();
+    for (zOrder in ["ASC", "DESC"]) {
+        let zQuery = format("SELECT name, sql FROM sqlite_schema WHERE %s ORDER BY rowid %s",
+                            [argS(zWhere), argS(zOrder)]);
+        let r = prepareSql(db, zQuery);
+        match (r.1) {
+            Some(pQuery) => {
+                var rc = step(pQuery);
+                while (rc == SQLITE_ROW) {
+                    cloneObject(p, newDb, pQuery, bData, zOrder == "DESC");
+                    rc = step(pQuery);
+                }
+                finalize(r.1);
+                if (rc == SQLITE_DONE) { return; }
+            }
+            None => {
+                cloneError(db, "Error: (%d) %s on [%s]\n", zQuery);
+                return;
+            }
+        }
+    }
+}
+
+# Open a new database file named "zNewDb".  Try to recover as much information as possible out of the main database
+# (which might be corrupt) and write it into zNewDb.
+# C: tryToClone
+pub safe func tryToClone(p: ShellState, zNewDb: list[uint8]): void {
+    if (sysAccess(zNewDb, F_OK) == 0) {
+        eputf("File \"%s\" already exists.\n", [argT(zNewDb)]);
+        return;
+    }
+    let r = open(zNewDb);
+    match (r.1) {
+        Some(newDb) => {
+            if (r.0 != SQLITE_OK) {
+                eputf("Cannot create output database: %s\n", [argT(errMsg(newDb))]);
+            } else {
+                openDb(p, 0);   # (C crashes if no database is open)
+                execQuiet(p.conn(), "PRAGMA writable_schema=ON;");
+                execQuiet(newDb, "BEGIN EXCLUSIVE;");
+                tryToCloneSchema(p, newDb, "type='table'", true);
+                tryToCloneSchema(p, newDb, "type!='table'", false);
+                execQuiet(newDb, "COMMIT;");
+                execQuiet(p.conn(), "PRAGMA writable_schema=OFF;");
+            }
+        }
+        None => {}
+    }
+    closeDb(r.1);
+}
+
+const zTabMake: string = "CREATE TABLE ColNames( cpos INTEGER PRIMARY KEY, name TEXT, nlen INT, chop INT, reps INT, " +
+    "suff TEXT);CREATE VIEW RepeatedNames AS SELECT DISTINCT t.name FROM ColNames t WHERE t.name COLLATE NOCASE IN (" +
+    " SELECT o.name FROM ColNames o WHERE o.cpos<>t.cpos);";
+
+const zTabFill: string = "INSERT INTO ColNames(name,nlen,chop,reps,suff)" +
+    " VALUES(iif(length(?1)>0,?1,'?'),max(length(?1),1),0,0,'')";
+
+const zHasDupes: string = "SELECT count(DISTINCT (substring(name,1,nlen-chop)||suff) COLLATE NOCASE)" +
+    " <count(name) FROM ColNames";
+
+const zSetReps: string = "UPDATE ColNames AS t SET reps=(SELECT count(*) FROM ColNames d " +
+    " WHERE substring(t.name,1,t.nlen-t.chop)=substring(d.name,1,d.nlen-d.chop) COLLATE NOCASE)";
+
+# Counting on SQLITE_MAX_COLUMN < 100,000 here. (32767 is the hard limit.)
+const zColDigits: string = "SELECT CASE WHEN (nc < 10) THEN 1 WHEN (nc < 100) THEN 2  WHEN (nc < 1000) THEN 3" +
+    " WHEN (nc < 10000) THEN 4  ELSE 5 FROM (SELECT count(*) AS nc FROM ColNames) ";
+
+# The character that separates generated column ordinal from protected part of incoming column names is "_" so that
+# incoming column identifiers that did not need not be quoted remain usable without being quoted. (C: AUTOCOLUMN_SEP)
+#
+# The WITH finds the minimum extraneous leading 0's for uniqueness; there is no chopping: never touch incoming names.
+const zRenameRank: string = "WITH Lzn(nlz) AS (  SELECT 0 AS nlz  UNION  SELECT nlz+1 AS nlz FROM Lzn  WHERE EXISTS(" +
+    "   SELECT 1   FROM ColNames t, ColNames o   WHERE    iif(t.name IN (SELECT * FROM RepeatedNames)," +
+    "     printf('%s_%s',      t.name, substring(printf('%.*c%0.*d',nlz+1,'0',$1,t.cpos),2)),     t.name    )    =" +
+    "    iif(o.name IN (SELECT * FROM RepeatedNames),     printf('%s_%s'," +
+    "      o.name, substring(printf('%.*c%0.*d',nlz+1,'0',$1,o.cpos),2)),     o.name    )    COLLATE NOCASE" +
+    "    AND o.cpos<>t.cpos   GROUP BY t.cpos  )) UPDATE Colnames AS t SET chop = 0," +
+    " suff = iif(name IN (SELECT * FROM RepeatedNames),  printf('_%s', substring(" +
+    "   printf('%.*c%0.*d',(SELECT max(nlz) FROM Lzn)+1,'0',1,t.cpos),2)),  '' )";
+
+const zCollectVar: string = "SELECT '('||x'0a' || group_concat(  cname||' TEXT'," +
+    "  ','||iif((cpos-1)%4>0, ' ', x'0a'||' ')) ||')' AS ColsSpec FROM (" +
+    " SELECT cpos, printf('\"%w\"',printf('%!.*s%s', nlen-chop,name,suff)) AS cname  FROM ColNames ORDER BY cpos)";
+
+const zRenamesDone: string = "SELECT group_concat(" +
+    " printf('\"%w\" to \"%w\"',name,printf('%!.*s%s', nlen-chop, name, suff)), ','||x'0a')" +
+    "FROM ColNames WHERE suff<>'' OR chop!=0";
+
+# Makes the column definitions of a CREATE TABLE from the names that the input gives, in a database in memory.
+# C: zAutoColumn
+class AutoColumns {
+    var db: Option[Sqlite3] = None;
+
+    new() {}
+
+    # Add initial or additional column. Init db if necessary.
+    safe modifier func add(zColNew: list[uint8]): void {
+        if (this.db == None) {
+            let r = open(textBytes(":memory:"));
+            this.db = r.1;
+            match (r.1) {
+                Some(db) => { execQuiet(db, zTabMake); }
+                None => {}
+            }
+        }
+        match (this.db) {
+            Some(db) => {
+                let r = prepareSql(db, textBytes(zTabFill));
+                match (r.1) {
+                    Some(pStmt) => {
+                        bindText(pStmt, 1, zColNew);
+                        step(pStmt);
+                    }
+                    None => {}
+                }
+                finalize(r.1);
+            }
+            None => {}
+        }
+    }
+
+    # Formulate the columns spec and close the database. The second result is a summary of renames done if renaming was
+    # necessary. The first is None if there are no columns.
+    safe modifier func finish(): (Option[list[uint8]], Option[list[uint8]]) {
+        match (this.db) {
+            Some(db) => {
+                let hasDupes = dbInt(db, textBytes(zHasDupes)) != 0;
+                if (hasDupes) {
+                    let nDigits = dbInt(db, textBytes(zColDigits));
+                    execQuiet(db, zSetReps);
+                    let r = prepareSql(db, textBytes(zRenameRank));
+                    match (r.1) {
+                        Some(pStmt) => {
+                            bindInt64(pStmt, 1, nDigits);
+                            step(pStmt);
+                        }
+                        None => {}
+                    }
+                    finalize(r.1);
+                }
+                let zSpec = firstText(db, zCollectVar);
+                let zRenames = if (hasDupes) { firstText(db, zRenamesDone) } else { None };
+                close(db);
+                this.db = None;
+                return (zSpec, zRenames);
+            }
+            None => { return (None, None); }
+        }
+    }
+}
+
+# The first column of the first row that zSql gives.
+safe func firstText(db: Sqlite3, zSql: string): Option[list[uint8]] {
+    let r = prepareSql(db, textBytes(zSql));
+    var z: Option[list[uint8]] = None;
+    match (r.1) {
+        Some(pStmt) => { if (step(pStmt) == SQLITE_ROW) { z = columnText(pStmt, 0); } }
+        None => {}
+    }
+    finalize(r.1);
+    return z;
+}
+
+# Creates the table of .import with the columns that the first row names. False, after a message, if that failed.
+safe func createTable(p: ShellState, sCtx0: ImportCtx, zSchema: Option[list[uint8]], zTable: list[uint8],
+                      eVerbose: int): bool {
+    let sCtx = sCtx0;
+    let zMain = match (zSchema) {
+        Some(z) => { z }
+        None => { textBytes("main") }
+    };
+    let cols = AutoColumns();
+    while (true) {
+        match (sCtx.read()) {
+            Some(z) => { cols.add(z); }
+            None => { break; }
+        }
+        if (!sCtx.more()) { break; }
+    }
+    let r = cols.finish();
+    match (r.1) {
+        Some(zRenames) => {
+            let bToOut = match (p.pIn) {
+                Some(f) => { p.pr.interactive && sameFile(f, stdin()) }
+                None => { false }
+            };
+            sputf(if (bToOut) { p.out } else { stderr() },
+                  "Columns renamed during .import %s due to duplicates:\n%s\n", [argT(sCtx.zFile), argT(zRenames)]);
+        }
+        None => {}
+    }
+    match (r.0) {
+        None => {
+            eputf("%s: empty file\n", [argT(sCtx.zFile)]);
+            return false;
+        }
+        Some(zColDefs) => {
+            let zCreate = format("CREATE TABLE \"%w\".\"%w\"%s\n", [argT(zMain), argT(zTable), argT(zColDefs)]);
+            if (eVerbose >= 1) { oputf("%s\n", [argT(zCreate)]); }
+            let db = p.conn();
+            let e = exec(db, zCreate, func(azArg: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+                return 0;
+            }, false);
+            if (e.0 != SQLITE_OK) {
+                eputf("%s failed:\n%s\n", [cstrArg(None), argT(errMsg(db))]);   # (C has freed zCreate by now)
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+# Inserts the rows of the input, of which nCol columns, with pStmt.
+safe func importRows(p: ShellState, sCtx0: ImportCtx, pStmt: Vdbe, nCol: int): void {
+    let sCtx = sCtx0;
+    let db = p.conn();
+    while (true) {
+        let startLine = sCtx.nLine;
+        var i = 0;
+        while (i < nCol) {
+            var z = sCtx.read();
+            # Did we reach end-of-file before finding any columns? If so, stop instead of NULL filling the remaining
+            # columns.
+            if (z == None && i == 0) { break; }
+            # Did we reach end-of-file OR end-of-line before finding any columns in ASCII mode?  If so, stop instead of
+            # NULL filling the remaining columns.
+            if (p.mode == MODE_Ascii && i == 0 && orEmpty(z).len() == 0) { break; }
+            # For CSV mode, per RFC 4180, accept EOF in lieu of final record terminator but only for last field of
+            # multi-field row. (If there are too few fields, it's not valid CSV anyway.)
+            if (z == None && !sCtx.bAscii && i == nCol - 1 && i > 0) { z = Some([]); }
+            match (z) {
+                Some(zText) => { bindText(pStmt, i + 1, zText); }
+                None => { bindNull(pStmt, i + 1); }
+            }
+            if (i < nCol - 1 && !sCtx.more()) {
+                eputf("%s:%d: expected %d columns but found %d - filling the rest with NULL\n",
+                      [argT(sCtx.zFile), argI(startLine), argI(nCol), argI(i + 1)]);
+                i += 2;
+                while (i <= nCol) {
+                    bindNull(pStmt, i);
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        if (sCtx.more()) {
+            while (sCtx.more()) {
+                sCtx.read();
+                i += 1;
+            }
+            eputf("%s:%d: expected %d columns but found %d - extras ignored\n",
+                  [argT(sCtx.zFile), argI(startLine), argI(nCol), argI(i)]);
+        }
+        if (i >= nCol) {
+            step(pStmt);
+            if (reset(Some(pStmt)) != SQLITE_OK) {
+                eputf("%s:%d: INSERT failed: %s\n", [argT(sCtx.zFile), argI(startLine), argT(errMsg(db))]);
+                sCtx.nErr += 1;
+            } else {
+                sCtx.nRow += 1;
+            }
+        }
+        if (sCtx.cTerm == EOF) { return; }
+    }
+}
+
+# The column and row separator characters from the output mode, or None after a message.
+safe func outputModeSeparators(p0: ShellState): Option[(int, int)] {
+    let p = p0;
+    if (p.colSeparator.len() == 0) {
+        eputz("Error: non-null column separator required for import\n");
+        return None;
+    }
+    if (p.colSeparator.len() > 1) {
+        eputz("Error: multi-character column separators not allowed for import\n");
+        return None;
+    }
+    if (p.rowSeparator.len() == 0) {
+        eputz("Error: non-null row separator required for import\n");
+        return None;
+    }
+    if (p.mode == MODE_Csv && isText(p.rowSeparator, SEP_CrLf)) {
+        # When importing CSV (only), if the row separator is set to the default output row separator, change it to the
+        # default input row separator.  This avoids having to maintain different input and output row separators.
+        p.rowSeparator = textBytes(SEP_Row);
+    }
+    if (p.rowSeparator.len() > 1) {
+        eputz("Error: multi-character row separators not allowed for import\n");
+        return None;
+    }
+    return Some((p.colSeparator[0] as int, p.rowSeparator[0] as int));
+}
+
+# .import FILE TABLE
+pub safe func importCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    let nArg = azArg.len();
+    var pFile: Option[list[uint8]] = None;     # Name of file to extra content from
+    var pTable: Option[list[uint8]] = None;    # Insert data into this table
+    var zSchema: Option[list[uint8]] = None;   # Schema of zTable
+    var eVerbose = 0;                          # Larger for more console output
+    var nSkip = 0;                             # Initial lines to skip
+    var useOutputMode = true;                  # Use output mode to determine separators
+    var bAscii = p.mode == MODE_Ascii;
+    var cColSep = 0;
+    var cRowSep = 0;
+    failIfSafeMode(p, "cannot run .import in safe mode", []);
+    var i = 1;
+    while (i < nArg) {
+        var z = azArg[i];
+        if (at(z, 0) == 0x2d && at(z, 1) == 0x2d) { z = from_(z, 1); }
+        if (at(z, 0) != 0x2d) {
+            if (pFile == None) {
+                pFile = Some(z);
+            } else if (pTable == None) {
+                pTable = Some(z);
+            } else {
+                oputf("ERROR: extra argument: \"%s\".  Usage:\n", [argT(z)]);
+                showHelp(p.out, Some(textBytes("import")));
+                return 1;
+            }
+        } else if (isText(z, "-v")) {
+            eVerbose += 1;
+        } else if (isText(z, "-schema") && i < nArg - 1) {
+            i += 1;
+            zSchema = Some(azArg[i]);
+        } else if (isText(z, "-skip") && i < nArg - 1) {
+            i += 1;
+            nSkip = integerValue(azArg[i]);
+        } else if (isText(z, "-ascii")) {
+            cColSep = textBytes(SEP_Unit)[0] as int;
+            cRowSep = textBytes(SEP_Record)[0] as int;
+            bAscii = true;
+            useOutputMode = false;
+        } else if (isText(z, "-csv")) {
+            cColSep = 0x2c;
+            cRowSep = 0x0a;
+            bAscii = false;
+            useOutputMode = false;
+        } else {
+            oputf("ERROR: unknown option: \"%s\".  Usage:\n", [argT(z)]);
+            showHelp(p.out, Some(textBytes("import")));
+            return 1;
+        }
+        i += 1;
+    }
+    if (pTable == None) {
+        oputf("ERROR: missing %s argument. Usage:\n", [argS(if (pFile == None) { "FILE" } else { "TABLE" })]);
+        showHelp(p.out, Some(textBytes("import")));
+        return 1;
+    }
+    let zFile = orEmpty(pFile);
+    let zTable = orEmpty(pTable);
+    clearInterrupts();
+    openDb(p, 0);
+    if (useOutputMode) {
+        # If neither the --csv or --ascii options are specified, then set the column and row separator characters from
+        # the output mode.
+        match (outputModeSeparators(p)) {
+            Some(sep) => {
+                cColSep = sep.0;
+                cRowSep = sep.1;
+            }
+            None => { return 1; }
+        }
+    }
+    let bPipe = at(zFile, 0) == 0x7c;
+    let pIn = match (if (bPipe) { popen(from_(zFile, 1), false) } else { fopen(zFile, false) }) {
+        Some(f) => { f }
+        None => {
+            eputf("Error: cannot open \"%s\"\n", [argT(zFile)]);
+            return 1;
+        }
+    };
+    let sCtx = ImportCtx(if (bPipe) { textBytes("<pipe>") } else { zFile }, pIn, bAscii, cColSep, cRowSep);
+    let rc = importFrom(p, sCtx, zSchema, zTable, nSkip, eVerbose, useOutputMode);
+    pIn.close();
+    return rc;
+}
+
+# The part of .import that has the input open.
+safe func importFrom(p: ShellState, sCtx0: ImportCtx, zSchema: Option[list[uint8]], zTable: list[uint8], nSkip: int,
+                     eVerbose: int, useOutputMode: bool): int {
+    let sCtx = sCtx0;
+    let db = p.conn();
+    if (eVerbose >= 2 || (eVerbose >= 1 && useOutputMode)) {
+        oputz("Column separator ");
+        outputCString(cText([sCtx.cColSep as uint8]));
+        oputz(", row separator ");
+        outputCString(cText([sCtx.cRowSep as uint8]));
+        oputz("\n");
+    }
+    for (k in 0..nSkip) {
+        while (sCtx.read() != None && sCtx.more()) {}
+    }
+    if (tableColumnMetadata(db, zSchema, zTable, None, ColumnMetadata()) != SQLITE_OK) {
+        # Table does not exist.  Create it.
+        if (!createTable(p, sCtx, zSchema, zTable, eVerbose)) { return 1; }
+    }
+    let q = prepareSql(db, format("SELECT count(*) FROM pragma_table_info(%Q,%Q);",
+                                  [argT(zTable), textArg(zSchema)]));
+    if (q.0 != SQLITE_OK) {
+        eputf("Error: %s\n", [argT(errMsg(db))]);
+        finalize(q.1);
+        return 1;
+    }
+    var nCol = 0;
+    match (q.1) {
+        Some(pStmt) => { if (step(pStmt) == SQLITE_ROW) { nCol = columnInt(pStmt, 0); } }
+        None => {}
+    }
+    finalize(q.1);
+    if (nCol == 0) { return AT_ONCE; }   # no columns, no error
+    var zSql = match (zSchema) {
+        Some(z) => { format("INSERT INTO \"%w\".\"%w\" VALUES(?", [argT(z), argT(zTable)]) }
+        None => { format("INSERT INTO \"%w\" VALUES(?", [argT(zTable)]) }
+    };
+    for (i in 1..nCol) {
+        zSql.push(0x2c as uint8);
+        zSql.push(0x3f as uint8);
+    }
+    zSql.push(0x29 as uint8);
+    if (eVerbose >= 2) { oputf("Insert using: %s\n", [argT(zSql)]); }
+    let ins = prepareSql(db, zSql);
+    match (ins.1) {
+        Some(pStmt) => {
+            let needCommit = getAutocommit(db);
+            if (needCommit) { execQuiet(db, "BEGIN"); }
+            importRows(p, sCtx, pStmt, nCol);
+            finalize(ins.1);
+            if (needCommit) { execQuiet(db, "COMMIT"); }
+        }
+        None => {
+            eputf("Error: %s\n", [argT(errMsg(db))]);
+            return 1;
+        }
+    }
+    if (eVerbose > 0) {
+        oputf("Added %d rows with %d errors using %d lines of input\n",
+              [argI(sCtx.nRow), argI(sCtx.nErr), argI(sCtx.nLine - 1)]);
+    }
+    return 0;
+}

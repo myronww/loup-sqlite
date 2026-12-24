@@ -1,0 +1,367 @@
+@mode(host.native)
+
+# sqlite.shell.stdio: the files that the command-line shell reads and writes, which in shell.c (SQLite 3.46.0) are
+# FILEs of the C library, and console_io.c, through which it writes text.
+#
+# A CFile is a FILE: a descriptor with a buffer, for reading or for writing. Output for a terminal goes out at the end
+# of each line, that of the error stream at once, and the rest when the buffer is full, at fflush, and at the end of
+# the program (shellExit). The formats are those of SQLite's own printf, which does all that the shell asks of the C
+# library's; only a NULL string is the caller's to print as "(null)" (cstrArg).
+#
+# Of console_io.c only the parts for systems other than Windows are here: text goes out as it is.
+
+from sqlite.os.unixproc import (interruptCount, pipeOpen);
+from sqlite.os.unixsys import (EINTR, IO_MAX, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, Stat, errno, isReg,
+                               sysClose, sysExit, sysFstat, sysIsatty, sysOpen, sysPread, sysRead, sysWaitpid,
+                               sysWrite);
+from sqlite.util.bytes import (ByteBuf, fromList, putList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+
+const O_WRONLY: int = 1;
+
+# C: EOF
+pub const EOF: int = -1;
+
+# C: FILE
+pub class CFile {
+    pub var fd: int;
+    var bWrite: bool;
+    var buf: ByteBuf;                     # What was read ahead, or what is still to be written
+    var iPos: int = 0;                    # The next byte to read
+    var nBuf: int = 0;                    # Bytes in buf
+    var bEof: bool = false;               # The end of the file was read
+    var bLine: bool = false;              # Write at the end of each line
+    var bNoBuffer: bool = false;          # Write at once
+    pub var bError: bool = false;         # A write failed: what is written from then on is lost
+    pub var pid: int = 0;                 # The child at the other end of the pipe
+
+    pub new(fd: int, bWrite: bool) {
+        this.fd = fd;
+        this.bWrite = bWrite;
+        this.buf = ByteBuf(if (bWrite) { 0x8000 } else { 0x1000 });
+    }
+
+    # Reads more input. False at the end of the file.
+    safe modifier func fill(): bool {
+        if (this.bEof) { return false; }
+        while (true) {
+            this.iPos = 0;
+            this.nBuf = sysRead(this.fd, this.buf, 0, this.buf.d.len());
+            if (this.nBuf > 0) { return true; }
+            if (this.nBuf == 0 || errno() != EINTR) { break; }
+        }
+        this.nBuf = 0;
+        # The end of the input of a terminal is only for this read, as for C's
+        if (!sysIsatty(this.fd)) { this.bEof = true; }
+        return false;
+    }
+
+    # The next byte, or EOF.
+    # C: fgetc
+    pub safe modifier func getc(): int {
+        if (this.iPos >= this.nBuf && !this.fill()) { return EOF; }
+        this.iPos += 1;
+        return this.buf.d[this.iPos - 1] as int;
+    }
+
+    # At most n - 1 bytes, up to the end of the line and with it. None if there are none left.
+    # C: fgets
+    pub safe modifier func gets(n: int): Option[list[uint8]] {
+        var z: list[uint8] = [];
+        while (z.len() < n - 1) {
+            if (this.iPos >= this.nBuf && !this.fill()) { break; }
+            var i = this.iPos;
+            var iEnd = this.nBuf;
+            if (iEnd - i > n - 1 - z.len()) { iEnd = i + n - 1 - z.len(); }
+            var bEol = false;
+            while (i < iEnd && !bEol) {
+                bEol = this.buf.d[i] == 0x0a as uint8;
+                i += 1;
+            }
+            let part = this.buf.d[this.iPos : i];
+            z = if (z.len() == 0) { part } else { z + part };
+            this.iPos = i;
+            if (bEol) { return Some(z); }
+        }
+        if (z.len() == 0) { return None; }
+        return Some(z);
+    }
+
+    # Everything up to the end of the file.
+    pub safe modifier func readAll(): list[uint8] {
+        var b = ByteBuf(0x10000);
+        var n = 0;
+        while (this.iPos < this.nBuf || this.fill()) {
+            while (n + this.nBuf - this.iPos > b.d.len()) {
+                let bigger = ByteBuf(b.d.len() * 4);
+                putList(edits: bigger, 0, b.d);
+                b = bigger;
+            }
+            putList(edits: b, n, this.buf.d[this.iPos : this.nBuf]);
+            n += this.nBuf - this.iPos;
+            this.iPos = this.nBuf;
+        }
+        return b.d[0 : n];
+    }
+
+    # Of a file that nothing was read from: the first nHead bytes and the last nTail, fewer if the file is shorter.
+    pub safe modifier func readEnds(nHead: int, nTail: int): (list[uint8], list[uint8]) {
+        let buf = Stat();
+        let sz = if (sysFstat(this.fd, buf) == 0 && isReg(buf.st_mode)) { buf.st_size } else { 0 };
+        let head = ByteBuf(nHead);
+        let tail = ByteBuf(nTail);
+        let iTail = if (sz > nTail) { sz - nTail } else { 0 };
+        let nH = sysPread(this.fd, head, 0, nHead, 0);
+        let nT = sysPread(this.fd, tail, 0, nTail, iTail);
+        return (head.d[0 : if (nH > 0) { nH } else { 0 }], tail.d[0 : if (nT > 0) { nT } else { 0 }]);
+    }
+
+    # C: fputs, fwrite
+    pub safe modifier func write(z: list[uint8]): void {
+        if (z.len() == 0 || this.bError) { return; }
+        if (this.nBuf + z.len() > this.buf.d.len()) { this.flush(); }
+        if (z.len() > this.buf.d.len()) {
+            this.writeOut(fromList(z), z.len());
+            return;
+        }
+        putList(edits: this.buf, this.nBuf, z);
+        this.nBuf += z.len();
+        if (this.bNoBuffer) {
+            this.flush();
+        } else if (this.bLine) {
+            for (c in z) {
+                if (c == 0x0a as uint8) {
+                    this.flush();
+                    break;
+                }
+            }
+        }
+    }
+
+    safe modifier func writeOut(b: ByteBuf, n: int): void {
+        var i = 0;
+        while (i < n) {
+            let got = sysWrite(this.fd, b, i, n - i);
+            if (got > 0) {
+                i += got;
+            } else if (errno() != EINTR) {
+                this.bError = true;
+                return;
+            }
+        }
+    }
+
+    # C: fflush
+    pub safe modifier func flush(): void {
+        if (!this.bWrite || this.nBuf == 0) { return; }
+        let n = this.nBuf;
+        this.nBuf = 0;
+        if (!this.bError) { this.writeOut(this.buf, n); }
+    }
+
+    # C: setvbuf
+    pub modifier func setBuffering(bLine: bool, bNoBuffer: bool): void {
+        this.bLine = bLine;
+        this.bNoBuffer = bNoBuffer;
+    }
+
+    # C: fclose, pclose. Returns the status of the child, 0 without one.
+    pub safe modifier func close(): int {
+        this.flush();
+        if (this.fd >= 0) { sysClose(this.fd); }
+        this.fd = -1;
+        for (i in 0..gOpen.len()) {
+            if (gOpen[i].fd < 0) {
+                gOpen.remove(i);
+                break;
+            }
+        }
+        return if (this.pid > 0) { sysWaitpid(this.pid) } else { 0 };
+    }
+}
+
+# C: stdin, stdout, stderr
+let gStdin: CFile = CFile(0, false);
+let gStdout: CFile = CFile(1, true);
+let gStderr: CFile = CFile(2, true);
+
+pub func stdin(): CFile { return gStdin; }
+pub func stdout(): CFile { return gStdout; }
+pub func stderr(): CFile { return gStderr; }
+
+# The files open for writing, whose buffers the end of the program writes
+var gOpen: list[CFile] = [];
+
+# Where oputz and oputf write (console_io.c's designated output stream)
+var gOut: CFile = gStdout;
+
+# Sets the buffering of the standard streams, as the C library and shell.c's main do.
+pub safe func setupStreams(): void {
+    gStdout.setBuffering(sysIsatty(1), false);
+    gStderr.setBuffering(false, true);
+}
+
+# True if a and b are the same file.
+pub func sameFile(a: CFile, b: CFile): bool {
+    return a.fd == b.fd;
+}
+
+# Opens a file for reading or, with bWrite, for writing from its start.
+# C: fopen(zFile, "rb"), fopen(zFile, "wb")
+pub safe func fopen(zFile: list[uint8], bWrite: bool): Option[CFile] {
+    # Every descriptor of the shell is closed in its children, as they need none of them
+    let flags = O_CLOEXEC | (if (bWrite) { O_WRONLY | O_CREAT | O_TRUNC } else { O_RDONLY });
+    let fd = sysOpen(zFile, flags, 0x1b6);   # 0666
+    if (fd < 0) { return None; }
+    let f = CFile(fd, bWrite);
+    if (bWrite) { gOpen.push(f); }
+    return Some(f);
+}
+
+# Runs a command, whose output the file reads or, with bWrite, whose input it writes.
+# C: popen
+pub safe func popen(zCmd: list[uint8], bWrite: bool): Option[CFile] {
+    gStdout.flush();
+    let (pid, fd) = pipeOpen(zCmd, bWrite);
+    if (pid < 0) { return None; }
+    let f = CFile(fd, bWrite);
+    f.pid = pid;
+    if (bWrite) { gOpen.push(f); }
+    return Some(f);
+}
+
+# Ends the program: the connections stay open, as they do for C's.
+# C: exit
+pub safe func shellExit(code: int): void {
+    if (interruptCount() > 0) { eputz("Program interrupted.\n"); }    # C: sayAbnormalExit, by atexit()
+    gStdout.flush();
+    for (f in gOpen) { f.flush(); }
+    sysExit(code);
+}
+
+# ---- Output
+
+# C: setOutputStream
+pub safe func setOutputStream(f: CFile): void {
+    gOut = f;
+}
+
+pub func outputStream(): CFile { return gOut; }
+
+pub func argI(v: int): PrintfArg { return PrintfArg.Int(v); }
+pub func argT(z: list[uint8]): PrintfArg { return PrintfArg.Text(z); }
+pub func argS(z: string): PrintfArg { return PrintfArg.Text(textBytes(z)); }
+pub func argF(r: float): PrintfArg { return PrintfArg.Float(r); }
+
+# A char* that may be NULL, as an argument of the C library's printf.
+pub func cstrArg(z: Option[list[uint8]]): PrintfArg {
+    match (z) {
+        Some(x) => { return PrintfArg.Text(x); }
+        None => { return argS("(null)"); }
+    }
+}
+
+# The text of a format, empty if there is no memory for it.
+pub safe func format(zFormat: string, args: list[PrintfArg]): list[uint8] {
+    match (mprintf(zFormat, args)) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+# C: sputz, fPutsUtf8
+pub safe func sputz(f0: CFile, z: string): void {
+    let f = f0;
+    f.write(textBytes(z));
+}
+
+# C: sputf, fPrintfUtf8
+pub safe func sputf(f0: CFile, zFormat: string, args: list[PrintfArg]): void {
+    let f = f0;
+    f.write(format(zFormat, args));
+}
+
+# C: oputz, oPutsUtf8
+pub safe func oputz(z: string): void {
+    gOut.write(textBytes(z));
+}
+
+# C: oputz of a char*, oputb, oPutbUtf8
+pub safe func oputb(z: list[uint8]): void {
+    gOut.write(z);
+}
+
+# C: oputf, oPrintfUtf8
+pub safe func oputf(zFormat: string, args: list[PrintfArg]): void {
+    gOut.write(format(zFormat, args));
+}
+
+# C: eputz, ePutsUtf8
+pub safe func eputz(z: string): void {
+    gStderr.write(textBytes(z));
+}
+
+# C: eputf, ePrintfUtf8
+pub safe func eputf(zFormat: string, args: list[PrintfArg]): void {
+    gStderr.write(format(zFormat, args));
+}
+
+# Skips valid UTF-8 from z[i] and returns where it ends: at most at nAccept bytes or, if that is negative, at -nAccept
+# characters. A control character whose bit is in ccm ends it, too.
+# C: zSkipValidUtf8
+pub func skipValidUtf8(z: list[uint8], i0: int, nAccept: int, ccm: int): int {
+    var i = i0;
+    var ng = if (nAccept < 0) { -nAccept } else { 0 };
+    let iLimit = if (nAccept >= 0) { i0 + nAccept } else { z.len() };
+    while (i < iLimit && i < z.len()) {
+        if (nAccept < 0) {
+            if (ng == 0) { break; }
+            ng -= 1;
+        }
+        var c = z[i] as int;
+        if ((c & 0x80) == 0) {
+            if (ccm != 0 && c < 0x20 && ((1 << c) & ccm) != 0) { return i; }
+            i += 1;   # ASCII
+        } else if ((c & 0xc0) != 0xc0) {
+            return i;   # not a lead byte
+        } else {
+            var t = i + 1;   # Got lead byte, look at trail bytes.
+            while (true) {
+                if (t >= iLimit || t >= z.len()) { return i; }
+                let ct = z[t] as int;
+                t += 1;
+                # Trailing bytes are too few, too many, or invalid.
+                if (ct == 0 || t - i > 4 || (ct & 0xc0) != 0x80) { return i; }
+                c = (c << 1) & 0xff;   # Eat lead byte's count.
+                if ((c & 0x40) != 0x40) { break; }
+            }
+            i = t;
+        }
+    }
+    return i;
+}
+
+# ---- The command line
+
+# The words of the command line, the name of the program first. (Loup's runtime.args() leaves that out.)
+# C: argv
+pub safe func commandLine(): list[list[uint8]] {
+    var az: list[list[uint8]] = [];
+    match (fopen(textBytes("/proc/self/cmdline"), false)) {
+        Some(f0) => {
+            let f = f0;
+            let z = f.readAll();
+            f.close();
+            var iStart = 0;
+            for (i in 0..z.len()) {
+                if (z[i] == 0) {
+                    az.push(z[iStart : i]);
+                    iStart = i + 1;
+                }
+            }
+        }
+        None => {}
+    }
+    if (az.len() == 0) { az.push(textBytes("sqlite3")); }
+    return az;
+}

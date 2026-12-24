@@ -1,0 +1,156 @@
+@mode(host.native)
+
+# Port of ext/misc/base64.c (SQLite 3.46.0), a utility for converting binary to base64 or vice-versa. (Its standalone
+# program is not here.)
+#
+# The encoding is per RFC 4648, with 72 characters in a line. The SQL function base64(x) will either convert text base64
+# to a blob or a blob to text base64 and return the result (or throw an error for other types.) Whitespace between
+# groups is skipped; other characters end the decoding.
+
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_INNOCUOUS, SQLITE_LIMIT_LENGTH,
+                           SQLITE_TEXT, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (blobBytes, scalar);
+from sqlite.funcs.args import (resultBlobOf, resultErrorS, resultTextOf);
+from sqlite.mem.malloc import (memCharge);
+from sqlite.util.bytes import (textBytes);
+from sqlite.vdbe.vdbeapi import (contextDbHandle);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+const PC: int = 0x80;           # pad character
+const WS: int = 0x81;           # whitespace
+const ND: int = 0x82;           # Not above or digit-value
+const PAD_CHAR: int = 0x3d;
+
+let b64Numerals: list[uint8] = textBytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+
+# ASCII (7-bit) value to base 64 digit value or other
+# C: b64DigitValues, BX_DV_PROTO
+func digitValue(c: int): int {
+    if (c >= 0x41 && c <= 0x5a) { return c - 0x41; }
+    if (c >= 0x61 && c <= 0x7a) { return c - 0x61 + 26; }
+    if (c >= 0x30 && c <= 0x39) { return c - 0x30 + 52; }
+    if (c == 0x2b) { return 62; }
+    if (c == 0x2f) { return 63; }
+    if (c == PAD_CHAR || c >= 0x80) { return PC; }
+    if ((c >= 9 && c <= 13) || c == 0x20) { return WS; }
+    return ND;
+}
+
+# Width of base64 lines. Should be an integer multiple of 4.
+const B64_DARK_MAX: int = 72;
+
+# Encode a byte buffer into base64 text with linefeeds appended to limit encoded group lengths to B64_DARK_MAX or to
+# terminate the last group.
+# C: toBase64
+func toBase64(pIn: list[uint8]): list[uint8] {
+    var z: list[uint8] = [];
+    var nCol = 0;
+    var i = 0;
+    let n = pIn.len();
+    while (n - i >= 3) {
+        let qv = (pIn[i] as int) << 16 | (pIn[i + 1] as int) << 8 | (pIn[i + 2] as int);
+        z.push(b64Numerals[qv >> 18]);
+        z.push(b64Numerals[qv >> 12 & 0x3f]);
+        z.push(b64Numerals[qv >> 6 & 0x3f]);
+        z.push(b64Numerals[qv & 0x3f]);
+        i += 3;
+        nCol += 4;
+        if (nCol >= B64_DARK_MAX || i >= n) {
+            z.push(0x0a as uint8);
+            nCol = 0;
+        }
+    }
+    if (i < n) {
+        let nco = n - i + 1;
+        let qv = (pIn[i] as int) << 16 | (if (i + 1 < n) { (pIn[i + 1] as int) << 8 } else { 0 });
+        for (nbe in 0..4) {
+            z.push(if (nbe < nco) { b64Numerals[qv >> (18 - 6 * nbe) & 0x3f] } else { PAD_CHAR as uint8 });
+        }
+        z.push(0x0a as uint8);
+    }
+    return z;
+}
+
+# Decode base64 text into a byte buffer.
+# C: fromBase64, skipNonB64
+func fromBase64(pIn: list[uint8]): list[uint8] {
+    var a: list[uint8] = [];
+    var ncIn = pIn.len();
+    var i = 0;
+    if (ncIn > 0 && pIn[ncIn - 1] == 0x0a as uint8) { ncIn -= 1; }
+    while (ncIn > 0 && pIn[i] != PAD_CHAR as uint8) {
+        # Skip over text which is not base64 numeral(s).
+        while (ncIn > 0 && pIn[i] != 0 && digitValue(pIn[i] as int) >= 0x80) {
+            i += 1;
+            ncIn -= 1;
+        }
+        var nti = if (ncIn > 4) { 4 } else { ncIn };
+        ncIn -= nti;
+        var nbo = if (nti < 2) { 0 } else { nti - 1 };
+        if (nbo == 0) { break; }
+        var qv = 0;
+        for (nac in 0..4) {
+            var bdp = 0;
+            if (nac < nti) {
+                bdp = digitValue(pIn[i] as int);
+                i += 1;
+            }
+            if (bdp >= 0x80) {
+                # Treat dark non-digits as pad, but they terminate decode too.
+                if (bdp == ND) { ncIn = 0; }
+                # Treat whitespace as pad and terminate this group.
+                if (bdp != PC) { nti = nac; }
+                bdp = 0;
+                nbo -= 1;
+            }
+            qv = qv << 6 | bdp;
+        }
+        for (k in 0..nbo) { a.push((qv >> (16 - 8 * k) & 0xff) as uint8); }
+    }
+    return a;
+}
+
+# This function does the work for the SQLite base64(x) UDF.
+# C: base64
+safe func base64(context: Sqlite3Context, na: int, av: list[Mem]): void {
+    let eType = valueType(av[0]);
+    let nvMax = contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH];
+    if (eType == SQLITE_BLOB) {
+        let bBuf = blobBytes(av[0]);
+        var nc = 4 * bBuf.len();                                  # quads needed
+        nc += (nc + (B64_DARK_MAX - 1)) / B64_DARK_MAX + 1;       # LFs and a 0-terminator
+        if (nvMax < nc) {
+            resultErrorS(context, "blob expanded to base64 too big");
+            return;
+        }
+        let charge = memCharge(nc);
+        if (charge == 0) {
+            resultErrorS(context, "base64 OOM");
+            return;
+        }
+        resultTextOf(context, toBase64(bBuf), charge);
+    } else if (eType == SQLITE_TEXT) {
+        let cBuf = blobBytes(av[0]);
+        var nb = 3 * ((cBuf.len() + 3) / 4);                      # may overestimate due to LF and padding
+        if (nvMax < nb) {
+            resultErrorS(context, "blob from base64 may be too big");
+            return;
+        }
+        if (nb < 1) { nb = 1; }
+        let charge = memCharge(nb);
+        if (charge == 0) {
+            resultErrorS(context, "base64 OOM");
+            return;
+        }
+        resultBlobOf(context, fromBase64(cBuf), charge);
+    } else {
+        resultErrorS(context, "base64 accepts only blob or text");
+    }
+}
+
+# C: sqlite3_base64_init
+pub safe func base64Init(db: Sqlite3): int {
+    return scalar(db, "base64", 1, SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS | SQLITE_DIRECTONLY | SQLITE_UTF8, base64);
+}

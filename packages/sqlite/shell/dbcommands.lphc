@@ -1,0 +1,879 @@
+@mode(host.native)
+
+# Port of do_meta_command of shell.c (SQLite 3.46.0), the dot-commands that read or write databases. Each command is a
+# function of its own, which returns 1 on error, 2 to exit, and 0 otherwise, with AT_ONCE where C returns without what
+# do_meta_command does at the end of a command.
+
+from sqlite.api.backup import (backupFinish, backupInit, backupStep);
+from sqlite.api.connection import (ColumnMetadata, dbReadonly, sleep, tableColumnMetadata, txnState);
+from sqlite.api.open import (open, openV2);
+from sqlite.api.testcontrol import (testImposter);
+from sqlite.compile.prepare import (cText, errMsg, exec);
+from sqlite.consts import (SQLITE_BUSY, SQLITE_DONE, SQLITE_LOCKED, SQLITE_OK, SQLITE_OPEN_CREATE,
+                           SQLITE_OPEN_READWRITE, SQLITE_ROW, SQLITE_TXN_NONE, SQLITE_TXN_READ);
+from sqlite.db import (Sqlite3);
+from sqlite.funcs.core import (strLike);
+from sqlite.shell.exec import (Row, atoiOf, createSelftestTable, execCaptured, execQuiet, execShown,
+                               runSchemaDumpQuery, runTableDumpQuery, shellCallback, shellExec);
+from sqlite.shell.help import (showHelp);
+from sqlite.shell.importer import (AT_ONCE);
+from sqlite.shell.info import (outputDumpWarning, testcaseGlob);
+from sqlite.shell.open import (closeDb, openDb, optionMatch, outputFileOpen, outputReset, readFile, shellDatabaseError);
+from sqlite.shell.settings import (cut, usageError);
+from sqlite.shell.state import (MODE_Insert, MODE_Pretty, MODE_Semi, SHFLG_DumpDataOnly, SHFLG_DumpNoSys, SHFLG_Echo,
+                                SHFLG_Newlines, SHFLG_PreserveRowid, SHFLG_TestingMode, ShellState, failIfSafeMode);
+from sqlite.shell.stdio import (argI, argS, argT, cstrArg, eputf, eputz, format, oputb, oputf, oputz, setOutputStream,
+                                sputf, stdout);
+from sqlite.shell.util import (ShellText, at, from_, indexOf, isPrefix, isText, orEmpty, prepareSql, quoteChar,
+                               stepOpt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindText, columnDouble, columnInt, columnText);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# Tells of the current error of db.
+safe func sayError(db: Sqlite3): void { eputf("Error: %s\n", [argT(errMsg(db))]); }
+
+# .backup ?DB? FILE, .save ?OPTIONS? FILE
+pub safe func backupCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    var pDestFile: Option[list[uint8]] = None;
+    var pDb: Option[list[uint8]] = None;
+    var bAsync = false;
+    var zVfs: Option[list[uint8]] = None;
+    failIfSafeMode(p, "cannot run .%s in safe mode", [argT(azArg[0])]);
+    for (j in 1..azArg.len()) {
+        let z = azArg[j];
+        if (at(z, 0) == 0x2d) {
+            if (optionMatch(z, "append")) {
+                zVfs = Some(textBytes("apndvfs"));
+            } else if (optionMatch(z, "async")) {
+                bAsync = true;
+            } else {
+                eputf("unknown option: %s\n", [argT(z)]);
+                return AT_ONCE | 1;
+            }
+        } else if (pDestFile == None) {
+            pDestFile = Some(z);
+        } else if (pDb == None) {
+            pDb = pDestFile;
+            pDestFile = Some(z);
+        } else {
+            return AT_ONCE | usageError(".backup ?DB? ?OPTIONS? FILENAME");
+        }
+    }
+    let zDestFile = match (pDestFile) {
+        Some(z) => { z }
+        None => {
+            eputz("missing FILENAME argument on .backup\n");
+            return AT_ONCE | 1;
+        }
+    };
+    if (pDb == None) { pDb = Some(textBytes("main")); }
+    let r = openV2(zDestFile, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, zVfs);
+    var rc = r.0;
+    let pDest = match (r.1) {
+        Some(db) => { db }
+        None => { return AT_ONCE | 1; }
+    };
+    if (rc != SQLITE_OK) {
+        eputf("Error: cannot open \"%s\"\n", [argT(zDestFile)]);
+        closeDb(r.1);
+        return AT_ONCE | 1;
+    }
+    if (bAsync) { execQuiet(pDest, "PRAGMA synchronous=OFF; PRAGMA journal_mode=OFF;"); }
+    openDb(p, 0);
+    let b = backupInit(pDest, Some(textBytes("main")), p.conn(), pDb);
+    match (b) {
+        None => {
+            sayError(pDest);
+            closeDb(r.1);
+            return AT_ONCE | 1;
+        }
+        Some(pBackup) => {
+            rc = backupStep(pBackup, 100);
+            while (rc == SQLITE_OK) { rc = backupStep(pBackup, 100); }
+            backupFinish(b);
+        }
+    }
+    if (rc == SQLITE_DONE) {
+        rc = 0;
+    } else {
+        sayError(pDest);
+        rc = 1;
+    }
+    closeDb(r.1);
+    return rc;
+}
+
+# .restore ?DB? FILE
+pub safe func restoreCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    let nArg = azArg.len();
+    failIfSafeMode(p, "cannot run .restore in safe mode", []);
+    if (nArg != 2 && nArg != 3) { return usageError(".restore ?DB? FILE"); }
+    let zSrcFile = azArg[nArg - 1];
+    let zDb = if (nArg == 3) { azArg[1] } else { textBytes("main") };
+    let r = open(zSrcFile);
+    var rc = r.0;
+    let pSrc = match (r.1) {
+        Some(db) => { db }
+        None => { return AT_ONCE | 1; }
+    };
+    if (rc != SQLITE_OK) {
+        eputf("Error: cannot open \"%s\"\n", [argT(zSrcFile)]);
+        closeDb(r.1);
+        return AT_ONCE | 1;
+    }
+    openDb(p, 0);
+    let b = backupInit(p.conn(), Some(zDb), pSrc, Some(textBytes("main")));
+    match (b) {
+        None => {
+            sayError(p.conn());
+            closeDb(r.1);
+            return AT_ONCE | 1;
+        }
+        Some(pBackup) => {
+            var nTimeout = 0;
+            while (true) {
+                rc = backupStep(pBackup, 100);
+                if (rc == SQLITE_BUSY) {
+                    nTimeout += 1;
+                    if (nTimeout > 3) { break; }
+                    sleep(100);
+                } else if (rc != SQLITE_OK) {
+                    break;
+                }
+            }
+            backupFinish(b);
+        }
+    }
+    if (rc == SQLITE_DONE) {
+        rc = 0;
+    } else if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) {
+        eputz("Error: source database is busy\n");
+        rc = 1;
+    } else {
+        sayError(p.conn());
+        rc = 1;
+    }
+    closeDb(r.1);
+    return rc;
+}
+
+# .testcase NAME: begin redirecting output to the file "testcase-out.txt"
+pub safe func testcaseCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    outputReset(p);
+    match (outputFileOpen(textBytes("testcase-out.txt"))) {
+        Some(f) => {
+            # (C sets only p->out here, and oputf() goes on writing to where it did)
+            p.out = f;
+        }
+        None => { eputz("Error: cannot open 'testcase-out.txt'\n"); }
+    }
+    p.zTestcase = cut(if (azArg.len() >= 2) { azArg[1] } else { textBytes("?") }, 30);
+    return 0;
+}
+
+# .check GLOB
+#
+# Cancel output redirection, if it is currently set (by .testcase) Then read the content of the testcase-out.txt file
+# and compare against azArg[1].  If there are differences, report an error and exit.
+pub safe func checkCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    outputReset(p);
+    if (azArg.len() != 2) {
+        usageError(".check GLOB-PATTERN");
+        return 2;
+    }
+    match (readFile(textBytes("testcase-out.txt"))) {
+        None => { return 2; }
+        Some(zAll) => {
+            let zRes = cText(zAll);
+            if (!testcaseGlob(azArg[1], 0, zRes, 0)) {
+                eputf("testcase-%s FAILED\n Expected: [%s]\n      Got: [%s]\n",
+                      [argT(p.zTestcase), argT(azArg[1]), argT(zRes)]);
+                return 1;
+            }
+            oputf("testcase-%s ok\n", [argT(p.zTestcase)]);
+            p.nCheck += 1;
+        }
+    }
+    return 0;
+}
+
+# .databases
+pub safe func databasesCommand(p: ShellState): int {
+    openDb(p, 0);
+    let db = p.conn();
+    let r = prepareSql(db, textBytes("PRAGMA database_list"));
+    var rc = 0;
+    var az: list[(list[uint8], list[uint8])] = [];
+    match (r.1) {
+        Some(pStmt) => {
+            while (step(pStmt) == SQLITE_ROW) {
+                let zSchema = columnText(pStmt, 1);
+                let zFile = columnText(pStmt, 2);
+                if (zSchema == None || zFile == None) { continue; }
+                az.push((cText(orEmpty(zSchema)), cText(orEmpty(zFile))));
+            }
+        }
+        None => {
+            sayError(db);
+            rc = 1;
+        }
+    }
+    finalize(r.1);
+    for (x in az) {
+        let eTxn = txnState(db, Some(x.0));
+        let bRdonly = dbReadonly(db, Some(x.0)) != 0;
+        oputf("%s: %s %s%s\n", [argT(x.0), if (x.1.len() > 0) { argT(x.1) } else { argS("\"\"") },
+                                argS(if (bRdonly) { "r/o" } else { "r/w" }),
+                                argS(if (eTxn == SQLITE_TXN_NONE) { "" }
+                                     else if (eTxn == SQLITE_TXN_READ) { " read-txn" } else { " write-txn" })]);
+    }
+    return rc;
+}
+
+# .dump ?OBJECTS?
+pub safe func dumpCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    var pLike: Option[list[uint8]] = None;
+    let savedShowHeader = p.showHeader;
+    let savedShellFlags = p.shellFlgs;
+    p.setFlag(SHFLG_PreserveRowid | SHFLG_Newlines | SHFLG_Echo | SHFLG_DumpDataOnly | SHFLG_DumpNoSys, false);
+    for (i in 1..azArg.len()) {
+        let z = azArg[i];
+        if (at(z, 0) == 0x2d) {
+            if (optionMatch(z, "preserve-rowids")) {
+                p.setFlag(SHFLG_PreserveRowid, true);
+            } else if (optionMatch(z, "newlines")) {
+                p.setFlag(SHFLG_Newlines, true);
+            } else if (optionMatch(z, "data-only")) {
+                p.setFlag(SHFLG_DumpDataOnly, true);
+            } else if (optionMatch(z, "nosys")) {
+                p.setFlag(SHFLG_DumpNoSys, true);
+            } else {
+                eputf("Unknown option \"%s\" on \".dump\"\n", [argT(z)]);
+                return 1;
+            }
+        } else {
+            # azArg[i] contains a LIKE pattern. This ".dump" request should only dump data for tables for which either
+            # the table name matches the LIKE pattern, or the table appears to be a shadow table of a virtual table for
+            # which the name matches the LIKE pattern.
+            let zExpr = format("name LIKE %Q ESCAPE '\\' OR EXISTS (  SELECT 1 FROM sqlite_schema WHERE " +
+                               "    name LIKE %Q ESCAPE '\\' AND    sql LIKE 'CREATE VIRTUAL TABLE%%' AND" +
+                               "    substr(o.name, 1, length(name)+1) == (name||'_'))", [argT(z), argT(z)]);
+            let zBefore: list[uint8] = match (pLike) {
+                Some(zLike) => { zLike + textBytes(" OR ") }
+                None => { [] }
+            };
+            pLike = Some(zBefore + zExpr);
+        }
+    }
+    openDb(p, 0);
+    let db = p.conn();
+    let bDataOnly = p.hasFlag(SHFLG_DumpDataOnly);
+    outputDumpWarning(p, pLike);
+    if (!bDataOnly) {
+        # When playing back a "dump", the content might appear in an order which causes immediate foreign key
+        # constraints to be violated. So disable foreign-key constraint enforcement to prevent problems.
+        oputz("PRAGMA foreign_keys=OFF;\n");
+        oputz("BEGIN TRANSACTION;\n");
+    }
+    p.writableSchema = false;
+    p.showHeader = false;
+    # Set writable_schema=ON since doing so forces SQLite to initialize as much of the schema as it can even if the
+    # sqlite_schema table is corrupt.
+    execQuiet(db, "SAVEPOINT dump; PRAGMA writable_schema=ON");
+    p.nErr = 0;
+    let zLike = match (pLike) {
+        Some(z) => { z }
+        None => { textBytes("true") }
+    };
+    runSchemaDumpQuery(p, format("SELECT name, type, sql FROM sqlite_schema AS o WHERE (%s) AND type=='table'" +
+                                 "  AND sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid", [argT(zLike)]));
+    if (!bDataOnly) {
+        runTableDumpQuery(p, format("SELECT sql FROM sqlite_schema AS o WHERE (%s) AND sql NOT NULL" +
+                                    "  AND type IN ('index','trigger','view') ORDER BY type COLLATE NOCASE DESC",
+                                    [argT(zLike)]));
+    }
+    if (p.writableSchema) {
+        oputz("PRAGMA writable_schema=OFF;\n");
+        p.writableSchema = false;
+    }
+    execQuiet(db, "PRAGMA writable_schema=OFF;");
+    execQuiet(db, "RELEASE dump;");
+    if (!bDataOnly) { oputz(if (p.nErr != 0) { "ROLLBACK; -- due to errors\n" } else { "COMMIT;\n" }); }
+    p.showHeader = savedShowHeader;
+    p.shellFlgs = savedShellFlags;
+    return 0;
+}
+
+# The settings that .schema and .fullschema change for their own output. C works on a copy of the ShellState.
+class SavedOutput {
+    var showHeader: bool;
+    var cMode: int;
+    var mode: int;
+    var cnt: int;
+    var zDestTable: Option[list[uint8]];
+
+    new(p: ShellState) {
+        this.showHeader = p.showHeader;
+        this.cMode = p.cMode;
+        this.mode = p.mode;
+        this.cnt = p.cnt;
+        this.zDestTable = p.zDestTable;
+    }
+
+    safe func restore(p0: ShellState): void {
+        let p = p0;
+        p.showHeader = this.showHeader;
+        p.cMode = this.cMode;
+        p.mode = this.mode;
+        p.cnt = this.cnt;
+        p.zDestTable = this.zDestTable;
+    }
+}
+
+safe func setMode(p0: ShellState, mode: int): void {
+    let p = p0;
+    p.cMode = mode;
+    p.mode = mode;
+    p.showHeader = false;
+}
+
+# .fullschema ?--indent?
+pub safe func fullschemaCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    let bIndent = azArg.len() == 2 && optionMatch(azArg[1], "indent");
+    if (azArg.len() != 1 && !bIndent) { return usageError(".fullschema ?--indent?"); }
+    openDb(p, 0);
+    let db = p.conn();
+    let saved = SavedOutput(p);
+    setMode(p, if (bIndent) { MODE_Pretty } else { MODE_Semi });
+    let e = execShown(p, textBytes("SELECT sql FROM" +
+        "  (SELECT sql sql, type type, tbl_name tbl_name, name name, rowid x     FROM sqlite_schema UNION ALL" +
+        "   SELECT sql, type, tbl_name, name, rowid FROM sqlite_temp_schema) " +
+        "WHERE type!='meta' AND sql NOTNULL AND name NOT LIKE 'sqlite_%' ORDER BY x"));
+    var rc = e.0;
+    var doStats = false;
+    if (rc == SQLITE_OK) {
+        let r = prepareSql(db, textBytes("SELECT rowid FROM sqlite_schema WHERE name GLOB 'sqlite_stat[134]'"));
+        rc = r.0;
+        doStats = stepOpt(r.1) == SQLITE_ROW;
+        finalize(r.1);
+    }
+    if (!doStats) {
+        oputz("/* No STAT tables available */\n");
+    } else {
+        oputz("ANALYZE sqlite_schema;\n");
+        setMode(p, MODE_Insert);
+        p.zDestTable = Some(textBytes("sqlite_stat1"));
+        shellExec(p, textBytes("SELECT * FROM sqlite_stat1"));
+        p.zDestTable = Some(textBytes("sqlite_stat4"));
+        shellExec(p, textBytes("SELECT * FROM sqlite_stat4"));
+        oputz("ANALYZE sqlite_schema;\n");
+    }
+    saved.restore(p);
+    return rc;
+}
+
+# .schema ?PATTERN?
+pub safe func schemaCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    openDb(p, 0);
+    let saved = SavedOutput(p);
+    setMode(p, MODE_Semi);
+    let rc = schemaWith(p, azArg);
+    saved.restore(p);
+    return rc;
+}
+
+safe func schemaWith(p: ShellState, azArg: list[list[uint8]]): int {
+    let db = p.conn();
+    var pName: Option[list[uint8]] = None;
+    var bDebug = false;
+    var bNoSystemTabs = false;
+    for (ii in 1..azArg.len()) {
+        let z = azArg[ii];
+        if (optionMatch(z, "indent")) {
+            setMode(p, MODE_Pretty);
+        } else if (optionMatch(z, "debug")) {
+            bDebug = true;
+        } else if (optionMatch(z, "nosys")) {
+            bNoSystemTabs = true;
+        } else if (at(z, 0) == 0x2d) {
+            eputf("Unknown option: \"%s\"\n", [argT(z)]);
+            return 1;
+        } else if (pName == None) {
+            pName = Some(z);
+        } else {
+            return usageError(".schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
+        }
+    }
+    match (pName) {
+        Some(zName) => {
+            for (zTab in ["sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema"]) {
+                if (strLike(pName, Some(textBytes(zTab)), 0x5c) == 0) {
+                    let zSql = format("CREATE TABLE %s (\n  type text,\n  name text,\n  tbl_name text,\n" +
+                                      "  rootpage integer,\n  sql text\n)", [argT(zName)]);
+                    shellCallback(p, 1, [Some(zSql)], [textBytes("sql")], []);
+                    break;
+                }
+            }
+        }
+        None => {}
+    }
+    let r = prepareSql(db, textBytes("SELECT name FROM pragma_database_list"));
+    if (r.0 != SQLITE_OK) {
+        sayError(db);
+        finalize(r.1);
+        return 1;
+    }
+    let s = ShellText();
+    s.appendS("SELECT sql FROM");
+    var zDiv = "(";
+    var iSchema = 0;
+    while (stepOpt(r.1) == SQLITE_ROW) {
+        let zDb = match (r.1) {
+            Some(pStmt) => { cText(orEmpty(columnText(pStmt, 0))) }
+            None => { [] }
+        };
+        iSchema += 1;
+        s.appendS(zDiv);
+        zDiv = " UNION ALL ";
+        s.appendS("SELECT shell_add_schema(sql,");
+        if (strICmp(zDb, textBytes("main")) != 0) { s.append(zDb, 0x27); } else { s.appendS("NULL"); }
+        s.appendS(",name) AS sql, type, tbl_name, name, rowid,");
+        s.append(format("%d", [argI(iSchema)]), 0);
+        s.appendS(" AS snum, ");
+        s.append(zDb, 0x27);
+        s.appendS(" AS sname FROM ");
+        s.append(zDb, quoteChar(zDb));
+        s.appendS(".sqlite_schema");
+    }
+    finalize(r.1);
+    if (pName != None) {
+        s.appendS(" UNION ALL SELECT shell_module_schema(name),");
+        s.appendS(" 'table', name, name, name, 9e+99, 'main' FROM pragma_module_list");
+    }
+    s.appendS(") WHERE ");
+    match (pName) {
+        Some(zName) => {
+            let bGlob = indexOf(zName, 0x2a) >= 0 || indexOf(zName, 0x3f) >= 0 || indexOf(zName, 0x5b) >= 0;
+            if (indexOf(zName, 0x2e) >= 0) {
+                s.appendS("lower(printf('%s.%s',sname,tbl_name))");
+            } else {
+                s.appendS("lower(tbl_name)");
+            }
+            s.appendS(if (bGlob) { " GLOB " } else { " LIKE " });
+            s.append(format("%Q", [argT(zName)]), 0);
+            if (!bGlob) { s.appendS(" ESCAPE '\\' "); }
+            s.appendS(" AND ");
+        }
+        None => {}
+    }
+    if (bNoSystemTabs) { s.appendS("name NOT LIKE 'sqlite_%%' AND "); }
+    s.appendS("sql IS NOT NULL ORDER BY snum, rowid");
+    if (bDebug) {
+        oputf("SQL: %s;\n", [argT(s.z)]);
+        return 0;
+    }
+    let e = execShown(p, s.z);
+    match (e.1) {
+        Some(zErrMsg) => {
+            eputf("Error: %s\n", [argT(zErrMsg)]);
+            return 1;
+        }
+        None => {}
+    }
+    if (e.0 != SQLITE_OK) {
+        eputz("Error: querying schema information\n");
+        return 1;
+    }
+    return 0;
+}
+
+# ,imposter INDEX TABLE
+#
+# Also allowed, but not documented:
+#
+#    .imposter TABLE IMPOSTER
+#
+# where TABLE is a WITHOUT ROWID table.  In that case, the imposter is another WITHOUT ROWID table with the columns in
+# storage order.
+pub safe func imposterCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    let nArg = azArg.len();
+    if (!p.hasFlag(SHFLG_TestingMode)) {
+        eputz(".imposter unavailable without --unsafe-testing\n");
+        return 1;
+    }
+    if (!(nArg == 3 || (nArg == 2 && strICmp(azArg[1], textBytes("off")) == 0))) {
+        eputz("Usage: .imposter INDEX IMPOSTER\n       .imposter off\n");
+        return 1;
+    }
+    openDb(p, 0);
+    let db = p.conn();
+    let zMain = textBytes("main");
+    if (nArg == 2) {
+        testImposter(db, zMain, 0, 1);
+        return 0;
+    }
+    var tnum = 0;
+    var isWO = false;                        # True if making an imposter of a WITHOUT ROWID table
+    var lenPK = 0;                           # Length of the PRIMARY KEY string for isWO tables
+    var zCollist: list[uint8] = [];
+    let r = prepareSql(db, format("SELECT rootpage, 0 FROM sqlite_schema WHERE name='%q' AND type='index'UNION ALL " +
+                                  "SELECT rootpage, 1 FROM sqlite_schema WHERE name='%q' AND type='table'" +
+                                  "   AND sql LIKE '%%without%%rowid%%'", [argT(azArg[1]), argT(azArg[1])]));
+    match (r.1) {
+        Some(pStmt) => {
+            if (step(pStmt) == SQLITE_ROW) {
+                tnum = columnInt(pStmt, 0);
+                isWO = columnInt(pStmt, 1) != 0;
+            }
+        }
+        None => {}
+    }
+    finalize(r.1);
+    let q = prepareSql(db, format("PRAGMA index_xinfo='%q'", [argT(azArg[1])]));
+    var i = 0;
+    match (q.1) {
+        Some(pStmt) => {
+            while (step(pStmt) == SQLITE_ROW) {
+                i += 1;
+                let zCol = match (columnText(pStmt, 2)) {
+                    Some(z) => { cText(z) }
+                    None => {
+                        if (columnInt(pStmt, 1) == -1) { textBytes("_ROWID_") } else { format("expr%d", [argI(i)]) }
+                    }
+                };
+                if (isWO && lenPK == 0 && columnInt(pStmt, 5) == 0 && zCollist.len() > 0) { lenPK = zCollist.len(); }
+                zCollist = zCollist + format(if (zCollist.len() == 0) { "\"%w\"" } else { ",\"%w\"" }, [argT(zCol)]);
+            }
+        }
+        None => {}
+    }
+    finalize(q.1);
+    if (i == 0 || tnum == 0) {
+        eputf("no such index: \"%s\"\n", [argT(azArg[1])]);
+        return 1;
+    }
+    if (lenPK == 0) { lenPK = 100000; }
+    let zSql = format("CREATE TABLE \"%w\"(%s,PRIMARY KEY(%.*s))WITHOUT ROWID",
+                      [argT(azArg[2]), argT(zCollist), argI(lenPK), argT(zCollist)]);
+    testImposter(db, zMain, 1, tnum);
+    let e = exec(db, zSql, func(a: Row, b: list[list[uint8]]): int { return 0; }, false);
+    testImposter(db, zMain, 0, 0);
+    if (e.0 != SQLITE_OK) {
+        eputf("Error in [%s]: %s\n", [argT(zSql), argT(errMsg(db))]);
+    } else {
+        sputf(stdout(), "%s;\n", [argT(zSql)]);
+        sputf(stdout(), "WARNING: writing to an imposter table will corrupt the \"%s\" %s!\n",
+              [argT(azArg[1]), argS(if (isWO) { "table" } else { "index" })]);
+    }
+    return e.0;
+}
+
+# ,selftest ?OPTIONS?
+pub safe func selftestCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    var bIsInit = false;                # True to initialize the SELFTEST table
+    var bVerbose = false;               # Verbose output
+    var nTest = 0;                      # Number of tests runs
+    var nErr = 0;                       # Number of errors seen
+    var rc = 0;
+    openDb(p, 0);
+    let db = p.conn();
+    for (i in 1..azArg.len()) {
+        var z = azArg[i];
+        if (at(z, 0) == 0x2d && at(z, 1) == 0x2d) { z = from_(z, 1); }
+        if (isText(z, "-init")) {
+            bIsInit = true;
+        } else if (isText(z, "-v")) {
+            bVerbose = true;
+        } else {
+            eputf("Unknown option \"%s\" on \"%s\"\n", [argT(azArg[i]), argT(azArg[0])]);
+            eputz("Should be one of: --init -v\n");
+            return 1;
+        }
+    }
+    # True if SELFTEST already exists
+    var bSelftestExists = tableColumnMetadata(db, Some(textBytes("main")), textBytes("selftest"), None,
+                                              ColumnMetadata()) == SQLITE_OK;
+    if (bIsInit) {
+        createSelftestTable(db);
+        bSelftestExists = true;
+    }
+    var k = if (bSelftestExists) { 1 } else { 0 };
+    while (k >= 0) {
+        let r = prepareSql(db, textBytes(if (k == 1) {
+            "SELECT tno,op,cmd,ans FROM selftest ORDER BY tno"
+        } else {
+            "VALUES(0,'memo','Missing SELFTEST table - default checks only','')," +
+            "      (1,'run','PRAGMA integrity_check','ok')"
+        }));
+        let pStmt = match (r.1) {
+            Some(x) => { x }
+            None => {
+                eputz("Error querying the selftest table\n");
+                return 1;
+            }
+        };
+        rc = 0;
+        while (step(pStmt) == SQLITE_ROW) {
+            let tno = argI(columnInt(pStmt, 0));
+            let pOp = columnText(pStmt, 1);
+            let pSql = columnText(pStmt, 2);
+            let pAns = columnText(pStmt, 3);
+            if (pOp == None || pSql == None || pAns == None) { continue; }
+            let zOp = cText(orEmpty(pOp));
+            let zSql = cText(orEmpty(pSql));
+            let zAns = cText(orEmpty(pAns));
+            k = 0;
+            if (bVerbose) { sputf(stdout(), "%d: %s %s\n", [tno, argT(zOp), argT(zSql)]); }
+            if (isText(zOp, "memo")) {
+                oputf("%s\n", [argT(zSql)]);
+            } else if (isText(zOp, "run")) {
+                let e = execCaptured(db, zSql);
+                rc = e.0;
+                nTest += 1;
+                if (bVerbose) { oputf("Result: %s\n", [argT(e.2)]); }
+                if (rc != SQLITE_OK || e.1 != None) {
+                    nErr += 1;
+                    rc = 1;
+                    oputf("%d: error-code-%d: %s\n", [tno, argI(rc), cstrArg(e.1)]);
+                } else if (zAns != cText(e.2)) {
+                    nErr += 1;
+                    rc = 1;
+                    oputf("%d: Expected: [%s]\n", [tno, argT(zAns)]);
+                    oputf("%d:      Got: [%s]\n", [tno, argT(e.2)]);
+                }
+            } else {
+                eputf("Unknown operation \"%s\" on selftest line %d\n", [argT(zOp), tno]);
+                rc = 1;
+                break;
+            }
+        }
+        finalize(r.1);
+        k -= 1;
+    }
+    oputf("%d errors out of %d tests\n", [argI(nErr), argI(nTest)]);
+    return rc;
+}
+
+# For the reversible to-blob-to-text check of .sha3sum: a query that makes the query
+const zRevText: string = "with tabcols as materialized(\n" +
+    "select tname, cname\n" +
+    "from (" +
+    " select printf('\"%%w\"',ss.tname) as tname," +
+    " printf('\"%%w\"',ti.name) as cname\n" +
+    " from (%s) ss\n inner join pragma_table_info(tname) ti))\n" +
+    "select 'SELECT total(bad_text_count) AS bad_text_count\n" +
+    "FROM ('||group_concat(query, ' UNION ALL ')||')' as btc_query\n" +
+    " from (select 'SELECT COUNT(*) AS bad_text_count\n" +
+    "FROM '||tname||' WHERE '\n" +
+    "||group_concat('CAST(CAST('||cname||' AS BLOB) AS TEXT)<>'||cname\n" +
+    "|| ' AND typeof('||cname||')=''text'' ',\n" +
+    "' OR ') as query, tname from tabcols group by tname)";
+
+# .sha3sum ...
+pub safe func sha3sumCommand(p: ShellState, azArg: list[list[uint8]]): int {
+    var pLike: Option[list[uint8]] = None;   # Which table to checksum. None means everything
+    var bSchema = false;                     # Also hash the schema
+    var iSize = 224;                         # Hash algorithm to use
+    var bDebug = false;                      # Only show the query that would have run
+    openDb(p, 0);
+    let db = p.conn();
+    for (i in 1..azArg.len()) {
+        let z = azArg[i];
+        if (at(z, 0) == 0x2d) {
+            let zOpt = from_(z, if (at(z, 1) == 0x2d) { 2 } else { 1 });
+            if (isText(zOpt, "schema")) {
+                bSchema = true;
+            } else if (isText(zOpt, "sha3-224") || isText(zOpt, "sha3-256") || isText(zOpt, "sha3-384")
+                       || isText(zOpt, "sha3-512")) {
+                iSize = atoiOf(from_(zOpt, 5));
+            } else if (isText(zOpt, "debug")) {
+                bDebug = true;
+            } else {
+                eputf("Unknown option \"%s\" on \"%s\"\n", [argT(z), argT(azArg[0])]);
+                showHelp(p.out, Some(azArg[0]));
+                return 1;
+            }
+        } else if (pLike != None) {
+            return usageError(".sha3sum ?OPTIONS? ?LIKE-PATTERN?");
+        } else {
+            pLike = Some(z);
+            if (strLike(Some(textBytes("sqlite\\_%")), pLike, 0x5c) == 0) { bSchema = true; }
+        }
+    }
+    let r = prepareSql(db, textBytes(if (bSchema) {
+        "SELECT lower(name) as tname FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,0)>1" +
+        " UNION ALL SELECT 'sqlite_schema' ORDER BY 1 collate nocase"
+    } else {
+        "SELECT lower(name) as tname FROM sqlite_schema WHERE type='table' AND coalesce(rootpage,0)>1" +
+        " AND name NOT LIKE 'sqlite_%' ORDER BY 1 collate nocase"
+    }));
+    var zQuery: list[uint8] = [];            # The query used to read the content of a table
+    let s = ShellText();                     # Complete SQL for the query to run the hash
+    s.appendS("WITH [sha3sum$query](a,b) AS(");
+    var zSep = "VALUES(";
+    while (stepOpt(r.1) == SQLITE_ROW) {
+        let zTab = match (r.1) {
+            Some(pStmt) => {
+                match (columnText(pStmt, 0)) {
+                    Some(z) => { cText(z) }
+                    None => { continue; }
+                }
+            }
+            None => { break; }
+        };
+        if (pLike != None && strLike(pLike, Some(zTab), 0) != 0) { continue; }
+        let q = ShellText();
+        if (!isPrefix(zTab, textBytes("sqlite_"), 7)) {
+            q.appendS("SELECT * FROM ");
+            q.append(zTab, 0x22);
+            q.appendS(" NOT INDEXED;");
+        } else if (isText(zTab, "sqlite_schema")) {
+            q.appendS("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name;");
+        } else if (isText(zTab, "sqlite_sequence")) {
+            q.appendS("SELECT name,seq FROM sqlite_sequence ORDER BY name;");
+        } else if (isText(zTab, "sqlite_stat1")) {
+            q.appendS("SELECT tbl,idx,stat FROM sqlite_stat1 ORDER BY tbl,idx;");
+        } else if (isText(zTab, "sqlite_stat4")) {
+            q.appendS("SELECT * FROM ");
+            q.append(zTab, 0);
+            q.appendS(" ORDER BY tbl, idx, rowid;\n");
+        }
+        # (For any other table, C has the text of the one before it)
+        if (q.z.len() > 0) { zQuery = q.z; }
+        s.appendS(zSep);
+        s.append(zQuery, 0x27);
+        s.appendS(",");
+        s.append(zTab, 0x27);
+        zSep = "),(";
+    }
+    finalize(r.1);
+    let zSql = format(if (pLike != None) {
+        "%s)) SELECT lower(hex(sha3_query(a,%d))) AS hash, b AS label   FROM [sha3sum$query]"
+    } else {
+        "%s)) SELECT lower(hex(sha3_query(group_concat(a,''),%d))) AS hash   FROM [sha3sum$query]"
+    }, [argT(s.z), argI(iSize)]);
+    if (bDebug) { oputf("%s\n", [argT(zSql)]); } else { shellExec(p, zSql); }
+    let rc = checkReversible(db, pLike, bDebug);
+    if (rc != 0) { eputz(".sha3sum failed.\n"); }
+    return rc;
+}
+
+# Warns if text of the tables is not valid in its encoding, which the hash cannot tell.
+safe func checkReversible(db: Sqlite3, pLike: Option[list[uint8]], bDebug: bool): int {
+    # lower-case query is first run, producing upper-case query.
+    let zTables = format("SELECT lower(name) as tname FROM sqlite_schema\n" +
+                         "WHERE type='table' AND coalesce(rootpage,0)>1\n" +
+                         "AND name NOT LIKE 'sqlite_%%'%s\nORDER BY 1 collate nocase",
+                         [argS(if (pLike != None) { " AND name LIKE $tspec" } else { "" })]);
+    let zSql = format(zRevText, [argT(zTables)]);
+    if (bDebug) { oputf("%s\n", [argT(zSql)]); }
+    let r = prepareSql(db, zSql);
+    let pStmt = match (r.1) {
+        Some(x) => { x }
+        None => { return 1; }
+    };
+    match (pLike) {
+        Some(zLike) => { bindText(pStmt, 1, zLike); }
+        None => {}
+    }
+    var rc = 0;
+    if (step(pStmt) == SQLITE_ROW) {
+        let pGenQuery = columnText(pStmt, 0);
+        let q = prepareSql(db, cText(orEmpty(pGenQuery)));
+        if (bDebug) { oputf("%s\n", [cstrArg(pGenQuery)]); }
+        if (q.0 != SQLITE_OK) { rc = 1; }
+        match (q.1) {
+            Some(pCheckStmt) => {
+                if (step(pCheckStmt) == SQLITE_ROW) {
+                    let countIrreversible = columnDouble(pCheckStmt, 0);
+                    if (countIrreversible > 0.0) {
+                        let sz = (countIrreversible + 0.5) as int;
+                        eputf("Digest includes %d invalidly encoded text field%s.\n",
+                              [argI(sz), argS(if (sz > 1) { "s" } else { "" })]);
+                    }
+                }
+            }
+            None => {}
+        }
+        finalize(q.1);
+    }
+    finalize(r.1);
+    return rc;
+}
+
+# .tables ?TABLE?, .indexes ?TABLE?
+pub safe func tablesCommand(p: ShellState, bTables: bool, azArg: list[list[uint8]]): int {
+    openDb(p, 0);
+    let db = p.conn();
+    let r = prepareSql(db, textBytes("PRAGMA database_list"));
+    let pStmt = match (r.1) {
+        Some(x) => { x }
+        None => { return AT_ONCE | shellDatabaseError(db); }
+    };
+    if (azArg.len() > 2 && !bTables) {
+        # It is an historical accident that the .indexes command shows an error when called with the wrong number of
+        # arguments whereas the .tables command does not.
+        finalize(r.1);
+        return usageError(".indexes ?LIKE-PATTERN?");
+    }
+    let s = ShellText();
+    while (step(pStmt) == SQLITE_ROW) {
+        let zDbName = match (columnText(pStmt, 1)) {
+            Some(z) => { cText(z) }
+            None => { continue; }
+        };
+        if (s.z.len() > 0) { s.appendS(" UNION ALL "); }
+        if (strICmp(zDbName, textBytes("main")) == 0) {
+            s.appendS("SELECT name FROM ");
+        } else {
+            s.appendS("SELECT ");
+            s.append(zDbName, 0x27);
+            s.appendS("||'.'||name FROM ");
+        }
+        s.append(zDbName, 0x22);
+        s.appendS(".sqlite_schema ");
+        s.appendS(if (bTables) {
+            " WHERE type IN ('table','view')   AND name NOT LIKE 'sqlite_%'   AND name LIKE ?1"
+        } else {
+            " WHERE type='index'   AND tbl_name LIKE ?1"
+        });
+    }
+    if (finalize(r.1) != SQLITE_OK) { return AT_ONCE | shellDatabaseError(db); }
+    s.appendS(" ORDER BY 1");
+    let q = prepareSql(db, s.z);
+    var az: list[list[uint8]] = [];
+    match (q.1) {
+        Some(pQuery) => {
+            bindText(pQuery, 1, if (azArg.len() > 1) { azArg[1] } else { textBytes("%") });
+            while (step(pQuery) == SQLITE_ROW) { az.push(cText(orEmpty(columnText(pQuery, 0)))); }
+        }
+        None => { return AT_ONCE | shellDatabaseError(db); }
+    }
+    if (finalize(q.1) != SQLITE_OK) { return shellDatabaseError(db); }
+
+    # Pretty-print the contents of array azResult[] to the output
+    let nRow = az.len();
+    if (nRow > 0) {
+        var maxlen = 0;
+        for (z in az) { if (z.len() > maxlen) { maxlen = z.len(); } }
+        var nPrintCol = 80 / (maxlen + 2);
+        if (nPrintCol < 1) { nPrintCol = 1; }
+        let nPrintRow = (nRow + nPrintCol - 1) / nPrintCol;
+        for (i in 0..nPrintRow) {
+            var j = i;
+            while (j < nRow) {
+                oputf("%s%-*s", [argS(if (j < nPrintRow) { "" } else { "  " }), argI(maxlen), argT(az[j])]);
+                j += nPrintRow;
+            }
+            oputz("\n");
+        }
+    }
+    return 0;
+}

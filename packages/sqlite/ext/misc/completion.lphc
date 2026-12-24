@@ -1,0 +1,308 @@
+@mode(host.native)
+
+# Port of ext/misc/completion.c (SQLite 3.46.0), an eponymous virtual table that returns suggested completions for a
+# partial SQL input.
+#
+# Suggested usage:
+#
+#     SELECT DISTINCT candidate COLLATE nocase
+#       FROM completion($prefix,$wholeline)
+#      ORDER BY 1;
+#
+# The two query parameters are optional.  $prefix is the text of the current word being typed and that is to be
+# completed.  $wholeline is the complete input line, used for context.
+#
+# The raw completion() table might return the same candidate multiple times, for example if the same column name is used
+# to two or more tables.  And the candidates are returned in an arbitrary order.  Hence, the DISTINCT and ORDER BY are
+# recommended.
+#
+# This virtual table operates at the speed of human typing, and so there is no attempt to make it fast.  Even a slow
+# implementation will be much faster than any human can type.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_OK, SQLITE_ROW, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (noDestroy);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.os.os import (IntOut);
+from sqlite.parse.keywordhash import (keywordName);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.ctype import (isAlnum);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.util.util import (strNICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnText, resultInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# Values for ePhase:
+const COMPLETION_KEYWORDS: int = 1;
+const COMPLETION_DATABASES: int = 7;
+const COMPLETION_TABLES: int = 8;             # Also VIEWs and TRIGGERs
+const COMPLETION_COLUMNS: int = 9;
+const COMPLETION_EOF: int = 11;
+
+# Column numbers
+const COMPLETION_COLUMN_CANDIDATE: int = 0;   # Suggested completion of the input
+const COMPLETION_COLUMN_PREFIX: int = 1;      # Prefix of the word to be completed
+const COMPLETION_COLUMN_WHOLELINE: int = 2;   # Entire line seen so far
+
+safe func prepareText(db: Sqlite3, zSql: list[uint8]): Option[Vdbe] {
+    let o = PrepareOut();
+    prepareV2(db, fromList(zSql), 0, -1, o);
+    return match (o.pStmt) {
+        Some(p) => { Some(p) }
+        None => { None }
+    };
+}
+
+safe func stepText(pStmt: Option[Vdbe], iCol: int): Option[list[uint8]] {
+    match (pStmt) {
+        Some(p) => {
+            if (step(p) != SQLITE_ROW) { return None; }
+            return match (columnText(p, iCol)) {
+                Some(z) => { Some(z) }
+                None => { Some([]) }
+            };
+        }
+        None => { return None; }
+    }
+}
+
+# C: struct completion_cursor
+class CompletionCursor implements VtabCursorMethods {
+    var db: Sqlite3;                          # Database connection for this cursor
+    var zPrefix: list[uint8] = [];            # The prefix for the word we want to complete
+    var zLine: list[uint8] = [];              # The whole that we want to complete
+    var zCurrentRow: list[uint8] = [];        # Current output row
+    var pStmt: Option[Vdbe] = None;           # Current statement
+    var iRowid: int = 0;                      # The rowid
+    var ePhase: int = 0;                      # Current phase
+    var j: int = 0;                           # inter-phase counter
+
+    pub new(db: Sqlite3) { this.db = db; }
+
+    # Reset the completion_cursor.
+    # C: completionCursorReset
+    safe modifier func reset(): void {
+        this.zPrefix = [];
+        this.zLine = [];
+        finalize(this.pStmt);
+        this.pStmt = None;
+        this.j = 0;
+    }
+
+    # C: completionClose
+    pub safe modifier func close(cur: Sqlite3VtabCursor): int {
+        this.reset();
+        return SQLITE_OK;
+    }
+
+    # The queries of all databases, one after the other: fmt has the name of the database nArg times.
+    safe func forDatabases(fmt: string, nArg: int): list[uint8] {
+        var zSql: list[uint8] = [];
+        let pS2 = prepareText(this.db, textBytes("PRAGMA database_list"));
+        while (true) {
+            match (stepText(pS2, 1)) {
+                Some(zDb) => {
+                    var a: list[PrintfArg] = [];
+                    for (i in 0..nArg) { a.push(PrintfArg.Text(zDb)); }
+                    if (zSql.len() > 0) { zSql = zSql + textBytes(" UNION "); }
+                    match (mprintf(fmt, a)) {
+                        Some(z) => { zSql = zSql + z; }
+                        None => {}
+                    }
+                }
+                None => { break; }
+            }
+        }
+        finalize(pS2);
+        return zSql;
+    }
+
+    # Advance a completion_cursor to its next row of output.
+    #
+    # The ->ePhase, ->j, and ->pStmt fields of the completion_cursor object record the current state of the scan.  This
+    # routine sets ->zCurrentRow to the current row of output and then returns.  If no more rows remain, then ->ePhase
+    # is set to COMPLETION_EOF which will signal the virtual table that has reached the end of its scan.
+    # C: completionNext
+    pub safe modifier func next(cur: Sqlite3VtabCursor): int {
+        this.iRowid += 1;
+        while (this.ePhase != COMPLETION_EOF) {
+            if (this.ePhase == COMPLETION_KEYWORDS) {
+                match (keywordName(this.j)) {
+                    Some(z) => {
+                        this.zCurrentRow = textBytes(z);
+                        this.j += 1;
+                    }
+                    None => {
+                        this.ePhase = COMPLETION_DATABASES;
+                        continue;
+                    }
+                }
+            } else {
+                var iCol = 0;
+                var eNextPhase = COMPLETION_EOF;
+                if (this.ePhase == COMPLETION_DATABASES) {
+                    iCol = 1;
+                    eNextPhase = COMPLETION_TABLES;
+                    if (this.pStmt == None) { this.pStmt = prepareText(this.db, textBytes("PRAGMA database_list")); }
+                } else if (this.ePhase == COMPLETION_TABLES) {
+                    eNextPhase = COMPLETION_COLUMNS;
+                    if (this.pStmt == None) {
+                        this.pStmt = prepareText(this.db,
+                            this.forDatabases("SELECT name FROM \"%w\".sqlite_schema", 1));
+                    }
+                } else if (this.pStmt == None) {
+                    this.pStmt = prepareText(this.db,
+                        this.forDatabases("SELECT pti.name FROM \"%w\".sqlite_schema AS sm" +
+                                          " JOIN pragma_table_info(sm.name,%Q) AS pti WHERE sm.type='table'", 2));
+                }
+                match (stepText(this.pStmt, iCol)) {
+                    # Extract the next row of content
+                    Some(z) => { this.zCurrentRow = z; }
+                    None => {
+                        # When all rows are finished, advance to the next phase
+                        finalize(this.pStmt);
+                        this.pStmt = None;
+                        this.ePhase = eNextPhase;
+                        continue;
+                    }
+                }
+            }
+            let nPrefix = this.zPrefix.len();
+            if (nPrefix == 0 || (nPrefix <= this.zCurrentRow.len()
+                                 && strNICmp(this.zPrefix, this.zCurrentRow, nPrefix) == 0)) {
+                break;
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # C: completionColumn
+    pub safe modifier func column(cur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        if (i == COMPLETION_COLUMN_CANDIDATE) {
+            resultTextOf(ctx, this.zCurrentRow, 0);
+        } else if (i == COMPLETION_COLUMN_PREFIX) {
+            if (this.zPrefix.len() > 0) { resultTextOf(ctx, this.zPrefix, 0); }
+        } else if (i == COMPLETION_COLUMN_WHOLELINE) {
+            if (this.zLine.len() > 0) { resultTextOf(ctx, this.zLine, 0); }
+        } else {
+            resultInt(ctx, this.ePhase);      # used for debugging only
+        }
+        return SQLITE_OK;
+    }
+
+    # C: completionRowid
+    pub safe modifier func rowid(cur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+
+    # C: completionEof
+    pub safe modifier func eof(cur: Sqlite3VtabCursor): int {
+        return if (this.ePhase >= COMPLETION_EOF) { 1 } else { 0 };
+    }
+
+    # C: completionFilter
+    pub safe modifier func filter(cur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        this.reset();
+        var iArg = 0;
+        if ((idxNum & 1) != 0) {
+            this.zPrefix = textOf(argv[iArg]);
+            iArg = 1;
+        }
+        if ((idxNum & 2) != 0) { this.zLine = textOf(argv[iArg]); }
+        if (this.zLine.len() > 0 && this.zPrefix.len() == 0) {
+            var i = this.zLine.len();
+            while (i > 0 && (isAlnum(this.zLine[i - 1] as int) || this.zLine[i - 1] == 0x5f as uint8)) { i -= 1; }
+            this.zPrefix = this.zLine[i : this.zLine.len()];
+        }
+        this.iRowid = 0;
+        this.ePhase = COMPLETION_KEYWORDS;
+        return this.next(cur);
+    }
+}
+
+safe func textOf(p: Mem): list[uint8] {
+    return match (valueTextBytes(p)) {
+        Some(z) => { z }
+        None => { [] }
+    };
+}
+
+# C: struct completion_vtab
+class CompletionTable : VtabBase {
+    var db: Sqlite3;                          # Database connection for this completion vtab
+
+    pub new(db: Sqlite3) {
+        super();
+        this.db = db;
+    }
+
+    # C: completionOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, CompletionCursor(this.db)));
+        return SQLITE_OK;
+    }
+
+    # There are two hidden parameters that act as arguments to the table-valued function:  "prefix" and "wholeline". Bit
+    # 0 of idxNum is set if "prefix" is available and bit 1 is set if "wholeline" is available.
+    # C: completionBestIndex
+    pub override safe modifier func bestIndex(pVTab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var idxNum = 0;                       # The query plan bitmask
+        var aIdx: list[int] = [-1, -1];       # Index of the prefix= and wholeline= constraints, or -1 if none
+        var nArg = 0;                         # Number of arguments that completeFilter() expects
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let p = pIdxInfo.aConstraint[i];
+            if (!p.usable || p.op != SQLITE_INDEX_CONSTRAINT_EQ) { continue; }
+            if (p.iColumn == COMPLETION_COLUMN_PREFIX || p.iColumn == COMPLETION_COLUMN_WHOLELINE) {
+                aIdx[p.iColumn - 1] = i;
+                idxNum = idxNum | p.iColumn;
+            }
+        }
+        for (i in aIdx) {
+            if (i < 0) { continue; }
+            nArg += 1;
+            let u = pIdxInfo.aConstraintUsage[i];
+            u.argvIndex = nArg;
+            u.omit = true;
+        }
+        pIdxInfo.idxNum = idxNum;
+        pIdxInfo.estimatedCost = (5000 - 1000 * nArg) as float;
+        pIdxInfo.estimatedRows = 500 - 100 * nArg;
+        return SQLITE_OK;
+    }
+}
+
+# C: completionModule
+class CompletionModule implements VtabModule {
+    pub new() {}
+
+    # C: completionConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        vtabConfig(db, SQLITE_VTAB_INNOCUOUS, 0);
+        let rc = declareVtab(db, textBytes("CREATE TABLE x(  candidate TEXT,  prefix TEXT HIDDEN," +
+                                           "  wholeline TEXT HIDDEN,  phase INT HIDDEN)"));
+        if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(CompletionTable(db))); }
+        return rc;
+    }
+
+    # The module has none (hasCreate).
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int { return SQLITE_ERROR; }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# C: sqlite3_completion_init, sqlite3CompletionVtabInit
+pub safe func completionInit(db: Sqlite3): int {
+    return createModule(db, textBytes("completion"), Some(newVtabModule(CompletionModule())), noDestroy, false);
+}

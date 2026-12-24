@@ -1,0 +1,472 @@
+@mode(host.native)
+
+# Port of ext/misc/fileio.c (SQLite 3.46.0), which implements SQL functions readfile() and writefile(), and eponymous
+# virtual type "fsdir". (Of its code for the systems, that for unix is here.)
+#
+# WRITEFILE(FILE, DATA [, MODE [, MTIME]]):
+#
+#   If neither of the optional arguments is present, then this UDF function writes blob DATA to file FILE. If
+#   successful, the number of bytes written is returned. If an error occurs, NULL is returned.
+#
+#   If the first option argument - MODE - is present, then it must be passed an integer value that corresponds to a
+#   POSIX mode value (file type + permissions, as returned in the stat.st_mode field by the stat() system call). Three
+#   types of files may be written/created: regular files, symbolic links, and directories. If MODE&0xf000 is S_IFLNK, a
+#   symbolic link is created to the target DATA; if it is S_IFDIR, an attempt is made to create a directory, and DATA is
+#   ignored; otherwise, DATA is written to a file. In all cases except for symbolic links, the permissions are set to
+#   MODE.
+#
+#   If the MTIME argument is also present, then it is passed an integer - the value to set the modification time to, in
+#   seconds since the epoch.
+#
+#   If MODE is present and an error occurs, an exception is raised.
+#
+# READFILE(FILE):
+#
+#   Read and return the contents of file FILE (type blob) from disk.
+#
+# FSDIR:
+#
+#   Usage:
+#
+#     SELECT * FROM fsdir($path [, $dir]);
+#
+#   Parameter $path is an absolute or relative pathname. If the file that it refers to does not exist, it is an error.
+#   If the path refers to a regular file or symbolic link, it returns a single row. Or, if the path refers to a
+#   directory, it returns one row for the directory, and one row for each file within the hierarchy rooted at $path.
+#
+#   Each row has the following columns:
+#
+#     name:  Path to file or directory (text value).
+#     mode:  Value of stat.st_mode for directory entry (an integer).
+#     mtime: Value of stat.st_mtime for directory entry (an integer).
+#     data:  For a regular file, a blob containing the file data. For a symlink, a text value containing the text of the
+#            link. For a directory, NULL.
+#
+#   If a non-NULL value is specified for the optional $dir parameter and $path is a relative path, then $path is
+#   interpreted relative to $dir. And the paths returned in the "name" column of the table are also relative to
+#   directory $dir.
+#
+# The names in a directory are read when it is entered, all at once, and not one by one.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_DIRECTONLY, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_IOERR,
+                           SQLITE_LIMIT_LENGTH, SQLITE_OK, SQLITE_TOOBIG, SQLITE_UTF8, SQLITE_VTAB_DIRECTONLY);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (blobBytes, noDestroy, scalar);
+from sqlite.funcs.args import (mallocOrNomem, resultBlobOf, resultErrorS, resultTextOf);
+from sqlite.mem.malloc import (memRelease);
+from sqlite.os.os import (IntOut);
+from sqlite.os.unixsys import (EEXIST, ENOENT, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, Stat, errno, isDir,
+                               isLnk, isReg, sysChmod, sysClose, sysFstat, sysLstat, sysMkdir, sysOpen, sysRead,
+                               sysReadDir, sysReadlink, sysSetMtime, sysStat, sysSymlink, sysUnlink, sysWrite);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, snprintf);
+from sqlite.vdbe.vdbeapi import (contextDbHandle, resultError, resultErrorCode, resultErrorNomem, resultInt64, valueInt,
+                                 valueInt64, valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# Structure of the fsdir() table-valued function
+const FSDIR_COLUMN_NAME: int = 0;        # Name of the file
+const FSDIR_COLUMN_MODE: int = 1;        # Access mode
+const FSDIR_COLUMN_MTIME: int = 2;       # Last modification time
+const FSDIR_COLUMN_DATA: int = 3;        # File content
+const FSDIR_COLUMN_PATH: int = 4;        # Path to top of search
+const FSDIR_COLUMN_DIR: int = 5;         # Path is relative to this directory
+
+# Set the result stored by context ctx to a blob containing the contents of file zName.  Or, leave the result unchanged
+# (NULL) if the file does not exist or is unreadable.
+#
+# If the file exceeds the SQLite blob size limit, through an SQLITE_TOOBIG error.
+#
+# Throw an SQLITE_IOERR if there are difficulties pulling the file off of disk.
+# C: readFileContents
+safe func readFileContents(ctx: Sqlite3Context, zName: list[uint8]): void {
+    let fd = sysOpen(zName, O_RDONLY | O_CLOEXEC, 0);
+    # File does not exist or is unreadable. Leave the result set to NULL.
+    if (fd < 0) { return; }
+    defer sysClose(fd);
+    let x = Stat();
+    sysFstat(fd, x);
+    let nIn = x.st_size;
+    # (The end that C finds in a directory is very far away)
+    if (isDir(x.st_mode) || nIn > contextDbHandle(ctx).aLimit[SQLITE_LIMIT_LENGTH]) {
+        resultErrorCode(ctx, SQLITE_TOOBIG);
+        return;
+    }
+    let charge = mallocOrNomem(ctx, if (nIn > 0) { nIn } else { 1 });
+    if (charge == 0) { return; }
+    let b = ByteBuf(nIn);
+    var n = 0;
+    while (n < nIn) {
+        let got = sysRead(fd, b, n, nIn - n);
+        if (got <= 0) { break; }
+        n += got;
+    }
+    if (n == nIn) {
+        resultBlobOf(ctx, b.d, charge);
+    } else {
+        resultErrorCode(ctx, SQLITE_IOERR);
+        memRelease(charge);
+    }
+}
+
+# Implementation of the "readfile(X)" SQL function.  The entire content of the file named X is read and returned as a
+# BLOB.  NULL is returned if the file does not exist or is unreadable.
+# C: readfileFunc
+safe func readfileFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (valueTextBytes(argv[0])) {
+        Some(zName) => { readFileContents(context, zName); }
+        None => {}
+    }
+}
+
+# Argument zFile is the name of a file that will be created and/or written by SQL function writefile(). This function
+# ensures that the directory zFile will be written to exists, creating it if required. The permissions for any path
+# components created by this function are set in accordance with the current umask.
+#
+# SQLITE_OK is returned if the directory is successfully created, or SQLITE_ERROR otherwise.
+# C: makeDirectory
+safe func makeDirectory(zFile: list[uint8]): int {
+    for (i in 1..zFile.len()) {
+        if (zFile[i] != 0x2f as uint8) { continue; }
+        let zDir = zFile[0 : i];
+        let sStat = Stat();
+        if (sysStat(zDir, sStat) != 0) {
+            if (sysMkdir(zDir, 0x1ff) != 0) { return SQLITE_ERROR; }
+        } else if (!isDir(sStat.st_mode)) {
+            return SQLITE_ERROR;
+        }
+    }
+    return SQLITE_OK;
+}
+
+# This function does the work for the writefile() UDF. Refer to header comments at the top of this file for details.
+# C: writeFile
+safe func writeFile(pCtx: Sqlite3Context, zFile: list[uint8], pData: Mem, mode: int, mtime: int): int {
+    if (isLnk(mode)) {
+        match (valueTextBytes(pData)) {
+            Some(zTo) => {
+                sysUnlink(zFile);
+                if (sysSymlink(zTo, zFile) < 0) { return 1; }
+            }
+            None => { return 1; }
+        }
+        # Do not use utimes() on a symbolic link - it sees through the link and modifies the timestamps on the target.
+        # Or fails if the target does not exist.
+        return 0;
+    }
+    if (isDir(mode)) {
+        if (sysMkdir(zFile, mode & 0xfff) != 0) {
+            # The mkdir() call to create the directory failed. This might not be an error though - if there is already
+            # a directory at the same path and either the permissions already match or can be changed to do so using
+            # chmod(), it is not an error.
+            let sStat = Stat();
+            if (errno() != EEXIST || sysStat(zFile, sStat) != 0 || !isDir(sStat.st_mode)
+                || ((sStat.st_mode & 0x1ff) != (mode & 0x1ff) && sysChmod(zFile, mode & 0x1ff) != 0)) {
+                return 1;
+            }
+        }
+    } else {
+        let fd = sysOpen(zFile, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0x1b6);
+        if (fd < 0) { return 1; }
+        let z = fromList(blobBytes(pData));
+        var nWrite = 0;
+        while (nWrite < z.len()) {
+            let n = sysWrite(fd, z, nWrite, z.len() - nWrite);
+            if (n <= 0) { break; }
+            nWrite += n;
+        }
+        sysClose(fd);
+        if (nWrite != z.len() || (mode != 0 && sysChmod(zFile, mode & 0x1ff) != 0)) { return 2; }
+        resultInt64(pCtx, nWrite);
+    }
+    return if (mtime >= 0 && sysSetMtime(zFile, mtime) != 0) { 1 } else { 0 };
+}
+
+# Implementation of the "writefile(W,X[,Y[,Z]]])" SQL function.
+# C: writefileFunc
+safe func writefileFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (argc < 2 || argc > 4) {
+        resultErrorS(context, "wrong number of arguments to function writefile()");
+        return;
+    }
+    let zFile = match (valueTextBytes(argv[0])) {
+        Some(z) => { z }
+        None => { return; }
+    };
+    let mode = if (argc >= 3) { valueInt(argv[2]) & 0xffffffff } else { 0 };
+    let mtime = if (argc == 4) { valueInt64(argv[3]) } else { -1 };
+    var res = writeFile(context, zFile, argv[1], mode, mtime);
+    if (res == 1 && errno() == ENOENT) {
+        if (makeDirectory(zFile) == SQLITE_OK) { res = writeFile(context, zFile, argv[1], mode, mtime); }
+    }
+    if (argc > 2 && res != 0) {
+        let zMsg = snprintf(1000 + zFile.len(), if (isLnk(mode)) { "failed to create symlink: %s" }
+                                                else if (isDir(mode)) { "failed to create directory: %s" }
+                                                else { "failed to write file: %s" }, [PrintfArg.Text(zFile)]);
+        resultError(context, Some(fromList(zMsg)), 0, zMsg.len());
+    }
+}
+
+# SQL function:   lsmode(MODE)
+#
+# Given a numberic st_mode from stat(), convert it into a human-readable text string in the style of "ls -l".
+# C: lsModeFunc
+safe func lsModeFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let iMode = valueInt(argv[0]);
+    var z = if (isLnk(iMode)) { "l" } else if (isReg(iMode)) { "-" } else if (isDir(iMode)) { "d" } else { "?" };
+    for (i in 0..3) {
+        let m = iMode >> ((2 - i) * 3);
+        z = z + (if ((m & 4) != 0) { "r" } else { "-" }) + (if ((m & 2) != 0) { "w" } else { "-" })
+            + (if ((m & 1) != 0) { "x" } else { "-" });
+    }
+    resultTextOf(context, textBytes(z), 0);
+}
+
+# C: struct FsdirLevel
+class FsdirLevel {
+    pub var az: list[list[uint8]];               # The names in the directory (C: pDir)
+    pub var iNext: int = 0;                      # The next one of them
+    pub var zDir: list[uint8];                   # Name of directory
+
+    pub new(az: list[list[uint8]], zDir: list[uint8]) {
+        this.az = az[0 : az.len()];
+        this.zDir = zDir[0 : zDir.len()];
+    }
+}
+
+# Cursor type for recursively iterating through a directory structure.
+# C: struct fsdir_cursor
+class FsdirCursor implements VtabCursorMethods {
+    pub var aLvl: list[FsdirLevel] = [];         # Hierarchy of directories being traversed (C: also nLvl and iLvl)
+    pub var nBase: int = 0;                      # Bytes of the $dir parameter and the '/' after it
+    pub var sStat: Stat;                         # Current lstat() results
+    pub var zPath: Option[list[uint8]] = None;   # Path to current entry
+    pub var iRowid: int = 0;                     # Current rowid
+
+    pub new() { this.sStat = Stat(); }
+
+    # Reset a cursor back to the state it was in when first returned by fsdirOpen().
+    # C: fsdirResetCursor
+    pub modifier func reset(): void {
+        this.aLvl = [];
+        this.zPath = None;
+        this.nBase = 0;
+        this.iRowid = 1;
+    }
+
+    # C: fsdirClose
+    pub safe modifier func close(cur: Sqlite3VtabCursor): int {
+        this.reset();
+        return SQLITE_OK;
+    }
+
+    # Set the error message for the virtual table associated with the cursor.
+    # C: fsdirSetErrmsg
+    pub safe func fail(cur: Sqlite3VtabCursor, fmt: string, z: list[uint8]): int {
+        let pVtab = cur.pVtab;
+        pVtab.zErrMsg = mprintf(fmt, [PrintfArg.Text(z)]);
+        return SQLITE_ERROR;
+    }
+
+    # The current entry becomes zPath.
+    pub safe modifier func enter(cur: Sqlite3VtabCursor, zPath: list[uint8]): int {
+        this.zPath = Some(zPath[0 : zPath.len()]);
+        if (sysLstat(zPath, this.sStat) != 0) { return this.fail(cur, "cannot stat file: %s", zPath); }
+        return SQLITE_OK;
+    }
+
+    # Advance an fsdir_cursor to its next row of output.
+    # C: fsdirNext
+    pub safe modifier func next(cur: Sqlite3VtabCursor): int {
+        this.iRowid += 1;
+        if (isDir(this.sStat.st_mode)) {
+            # Descend into this directory
+            let zDir = match (this.zPath) {
+                Some(z) => { z }
+                None => { [] }
+            };
+            this.zPath = None;
+            match (sysReadDir(zDir)) {
+                Some(az) => { this.aLvl.push(FsdirLevel(az, zDir)); }
+                # (C has lost the name by now)
+                None => { return this.fail(cur, "cannot read directory: %s", []); }
+            }
+        }
+        while (this.aLvl.len() > 0) {
+            let pLvl = this.aLvl[this.aLvl.len() - 1];
+            if (pLvl.iNext < pLvl.az.len()) {
+                let zName = pLvl.az[pLvl.iNext];
+                pLvl.iNext += 1;
+                if (zName == [0x2e as uint8] || zName == [0x2e as uint8, 0x2e as uint8]) { continue; }
+                return this.enter(cur, pLvl.zDir + textBytes("/") + zName);
+            }
+            this.aLvl.pop();
+        }
+        # EOF
+        this.zPath = None;
+        return SQLITE_OK;
+    }
+
+    # Return values of columns for the row at which the cursor is currently pointing.
+    # C: fsdirColumn
+    pub safe modifier func column(cur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        let zPath = match (this.zPath) {
+            Some(z) => { z }
+            None => { [] }
+        };
+        let m = this.sStat.st_mode;
+        if (i == FSDIR_COLUMN_NAME) {
+            resultTextOf(ctx, zPath[this.nBase : zPath.len()], 0);
+        } else if (i == FSDIR_COLUMN_MODE) {
+            resultInt64(ctx, m);
+        } else if (i == FSDIR_COLUMN_MTIME) {
+            resultInt64(ctx, this.sStat.st_mtime);
+        } else if (i == FSDIR_COLUMN_DATA) {
+            if (isDir(m)) {
+                # NULL
+            } else if (isLnk(m)) {
+                match (sysReadlink(zPath, 4096)) {
+                    Some(z) => { resultTextOf(ctx, z, 0); }
+                    None => {}
+                }
+            } else {
+                readFileContents(ctx, zPath);
+            }
+        }
+        # The FSDIR_COLUMN_PATH and FSDIR_COLUMN_DIR are input parameters. always return their values as NULL
+        return SQLITE_OK;
+    }
+
+    # Return the rowid for the current row. In this implementation, the first row returned is assigned rowid value 1,
+    # and each subsequent row a value 1 more than that of the previous.
+    # C: fsdirRowid
+    pub safe modifier func rowid(cur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+
+    # C: fsdirEof
+    pub safe modifier func eof(cur: Sqlite3VtabCursor): int { return if (this.zPath == None) { 1 } else { 0 }; }
+
+    # xFilter callback.
+    #
+    # idxNum==1   PATH parameter only
+    # idxNum==2   Both PATH and DIR supplied
+    # C: fsdirFilter
+    pub safe modifier func filter(cur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        this.reset();
+        if (idxNum == 0) { return this.fail(cur, "table function fsdir requires an argument", []); }
+        var zPath = match (valueTextBytes(argv[0])) {
+            Some(z) => { z }
+            None => { return this.fail(cur, "table function fsdir requires a non-NULL argument", []); }
+        };
+        if (argc == 2) {
+            match (valueTextBytes(argv[1])) {
+                Some(zBase) => {
+                    this.nBase = zBase.len() + 1;
+                    zPath = zBase + textBytes("/") + zPath;
+                }
+                None => {}
+            }
+        }
+        return this.enter(cur, zPath);
+    }
+}
+
+# C: struct fsdir_tab
+class FsdirTable : VtabBase {
+    pub new() { super(); }
+
+    # C: fsdirOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, FsdirCursor()));
+        return SQLITE_OK;
+    }
+
+    # The query plan is represented by values of idxNum:
+    #
+    #  (1)  The path value is supplied by argv[0]
+    #  (2)  Path is in argv[0] and dir is in argv[1]
+    # C: fsdirBestIndex
+    pub override safe modifier func bestIndex(pVTab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var idxPath = -1;                    # Index in pIdxInfo->aConstraint of PATH=
+        var idxDir = -1;                     # Index in pIdxInfo->aConstraint of DIR=
+        var seenPath = false;                # True if an unusable PATH= constraint is seen
+        var seenDir = false;                 # True if an unusable DIR= constraint is seen
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let pConstraint = pIdxInfo.aConstraint[i];
+            if (pConstraint.op != SQLITE_INDEX_CONSTRAINT_EQ) { continue; }
+            if (pConstraint.iColumn == FSDIR_COLUMN_PATH) {
+                if (pConstraint.usable) {
+                    idxPath = i;
+                    seenPath = false;
+                } else if (idxPath < 0) {
+                    seenPath = true;
+                }
+            } else if (pConstraint.iColumn == FSDIR_COLUMN_DIR) {
+                if (pConstraint.usable) {
+                    idxDir = i;
+                    seenDir = false;
+                } else if (idxDir < 0) {
+                    seenDir = true;
+                }
+            }
+        }
+        # If input parameters are unusable, disallow this plan
+        if (seenPath || seenDir) { return SQLITE_CONSTRAINT; }
+        if (idxPath < 0) {
+            pIdxInfo.idxNum = 0;
+            # The pIdxInfo->estimatedCost should have been initialized to a huge number.  Leave it unchanged.
+            pIdxInfo.estimatedRows = 0x7fffffff;
+            return SQLITE_OK;
+        }
+        let u = pIdxInfo.aConstraintUsage[idxPath];
+        u.omit = true;
+        u.argvIndex = 1;
+        if (idxDir >= 0) {
+            let w = pIdxInfo.aConstraintUsage[idxDir];
+            w.omit = true;
+            w.argvIndex = 2;
+        }
+        pIdxInfo.idxNum = if (idxDir >= 0) { 2 } else { 1 };
+        pIdxInfo.estimatedCost = if (idxDir >= 0) { 10.0 } else { 100.0 };
+        return SQLITE_OK;
+    }
+}
+
+# C: fsdirModule
+class FsdirModule implements VtabModule {
+    pub new() {}
+
+    # C: fsdirConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let rc = declareVtab(db, textBytes("CREATE TABLE x(name,mode,mtime,data,path HIDDEN,dir HIDDEN)"));
+        if (rc == SQLITE_OK) {
+            pOut.pVtab = Some(newVtab(FsdirTable()));
+            vtabConfig(db, SQLITE_VTAB_DIRECTONLY, 0);
+        }
+        return rc;
+    }
+
+    # The module has none (hasCreate).
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int { return SQLITE_ERROR; }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# C: sqlite3_fileio_init, fsdirRegister
+pub safe func fileioInit(db: Sqlite3): int {
+    scalar(db, "readfile", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, readfileFunc);
+    scalar(db, "writefile", -1, SQLITE_UTF8 | SQLITE_DIRECTONLY, writefileFunc);
+    scalar(db, "lsmode", 1, SQLITE_UTF8, lsModeFunc);
+    return createModule(db, textBytes("fsdir"), Some(newVtabModule(FsdirModule())), noDestroy, false);
+}

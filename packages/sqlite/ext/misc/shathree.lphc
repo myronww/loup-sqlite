@@ -1,0 +1,281 @@
+@mode(host.native)
+
+# Port of ext/misc/shathree.c (SQLite 3.46.0), which implements functions that compute SHA3 hashes in the way described
+# by the (U.S.) NIST FIPS 202 SHA-3 Standard. Two SQL functions are implemented:
+#
+#     sha3(X,SIZE)
+#     sha3_query(Y,SIZE)
+#
+# The sha3(X) function computes the SHA3 hash of the input X, or NULL if X is NULL.
+#
+# The sha3_query(Y) function evaluates all queries in the SQL statements of Y and returns a hash of their results.
+#
+# The SIZE argument is optional.  If omitted, the SHA3-256 hash algorithm is used.  If SIZE is included it must be one
+# of the integers 224, 256, 384, or 512, to determine SHA3 hash variant that is computed.
+
+from sqlite.compile.prepare import (PrepareOut, errMsg, prepareV2);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_FLOAT, SQLITE_INNOCUOUS,
+                           SQLITE_INTEGER, SQLITE_NULL, SQLITE_ROW, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (bitsOf, blobBytes, scalar);
+from sqlite.funcs.args import (resultBlobOf, resultErrorS);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, snprintf, textArg);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnBlob, columnCount, columnDouble, columnInt64, columnText, columnType,
+                                 contextDbHandle, resultError, sql, stmtReadonly, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+# ---- The Hash Engine
+
+let RC: list[uint64] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000, 0x000000000000808B,
+    0x0000000080000001, 0x8000000080008081, 0x8000000000008009, 0x000000000000008A, 0x0000000000000088,
+    0x0000000080008009, 0x000000008000000A, 0x000000008000808B, 0x800000000000008B, 0x8000000000008089,
+    0x8000000000008003, 0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008];
+
+# The places that the lanes of the state move through from lane 1 on, and by how much each is rotated there.
+let aPi: list[int] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
+let aRho: list[int] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
+
+# C: ROL64
+func rol64(a: wrapping uint64, x: int): wrapping uint64 {
+    return a << x | a >> (64 - x);
+}
+
+# State structure for a SHA3 hash in progress
+# C: struct SHA3Context
+class SHA3Context {
+    var s: list[uint64] = [];     # Keccak state. 5x5 lines of 64 bits each
+    var nRate: int;               # Bytes of input accepted per Keccak iteration
+    var nLoaded: int = 0;         # Input bytes loaded into the state so far this cycle
+
+    # Initialize a new hash.  iSize determines the size of the hash in bits and should be one of 224, 256, 384, or 512.
+    # C: SHA3Init
+    new(iSize: int) {
+        this.nRate = (1600 - iSize * 2) / 8;
+        for (i in 0..25) { this.s.push(0); }
+    }
+
+    # The Keccak mixing function for a 1600-bit state. (C has four of its 24 rounds unrolled in a loop.)
+    # C: KeccakF1600Step
+    modifier func keccak(): void {
+        var a: list[wrapping uint64] = [];
+        for (x in this.s) { a.push(x as wrapping uint64); }
+        var c: list[wrapping uint64] = [0, 0, 0, 0, 0];
+        for (r in 0..24) {
+            for (i in 0..5) { c[i] = a[i] ^ a[i + 5] ^ a[i + 10] ^ a[i + 15] ^ a[i + 20]; }
+            for (i in 0..5) {
+                let d = c[(i + 4) % 5] ^ rol64(c[(i + 1) % 5], 1);
+                var j = i;
+                while (j < 25) {
+                    a[j] = a[j] ^ d;
+                    j += 5;
+                }
+            }
+            var t = a[1];
+            for (i in 0..24) {
+                let j = aPi[i];
+                let x = a[j];
+                a[j] = rol64(t, aRho[i]);
+                t = x;
+            }
+            var j = 0;
+            while (j < 25) {
+                for (i in 0..5) { c[i] = a[j + i]; }
+                # (~b & x is x ^ (b & x))
+                for (i in 0..5) {
+                    let x = c[(i + 2) % 5];
+                    a[j + i] = c[i] ^ x ^ (c[(i + 1) % 5] & x);
+                }
+                j += 5;
+            }
+            a[0] = a[0] ^ (RC[r] as wrapping uint64);
+        }
+        for (i in 0..25) { this.s[i] = a[i] as uint64; }
+    }
+
+    # Byte b goes into the state.
+    modifier func byte(b: int): void {
+        let i = this.nLoaded >> 3;
+        this.s[i] = this.s[i] ^ (b as uint64) << (8 * (this.nLoaded & 7));
+        this.nLoaded += 1;
+        if (this.nLoaded == this.nRate) {
+            this.keccak();
+            this.nLoaded = 0;
+        }
+    }
+
+    # Make consecutive calls to the update function to add new content to the hash
+    # C: SHA3Update
+    modifier func update(aData: list[uint8]): void {
+        for (b in aData) { this.byte(b as int); }
+    }
+
+    modifier func updateS(z: string): void { this.update(textBytes(z)); }
+
+    # The letter c, and x in 8 bytes, the most significant first.
+    modifier func update8(c: string, x: int): void {
+        this.updateS(c);
+        for (i in 0..8) { this.byte(x >> (56 - 8 * i) & 0xff); }
+    }
+
+    # The letter c, the length of z, and z.
+    # C: sha3_step_vformat, and the SHA3Update after it
+    modifier func updateSized(c: string, z: list[uint8]): void {
+        this.updateS(c);
+        this.update(snprintf(50, "%d:", [PrintfArg.Int(z.len())]));
+        this.update(z);
+    }
+
+    # After all content has been added, invoke finish() to compute the final hash of n bytes.
+    # C: SHA3Final
+    modifier func finish(n: int): list[uint8] {
+        if (this.nLoaded == this.nRate - 1) {
+            this.byte(0x86);
+        } else {
+            this.byte(0x06);
+            this.nLoaded = this.nRate - 1;
+            this.byte(0x80);
+        }
+        var z: list[uint8] = [];
+        for (i in 0..n) { z.push((this.s[i >> 3] >> (8 * (i & 7)) & 0xff) as uint8); }
+        return z;
+    }
+}
+
+# ---- The SQL functions
+
+# The size that a function is asked for, 0 after an error.
+safe func sizeArg(context: Sqlite3Context, argc: int, argv: list[Mem]): int {
+    if (argc == 1) { return 256; }
+    let iSize = valueInt(argv[1]);
+    if (iSize != 224 && iSize != 256 && iSize != 384 && iSize != 512) {
+        resultErrorS(context, "SHA3 size should be one of: 224 256 384 512");
+        return 0;
+    }
+    return iSize;
+}
+
+# Implementation of the sha3(X,SIZE) function.
+#
+# Return a BLOB which is the SIZE-bit SHA3 hash of X.  The default size is 256.  If X is a BLOB, it is hashed as is. For
+# all other non-NULL types of input, X is converted into a UTF-8 string and the string is hashed without the trailing
+# 0x00 terminator.  The hash of a NULL value is NULL.
+# C: sha3Func
+safe func sha3Func(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let eType = valueType(argv[0]);
+    let iSize = sizeArg(context, argc, argv);
+    if (iSize == 0 || eType == SQLITE_NULL) { return; }
+    let cx = SHA3Context(iSize);
+    cx.update(blobBytes(argv[0]));
+    resultBlobOf(context, cx.finish(iSize / 8), 0);
+}
+
+# The function fails with this message.
+safe func fail(context: Sqlite3Context, fmt: string, args: list[PrintfArg]): void {
+    match (mprintf(fmt, args)) {
+        Some(z) => { resultError(context, Some(fromList(z)), 0, z.len()); }
+        None => { resultError(context, None, 0, -1); }
+    }
+}
+
+# Implementation of the sha3_query(SQL,SIZE) function.
+#
+# This function compiles and runs the SQL statement(s) given in the argument. The results are hashed using a SIZE-bit
+# SHA3.  The default size is 256.
+#
+# The format of the byte stream that is hashed is summarized as follows:
+#
+#       S<n>:<sql>
+#       R
+#       N
+#       I<int>
+#       F<ieee-float>
+#       B<size>:<bytes>
+#       T<size>:<text>
+#
+# <sql> is the original SQL text for each statement run and <n> is the size of that text.  The SQL text is UTF-8.  A
+# single R character occurs before the start of each row.  N means a NULL value. I mean an 8-byte little-endian integer
+# <int>.  F is a floating point number with an 8-byte little-endian IEEE floating point value <ieee-float>. B means
+# blobs of <size> bytes.  T means text rendered as <size> bytes of UTF-8.  The <n> and <size> values are expressed as an
+# ASCII text integers. (The 8-byte numbers are big-endian, in C as well.)
+#
+# For each SQL statement in the X input, there is one S segment.  Each S segment is followed by zero or more R segments,
+# one for each row in the result set.  After each R, there are one or more N, I, F, B, or T segments, one for each
+# column in the result set.  Segments are concatentated directly with no delimiters of any kind.
+# C: sha3QueryFunc
+safe func sha3QueryFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let db = contextDbHandle(context);
+    let zText = valueTextBytes(argv[0]);
+    let iSize = sizeArg(context, argc, argv);
+    if (iSize == 0) { return; }
+    var zSql: list[uint8] = match (zText) {
+        Some(z) => { z }
+        None => { return; }
+    };
+    let cx = SHA3Context(iSize);
+    while (zSql.len() > 0) {
+        let o = PrepareOut();
+        let rc = prepareV2(db, fromList(zSql), 0, -1, o);
+        zSql = zSql[o.zTail : zSql.len()];
+        if (rc != 0) {
+            fail(context, "error SQL statement [%s]: %s", [PrintfArg.Text(zSql), PrintfArg.Text(errMsg(db))]);
+            finalize(o.pStmt);
+            return;
+        }
+        if (!stmtReadonly(o.pStmt)) {
+            fail(context, "non-query: [%s]", [textArg(sql(o.pStmt))]);
+            finalize(o.pStmt);
+            return;
+        }
+        match (o.pStmt) {
+            Some(pStmt) => {
+                match (sql(o.pStmt)) {
+                    Some(z) => { cx.updateSized("S", z); }
+                    None => {}
+                }
+
+                # Compute a hash over the result of the query
+                let nCol = columnCount(o.pStmt);
+                while (step(pStmt) == SQLITE_ROW) {
+                    cx.updateS("R");
+                    for (i in 0..nCol) { hashColumn(cx, pStmt, i); }
+                }
+            }
+            None => {}
+        }
+        finalize(o.pStmt);
+    }
+    resultBlobOf(context, cx.finish(iSize / 8), 0);
+}
+
+safe func hashColumn(cx0: SHA3Context, pStmt: Vdbe, i: int): void {
+    let cx = cx0;
+    let eType = columnType(pStmt, i);
+    if (eType == SQLITE_NULL) {
+        cx.updateS("N");
+    } else if (eType == SQLITE_INTEGER) {
+        cx.update8("I", columnInt64(pStmt, i));
+    } else if (eType == SQLITE_FLOAT) {
+        cx.update8("F", bitsOf(columnDouble(pStmt, i)));
+    } else {
+        let bBlob = eType == SQLITE_BLOB;
+        cx.updateSized(if (bBlob) { "B" } else { "T" },
+                       match (if (bBlob) { columnBlob(pStmt, i) } else { columnText(pStmt, i) }) {
+                           Some(z) => { z }
+                           None => { [] }
+                       });
+    }
+}
+
+# C: sqlite3_shathree_init
+pub safe func shathreeInit(db: Sqlite3): int {
+    let flags = SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC;
+    scalar(db, "sha3", 1, flags, sha3Func);
+    scalar(db, "sha3", 2, flags, sha3Func);
+    scalar(db, "sha3_query", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, sha3QueryFunc);
+    return scalar(db, "sha3_query", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, sha3QueryFunc);
+}

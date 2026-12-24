@@ -1,0 +1,146 @@
+@mode(host.native)
+
+# Port of ext/misc/base85.c (SQLite 3.46.0), a utility for converting binary to base85 or vice-versa. (Its standalone
+# program is not here.)
+#
+# Base85 numerals are taken from the set of 7-bit USASCII codes, excluding control characters and
+# Space ! " ' ( ) { | } ~ Del in code order representing digit values 0 to 84 (base 10.)
+#
+# Groups of 4 bytes, interpreted as big-endian 32-bit values, are represented as 5-digit base85 numbers with MS to LS
+# digit order. Groups of 1-3 bytes are represented with 2-4 digits, still big-endian but 8-24 bit values. Groups of 0
+# bytes are represented with 0 digits and vice-versa. No pad characters are used; Encoded base85 numeral sequence (aka
+# "group") length maps 1-to-1 to the decoded binary length. Any character not in the base85 numeral set delimits groups.
+#
+# The SQL function base85(x) will either convert text base85 to a blob or a blob to text base85 and return the result
+# (or throw an error for other types.) (C's is_base85(t) is not here: shell.c
+# omits it.)
+
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_INNOCUOUS, SQLITE_LIMIT_LENGTH,
+                           SQLITE_TEXT, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (blobBytes, scalar);
+from sqlite.funcs.args import (resultBlobOf, resultErrorS, resultTextOf);
+from sqlite.mem.malloc import (memCharge);
+from sqlite.vdbe.vdbeapi import (contextDbHandle);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+# The offset from a base85 numeral to its digit value, 0 if c is none.
+# C: B85_CLASS, b85_cOffset, B85_DNOS, IS_B85
+func numeralOffset(c: int): int {
+    if (c >= 0x23 && c <= 0x26) { return 0x23; }        # '#' to '&'
+    if (c >= 0x2a && c <= 0x7a) { return 0x2a - 4; }    # '*' to 'z'
+    return 0;
+}
+
+# Width of base64 lines. Should be an integer multiple of 5.
+const B85_DARK_MAX: int = 80;
+
+# Convert small integer, known to be in 0..84 inclusive, to base85 numeral.
+# C: base85Numeral
+func base85Numeral(dn: int): uint8 {
+    return (if (dn < 4) { dn + 0x23 } else { dn - 4 + 0x2a }) as uint8;
+}
+
+# Encode a byte buffer into base85 text. A newline is appended to encoded groups to limit their length to B85_DARK_MAX
+# or to terminate the last group (to aid concatenation.)
+# C: toBase85, with "\n" as its pSep
+func toBase85(pIn: list[uint8]): list[uint8] {
+    var z: list[uint8] = [];
+    var nCol = 0;
+    var i = 0;
+    while (i < pIn.len()) {
+        let nb = if (pIn.len() - i > 4) { 4 } else { pIn.len() - i };
+        var qv = 0;
+        for (k in 0..nb) { qv = qv << 8 | (pIn[i + k] as int); }
+        i += nb;
+        var aDigit: list[uint8] = [];
+        for (k in 0..nb + 1) {
+            aDigit.push(base85Numeral(qv % 85));
+            qv = qv / 85;
+        }
+        for (k in 0..nb + 1) { z.push(aDigit[nb - k]); }
+        nCol += nb + 1;
+        if (nCol >= B85_DARK_MAX) {
+            z.push(0x0a as uint8);
+            nCol = 0;
+        }
+    }
+    if (nCol > 0) { z.push(0x0a as uint8); }
+    return z;
+}
+
+# Decode base85 text into a byte buffer.
+# C: fromBase85, skipNonB85
+func fromBase85(pIn: list[uint8]): list[uint8] {
+    var a: list[uint8] = [];
+    var ncIn = pIn.len();
+    var i = 0;
+    if (ncIn > 0 && pIn[ncIn - 1] == 0x0a as uint8) { ncIn -= 1; }
+    while (ncIn > 0) {
+        while (ncIn > 0 && pIn[i] != 0 && numeralOffset(pIn[i] as int) == 0) {
+            i += 1;
+            ncIn -= 1;
+        }
+        var nti = if (ncIn > 5) { 5 } else { ncIn };
+        var nbo = if (nti < 2) { 0 } else { nti - 1 };
+        if (nbo == 0) { break; }
+        var qv = 0;
+        while (nti > 0) {
+            let c = pIn[i] as int;
+            let cdo = numeralOffset(c);
+            i += 1;
+            ncIn -= 1;
+            if (cdo == 0) { break; }
+            qv = 85 * qv + (c - cdo);
+            nti -= 1;
+        }
+        nbo -= nti;                                 # Adjust for early (non-digit) end of group.
+        for (k in 0..nbo) { a.push((qv >> (8 * (nbo - 1 - k)) & 0xff) as uint8); }
+    }
+    return a;
+}
+
+# This function does the work for the SQLite base85(x) UDF.
+# C: base85
+safe func base85(context: Sqlite3Context, na: int, av: list[Mem]): void {
+    let eType = valueType(av[0]);
+    let nvMax = contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH];
+    if (eType == SQLITE_BLOB) {
+        let bBuf = blobBytes(av[0]);
+        let nv = bBuf.len();
+        #        ulongs         tail     newlines     tailenc+nul
+        let nc = 5 * (nv / 4) + nv % 4 + nv / 64 + 1 + 2;
+        if (nvMax < nc) {
+            resultErrorS(context, "blob expanded to base85 too big");
+            return;
+        }
+        let charge = memCharge(nc);
+        if (charge == 0) {
+            resultErrorS(context, "base85 OOM");
+            return;
+        }
+        resultTextOf(context, toBase85(bBuf), charge);
+    } else if (eType == SQLITE_TEXT) {
+        let cBuf = blobBytes(av[0]);
+        var nb = 4 * (cBuf.len() / 5) + cBuf.len() % 5;           # may overestimate
+        if (nvMax < nb) {
+            resultErrorS(context, "blob from base85 may be too big");
+            return;
+        }
+        if (nb < 1) { nb = 1; }
+        let charge = memCharge(nb);
+        if (charge == 0) {
+            resultErrorS(context, "base85 OOM");
+            return;
+        }
+        resultBlobOf(context, fromBase85(cBuf), charge);
+    } else {
+        resultErrorS(context, "base85 accepts only blob or text.");
+    }
+}
+
+# C: sqlite3_base85_init
+pub safe func base85Init(db: Sqlite3): int {
+    return scalar(db, "base85", 1, SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS | SQLITE_DIRECTONLY | SQLITE_UTF8, base85);
+}

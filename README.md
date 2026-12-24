@@ -12,6 +12,7 @@ Status: foundations. The plan is in [docs/ROADMAP.md](docs/ROADMAP.md) and is tr
 |---|---|
 | `packages/sqlite/` | The `sqlite` Loup package (`host.native` modules, `.lphc`); tests in `packages/sqlite/tests/*_test.lpscr`, and those that need system calls in `tests/native/` |
 | `packages/loup/db/` | `loup.db`, the pool that the Loup package reference specifies, and its SQLite driver `loup.db.sqlite` |
+| `apps/sqlite3/` | The `sqlite3` command-line shell (decision 0017); its cases in `tests/` |
 | `oracle/` | Reference C SQLite 3.46.0 with the port's compile options, the SQL corpus and its goldens ([oracle/README.md](oracle/README.md)) |
 | `probes/` | Small programs that pin the Loup behaviour the port relies on; rerun them on each Loup release |
 | `bench/` | Performance benchmarks of Loup building blocks |
@@ -57,6 +58,9 @@ func main(): int {
     return 0;
 }
 ```
+
+The command-line shell is `apps/sqlite3`: `loup build` there makes the program `sqlite3`, with C's options, dot-commands
+and output.
 
 `packages/sqlite/client/database.lphc` documents the rest: prepared statements, rows one at a time, aggregate and window
 functions, collations, hooks, blobs, backup. Files need a native build (`loup build`); `loup run` has databases in memory

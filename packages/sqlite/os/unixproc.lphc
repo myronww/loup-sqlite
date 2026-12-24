@@ -1,0 +1,243 @@
+@mode(host.native)
+
+# sqlite.os.unixproc: child processes and the interrupt key, for Linux on x86-64. This is what shell.c calls the C
+# library for (system, popen, signal), and it is made of system calls, as sqlite.os.unixsys is (decision 0013).
+#
+# Between fork and execve the child runs only the assembly of forkExec: it is a copy of a process whose Loup runtime
+# must not run twice. The handler of SIGINT is assembly too, for it can come at any instruction: it counts, and the
+# program looks at the count (interruptCount).
+
+from sqlite.mutex.futex import (mapMemory);
+from sqlite.os.unixsys import (O_CLOEXEC, O_RDONLY, sysClose, sysMunmap, sysOpen, sysPipe, sysRead, sysWaitpid);
+from sqlite.util.bytes import (ByteBuf, textBytes, resize);
+from sqlite.util.rawmem import (load4, store1, store4, store8);
+
+const SIGINT: int = 2;
+const SA_RESTORER: int = 0x04000000;
+const SA_RESTART: int = 0x10000000;
+const SIG_IGN: int = 1;
+
+# Makes a child that runs the program whose execve arguments are at p: the name, argv and envp, 8 bytes each. fdIn and
+# fdOut become its standard input and output, unless they are negative. Returns the child's number, or a negative number
+# on an error.
+@unsafe("asm: fork, dup2 and execve, whose pointers are into memory this module maps")
+func forkExec(p: int, fdIn: int, fdOut: int): int {
+    var r: int = 0;
+    asm {
+        "mov rax, 57"
+        "syscall"
+        "test rax, rax"
+        "jnz 4f"
+        "test r12, r12"
+        "js 2f"
+        "mov rdi, r12"
+        "xor esi, esi"
+        "mov eax, 33"
+        "syscall"
+        "2:"
+        "test r13, r13"
+        "js 3f"
+        "mov rdi, r13"
+        "mov esi, 1"
+        "mov eax, 33"
+        "syscall"
+        "3:"
+        "mov rdi, qword ptr [r14]"
+        "mov rsi, qword ptr [r14 + 8]"
+        "mov rdx, qword ptr [r14 + 16]"
+        "mov eax, 59"
+        "syscall"
+        "mov edi, 127"
+        "mov eax, 231"
+        "syscall"
+        "4:"
+        out: r = "rax"
+        in: "r14" = p, "r12" = fdIn, "r13" = fdOut
+        clobbers: ["rcx", "rdx", "rsi", "rdi", "r11", "memory"]
+    }
+    return r;
+}
+
+# The addresses of the handler of SIGINT, of what it returns to, and of its count, 4 bytes.
+#
+# The first signal counts. The second, if the program has not set the count back, ends the program.
+# C: interrupt_handler
+@unsafe("asm: the code of a signal handler, whose address is taken")
+func handlerAddresses(): (int, int, int) {
+    var h: int = 0;
+    var r: int = 0;
+    var w: int = 0;
+    asm {
+        "lea rax, [rip + 2f]"
+        "lea rcx, [rip + 4f]"
+        "lea rdx, [rip + 5f]"
+        "jmp 7f"
+        "2:"
+        "lea rax, [rip + 5f]"
+        "mov ecx, 1"
+        "lock xadd dword ptr [rax], ecx"
+        "test ecx, ecx"
+        "jz 3f"
+        "mov edi, 2"
+        "lea rsi, [rip + 6f]"
+        "mov edx, 21"
+        "mov eax, 1"
+        "syscall"
+        "mov edi, 1"
+        "mov eax, 231"
+        "syscall"
+        "3:"
+        "ret"
+        "4:"
+        "mov eax, 15"
+        "syscall"
+        "6:"
+        ".ascii \"Program interrupted.\\n\""
+        ".pushsection .data"
+        ".balign 8"
+        "5:"
+        ".quad 0"
+        ".popsection"
+        "7:"
+        out: h = "rax", r = "rcx", w = "rdx"
+        clobbers: ["memory"]
+    }
+    return (h, r, w);
+}
+
+@unsafe("asm: rt_sigaction")
+func rtSigaction(sig: int, act: int): int {
+    var r: int = 0;
+    asm {
+        "mov eax, 13"
+        "syscall"
+        out: r = "rax"
+        in: "rdi" = sig, "rsi" = act, "rdx" = 0, "r10" = 8
+        clobbers: ["rcx", "r11", "memory"]
+    }
+    return r;
+}
+
+# struct sigaction, and the address of the handler's count: 0 before installInterrupt
+var gAct: int = 0;
+var gCount: int = 0;
+
+# Has SIGINT counted.
+# C: signal(SIGINT, interrupt_handler)
+pub safe func installInterrupt(): void {
+    if (gAct == 0) { gAct = mapMemory(64); }
+    if (gAct == 0) { return; }
+    let (h, r, w) = handlerAddresses();
+    gCount = w;
+    store8(gAct, h);
+    store8(gAct + 8, SA_RESTORER | SA_RESTART);
+    store8(gAct + 16, r);
+    store8(gAct + 24, 0);
+    rtSigaction(SIGINT, gAct);
+}
+
+# The signals that came since the count was last set back.
+# C: seenInterrupt
+pub safe func interruptCount(): int {
+    return if (gCount == 0) { 0 } else { load4(gCount) };
+}
+
+# C: seenInterrupt = 0
+pub safe func clearInterrupts(): void {
+    if (gCount != 0) { store4(gCount, 0); }
+}
+
+# ---- Child processes
+
+# The whole environment, each variable with a zero byte after it.
+# C: environ
+safe func environment(): ByteBuf {
+    let b = ByteBuf(0);
+    let fd = sysOpen(textBytes("/proc/self/environ"), O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { return b; }
+    while (true) {
+        let n = b.d.len();
+        resize(edits: b, n + 4096);
+        let got = sysRead(fd, b, n, 4096);
+        resize(edits: b, n + (if (got > 0) { got } else { 0 }));
+        if (got <= 0) { break; }
+    }
+    sysClose(fd);
+    return b;
+}
+
+# Runs zCmd with /bin/sh. See forkExec.
+safe func spawnShell(zCmd: list[uint8], fdIn: int, fdOut: int): int {
+    let env = environment();
+    let aWord: list[list[uint8]] = [textBytes("/bin/sh"), textBytes("sh"), textBytes("-c"), zCmd];
+    var nByte = env.d.len() + 1;
+    for (z in aWord) { nByte += z.len() + 1; }
+    var nEnv = 0;
+    for (c in env.d) {
+        if (c == 0 as uint8) { nEnv += 1; }
+    }
+    # The three arguments of execve, argv (4 pointers), envp, and the text of them all
+    let nPtr = 8 * (3 + 4 + nEnv + 1);
+    let size = (nPtr + nByte + 4095) & (bnot 4095);
+    let p = mapMemory(size);
+    if (p == 0) { return -1; }
+    var at = p + nPtr;
+    for (i in 0..aWord.len()) {
+        if (i == 0) { store8(p, at); } else { store8(p + 24 + 8 * (i - 1), at); }
+        for (c in aWord[i]) {
+            store1(at, c as int);
+            at += 1;
+        }
+        store1(at, 0);
+        at += 1;
+    }
+    store8(p + 24 + 24, 0);
+    store8(p + 8, p + 24);
+    store8(p + 16, p + 56);
+    var iEnv = 0;
+    var bStart = true;
+    for (c in env.d) {
+        if (bStart) {
+            store8(p + 56 + 8 * iEnv, at);
+            iEnv += 1;
+        }
+        store1(at, c as int);
+        at += 1;
+        bStart = c == 0 as uint8;
+    }
+    store8(p + 56 + 8 * nEnv, 0);
+    let pid = forkExec(p, fdIn, fdOut);
+    sysMunmap(p, size);
+    return pid;
+}
+
+# Runs zCmd with the shell, waits for it, and returns its status: 0 if it did well. The interrupt key is for the child
+# meanwhile.
+# C: system
+pub safe func system(zCmd: list[uint8]): int {
+    let pid = spawnShell(zCmd, -1, -1);
+    if (pid < 0) { return -1; }
+    if (gAct != 0) {
+        store8(gAct, SIG_IGN);
+        rtSigaction(SIGINT, gAct);
+    }
+    let rc = sysWaitpid(pid);
+    if (gAct != 0) { installInterrupt(); }
+    return rc;
+}
+
+# Runs zCmd with the shell, and returns the child's number and a descriptor: of a pipe that its output comes from or,
+# with bWrite, of one that its input goes to. (-1, -1) on an error.
+# C: popen
+pub safe func pipeOpen(zCmd: list[uint8], bWrite: bool): (int, int) {
+    let (fdRead, fdWrite) = sysPipe();
+    if (fdRead < 0) { return (-1, -1); }
+    let pid = if (bWrite) { spawnShell(zCmd, fdRead, -1) } else { spawnShell(zCmd, -1, fdWrite) };
+    sysClose(if (bWrite) { fdRead } else { fdWrite });
+    let fd = if (bWrite) { fdWrite } else { fdRead };
+    if (pid < 0) {
+        sysClose(fd);
+        return (-1, -1);
+    }
+    return (pid, fd);
+}

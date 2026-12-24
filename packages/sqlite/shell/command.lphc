@@ -1,0 +1,616 @@
+@mode(host.native)
+
+# Port of shell.c (SQLite 3.46.0), the reading of input: do_meta_command, which finds the function of a dot-command,
+# process_input, which gathers the lines of a statement, and the resource file.
+#
+# Left out: .archive, which needs zlib, and .load, .iotrace and .vdbe... commands of other builds; .session, .expert
+# and .recover, whose extensions are not ported. As in a C shell without them, they are unknown commands.
+
+from sqlite.api.connection import (changes64, dbConfig, getAutocommit, totalChanges64);
+from sqlite.compile.prepare import (cText, errMsg);
+from sqlite.consts import (SQLITE_DBCONFIG_DEFENSIVE, SQLITE_DBCONFIG_DQS_DDL, SQLITE_OK, SQLITE_ROW);
+from sqlite.os.unixproc import (clearInterrupts, interruptCount);
+from sqlite.os.unixsys import (F_OK, sysAccess, sysGetenv, sysGetuid);
+from sqlite.parse.complete import (complete);
+from sqlite.shell.dbcommands import (backupCommand, checkCommand, databasesCommand, dumpCommand, fullschemaCommand,
+                                     imposterCommand, restoreCommand, schemaCommand, selftestCommand, sha3sumCommand,
+                                     tablesCommand, testcaseCommand);
+from sqlite.shell.exec import (atoiOf, shellExec);
+from sqlite.shell.importer import (AT_ONCE, importCommand, tryToClone);
+from sqlite.shell.info import (intckCommand, lintDotCommand, shellDbinfoCommand);
+from sqlite.shell.open import (clearTempFile, openDb, outputReset, resolveBackslashes, shellFinalize, shellPrepare);
+from sqlite.shell.settings import (authCommand, bailCommand, binaryCommand, cdCommand, changesCommand,
+                                   connectionCommand, crnlCommand, dbconfigCommand, echoCommand, eqpCommand,
+                                   explainCommand, filectrlCommand, headersCommand, helpCommand, limitCommand,
+                                   logCommand, modeCommand, nullvalueCommand, openCommand, outputCommand,
+                                   parameterCommand, printCommand, progressCommand, promptCommand, scanstatsCommand,
+                                   separatorCommand, showCommand, statsCommand, systemCommand, testctrlCommand,
+                                   timeoutCommand, timerCommand, traceCommand, usageError, versionCommand,
+                                   vfsinfoCommand, vfslistCommand, vfsnameCommand, widthCommand);
+from sqlite.shell.state import (MAX_INPUT_NESTING, SHELL_PROGRESS_RESET, SHFLG_Backslash, SHFLG_CountChanges,
+                                SHFLG_Echo, ShellState, failIfSafeMode);
+from sqlite.shell.stdio import (argI, argS, argT, eputf, eputz, fopen, format, oputf, oputz, popen, shellExit);
+from sqlite.shell.util import (Prompts, at, from_, integerValue, isPrefix, isSpace, isText, oneInputLine,
+                               openChrSource, stepOpt);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (snprintf);
+
+# The commands, and how many bytes of a name are needed at least, in the order in which do_meta_command tries them: a
+# prefix of a name is the first command that it fits.
+const aCommand: list[(string, int)] = [
+    ("auth", 1), ("backup", 3), ("save", 3), ("bail", 3), ("binary", 3), ("breakpoint", 3), ("cd", 2), ("changes", 3),
+    ("check", 3), ("clone", 1), ("connection", 1), ("crnl", 4), ("databases", 2), ("dbconfig", 3), ("dbinfo", 3),
+    ("dump", 1), ("echo", 1), ("eqp", 1), ("exit", 1), ("explain", 1), ("filectrl", 1), ("fullschema", 1),
+    ("headers", 1), ("help", 1), ("import", 1), ("imposter", 1), ("intck", 1),
+    ("limits", 5), ("lint", 3), ("log", 1), ("mode", 1), ("nonce", 5), ("nullvalue", 1), ("open", 2),
+    ("output", 1), ("once", 1), ("excel", 5), ("parameter", 3),
+    ("print", 3), ("progress", 3), ("prompt", 1), ("quit", 1), ("read", 3), ("restore", 3), ("scanstats", 1),
+    ("schema", 1), ("selecttrace", 11), ("treetrace", 9), ("selftest", 4), ("separator", 1), ("sha3sum", 4),
+    ("shell", 1), ("system", 1), ("show", 1), ("stats", 1), ("tables", 2), ("indices", 1), ("indexes", 1),
+    ("testcase", 8), ("testctrl", 8), ("timeout", 5), ("timer", 5), ("trace", 1), ("version", 1), ("vfsinfo", 1),
+    ("vfslist", 1), ("vfsname", 1), ("wheretrace", 1), ("width", 1)];
+
+# Parse the input line into tokens. A line has at most 51.
+func tokens(zLine: list[uint8]): list[list[uint8]] {
+    var azArg: list[list[uint8]] = [];
+    var h = 1;
+    while (at(zLine, h) != 0 && azArg.len() < 51) {
+        while (isSpace(at(zLine, h))) { h += 1; }
+        if (at(zLine, h) == 0) { break; }
+        let delim = at(zLine, h);
+        if (delim == 0x27 || delim == 0x22) {
+            h += 1;
+            let iStart = h;
+            while (at(zLine, h) != 0 && at(zLine, h) != delim) {
+                if (at(zLine, h) == 0x5c && delim == 0x22 && at(zLine, h + 1) != 0) { h += 1; }
+                h += 1;
+            }
+            let z = from_(zLine[0 : h], iStart);
+            if (at(zLine, h) == delim) { h += 1; }
+            azArg.push(if (delim == 0x22) { resolveBackslashes(z) } else { z });
+        } else {
+            let iStart = h;
+            while (at(zLine, h) != 0 && !isSpace(at(zLine, h))) { h += 1; }
+            azArg.push(zLine[iStart : h]);
+            h += 1;
+        }
+    }
+    return azArg;
+}
+
+# If an input line begins with "." then invoke this routine to process that line.
+#
+# Return 1 on error, 2 to exit, and 0 otherwise.
+# C: do_meta_command
+pub safe func doMetaCommand(zLine: list[uint8], p0: ShellState): int {
+    let p = p0;
+    let azArg = tokens(zLine);
+
+    # Process the input line.
+    if (azArg.len() == 0) { return 0; }   # no tokens, no error
+    clearTempFile(p);
+    var zName = "";
+    let n = azArg[0].len();
+    for (c in aCommand) {
+        if (n >= c.1 && isPrefix(azArg[0], textBytes(c.0), n)) {
+            zName = c.0;
+            break;
+        }
+    }
+    let rc = runCommand(p, zName, azArg);
+    if ((rc & AT_ONCE) != 0) { return rc & 0xff; }
+    if (p.outCount != 0) {
+        p.outCount -= 1;
+        if (p.outCount == 0) { outputReset(p); }
+    }
+    p.bSafeMode = p.bSafeModePersist;
+    return rc;
+}
+
+# The part of do_meta_command that does what the command zName says.
+safe func runCommand(p: ShellState, zName: string, azArg: list[list[uint8]]): int {
+    match (zName) {
+        "auth" => { return authCommand(p, azArg); }
+        "backup" => { return backupCommand(p, azArg); }
+        "save" => { return backupCommand(p, azArg); }
+        "bail" => { return bailCommand(p, azArg); }
+        "binary" => { return binaryCommand(azArg); }
+        # The undocumented ".breakpoint" command causes a call to the no-op routine named test_breakpoint().
+        "breakpoint" => { return 0; }
+        "cd" => { return cdCommand(p, azArg); }
+        "changes" => { return changesCommand(p, azArg); }
+        "check" => { return checkCommand(p, azArg); }
+        "clone" => {
+            failIfSafeMode(p, "cannot run .clone in safe mode", []);
+            if (azArg.len() != 2) { return usageError(".clone FILENAME"); }
+            tryToClone(p, azArg[1]);
+            return 0;
+        }
+        "connection" => { return connectionCommand(p, azArg); }
+        "crnl" => { return crnlCommand(azArg); }
+        "databases" => { return databasesCommand(p); }
+        "dbconfig" => { return dbconfigCommand(p, azArg); }
+        "dbinfo" => { return shellDbinfoCommand(p, azArg); }
+        "dump" => { return dumpCommand(p, azArg); }
+        "echo" => { return echoCommand(p, azArg); }
+        "eqp" => { return eqpCommand(p, azArg); }
+        "exit" => {
+            if (azArg.len() > 1) {
+                let rc = integerValue(azArg[1]) & 0xffffffff;
+                if (rc != 0) { shellExit(rc); }
+            }
+            return 2;
+        }
+        "explain" => { return explainCommand(p, azArg); }
+        "filectrl" => { return filectrlCommand(p, azArg); }
+        "fullschema" => { return fullschemaCommand(p, azArg); }
+        "headers" => { return headersCommand(p, azArg); }
+        "help" => { return helpCommand(p, azArg); }
+        "import" => { return importCommand(p, azArg); }
+        "imposter" => { return imposterCommand(p, azArg); }
+        "intck" => { return intckCommand(p, azArg); }
+        "limits" => { return limitCommand(p, azArg); }
+        "lint" => {
+            openDb(p, 0);
+            lintDotCommand(p, azArg);
+            return 0;
+        }
+        "log" => { return logCommand(p, azArg); }
+        "mode" => { return modeCommand(p, azArg); }
+        "nonce" => { return nonceCommand(p, azArg); }
+        "nullvalue" => { return nullvalueCommand(p, azArg); }
+        "open" => { return openCommand(p, azArg); }
+        "output" => { return outputCommand(p, zName, azArg); }
+        "once" => { return outputCommand(p, zName, azArg); }
+        "excel" => { return outputCommand(p, zName, azArg); }
+        "parameter" => { return parameterCommand(p, azArg); }
+        "print" => { return printCommand(azArg); }
+        "progress" => { return progressCommand(p, azArg); }
+        "prompt" => { return promptCommand(p, azArg); }
+        "quit" => { return 2; }
+        "read" => { return readCommand(p, azArg); }
+        "restore" => { return restoreCommand(p, azArg); }
+        "scanstats" => { return scanstatsCommand(p, azArg); }
+        "schema" => { return schemaCommand(p, azArg); }
+        "selftest" => { return selftestCommand(p, azArg); }
+        "separator" => { return separatorCommand(p, azArg); }
+        "sha3sum" => { return sha3sumCommand(p, azArg); }
+        "shell" => { return systemCommand(p, azArg); }
+        "system" => { return systemCommand(p, azArg); }
+        "show" => { return showCommand(p, azArg); }
+        "stats" => { return statsCommand(p, azArg); }
+        "tables" => { return tablesCommand(p, true, azArg); }
+        "indices" => { return tablesCommand(p, false, azArg); }
+        "indexes" => { return tablesCommand(p, false, azArg); }
+        "testcase" => { return testcaseCommand(p, azArg); }
+        "testctrl" => { return testctrlCommand(p, azArg); }
+        "timeout" => { return timeoutCommand(p, azArg); }
+        "timer" => { return timerCommand(p, azArg); }
+        "trace" => { return traceCommand(p, azArg); }
+        # The traces of the code generator and the query planner, which only debug builds of C have
+        "selecttrace" => { return 0; }
+        "treetrace" => { return 0; }
+        "wheretrace" => { return 0; }
+        "version" => { return versionCommand(); }
+        "vfsinfo" => { return vfsinfoCommand(p, azArg); }
+        "vfslist" => { return vfslistCommand(p); }
+        "vfsname" => { return vfsnameCommand(p, azArg); }
+        "width" => { return widthCommand(p, azArg); }
+        _ => {
+            eputf("Error: unknown command or invalid arguments:  \"%s\". Enter \".help\" for help\n",
+                  [argT(azArg[0])]);
+            return 1;
+        }
+    }
+}
+
+# .nonce STRING
+safe func nonceCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    if (azArg.len() != 2) { return usageError(".nonce NONCE"); }
+    if (p.zNonce == None || p.zNonce != Some(azArg[1])) {
+        eputf("line %d: incorrect nonce: \"%s\"\n", [argI(p.lineno), argT(azArg[1])]);
+        shellExit(1);
+    }
+    p.bSafeMode = false;
+    # Return immediately to bypass the safe mode reset at the end of this procedure
+    return AT_ONCE;
+}
+
+# .read FILE
+safe func readCommand(p0: ShellState, azArg: list[list[uint8]]): int {
+    let p = p0;
+    let pInSaved = p.pIn;
+    let savedLineno = p.lineno;
+    failIfSafeMode(p, "cannot run .read in safe mode", []);
+    if (azArg.len() != 2) { return usageError(".read FILE"); }
+    let zFile = azArg[1];
+    p.pIn = if (at(zFile, 0) == 0x7c) { popen(from_(zFile, 1), false) } else { openChrSource(zFile) };
+    var rc = 1;
+    match (p.pIn) {
+        None => { eputf("Error: cannot open \"%s\"\n", [argT(zFile)]); }
+        Some(f0) => {
+            let f = f0;
+            rc = processInput(p);
+            f.close();
+        }
+    }
+    p.pIn = pInSaved;
+    p.lineno = savedLineno;
+    return rc;
+}
+
+# Line scan result and intermediate states (supporting scan resumption): the character that ends the lexeme the line
+# ends in, if any, with these flags.
+# C: QuickScanState
+const QSS_HasDark: int = 0x100;
+const QSS_EndingSemi: int = 0x200;
+const QSS_CharMask: int = 0xff;
+const QSS_ScanMask: int = 0x300;
+const QSS_Start: int = 0;
+
+# Scan line for classification to guide shell's handling. The scan is resumable for subsequent lines when prior return
+# values are passed as the 2nd argument.
+# C: quickscan
+safe func quickscan(z: list[uint8], qss0: int, pr0: Prompts): int {
+    let pr = pr0;
+    var qss = qss0;
+    var cWait = qss & QSS_CharMask;
+    let n = z.len();
+    var i = 0;
+    while (i < n) {
+        let c = z[i] as int;
+        i += 1;
+        if (cWait != 0) {
+            # In a comment, a string or a quoted name
+            if (c != cWait) { continue; }
+            if (cWait == 0x2a) {
+                if (at(z, i) != 0x2f) { continue; }
+                i += 1;
+            } else if (cWait != 0x5d && at(z, i) == cWait) {
+                # Swallow doubled end-delimiter.
+                i += 1;
+                continue;
+            }
+            cWait = 0;
+            pr.awaits([]);
+            qss = qss & QSS_ScanMask;
+            continue;
+        }
+        if (isSpace(c)) { continue; }
+        if (c == 0x2d && at(z, i) == 0x2d) {
+            while (i < n && z[i] != 0x0a as uint8) { i += 1; }
+            continue;
+        }
+        if (c == 0x3b) {
+            qss = qss | QSS_EndingSemi;
+            continue;
+        }
+        if (c == 0x2f && at(z, i) == 0x2a) {
+            i += 1;
+            cWait = 0x2a;
+            pr.awaits(textBytes("/*"));
+            qss = cWait | (qss & QSS_ScanMask);
+            continue;
+        }
+        if (c == 0x5b || c == 0x60 || c == 0x27 || c == 0x22) {
+            cWait = if (c == 0x5b) { 0x5d } else { c };
+            qss = QSS_HasDark | cWait;
+            pr.awaits([cWait as uint8]);
+            continue;
+        }
+        if (c == 0x28) { pr.parens(1); }
+        if (c == 0x29) { pr.parens(-1); }
+        qss = (qss & (bnot QSS_EndingSemi)) | QSS_HasDark;
+    }
+    return qss;
+}
+
+# Return TRUE if the line typed in is an SQL command terminator other than a semi-colon.  The SQL Server style "go"
+# command is understood as is the Oracle "/".
+# C: line_is_command_terminator
+func lineIsCommandTerminator(zLine: list[uint8]): bool {
+    var i = 0;
+    while (isSpace(at(zLine, i))) { i += 1; }
+    if (at(zLine, i) == 0x2f) {
+        i += 1;   # Oracle
+    } else if ((at(zLine, i) | 0x20) == 0x67 && (at(zLine, i + 1) | 0x20) == 0x6f) {
+        i += 2;   # SQL Server
+    } else {
+        return false;
+    }
+    let none = Prompts();
+    return quickscan(from_(zLine, i), QSS_Start, none) == QSS_Start;
+}
+
+# Return true if zSql is a complete SQL statement.  Return false if it ends in the middle of a string literal or C-style
+# comment.
+# C: line_is_complete
+func lineIsComplete(zSql: list[uint8]): bool {
+    let z = zSql + textBytes(";");
+    return complete(fromList(z), 0, z.len());
+}
+
+# This function is called after processing each line of SQL in the runOneSqlLine() function. Its purpose is to detect
+# scenarios where defensive mode should be automatically turned off. Specifically, when
+#
+#   1. The first line of input is "PRAGMA foreign_keys=OFF;",
+#   2. The second line of input is "BEGIN TRANSACTION;",
+#   3. The database is empty, and
+#   4. The shell is not running in --safe mode.
+#
+# The implementation uses the ShellState.eRestoreState to maintain state:
+#
+#    0: Have not seen any SQL.
+#    1: Have seen "PRAGMA foreign_keys=OFF;".
+#    2-6: Currently running .dump transaction. If the "2" bit is set, disable DEFENSIVE when done. If "4" is set,
+#         disable DQS_DDL.
+#    7: Nothing left to do. This function becomes a no-op.
+# C: doAutoDetectRestore
+safe func doAutoDetectRestore(p0: ShellState, zSql: list[uint8]): int {
+    let p = p0;
+    var rc = SQLITE_OK;
+    if (p.eRestoreState >= 7) { return rc; }
+    let db = p.conn();
+    if (p.eRestoreState == 0) {
+        p.eRestoreState = if (!p.bSafeMode && isText(zSql, "PRAGMA foreign_keys=OFF;")) { 1 } else { 7 };
+    } else if (p.eRestoreState == 1) {
+        var bIsDump = false;
+        if (isText(zSql, "BEGIN TRANSACTION;")) {
+            # Now check if the database is empty.
+            bIsDump = true;
+            let r = shellPrepare(db, textBytes("SELECT 1 FROM sqlite_schema LIMIT 1"));
+            if (r.0 == SQLITE_OK && stepOpt(r.1) == SQLITE_ROW) { bIsDump = false; }
+            rc = shellFinalize(db, r.0, r.1);
+        }
+        if (bIsDump && rc == SQLITE_OK) {
+            let rDefense = dbConfig(db, SQLITE_DBCONFIG_DEFENSIVE, -1);
+            let rDqsDdl = dbConfig(db, SQLITE_DBCONFIG_DQS_DDL, -1);
+            dbConfig(db, SQLITE_DBCONFIG_DEFENSIVE, 0);
+            dbConfig(db, SQLITE_DBCONFIG_DQS_DDL, 1);
+            p.eRestoreState = (if (rDefense.1) { 2 } else { 0 }) + (if (rDqsDdl.1) { 4 } else { 0 });
+        } else {
+            p.eRestoreState = 7;
+        }
+    } else if (getAutocommit(db)) {
+        if ((p.eRestoreState & 2) != 0) { dbConfig(db, SQLITE_DBCONFIG_DEFENSIVE, 1); }
+        if ((p.eRestoreState & 4) != 0) { dbConfig(db, SQLITE_DBCONFIG_DQS_DDL, 0); }
+        p.eRestoreState = 7;
+    }
+    return rc;
+}
+
+# Run a single line of SQL.  Return the number of errors.
+# C: runOneSqlLine
+safe func runOneSqlLine(p0: ShellState, zText: list[uint8], startline: int): int {
+    let p = p0;
+    openDb(p, 0);
+    let db = p.conn();
+    let zSql = if (p.hasFlag(SHFLG_Backslash)) { resolveBackslashes(zText) } else { zText };
+    if ((p.flgProgress & SHELL_PROGRESS_RESET) != 0) { p.nProgress = 0; }
+    let timer = p.timer;
+    timer.begin();
+    let r = shellExec(p, zSql);
+    timer.end();
+    if (r.0 != SQLITE_OK || r.1 != None) {
+        var zErrorType = "Error";
+        var zErrorTail: list[uint8] = [];
+        match (r.1) {
+            None => { zErrorTail = errMsg(db); }
+            Some(zErrMsg) => {
+                if (isPrefix(zErrMsg, textBytes("in prepare, "), 12)) {
+                    zErrorType = "Parse error";
+                    zErrorTail = from_(zErrMsg, 12);
+                } else if (isPrefix(zErrMsg, textBytes("stepping, "), 10)) {
+                    zErrorType = "Runtime error";
+                    zErrorTail = from_(zErrMsg, 10);
+                } else {
+                    zErrorTail = zErrMsg;
+                }
+            }
+        }
+        if (p.pIn != None || !p.pr.interactive) {
+            eputf("%s near line %d: %s\n", [argS(zErrorType), argI(startline), argT(zErrorTail)]);
+        } else {
+            eputf("%s: %s\n", [argS(zErrorType), argT(zErrorTail)]);
+        }
+        return 1;
+    }
+    if (p.hasFlag(SHFLG_CountChanges)) {
+        oputf("changes: %lld   total_changes: %lld\n", [argI(changes64(db)), argI(totalChanges64(db))]);
+    }
+    return if (doAutoDetectRestore(p, zSql) != SQLITE_OK) { 1 } else { 0 };
+}
+
+# C: echo_group_input
+pub safe func echoGroupInput(p: ShellState, zDo: list[uint8]): void {
+    if (p.hasFlag(SHFLG_Echo)) { oputf("%s\n", [argT(zDo)]); }
+}
+
+# Read input from p.pIn and process it.  If it is None then input is interactive - the user is typing it it.  Otherwise,
+# input is coming from a file or device.  A prompt is issued and history is saved only if input is interactive.  An
+# interrupt signal will cause this routine to exit immediately, unless input is interactive.
+#
+# Return the number of errors.
+# C: process_input
+pub safe func processInput(p0: ShellState): int {
+    let p = p0;
+    let pr = p.pr;
+    let bTyped = p.pIn == None && pr.interactive;
+    var zSql: list[uint8] = [];   # Accumulated SQL text
+    var errCnt = 0;               # Number of errors seen
+    var startline = 0;            # Line number for start of current input
+    var qss = QSS_Start;          # Accumulated line status (so far)
+    if (p.inputNesting == MAX_INPUT_NESTING) {
+        # This will be more informative in a later version.
+        eputf("Input nesting limit (%d) reached at line %d. Check recursion.\n",
+              [argI(MAX_INPUT_NESTING), argI(p.lineno)]);
+        return 1;
+    }
+    p.inputNesting += 1;
+    p.lineno = 0;
+    pr.reset();
+    while (errCnt == 0 || !p.bailOnError || bTyped) {
+        let out = p.out;
+        out.flush();
+        var zLine = match (oneInputLine(p.pIn, pr, zSql.len() > 0)) {
+            Some(z) => { z }
+            None => {
+                # End of input
+                if (bTyped) { oputz("\n"); }
+                break;
+            }
+        };
+        if (interruptCount() > 0) {
+            if (p.pIn != None) { break; }
+            clearInterrupts();
+        }
+        p.lineno += 1;
+        if ((qss & QSS_CharMask) == QSS_Start && lineIsCommandTerminator(zLine) && lineIsComplete(zSql)) {
+            zLine = textBytes(";");
+        }
+        qss = quickscan(zLine, qss, pr);
+        if ((qss & (bnot QSS_EndingSemi)) == QSS_Start && zSql.len() == 0) {
+            # Just swallow single-line whitespace
+            echoGroupInput(p, zLine);
+            qss = QSS_Start;
+            continue;
+        }
+        let c = at(zLine, 0);
+        if ((c == 0x2e || c == 0x23) && zSql.len() == 0) {
+            pr.reset();
+            echoGroupInput(p, zLine);
+            if (c == 0x2e) {
+                let rc = doMetaCommand(zLine, p);
+                if (rc == 2) { break; }   # exit requested
+                if (rc != 0) { errCnt += 1; }
+            }
+            qss = QSS_Start;
+            continue;
+        }
+
+        # No single-line dispositions remain; accumulate line(s).
+        if (zSql.len() == 0) {
+            var i = 0;
+            while (isSpace(at(zLine, i))) { i += 1; }
+            zSql = from_(zLine, i);
+            startline = p.lineno;
+        } else {
+            zSql.push(0x0a as uint8);
+            for (x in zLine) { zSql.push(x); }
+        }
+        if (zSql.len() > 0 && (qss & (bnot QSS_HasDark)) == QSS_EndingSemi
+            && complete(fromList(zSql), 0, zSql.len())) {
+            echoGroupInput(p, zSql);
+            errCnt += runOneSqlLine(p, zSql, startline);
+            pr.reset();
+            zSql = [];
+            if (p.outCount != 0) {
+                outputReset(p);
+                p.outCount = 0;
+            } else {
+                clearTempFile(p);
+            }
+            p.bSafeMode = p.bSafeModePersist;
+            qss = QSS_Start;
+        } else if (zSql.len() > 0 && (qss & (bnot QSS_EndingSemi)) == QSS_Start) {
+            echoGroupInput(p, zSql);
+            zSql = [];
+            qss = QSS_Start;
+        }
+    }
+    if (zSql.len() > 0) {
+        # This may be incomplete. Let the SQL parser deal with that.
+        echoGroupInput(p, zSql);
+        errCnt += runOneSqlLine(p, zSql, startline);
+        pr.reset();
+    }
+    p.inputNesting -= 1;
+    return if (errCnt > 0) { 1 } else { 0 };
+}
+
+# Return a pathname which is the user's home directory.  A None return indicates an error of some kind.
+# C: find_home_dir, with the part of getpwuid that reads /etc/passwd
+safe func findHomeDir(): Option[list[uint8]] {
+    match (fopen(textBytes("/etc/passwd"), false)) {
+        Some(f0) => {
+            let f = f0;
+            let uid = sysGetuid();
+            while (true) {
+                match (f.gets(1000)) {
+                    Some(zLine) => {
+                        # name:password:uid:gid:gecos:directory:shell
+                        var az: list[list[uint8]] = [];
+                        var i = 0;
+                        for (j in 0..zLine.len()) {
+                            if (zLine[j] == 0x3a as uint8) {
+                                az.push(zLine[i : j]);
+                                i = j + 1;
+                            }
+                        }
+                        if (az.len() >= 6 && at(az[2], 0) >= 0x30 && at(az[2], 0) <= 0x39 && atoiOf(az[2]) == uid) {
+                            f.close();
+                            return Some(az[5]);
+                        }
+                    }
+                    None => { break; }
+                }
+            }
+            f.close();
+        }
+        None => {}
+    }
+    return sysGetenv("HOME");
+}
+
+# On non-Windows platforms, look for $XDG_CONFIG_HOME. If ${XDG_CONFIG_HOME}/sqlite3/sqliterc is found, return the path
+# to it, else return None.
+# C: find_xdg_config
+safe func findXdgConfig(): Option[list[uint8]] {
+    match (sysGetenv("XDG_CONFIG_HOME")) {
+        Some(zXdgHome) => {
+            let zConfig = format("%s/sqlite3/sqliterc", [argT(zXdgHome)]);
+            return if (sysAccess(zConfig, F_OK) == 0) { Some(zConfig) } else { None };
+        }
+        None => { return None; }
+    }
+}
+
+# Read input from the file given by sqliterc_override.  Or if that parameter is None, take input from the first of
+# find_xdg_config() or ~/.sqliterc which is found.
+# C: process_sqliterc
+pub safe func processSqliterc(p0: ShellState, sqlitercOverride: Option[list[uint8]]): void {
+    let p = p0;
+    let pInSaved = p.pIn;
+    let savedLineno = p.lineno;
+    let pName = if (sqlitercOverride != None) { sqlitercOverride } else { findXdgConfig() };
+    let sqliterc = match (pName) {
+        Some(z) => { z }
+        None => {
+            match (findHomeDir()) {
+                Some(z) => { format("%s/.sqliterc", [argT(z)]) }
+                None => {
+                    eputz("-- warning: cannot find home directory; cannot read ~/.sqliterc\n");
+                    return;
+                }
+            }
+        }
+    };
+    p.pIn = fopen(sqliterc, false);
+    match (p.pIn) {
+        Some(f0) => {
+            let f = f0;
+            if (p.pr.interactive) { eputf("-- Loading resources from %s\n", [argT(sqliterc)]); }
+            if (processInput(p) != 0 && p.bailOnError) { shellExit(1); }
+            f.close();
+        }
+        None => {
+            if (sqlitercOverride != None) {
+                eputf("cannot open: \"%s\"\n", [argT(sqliterc)]);
+                if (p.bailOnError) { shellExit(1); }
+            }
+        }
+    }
+    p.pIn = pInSaved;
+    p.lineno = savedLineno;
+}

@@ -1,0 +1,360 @@
+@mode(host.native)
+
+# sqlite.os.localtime: the local time on unix, which C gets from the C library's localtime_r. It is not a port of
+# SQLite code: it does what the C library (glibc) does, by the files of the time zone database (RFC 8536, TZif) and the
+# rules of POSIX for the variable TZ.
+#
+# The zone is that of TZ, or of /etc/localtime if it is not set. TZ is the name of a file under TZDIR or
+# /usr/share/zoneinfo, or else a rule such as "EST5EDT,M3.2.0,M11.1.0"; UTC is used if it is neither. As with
+# localtime_r, the zone is found once, the first time that it is needed. (Leap seconds are not counted: the files that
+# systems use have none.)
+
+from sqlite.os.os import (Tm);
+from sqlite.os.unixsys import (O_CLOEXEC, O_RDONLY, sysClose, sysGetenv, sysOpen, sysRead);
+from sqlite.util.bytes import (ByteBuf, textBytes);
+
+const SECS_PER_DAY: int = 86400;
+
+# No zone file is larger than this.
+const ZONE_FILE_MAX: int = 0x40000;
+
+# When the clocks change in a year: "Mm.n.d", "Jn" or "n" in POSIX's rules, and the time of the day.
+class ChangeRule {
+    pub var type_: int = 0;              # 'M', 'J', or 0
+    pub var m: int = 0;                  # Month of an M rule
+    pub var n: int = 0;                  # Week of an M rule
+    pub var d: int = 0;                  # Weekday of an M rule, or the day of another
+    pub var secs: int = 7200;            # Time of the day
+
+    pub new() {}
+
+    # The time of the change in the year y, the clocks being offset seconds ahead of UTC before it.
+    # C: glibc's compute_change
+    pub func at(y: int, offset: int): int {
+        let bLeap = isLeap(y);
+        var t = daysTo(y, 1, 1) * SECS_PER_DAY;
+        if (this.type_ == 0x4a) {
+            # Day n, 1 to 365, February 29 not being counted
+            t += (this.d - 1 + (if (this.d >= 60 && bLeap) { 1 } else { 0 })) * SECS_PER_DAY;
+        } else if (this.type_ == 0) {
+            t += this.d * SECS_PER_DAY;
+        } else {
+            # The n-th weekday d of month m, the last one if n is 5
+            let iFirst = daysTo(y, this.m, 1);
+            let nLen = (if (this.m == 12) { daysTo(y + 1, 1, 1) } else { daysTo(y, this.m + 1, 1) }) - iFirst;
+            var k = modulo(this.d - modulo(iFirst + 4, 7), 7);      # (1970-01-01 was a Thursday)
+            for (i in 1..this.n) {
+                if (k + 7 >= nLen) { break; }
+                k += 7;
+            }
+            t = (iFirst + k) * SECS_PER_DAY;
+        }
+        return t - offset + this.secs;
+    }
+}
+
+# A time zone.
+class Zone {
+    pub var aAt: list[int] = [];         # When the offset changes
+    pub var aType: list[int] = [];       # The type of local time from then on
+    pub var aOffset: list[int] = [];     # For each type: seconds ahead of UTC
+    pub var aDst: list[bool] = [];       # For each type: if it is daylight saving time
+    # The rule for the time after the last change, if any
+    pub var hasRule: bool = false;
+    pub var std: int = 0;                # Seconds ahead of UTC
+    pub var dst: int = 0;                # The same in summer
+    pub var hasDst: bool = false;
+    pub var start: ChangeRule;
+    pub var end: ChangeRule;
+
+    pub new() {
+        this.start = ChangeRule();
+        this.end = ChangeRule();
+    }
+
+    # Seconds that the local time is ahead of UTC at the time t.
+    pub safe func offset(t: int): int {
+        let n = this.aAt.len();
+        if (n > 0 && t < this.aAt[0] || n == 0 && this.aOffset.len() > 0) {
+            # Before the first change it is the first standard time
+            for (i in 0..this.aDst.len()) { if (!this.aDst[i]) { return this.aOffset[i]; } }
+            return this.aOffset[0];
+        }
+        if (n > 0 && (t < this.aAt[n - 1] || !this.hasRule)) {
+            var lo = 0;
+            var hi = n;
+            while (hi - lo > 1) {
+                let mid = (lo + hi) / 2;
+                if (this.aAt[mid] <= t) { lo = mid; } else { hi = mid; }
+            }
+            return this.aOffset[this.aType[lo]];
+        }
+        if (!this.hasDst) { return this.std; }
+        let y = civil(floorDiv(t, SECS_PER_DAY)).tm_year + 1900;
+        let iStart = this.start.at(y, this.std);
+        let iEnd = this.end.at(y, this.dst);
+        let bDst = if (iStart > iEnd) { t < iEnd || t >= iStart } else { t >= iStart && t < iEnd };
+        return if (bDst) { this.dst } else { this.std };
+    }
+}
+
+func floorDiv(a: int, b: int): int { return (a - modulo(a, b)) / b; }
+
+func modulo(a: int, b: int): int { return ((a % b) + b) % b; }
+
+func isLeap(y: int): bool { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
+
+# Days from 1970-01-01 to a date.
+func daysTo(y0: int, m: int, d: int): int {
+    let y = if (m <= 2) { y0 - 1 } else { y0 };
+    let era = floorDiv(y, 400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if (m > 2) { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+# The date that is so many days after 1970-01-01.
+safe func civil(nDay: int): Tm {
+    let z = nDay + 719468;
+    let era = floorDiv(z, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 };
+    let tm = Tm();
+    tm.tm_mday = doy - (153 * mp + 2) / 5 + 1;
+    tm.tm_mon = m - 1;
+    tm.tm_year = yoe + era * 400 + (if (m <= 2) { 1 } else { 0 }) - 1900;
+    return tm;
+}
+
+# ---- Rules of POSIX
+
+# Reads the text of a rule. bOk is false once it is none.
+class RuleReader {
+    var z: list[uint8];
+    var i: int = 0;
+    pub var bOk: bool = true;
+
+    pub new(z: list[uint8]) { this.z = z[0 : z.len()]; }
+
+    pub func peek(): int { return if (this.i < this.z.len()) { this.z[this.i] as int } else { 0 }; }
+
+    # Skips c if it is next.
+    pub modifier func skip(c: int): bool {
+        if (this.peek() != c) { return false; }
+        this.i += 1;
+        return true;
+    }
+
+    # Skips the name of a zone: three letters or more, or anything in angle brackets.
+    pub modifier func name(): void {
+        var n = 0;
+        if (this.skip(0x3c)) {
+            while (this.peek() != 0 && this.peek() != 0x3e) {
+                this.i += 1;
+                n += 1;
+            }
+            if (!this.skip(0x3e)) { this.bOk = false; }
+        } else {
+            while ((this.peek() | 0x20) >= 0x61 && (this.peek() | 0x20) <= 0x7a) {
+                this.i += 1;
+                n += 1;
+            }
+        }
+        if (n < 3) { this.bOk = false; }
+    }
+
+    pub modifier func number(): int {
+        var v = 0;
+        var n = 0;
+        while (this.peek() >= 0x30 && this.peek() <= 0x39 && n < 5) {
+            v = v * 10 + this.peek() - 0x30;
+            this.i += 1;
+            n += 1;
+        }
+        if (n == 0) { this.bOk = false; }
+        return v;
+    }
+
+    # "[+-]hh[:mm[:ss]]" in seconds
+    pub modifier func time(): int {
+        let bNeg = this.skip(0x2d);
+        if (!bNeg) { this.skip(0x2b); }
+        var v = this.number() * 3600;
+        if (this.skip(0x3a)) {
+            v += this.number() * 60;
+            if (this.skip(0x3a)) { v += this.number(); }
+        }
+        return if (bNeg) { -v } else { v };
+    }
+
+    # ",date[/time]"
+    pub safe modifier func change(): ChangeRule {
+        let r = ChangeRule();
+        if (!this.skip(0x2c)) { this.bOk = false; }
+        if (this.skip(0x4d)) {
+            r.type_ = 0x4d;
+            r.m = this.number();
+            if (!this.skip(0x2e)) { this.bOk = false; }
+            r.n = this.number();
+            if (!this.skip(0x2e)) { this.bOk = false; }
+            r.d = this.number();
+            if (r.m < 1 || r.m > 12 || r.n < 1 || r.n > 5 || r.d > 6) { this.bOk = false; }
+        } else {
+            if (this.skip(0x4a)) { r.type_ = 0x4a; }
+            r.d = this.number();
+            if (r.d > 365 || (r.type_ == 0x4a && r.d == 0)) { this.bOk = false; }
+        }
+        if (this.skip(0x2f)) { r.secs = this.time(); }
+        return r;
+    }
+}
+
+# Gives the zone the rule z, such as "CET-1CEST,M3.5.0,M10.5.0/3". False, with the zone as it was, if it is none.
+safe func setRule(pZone0: Zone, z: list[uint8]): bool {
+    let pZone = pZone0;
+    let r = RuleReader(z);
+    r.name();
+    let std = -r.time();
+    if (!r.bOk) { return false; }
+    pZone.std = std;
+    pZone.hasRule = true;
+    if (r.peek() == 0) { return true; }
+    r.name();
+    let dst = if (r.peek() == 0 || r.peek() == 0x2c) { std + 3600 } else { -r.time() };
+    # (Without dates the rule is that of the United States)
+    let rDates = if (r.peek() == 0) { RuleReader(textBytes(",M3.2.0,M11.1.0")) } else { r };
+    let start = rDates.change();
+    let end = rDates.change();
+    if (!r.bOk || !rDates.bOk || rDates.peek() != 0) { return true; }
+    pZone.dst = dst;
+    pZone.start = start;
+    pZone.end = end;
+    pZone.hasDst = true;
+    return true;
+}
+
+# ---- The files of the time zone database
+
+# The number that the n bytes at i are, the most significant first.
+func numberAt(a: ByteBuf, i: int, n: int): int {
+    var v = 0;
+    for (k in 0..n) { v = v << 8 | (a.d[i + k] as int); }
+    let nBits = 8 * n;
+    return if (nBits < 64 && v >> (nBits - 1) != 0) { v - (1 << nBits) } else { v };
+}
+
+# The zone in the file zFile, None if it is not a file of the database.
+safe func readZone(zFile: list[uint8]): Option[Zone] {
+    let fd = sysOpen(zFile, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { return None; }
+    let a = ByteBuf(ZONE_FILE_MAX);
+    var n = 0;
+    while (n < ZONE_FILE_MAX) {
+        let got = sysRead(fd, a, n, ZONE_FILE_MAX - n);
+        if (got <= 0) { break; }
+        n += got;
+    }
+    sysClose(fd);
+    # The data has two parts, the first one with times of 32 bits, for old programs. In version 1 it is the only one.
+    var i = 0;
+    var szTime = 4;
+    while (true) {
+        if (i + 44 > n || a.d[i : i + 4] != textBytes("TZif")) { return None; }
+        let nUt = numberAt(a, i + 20, 4);
+        let nStd = numberAt(a, i + 24, 4);
+        let nLeap = numberAt(a, i + 28, 4);
+        let nTime = numberAt(a, i + 32, 4);
+        let nType = numberAt(a, i + 36, 4);
+        let nChar = numberAt(a, i + 40, 4);
+        for (x in [nUt, nStd, nLeap, nTime, nChar]) { if (x < 0 || x > n) { return None; } }
+        let bVersion1 = a.d[i + 4] == 0;
+        let iTimes = i + 44;
+        let iTypes = iTimes + nTime * szTime;
+        let iInfo = iTypes + nTime;
+        let iEnd = iInfo + nType * 6 + nChar + nLeap * (szTime + 4) + nStd + nUt;
+        if (nType < 1 || nType > 256 || iEnd > n) { return None; }
+        if (szTime == 4 && !bVersion1) {
+            i = iEnd;
+            szTime = 8;
+            continue;
+        }
+        let pZone = Zone();
+        for (k in 0..nTime) {
+            pZone.aAt.push(numberAt(a, iTimes + k * szTime, szTime));
+            let iType = a.d[iTypes + k] as int;
+            if (iType >= nType) { return None; }
+            pZone.aType.push(iType);
+        }
+        for (k in 0..nType) {
+            pZone.aOffset.push(numberAt(a, iInfo + 6 * k, 4));
+            pZone.aDst.push(a.d[iInfo + 6 * k + 4] != 0);
+        }
+        if (szTime == 8 && iEnd < n) {
+            # The rule for later times is a line of its own at the end
+            var j = iEnd + 1;
+            while (j < n && a.d[j] != 0x0a as uint8) { j += 1; }
+            if (j > iEnd + 1) { setRule(pZone, a.d[iEnd + 1 : j]); }
+        }
+        return Some(pZone);
+    }
+    return None;
+}
+
+# The zone of the environment.
+safe func findZone(): Zone {
+    match (sysGetenv("TZ")) {
+        None => {
+            match (readZone(textBytes("/etc/localtime"))) {
+                Some(p) => { return p; }
+                None => { return Zone(); }
+            }
+        }
+        Some(zTz) => {
+            let nSkip = if (zTz.len() > 0 && zTz[0] == 0x3a as uint8) { 1 } else { 0 };
+            let z: list[uint8] = zTz[nSkip : zTz.len()];
+            if (z.len() == 0) { return Zone(); }
+            var zFile: list[uint8] = [];
+            if (z[0] != 0x2f as uint8) {
+                match (sysGetenv("TZDIR")) {
+                    Some(d) => { zFile = d + textBytes("/"); }
+                    None => { zFile = textBytes("/usr/share/zoneinfo/"); }
+                }
+            }
+            zFile = zFile + z;
+            match (readZone(zFile)) {
+                Some(p) => { return p; }
+                None => {}
+            }
+            let pZone = Zone();
+            setRule(pZone, z);
+            return pZone;
+        }
+    }
+}
+
+var gZone: list[Zone] = [];
+var gZoneLock: Mutex[int] = Mutex.new(0);
+
+# The zone, which does not change once it is found.
+safe func zone(): Zone {
+    let lock: Mutex[int] = gZoneLock;
+    let guard = lock.lock();
+    defer guard.release();
+    if (gZone.len() == 0) { gZone.push(findZone()); }
+    return gZone[0];
+}
+
+# The local time t seconds after 1970-01-01 00:00:00 UTC.
+# C: localtime_r
+pub safe func unixLocaltime(t: int): Option[Tm] {
+    let x = t + zone().offset(t);
+    let nSec = modulo(x, SECS_PER_DAY);
+    let tm = civil(floorDiv(x, SECS_PER_DAY));
+    tm.tm_hour = nSec / 3600;
+    tm.tm_min = nSec / 60 % 60;
+    tm.tm_sec = nSec % 60;
+    return Some(tm);
+}

@@ -24,6 +24,7 @@ Requests the port needs from the loup and helios projects. Each is filed as a Li
 | B14 | loup | (bug) | not filed yet (2026-12-24): the runtime for the C library counts the references to lists and dicts without atomic instructions (`(*rc)++` in `hosted_managed_runtime.c`; loup's roadmap has it as RR-S5 item 1), so threads that read the same list free it too early. The libOS runtime is right. The port turns its threads off on that runtime (decision 0016) |
 | B15 | loup | (bug) | not filed yet (2026-12-24): with `--runtime libos`, `core.math`'s `ceil(-0.4)`, `trunc(-0.4)` and `floor(-0.0)` give 0.0, not -0.0 as on the C library's; `sqlite.funcs.math` puts the sign back |
 | B16 | loup | (bug) | not filed yet (2026-12-24): natively, calling `lock()` on a module variable declared `Mutex[int]` does not lower (E_OWN_UNKNOWN_TYPE); a local with a declared type (`let lock: Mutex[int] = gLock;`) does |
+| B17 | loup | (bug) | not filed yet (2026-12-24): a circle of imports longer than two or three modules is not reported (`sqlite.db` → `sqlite.os.os` → `sqlite.mem.malloc` → `sqlite.db`). The modules on it and behind it drop out of loup-llvm's order, so functions of one name in two of them are merged and calls go to the wrong one, or a call to `name__M<n>` does not lower. `scripts/check-cycles.py` looks for such circles |
 | H1 | helios | wi_DYJ4MCGNPEAD | filed 2026-12-13 as ak_X63220X6F19A; **accepted** |
 
 ## Loup's answer (2026-12-13, thread msg_9JDZMN01JEYP in #loup/coordination)

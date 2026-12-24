@@ -1,0 +1,794 @@
+@mode(host.native)
+
+# Port of ext/intck/sqlite3intck.c (SQLite 3.46.0), an incremental integrity check: it looks at a database entry by
+# entry, so that the caller can stop, let other connections write, and go on.
+#
+# Usage:
+#
+#     let (rc, p) = intckOpen(db, textBytes("main"));
+#     while (p.step() == SQLITE_OK) { match (p.message()) { Some(zMsg) => { ... } None => {} } }
+#     let (rc, zErr) = p.error();
+#     p.close();
+#
+# What it checks is that every entry of a table has its entries in the indexes of the table, and that no index has an
+# entry more. Each object is checked by one SQL statement, which another, much longer one makes.
+#
+# The handle is an Intck object, whose methods are the interface's functions.
+
+from sqlite.api.main import (dbErrCode);
+from sqlite.compile.prepare import (PrepareOut, errMsg, prepareV2);
+from sqlite.consts import (SQLITE_CORRUPT, SQLITE_DONE, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (scalar);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindText, bindValue, columnInt, columnName, columnText, columnType, columnValue,
+                                 resultNull, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# C: struct sqlite3_intck
+pub class Intck {
+    pub var db: Sqlite3;
+    pub var zDb: list[uint8] = [];                   # Copy of zDb parameter to _open()
+    pub var zObj: Option[list[uint8]] = None;        # Current object. Or NULL.
+    pub var pCheck: Option[Vdbe] = None;             # Current check statement
+    pub var zKey: Option[list[uint8]] = None;        # Where to go on in the current object
+    pub var nKeyVal: int = 0;                        # Number of values that make a key
+    pub var zMessage: Option[list[uint8]] = None;
+    pub var bCorruptSchema: bool = false;
+    pub var rc: int = SQLITE_OK;                     # Error code
+    pub var zErr: Option[list[uint8]] = None;        # Error message
+
+    pub new(db: Sqlite3, zDb: list[uint8]) {
+        this.db = db;
+        this.zDb = zDb;
+    }
+
+    pub modifier func close(): void { safe { intckClose(this); } }
+    pub modifier func step(): int {
+        safe { intckStepHandle(this); }
+        return this.rc;
+    }
+    pub modifier func message(): Option[list[uint8]] {
+        var z: Option[list[uint8]] = None;
+        safe { z = intckMessage(this); }
+        return z;
+    }
+    pub modifier func unlock(): int {
+        safe { intckUnlock(this); }
+        return this.rc;
+    }
+    # C: sqlite3_intck_error
+    pub func error(): (int, Option[list[uint8]]) {
+        return (if (this.rc == SQLITE_DONE) { SQLITE_OK } else { this.rc }, this.zErr);
+    }
+    pub modifier func testSql(zObj: Option[list[uint8]]): Option[list[uint8]] {
+        var z: Option[list[uint8]] = None;
+        safe { z = intckTestSql(this, zObj); }
+        return z;
+    }
+}
+
+# Some error has occurred while using database p->db. Save the error message and error code currently held by the
+# database handle in p->rc and p->zErr.
+# C: intckSaveErrmsg
+safe func intckSaveErrmsg(p0: Intck): void {
+    let p = p0;
+    p.rc = dbErrCode(p.db);
+    p.zErr = Some(errMsg(p.db));
+}
+
+# If the handle passed as the first argument already contains an error code, this function returns NULL and leaves the
+# error code and message unchanged. Otherwise it prepares zSql, and stores an error in the handle.
+# C: intckPrepare
+safe func intckPrepare(p0: Intck, zSql: Option[list[uint8]]): Option[Vdbe] {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return None; }
+    match (zSql) {
+        Some(z) => {
+            let pOut = PrepareOut();
+            p.rc = prepareV2(p.db, fromList(z), 0, -1, pOut);
+            if (p.rc != SQLITE_OK) { intckSaveErrmsg(p); }
+            return pOut.pStmt;
+        }
+        None => { return None; }
+    }
+}
+
+# C: intckPrepareFmt
+safe func intckPrepareFmt(p0: Intck, zFmt: string, args: list[PrintfArg]): Option[Vdbe] {
+    let p = p0;
+    return intckPrepare(p, intckMprintf(p, zFmt, args));
+}
+
+# Finalize SQL statement pStmt. If an error occurs and the handle passed as the first argument does not already contain
+# an error, store the error in the handle.
+# C: intckFinalize
+safe func intckFinalize(p: Intck, pStmt: Option[Vdbe]): void {
+    let rc = finalize(pStmt);
+    if (p.rc == SQLITE_OK && rc != SQLITE_OK) { intckSaveErrmsg(p); }
+}
+
+# If there is already an error in handle p, return it. Otherwise, step the statement.
+# C: intckStep
+safe func intckStep(p: Intck, pStmt: Option[Vdbe]): int {
+    if (p.rc != SQLITE_OK) { return p.rc; }
+    match (pStmt) {
+        Some(q) => { return step(q); }
+        None => { return SQLITE_DONE; }
+    }
+}
+
+# Execute SQL statement zSql. There is no way to obtain any results returned by the statement. This function uses the
+# sqlite3_intck error code convention.
+# C: intckExec
+safe func intckExec(p: Intck, zSql: string): void {
+    let pStmt = intckPrepare(p, Some(textBytes(zSql)));
+    intckStep(p, pStmt);
+    intckFinalize(p, pStmt);
+}
+
+# A wrapper around sqlite3_mprintf() that uses the sqlite3_intck error code convention.
+# C: intckMprintf
+safe func intckMprintf(p0: Intck, zFmt: string, args: list[PrintfArg]): Option[list[uint8]] {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return None; }
+    let z = mprintf(zFmt, args);
+    if (z == None) { p.rc = SQLITE_NOMEM; }
+    return z;
+}
+
+# Column iCol of the first row of pStmt, if there is one.
+safe func firstText(p: Intck, pStmt: Option[Vdbe]): Option[list[uint8]] {
+    if (p.rc != SQLITE_OK) { return None; }
+    match (pStmt) {
+        Some(q) => { return if (step(q) == SQLITE_ROW) { columnText(q, 0) } else { None }; }
+        None => { return None; }
+    }
+}
+
+# This is used by sqlite3_intck_unlock() to save the vector key value required to restart the current pCheck query as a
+# nul-terminated string in p->zKey.
+# C: intckSaveKey
+safe func intckSaveKey(p0: Intck, pCheck: Vdbe): void {
+    let p = p0;
+    var zSql: Option[list[uint8]] = None;
+    let pXinfo = intckPrepareFmt(p,
+        "SELECT group_concat(desc, '') FROM %Q.sqlite_schema s, pragma_index_xinfo(%Q, %Q) " +
+        "WHERE s.type='index' AND s.name=%Q",
+        [PrintfArg.Text(p.zDb), textArg(p.zObj), PrintfArg.Text(p.zDb), textArg(p.zObj)]);
+    match (firstText(p, pXinfo)) {
+        None => {
+            # Object is a table, not an index. This is the easy case,as there are no DESC columns or NULL values in a
+            # primary key.
+            var zSep = "SELECT '(' || ";
+            for (ii in 0..p.nKeyVal) {
+                zSql = intckMprintf(p, "%z%squote(?)", [textArg(zSql), PrintfArg.Text(textBytes(zSep))]);
+                zSep = " || ', ' || ";
+            }
+            zSql = intckMprintf(p, "%z || ')'", [textArg(zSql)]);
+        }
+        Some(zDir) => {
+            # Object is an index.
+            var ii = p.nKeyVal;
+            while (ii > 0) {
+                let bLastIsDesc = at(zDir, ii - 1) == 0x31;
+                let bLastIsNull = columnType(pCheck, ii) == SQLITE_NULL;
+                if (!bLastIsNull || !bLastIsDesc) {
+                    let zRow = keyCondition(p, pCheck, ii, bLastIsDesc, bLastIsNull);
+                    zSql = intckMprintf(p, "%z%s(quote( %z ) )",
+                                        [textArg(zSql),
+                                         PrintfArg.Text(textBytes(if (zSql == None) { "VALUES" } else { ",\n      " })),
+                                         textArg(zRow)]);
+                }
+                ii -= 1;
+            }
+            zSql = intckMprintf(p, "WITH wc(q) AS (\n%z\n)" +
+                                   "SELECT 'VALUES' || group_concat('(' || q || ')', ',\n      ') FROM wc",
+                                [textArg(zSql)]);
+        }
+    }
+
+    let pStmt = intckPrepare(p, zSql);
+    match (pStmt) {
+        Some(q) => {
+            for (ii in 0..p.nKeyVal) { bindValue(q, ii + 1, columnValue(pCheck, ii + 1)); }
+            p.zKey = firstText(p, pStmt);
+            intckFinalize(p, pStmt);
+        }
+        None => {}
+    }
+    intckFinalize(p, pXinfo);
+}
+
+# The WHERE clause, as an SQL expression, for the entries that agree with the current one in the first ii-1 columns and
+# come after it in column ii. Part of intckSaveKey in C.
+safe func keyCondition(p: Intck, pCheck: Vdbe, ii: int, bDesc: bool, bNull: bool): Option[list[uint8]] {
+    let zLast = textArg(columnName(pCheck, ii));
+    var zWhere = if (bNull) {
+        intckMprintf(p, "'%s IS NOT NULL'", [zLast])
+    } else {
+        intckMprintf(p, "'%s %s ' || quote(?%d)",
+                     [zLast, PrintfArg.Text(textBytes(if (bDesc) { "<" } else { ">" })), PrintfArg.Int(ii)])
+    };
+    if (ii > 1) {
+        var zLhs: Option[list[uint8]] = None;
+        var zRhs: Option[list[uint8]] = None;
+        for (jj in 0..ii - 1) {
+            let bFirst = jj == 0;
+            zLhs = intckMprintf(p, "%z%s%s", [textArg(zLhs), PrintfArg.Text(textBytes(if (bFirst) { "" } else { "," })),
+                                              textArg(columnName(pCheck, jj + 1))]);
+            zRhs = intckMprintf(p, "%z%squote(?%d)",
+                                [textArg(zRhs), PrintfArg.Text(textBytes(if (bFirst) { "" } else { " || ',' || " })),
+                                 PrintfArg.Int(jj + 1)]);
+        }
+        zWhere = intckMprintf(p, "'(%z) IS (' || %z || ') AND ' || %z",
+                              [textArg(zLhs), textArg(zRhs), textArg(zWhere)]);
+    }
+    return intckMprintf(p, "'WHERE ' || %z", [textArg(zWhere)]);
+}
+
+# Find the next database object (table or index) to check. If successful, set sqlite3_intck.zObj to point to a
+# nul-terminated buffer containing the object's name before returning.
+# C: intckFindObject
+safe func intckFindObject(p0: Intck): void {
+    let p = p0;
+    let zPrev = p.zObj;
+    p.zObj = None;
+    let pStmt = intckPrepareFmt(p,
+        "WITH tables(table_name) AS (" +
+        "  SELECT name" +
+        "  FROM %Q.sqlite_schema WHERE (type='table' OR type='index') AND rootpage" +
+        "  UNION ALL " +
+        "  SELECT 'sqlite_schema'" +
+        ")" +
+        "SELECT table_name FROM tables " +
+        "WHERE ?1 IS NULL OR table_name%s?1 " +
+        "ORDER BY 1",
+        [PrintfArg.Text(p.zDb), PrintfArg.Text(textBytes(if (p.zKey != None) { ">=" } else { ">" }))]);
+    match (pStmt) {
+        Some(q) => {
+            match (zPrev) {
+                Some(z) => { bindText(q, 1, z); }
+                None => {}
+            }
+            p.zObj = firstText(p, pStmt);
+        }
+        None => {}
+    }
+    intckFinalize(p, pStmt);
+
+    # If this is a new object, ensure the previous key value is cleared.
+    if (!sameName(p.zObj, zPrev)) { p.zKey = None; }
+}
+
+func sameName(a: Option[list[uint8]], b: Option[list[uint8]]): bool {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => { return strICmp(x, y) == 0; }
+                None => { return false; }
+            }
+        }
+        None => { return b == None; }
+    }
+}
+
+# The byte z[i], 0 after the last one.
+func at(z: list[uint8], i: int): int { return if (i < z.len()) { z[i] as int } else { 0 }; }
+
+func isLetter(c: int): bool { return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a); }
+
+# Return the size in bytes of the first token in nul-terminated buffer z. For the purposes of this call, a token is
+# either:
+#
+#    *  a quoted SQL string,
+#    *  a contiguous series of ascii alphabet characters, or
+#    *  any other single byte.
+#
+# (C runs past the end of the text in a string that is not closed, which the schema cannot hold; here it ends there.)
+# C: intckGetToken
+func intckGetToken(z: list[uint8], iOff: int): int {
+    let c = at(z, iOff);
+    var i = iOff + 1;
+    if (c == 0x27 || c == 0x22 || c == 0x60) {
+        while (i < z.len()) {
+            if (at(z, i) == c) {
+                i += 1;
+                if (at(z, i) != c) { break; }
+            }
+            i += 1;
+        }
+    } else if (c == 0x5b) {
+        while (true) {
+            let d = at(z, i);
+            i += 1;
+            if (d == 0x5d || at(z, i) == 0) { break; }
+        }
+    } else if (isLetter(c)) {
+        while (isLetter(at(z, i))) { i += 1; }
+    }
+    return i - iOff;
+}
+
+# Return true if argument c is an ascii whitespace character.
+# C: intckIsSpace
+func intckIsSpace(c: int): bool { return c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d; }
+
+# Whether the n bytes of z at i are the word zWord.
+func isWord(z: list[uint8], i: int, n: int, zWord: string): bool {
+    return n == zWord.len() && strNICmp(z[i : i + n], textBytes(zWord), n) == 0;
+}
+
+# Argument z points to the text of a CREATE INDEX statement. This function identifies the part of the text that contains
+# either the index WHERE clause (if iCol<0) or the iCol'th column of the index.
+#
+# If (iCol<0), the identified fragment does not include the "WHERE" keyword, only the expression that follows it. If
+# (iCol>=0) then the identified fragment does not include any trailing sort-order keywords - "ASC" or "DESC".
+#
+# If the CREATE INDEX statement does not contain the requested field or clause, NULL is returned.
+# C: intckParseCreateIndex
+func intckParseCreateIndex(z: list[uint8], iCol: int): Option[list[uint8]] {
+    var iOff = 0;
+    var iThisCol = 0;
+    var iRet = -1;    # Start of what is returned
+    var nRet = 0;
+    var iEndOfCol = 0;
+
+    # Skip forward until the first "(" token
+    while (at(z, iOff) != 0x28) {
+        iOff += intckGetToken(z, iOff);
+        if (at(z, iOff) == 0) { return None; }
+    }
+    var nOpen = 1;
+    iOff += 1;
+    var iStart = iOff;
+    while (at(z, iOff) != 0) {
+        let c = at(z, iOff);
+        # Check if this is the end of the current column - either a "," or ")" when nOpen==1.
+        if (nOpen == 1) {
+            if (c == 0x2c || c == 0x29) {
+                if (iCol == iThisCol) {
+                    nRet = (if (iEndOfCol != 0) { iEndOfCol } else { iOff }) - iStart;
+                    iRet = iStart;
+                    break;
+                }
+                iStart = iOff + 1;
+                while (intckIsSpace(at(z, iStart))) { iStart += 1; }
+                iThisCol += 1;
+            }
+            if (c == 0x29) { break; }
+        }
+        if (c == 0x28) { nOpen += 1; }
+        if (c == 0x29) { nOpen -= 1; }
+        let nToken = intckGetToken(z, iOff);
+        if (isWord(z, iOff, nToken, "ASC") || isWord(z, iOff, nToken, "DESC")) {
+            iEndOfCol = iOff;
+        } else if (!intckIsSpace(c)) {
+            iEndOfCol = 0;
+        }
+        iOff += nToken;
+    }
+
+    # iStart is now the byte offset of 1 byte passed the final ')' in the CREATE INDEX statement. Try to find a WHERE
+    # clause to return.
+    while (iRet < 0 && at(z, iOff) != 0) {
+        let n = intckGetToken(z, iOff);
+        if (isWord(z, iOff, n, "where")) {
+            iRet = iOff + 5;
+            nRet = z.len() - iRet;
+        }
+        iOff += n;
+    }
+    if (iRet < 0) { return None; }
+
+    # Trim any whitespace from the start and end of the returned string.
+    while (intckIsSpace(at(z, iRet))) {
+        nRet -= 1;
+        iRet += 1;
+    }
+    while (nRet > 0 && intckIsSpace(at(z, iRet + nRet - 1))) { nRet -= 1; }
+    return Some(z[iRet : iRet + nRet]);
+}
+
+# User-defined SQL function wrapper for intckParseCreateIndex():
+#
+#     SELECT parse_create_index(<sql>, <icol>);
+# C: intckParseCreateIndexFunc
+safe func intckParseCreateIndexFunc(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    match (valueTextBytes(apVal[0])) {
+        Some(zSql) => {
+            match (intckParseCreateIndex(zSql, valueInt(apVal[1]))) {
+                Some(z) => { resultTextOf(pCtx, z, 0); }
+                None => { resultNull(pCtx); }
+            }
+        }
+        None => { resultNull(pCtx); }
+    }
+}
+
+# Return true if sqlite3_intck.db has automatic indexes enabled, false otherwise.
+# C: intckGetAutoIndex
+safe func intckGetAutoIndex(p: Intck): bool {
+    var bRet = false;
+    let pStmt = intckPrepare(p, Some(textBytes("PRAGMA automatic_index")));
+    match (pStmt) {
+        Some(q) => { if (step(q) == SQLITE_ROW) { bRet = columnInt(q, 0) != 0; } }
+        None => {}
+    }
+    intckFinalize(p, pStmt);
+    return bRet;
+}
+
+# Return true if zObj is an index, or false otherwise.
+# C: intckIsIndex
+safe func intckIsIndex(p: Intck, zObj: list[uint8]): bool {
+    let pStmt = intckPrepareFmt(p, "SELECT 1 FROM %Q.sqlite_schema WHERE name=%Q AND type='index'",
+                                [PrintfArg.Text(p.zDb), PrintfArg.Text(zObj)]);
+    let bRet = firstText(p, pStmt) != None;
+    intckFinalize(p, pStmt);
+    return bRet;
+}
+
+# The common table expressions that the statements for a table and for an index share.
+# C: zCommon
+func commonSql(): string {
+    # Relation without_rowid also contains just one row. Column "b" is
+    # set to true if the table being examined is a WITHOUT ROWID table,
+    # or false otherwise.
+    return ", without_rowid(b) AS (" +
+           "  SELECT EXISTS (" +
+           "    SELECT 1 FROM tabname, pragma_index_list(tab, db) AS l" +
+           "      WHERE origin='pk' " +
+           "      AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name=l.name)" +
+           "  )" +
+           ")" +
+           # Table idx_cols contains 1 row for each column in each index on the
+           # table being checked. Columns are:
+           #   idx_name: Name of the index.
+           #   idx_ispk: True if this index is the PK of a WITHOUT ROWID table.
+           #   col_name: Name of indexed column, or NULL for index on expression.
+           #   col_expr: Indexed expression, including COLLATE clause.
+           #   col_alias: Alias used for column in 'intck_wrapper' table.
+           ", idx_cols(idx_name, idx_ispk, col_name, col_expr, col_alias) AS (" +
+           "  SELECT l.name, (l.origin=='pk' AND w.b), i.name, COALESCE((" +
+           "    SELECT parse_create_index(sql, i.seqno) FROM " +
+           "    sqlite_schema WHERE name = l.name" +
+           "  ), format('\"%w\"', i.name) || ' COLLATE ' || quote(i.coll))," +
+           "  'c' || row_number() OVER ()" +
+           "  FROM " +
+           "      tabname t," +
+           "      without_rowid w," +
+           "      pragma_index_list(t.tab, t.db) l," +
+           "      pragma_index_xinfo(l.name) i" +
+           "      WHERE i.key" +
+           "  UNION ALL" +
+           "  SELECT '', 1, '_rowid_', '_rowid_', 'r1' FROM without_rowid WHERE b=0" +
+           ")" +
+           # For a PK declared as "PRIMARY KEY(a, b) ... WITHOUT ROWID", where
+           # the intck_wrapper aliases of "a" and "b" are "c1" and "c2":
+           #   o_pk:   "o.c1, o.c2"
+           #   i_pk:   "i.'a', i.'b'"
+           #   ...
+           #   n_pk:   2
+           ", tabpk(db, tab, idx, o_pk, i_pk, q_pk, eq_pk, ps_pk, pk_pk, n_pk) AS (" +
+           "    WITH pkfields(f, a) AS (" +
+           "      SELECT i.col_name, i.col_alias FROM idx_cols i WHERE i.idx_ispk" +
+           "    )" +
+           "    SELECT t.db, t.tab, t.idx, " +
+           "           group_concat(a, ', '), " +
+           "           group_concat('i.'||quote(f), ', '), " +
+           "           group_concat('quote(o.'||a||')', ' || '','' || '),  " +
+           "           format('(%s)==(%s)'," +
+           "               group_concat('o.'||a, ', '), " +
+           "               group_concat(format('\"%w\"', f), ', ')" +
+           "           )," +
+           "           group_concat('%s', ',')," +
+           "           group_concat('quote('||a||')', ', '),  " +
+           "           count(*)" +
+           "    FROM tabname t, pkfields" +
+           ")" +
+           ", idx(name, match_expr, partial, partial_alias, idx_ps, idx_idx) AS (" +
+           "  SELECT idx_name," +
+           "    format('(%s,%s) IS (%s,%s)', " +
+           "           group_concat(i.col_expr, ', '), i_pk," +
+           "           group_concat('o.'||i.col_alias, ', '), o_pk" +
+           "    ), " +
+           "    parse_create_index(" +
+           "        (SELECT sql FROM sqlite_schema WHERE name=idx_name), -1" +
+           "    )," +
+           "    'cond' || row_number() OVER ()" +
+           "    , group_concat('%s', ',')" +
+           "    , group_concat('quote('||i.col_alias||')', ', ')" +
+           "  FROM tabpk t, " +
+           "       without_rowid w," +
+           "       idx_cols i" +
+           "  WHERE i.idx_ispk==0 " +
+           "  GROUP BY idx_name" +
+           ")" +
+           ", wrapper_with(s) AS (" +
+           "  SELECT 'intck_wrapper AS (\n  SELECT\n    ' || (" +
+           "      WITH f(a, b) AS (" +
+           "        SELECT col_expr, col_alias FROM idx_cols" +
+           "          UNION ALL " +
+           "        SELECT partial, partial_alias FROM idx WHERE partial IS NOT NULL" +
+           "      )" +
+           "      SELECT group_concat(format('%s AS %s', a, b), ',\n    ') FROM f" +
+           "    )" +
+           "    || format('\n  FROM %Q.%Q ', t.db, t.tab)" +
+           # If the object being checked is a table, append "NOT INDEXED".
+           # Otherwise, append "INDEXED BY <index>", and then, if the index
+           # is a partial index " WHERE <condition>".
+           "    || CASE WHEN t.idx IS NULL THEN " +
+           "        'NOT INDEXED'" +
+           "       ELSE" +
+           "        format('INDEXED BY %Q%s', t.idx, ' WHERE '||i.partial)" +
+           "       END" +
+           "    || '\n)'" +
+           "    FROM tabname t LEFT JOIN idx i ON (i.name=t.idx)" +
+           ")";
+}
+
+# The statement that makes the statement that checks an index.
+# %Q: database, database, index, index; %s: the restart keys, commonSql().
+func indexSql(): string {
+    # Table idxname contains a single row. The first column, "db", contains
+    # the name of the db containing the table (e.g. "main") and the second,
+    # "tab", the name of the table itself.
+    return "WITH tabname(db, tab, idx) AS (" +
+           "  SELECT %Q, (SELECT tbl_name FROM %Q.sqlite_schema WHERE name=%Q), %Q " +
+           ")" +
+           ", whereclause(w_c) AS (%s)" +
+           "%s" +
+           # zCommon
+           ", case_statement(c) AS (" +
+           "  SELECT " +
+           "    'CASE WHEN (' || group_concat(col_alias, ', ') || ', 1) IS (\n' " +
+           "    || '      SELECT ' || group_concat(col_expr, ', ') || ', 1 FROM '" +
+           "    || format('%%Q.%%Q NOT INDEXED WHERE %%s\n', t.db, t.tab, p.eq_pk)" +
+           "    || '    )\n  THEN NULL\n    '" +
+           "    || 'ELSE format(''surplus entry ('" +
+           "    ||   group_concat('%%s', ',') || ',' || p.ps_pk" +
+           "    || ') in index ' || t.idx || ''', ' " +
+           "    ||   group_concat('quote('||i.col_alias||')', ', ') || ', ' || p.pk_pk" +
+           "    || ')'" +
+           "    || '\n  END AS error_message'" +
+           "  FROM tabname t, tabpk p, idx_cols i WHERE i.idx_name=t.idx" +
+           ")" +
+           ", thiskey(k, n) AS (" +
+           "    SELECT group_concat(i.col_alias, ', ') || ', ' || p.o_pk, " +
+           "           count(*) + p.n_pk " +
+           "    FROM tabpk p, idx_cols i WHERE i.idx_name=p.idx" +
+           ")" +
+           ", main_select(m, n) AS (" +
+           "  SELECT format(" +
+           "      'WITH %%s\n' ||" +
+           "      ', idx_checker AS (\n' ||" +
+           "      '  SELECT %%s,\n' ||" +
+           "      '  %%s\n' || " +
+           "      '  FROM intck_wrapper AS o\n' ||" +
+           "      ')\n'," +
+           "      ww.s, c, t.k" +
+           "  ), t.n" +
+           "  FROM case_statement, wrapper_with ww, thiskey t" +
+           ")" +
+           "SELECT m || " +
+           "    group_concat('SELECT * FROM idx_checker ' || w_c, ' UNION ALL '), n" +
+           " FROM " +
+           "main_select, whereclause ";
+}
+
+# The statement that makes the statement that checks a table.
+# %Q: database, table, the restart key; %s: commonSql().
+func tableSql(): string {
+    # Table tabname contains a single row. The first column, "db", contains
+    # the name of the db containing the table (e.g. "main") and the second,
+    # "tab", the name of the table itself.
+    return "WITH tabname(db, tab, idx, prev) AS (SELECT %Q, %Q, NULL, %Q)" +
+           "%s" +
+           # zCommon
+           # expr(e) contains one row for each index on table zObj. Value e
+           # is set to an expression that evaluates to NULL if the required
+           # entry is present in the index, or an error message otherwise.
+           ", expr(e, p) AS (" +
+           "  SELECT format('CASE WHEN EXISTS \n" +
+           "    (SELECT 1 FROM %%Q.%%Q AS i INDEXED BY %%Q WHERE %%s%%s)\n" +
+           "    THEN NULL\n" +
+           "    ELSE format(''entry (%%s,%%s) missing from index %%s'', %%s, %%s)\n" +
+           "  END\n'" +
+           "    , t.db, t.tab, i.name, i.match_expr, ' AND (' || partial || ')'," +
+           "      i.idx_ps, t.ps_pk, i.name, i.idx_idx, t.pk_pk)," +
+           "    CASE WHEN partial IS NULL THEN NULL ELSE i.partial_alias END" +
+           "  FROM tabpk t, idx i" +
+           ")" +
+           ", numbered(ii, cond, e) AS (" +
+           "  SELECT 0, 'n.ii=0', 'NULL'" +
+           "    UNION ALL " +
+           "  SELECT row_number() OVER ()," +
+           "      '(n.ii='||row_number() OVER ()||COALESCE(' AND '||p||')', ')'), e" +
+           "  FROM expr" +
+           ")" +
+           ", counter_with(w) AS (" +
+           "    SELECT 'WITH intck_counter(ii) AS (\n  ' || " +
+           "       group_concat('SELECT '||ii, ' UNION ALL\n  ') " +
+           "    || '\n)' FROM numbered" +
+           ")" +
+           ", case_statement(c) AS (" +
+           "    SELECT 'CASE ' || " +
+           "    group_concat(format('\n  WHEN %%s THEN (%%s)', cond, e), '') ||" +
+           "    '\nEND AS error_message'" +
+           "    FROM numbered" +
+           ")" +
+           # This table contains a single row consisting of a single value -
+           # the text of an SQL expression that may be used by the main SQL
+           # statement to output an SQL literal that can be used to resume
+           # the scan if it is suspended. e.g. for a rowid table, an expression
+           # like:
+           #     format('(%d,%d)', _rowid_, n.ii)
+           ", thiskey(k, n) AS (" +
+           "    SELECT o_pk || ', ii', n_pk+1 FROM tabpk" +
+           ")" +
+           ", whereclause(w_c) AS (" +
+           "    SELECT CASE WHEN prev!='' THEN " +
+           "    '\nWHERE (' || o_pk ||', n.ii) > ' || prev" +
+           "    ELSE ''" +
+           "    END" +
+           "    FROM tabpk, tabname" +
+           ")" +
+           ", main_select(m, n) AS (" +
+           "  SELECT format(" +
+           "      '%%s, %%s\nSELECT %%s,\n%%s\nFROM intck_wrapper AS o" +
+           ", intck_counter AS n%%s\nORDER BY %%s', " +
+           "      w, ww.s, c, thiskey.k, whereclause.w_c, t.o_pk" +
+           "  ), thiskey.n" +
+           "  FROM case_statement, tabpk t, counter_with, " +
+           "       wrapper_with ww, thiskey, whereclause" +
+           ")" +
+           "SELECT m, n FROM main_select";
+}
+
+# Return a statement that checks zObj (table or index), going on after zPrev, the restart key vector, if any. The second
+# value is the number of key-values for this scan.
+# C: intckCheckObjectSql
+safe func intckCheckObjectSql(p: Intck, zObj: list[uint8], zPrev: Option[list[uint8]]): (Option[list[uint8]], int) {
+    var zRet: Option[list[uint8]] = None;
+    var nKeyVal = 0;
+    let bAutoIndex = intckGetAutoIndex(p);
+    if (bAutoIndex) { intckExec(p, "PRAGMA automatic_index = 0"); }
+    let tDb = PrintfArg.Text(p.zDb);
+    let tObj = PrintfArg.Text(zObj);
+    let tCommon = PrintfArg.Text(textBytes(commonSql()));
+    let pStmt = if (intckIsIndex(p, zObj)) {
+        let tKeys = match (zPrev) {
+            Some(z) => { PrintfArg.Text(z) }
+            None => { PrintfArg.Text(textBytes("VALUES('')")) }
+        };
+        intckPrepareFmt(p, indexSql(), [tDb, tDb, tObj, tObj, tKeys, tCommon])
+    } else {
+        intckPrepareFmt(p, tableSql(), [tDb, tObj, textArg(zPrev), tCommon])
+    };
+    while (intckStep(p, pStmt) == SQLITE_ROW) {
+        match (pStmt) {
+            Some(q) => {
+                zRet = columnText(q, 0);
+                nKeyVal = columnInt(q, 1);
+            }
+            None => {}
+        }
+    }
+    intckFinalize(p, pStmt);
+    if (bAutoIndex) { intckExec(p, "PRAGMA automatic_index = 1"); }
+    return (zRet, nKeyVal);
+}
+
+# Open a new integrity-check object.
+# C: sqlite3_intck_open
+pub safe func intckOpen(db: Sqlite3, zDb: list[uint8]): (int, Option[Intck]) {
+    let rc = scalar(db, "parse_create_index", 2, SQLITE_UTF8, intckParseCreateIndexFunc);
+    if (rc != SQLITE_OK) { return (rc, None); }
+    return (rc, Some(Intck(db, zDb)));
+}
+
+# Free the integrity-check object. (C means to take parse_create_index away too, but names the form with one argument,
+# which does not exist: the function stays, as here.)
+# C: sqlite3_intck_close
+safe func intckClose(p0: Intck): void {
+    let p = p0;
+    finalize(p.pCheck);
+    p.pCheck = None;
+}
+
+# Step the integrity-check object.
+# C: sqlite3_intck_step
+safe func intckStepHandle(p0: Intck): void {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return; }
+    p.zMessage = None;
+    if (p.bCorruptSchema) {
+        p.rc = SQLITE_DONE;
+    } else if (p.pCheck == None) {
+        intckFindObject(p);
+        if (p.rc == SQLITE_OK) {
+            match (p.zObj) {
+                Some(zObj) => {
+                    let r = intckCheckObjectSql(p, zObj, p.zKey);
+                    p.nKeyVal = r.1;
+                    p.pCheck = intckPrepare(p, r.0);
+                    p.zKey = None;
+                }
+                None => { p.rc = SQLITE_DONE; }
+            }
+        } else if (p.rc == SQLITE_CORRUPT) {
+            p.rc = SQLITE_OK;
+            p.zMessage = Some(textBytes("corruption found while reading database schema"));
+            p.bCorruptSchema = true;
+        }
+    }
+    let pCheck = p.pCheck;
+    match (pCheck) {
+        Some(q) => {
+            if (step(q) != SQLITE_ROW) {
+                intckFinalize(p, pCheck);
+                p.pCheck = None;
+                p.nKeyVal = 0;
+                if (p.rc == SQLITE_CORRUPT) {
+                    p.rc = SQLITE_OK;
+                    p.zMessage = intckMprintf(p, "corruption found while scanning database object %s",
+                                              [textArg(p.zObj)]);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+# Return a message describing the corruption encountered by the most recent call to sqlite3_intck_step(), or NULL if no
+# corruption was encountered.
+# C: sqlite3_intck_message
+safe func intckMessage(p: Intck): Option[list[uint8]] {
+    if (p.zMessage != None) { return p.zMessage; }
+    match (p.pCheck) {
+        Some(q) => { return columnText(q, 0); }
+        None => { return None; }
+    }
+}
+
+# Close any read transaction the integrity-check object is holding open on the database.
+# C: sqlite3_intck_unlock
+safe func intckUnlock(p0: Intck): void {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return; }
+    let pCheck = p.pCheck;
+    match (pCheck) {
+        Some(q) => {
+            intckSaveKey(p, q);
+            intckFinalize(p, pCheck);
+            p.pCheck = None;
+        }
+        None => {}
+    }
+}
+
+# Return the SQL statement used to check object zObj. Or, if zObj is NULL, the current SQL statement.
+# C: sqlite3_intck_test_sql
+safe func intckTestSql(p: Intck, zObj: Option[list[uint8]]): Option[list[uint8]] {
+    match (zObj) {
+        Some(z) => {
+            let r = intckCheckObjectSql(p, z, None);
+            return r.0;
+        }
+        None => {}
+    }
+    match (p.zObj) {
+        Some(z) => {
+            let r = intckCheckObjectSql(p, z, p.zKey);
+            return r.0;
+        }
+        None => { return None; }
+    }
+}

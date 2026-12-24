@@ -1,0 +1,582 @@
+@mode(host.native)
+
+# Port of ext/misc/regexp.c (SQLite 3.46.0), which implements a compact but reasonably efficient regular-expression
+# matcher for posix extended regular expressions against UTF8 text.
+#
+# This file is an SQLite extension.  It registers a single function named "regexp(A,B)" where A is the regular
+# expression and B is the string to be matched.  By registering this function, SQLite will also then implement the
+# "B regexp A" operator.  Note that with the function the regular expression comes first, but with the operator it comes
+# second. ("regexpi(A,B)" ignores case.)
+#
+#  The following regular expression syntax is supported:
+#
+#     X*      zero or more occurrences of X
+#     X+      one or more occurrences of X
+#     X?      zero or one occurrences of X
+#     X{p,q}  between p and q occurrences of X
+#     (X)     match X
+#     X|Y     X or Y
+#     ^X      X occurring at the beginning of the string
+#     X$      X occurring at the end of the string
+#     .       Match any single character
+#     \c      Character c where c is one of \{}()[]|*+?.
+#     \c      C-language escapes for c in afnrtv.  ex: \t or \n
+#     \uXXXX  Where XXXX is exactly 4 hex digits, unicode value XXXX
+#     \xXX    Where XX is exactly 2 hex digits, unicode value XX
+#     [abc]   Any single character from the set abc
+#     [^abc]  Any single character not in the set abc
+#     [a-z]   Any single character in the range a-z
+#     [^a-z]  Any single character not in the range a-z
+#     \b      Word boundary
+#     \w      Word character.  [A-Za-z0-9_]
+#     \W      Non-word character
+#     \d      Digit
+#     \D      Non-digit
+#     \s      Whitespace character
+#     \S      Non-whitespace character
+#
+# A nondeterministic finite automaton (NFA) is used for matching, so the performance is bounded by O(N*M) where N is the
+# size of the regular expression and M is the size of the input string.  The matcher never exhibits exponential
+# behavior.  Note that the X{p,q} operator expands to p copies of X following by q-p copies of X? and that the size of
+# the regular expression in the O(N*M) performance bound is computed after this expansion.
+
+from sqlite.consts import (SQLITE_DETERMINISTIC, SQLITE_INNOCUOUS, SQLITE_UTF8);
+from sqlite.db import (DataPtr, Sqlite3);
+from sqlite.ext.misc.common import (noDestroy, scalar);
+from sqlite.funcs.args import (resultErrorS);
+from sqlite.util.bytes import (textBytes);
+from sqlite.vdbe.vdbeapi import (getAuxdata, resultInt, setAuxdata, valueTextBytes);
+from sqlite.vdbe.vdbeint import (AuxObject, AuxPtr, Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem);
+
+# The end-of-input character
+const RE_EOF: int = 0;               # End of input
+const RE_START: int = 0xfffffff;     # Start of input - larger than an UTF-8
+
+# The NFA is implemented as sequence of opcodes taken from the following set.  Each opcode has a single integer
+# argument.
+const RE_OP_MATCH: int = 1;          # Match the one character in the argument
+const RE_OP_ANY: int = 2;            # Match any one character.  (Implements ".")
+const RE_OP_ANYSTAR: int = 3;        # Special optimized version of .*
+const RE_OP_FORK: int = 4;           # Continue to both next and opcode at iArg
+const RE_OP_GOTO: int = 5;           # Jump to opcode at iArg
+const RE_OP_ACCEPT: int = 6;         # Halt and indicate a successful match
+const RE_OP_CC_INC: int = 7;         # Beginning of a [...] character class
+const RE_OP_CC_EXC: int = 8;         # Beginning of a [^...] character class
+const RE_OP_CC_VALUE: int = 9;       # Single value in a character class
+const RE_OP_CC_RANGE: int = 10;      # Range of values in a character class
+const RE_OP_WORD: int = 11;          # Perl word character [A-Za-z0-9_]
+const RE_OP_NOTWORD: int = 12;       # Not a perl word character
+const RE_OP_DIGIT: int = 13;         # digit:  [0-9]
+const RE_OP_NOTDIGIT: int = 14;      # Not a digit
+const RE_OP_SPACE: int = 15;         # space:  [ \t\n\r\v\f]
+const RE_OP_NOTSPACE: int = 16;      # Not a digit
+const RE_OP_BOUNDARY: int = 17;      # Boundary between word and non-word
+const RE_OP_ATSTART: int = 18;       # Currently at the start of the string
+
+# Because this is an NFA and not a DFA, multiple states can be active at once.  An instance of the following object
+# records all active states in the NFA.  The implementation is optimized for the common case where the number of actives
+# states is small.
+# C: struct ReStateSet
+class ReStateSet {
+    pub var aState: list[int] = [];      # Current states
+
+    pub new() {}
+
+    # Add a state to the given state set if it is not already there
+    # C: re_add_state
+    pub modifier func add(newState: int): void {
+        for (x in this.aState) { if (x == newState) { return; } }
+        this.aState.push(newState);
+    }
+}
+
+# An input string read one character at a time.
+# C: struct ReInput
+class ReInput {
+    pub var z: list[uint8];              # All text
+    pub var i: int = 0;                  # Next byte to read
+    pub var noCase: bool;                # C: ReCompiled.xNextChar
+
+    pub new(z: list[uint8], noCase: bool) {
+        this.z = z[0 : z.len()];
+        this.noCase = noCase;
+    }
+
+    # Byte i+k if it goes on a character, or -1.
+    pub func more(k: int): int {
+        if (this.i + k >= this.z.len()) { return -1; }
+        let c = this.z[this.i + k] as int;
+        return if ((c & 0xc0) == 0x80) { c & 0x3f } else { -1 };
+    }
+
+    # Extract the next unicode character and return it.  Advance to the first byte past the end of the character
+    # returned.  To be clear:  this routine converts utf8 to unicode.
+    # C: re_next_char, re_next_char_nocase
+    pub modifier func next(): int {
+        if (this.i >= this.z.len()) { return RE_EOF; }
+        var c = this.z[this.i] as int;
+        this.i += 1;
+        if (c < 0x80) { return if (this.noCase && c >= 0x41 && c <= 0x5a) { c + 0x20 } else { c }; }
+        let a = this.more(0);
+        let b = this.more(1);
+        let d = this.more(2);
+        if ((c & 0xe0) == 0xc0 && a >= 0) {
+            c = (c & 0x1f) << 6 | a;
+            this.i += 1;
+            return if (c < 0x80) { 0xfffd } else { c };
+        }
+        if ((c & 0xf0) == 0xe0 && a >= 0 && b >= 0) {
+            c = (c & 0x0f) << 12 | a << 6 | b;
+            this.i += 2;
+            return if (c <= 0x7ff || (c >= 0xd800 && c <= 0xdfff)) { 0xfffd } else { c };
+        }
+        if ((c & 0xf8) == 0xf0 && a >= 0 && b >= 0 && d >= 0) {
+            c = (c & 0x07) << 18 | a << 12 | b << 6 | d;
+            this.i += 3;
+            return if (c <= 0xffff || c > 0x10ffff) { 0xfffd } else { c };
+        }
+        return 0xfffd;
+    }
+}
+
+# Return true if c is a perl "word" character:  [A-Za-z0-9_]
+# C: re_word_char
+func reWordChar(c: int): bool {
+    return reDigitChar(c) || (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f;
+}
+
+# Return true if c is a "digit" character:  [0-9]
+# C: re_digit_char
+func reDigitChar(c: int): bool { return c >= 0x30 && c <= 0x39; }
+
+# Return true if c is a perl "space" character:  [ \t\r\n\v\f]
+# C: re_space_char
+func reSpaceChar(c: int): bool { return c == 0x20 || (c >= 9 && c <= 13); }
+
+# The value of the hexadecimal digit c, or -1.
+# C: re_hex
+func reHex(c: int): int {
+    if (reDigitChar(c)) { return c - 0x30; }
+    let x = c | 0x20;
+    return if (x >= 0x61 && x <= 0x66) { x - 0x61 + 10 } else { -1 };
+}
+
+# A compiled NFA (or an NFA that is in the process of being compiled) is an instance of the following object.
+# C: struct ReCompiled
+class ReCompiled implements DataPtr {
+    pub var sIn: ReInput;                # Regular expression text
+    pub var zErr: string = "";           # Error message to return
+    pub var aOp: list[int] = [];         # Operators for the virtual machine (C: also nState)
+    pub var aArg: list[int] = [];        # Arguments to each operator
+    pub var zInit: list[uint8] = [];     # Initial text to match
+
+    pub new(sIn: ReInput) { this.sIn = sIn; }
+
+    # Insert a new opcode and argument into an RE under construction.  The insertion point is just prior to existing
+    # opcode iBefore.
+    # C: re_insert
+    pub modifier func insert(iBefore: int, op: int, arg: int): void {
+        let n = this.aOp.len();
+        this.aOp = this.aOp[0 : iBefore] + [op] + this.aOp[iBefore : n];
+        this.aArg = this.aArg[0 : iBefore] + [arg] + this.aArg[iBefore : n];
+    }
+
+    # Append a new opcode and argument to the end of the RE under construction.
+    # C: re_append
+    pub modifier func append(op: int, arg: int): int {
+        this.aOp.push(op);
+        this.aArg.push(arg);
+        return this.aOp.len() - 1;
+    }
+
+    # Make a copy of N opcodes starting at iStart onto the end of the RE under construction.
+    # C: re_copy
+    pub modifier func copy(iStart: int, N: int): void {
+        for (i in 0..N) { this.append(this.aOp[iStart + i], this.aArg[iStart + i]); }
+    }
+
+    # Peek at the next byte of input
+    # C: rePeek
+    pub func peek(k: int): int {
+        let i = this.sIn.i + k;
+        return if (i < this.sIn.z.len()) { this.sIn.z[i] as int } else { 0 };
+    }
+
+    pub safe modifier func skip(n: int): void {
+        let sIn = this.sIn;
+        sIn.i += n;
+    }
+
+    # The number that the n digits after the next byte are, or -1.
+    pub func hexAfter(n: int): int {
+        if (this.sIn.i + n >= this.sIn.z.len()) { return -1; }
+        var v = 0;
+        for (k in 1..n + 1) {
+            let d = reHex(this.peek(k));
+            if (d < 0) { return -1; }
+            v = v * 16 + d;
+        }
+        return v;
+    }
+
+    # A backslash character has been seen, read the next character and return its interpretation.
+    # C: re_esc_char
+    pub safe modifier func escChar(): int {
+        if (this.sIn.i >= this.sIn.z.len()) { return 0; }
+        let c = this.peek(0);
+        if (c == 0x75 || c == 0x78) {
+            let n = if (c == 0x75) { 4 } else { 2 };
+            let v = this.hexAfter(n);
+            if (v >= 0) {
+                this.skip(n + 1);
+                return v;
+            }
+        }
+        let aEsc = textBytes("afnrtv\\()*.+?[$^{|}]");
+        let aTrans: list[int] = [7, 12, 10, 13, 9, 11];
+        for (i in 0..aEsc.len()) {
+            if (aEsc[i] as int == c) {
+                this.skip(1);
+                return if (i < 6) { aTrans[i] } else { c };
+            }
+        }
+        this.zErr = "unknown \\ escape";
+        return c;
+    }
+
+    # Compile RE text into a sequence of opcodes.  Continue up to the first unmatched ")" character, then return.  If an
+    # error is found, return the error message string, and "" otherwise.
+    # C: re_subcompile_re
+    pub safe modifier func subcompileRe(): string {
+        let iStart = this.aOp.len();
+        var zErr = this.subcompileString();
+        if (zErr != "") { return zErr; }
+        while (this.peek(0) == 0x7c) {
+            let iEnd = this.aOp.len();
+            this.insert(iStart, RE_OP_FORK, iEnd + 2 - iStart);
+            let iGoto = this.append(RE_OP_GOTO, 0);
+            this.skip(1);
+            zErr = this.subcompileString();
+            if (zErr != "") { return zErr; }
+            this.aArg[iGoto] = this.aOp.len() - iGoto;
+        }
+        return "";
+    }
+
+    # The decimal number at the input.
+    pub safe modifier func number(): int {
+        var m = 0;
+        while (reDigitChar(this.peek(0))) {
+            m = (m * 10 + this.peek(0) - 0x30) & 0xffffffff;
+            this.skip(1);
+        }
+        return m;
+    }
+
+    # Compile an element of regular expression text (anything that can be an operand to the "|" operator).  Return ""
+    # on success or the error message if there is a problem.
+    # C: re_subcompile_string
+    pub safe modifier func subcompileString(): string {
+        let sIn = this.sIn;
+        var iPrev = -1;
+        while (true) {
+            let c = sIn.next();
+            if (c == 0) { break; }
+            let iStart = this.aOp.len();
+            if (c == 0x7c || c == 0x29) {                # '|' and ')'
+                sIn.i -= 1;
+                return "";
+            } else if (c == 0x28) {                      # '('
+                let zErr = this.subcompileRe();
+                if (zErr != "") { return zErr; }
+                if (this.peek(0) != 0x29) { return "unmatched '('"; }
+                sIn.i += 1;
+            } else if (c == 0x2e) {                      # '.'
+                if (this.peek(0) == 0x2a) {
+                    this.append(RE_OP_ANYSTAR, 0);
+                    sIn.i += 1;
+                } else {
+                    this.append(RE_OP_ANY, 0);
+                }
+            } else if (c == 0x2a) {                      # '*'
+                if (iPrev < 0) { return "'*' without operand"; }
+                this.insert(iPrev, RE_OP_GOTO, this.aOp.len() - iPrev + 1);
+                this.append(RE_OP_FORK, iPrev - this.aOp.len() + 1);
+            } else if (c == 0x2b) {                      # '+'
+                if (iPrev < 0) { return "'+' without operand"; }
+                this.append(RE_OP_FORK, iPrev - this.aOp.len());
+            } else if (c == 0x3f) {                      # '?'
+                if (iPrev < 0) { return "'?' without operand"; }
+                this.insert(iPrev, RE_OP_FORK, this.aOp.len() - iPrev + 1);
+            } else if (c == 0x24) {                      # '$'
+                this.append(RE_OP_MATCH, RE_EOF);
+            } else if (c == 0x5e) {                      # '^'
+                this.append(RE_OP_ATSTART, 0);
+            } else if (c == 0x7b) {                      # '{'
+                if (iPrev < 0) { return "'{m,n}' without operand"; }
+                let m = this.number();
+                var n = m;
+                if (this.peek(0) == 0x2c) {
+                    sIn.i += 1;
+                    n = this.number();
+                }
+                if (this.peek(0) != 0x7d) { return "unmatched '{'"; }
+                if (n > 0 && n < m) { return "n less than m in '{m,n}'"; }
+                sIn.i += 1;
+                let sz = this.aOp.len() - iPrev;
+                if (m == 0) {
+                    if (n == 0) { return "both m and n are zero in '{m,n}'"; }
+                    this.insert(iPrev, RE_OP_FORK, sz + 1);
+                    iPrev += 1;
+                    n -= 1;
+                } else {
+                    for (j in 1..m) { this.copy(iPrev, sz); }
+                }
+                for (j in m..n) {
+                    this.append(RE_OP_FORK, sz + 1);
+                    this.copy(iPrev, sz);
+                }
+                if (n == 0 && m > 0) { this.append(RE_OP_FORK, -sz); }
+            } else if (c == 0x5b) {                      # '['
+                let zErr = this.characterClass();
+                if (zErr != "") { return zErr; }
+            } else if (c == 0x5c) {                      # '\'
+                let specialOp = match (this.peek(0)) {
+                    0x62 => { RE_OP_BOUNDARY }
+                    0x64 => { RE_OP_DIGIT }
+                    0x44 => { RE_OP_NOTDIGIT }
+                    0x73 => { RE_OP_SPACE }
+                    0x53 => { RE_OP_NOTSPACE }
+                    0x77 => { RE_OP_WORD }
+                    0x57 => { RE_OP_NOTWORD }
+                    _ => { 0 }
+                };
+                if (specialOp != 0) {
+                    sIn.i += 1;
+                    this.append(specialOp, 0);
+                } else {
+                    let x = this.escChar();
+                    this.append(RE_OP_MATCH, x);
+                }
+            } else {
+                this.append(RE_OP_MATCH, c);
+            }
+            iPrev = iStart;
+        }
+        return "";
+    }
+
+    # The case '[' of re_subcompile_string.
+    pub safe modifier func characterClass(): string {
+        let sIn = this.sIn;
+        let iFirst = this.aOp.len();
+        if (this.peek(0) == 0x5e) {
+            this.append(RE_OP_CC_EXC, 0);
+            sIn.i += 1;
+        } else {
+            this.append(RE_OP_CC_INC, 0);
+        }
+        var c = sIn.next();
+        while (c != 0) {
+            if (c == 0x5b && this.peek(0) == 0x3a) { return "POSIX character classes not supported"; }
+            if (c == 0x5c) { c = this.escChar(); }
+            if (this.peek(0) == 0x2d) {
+                this.append(RE_OP_CC_RANGE, c);
+                sIn.i += 1;
+                c = sIn.next();
+                if (c == 0x5c) { c = this.escChar(); }
+                this.append(RE_OP_CC_RANGE, c);
+            } else {
+                this.append(RE_OP_CC_VALUE, c);
+            }
+            if (this.peek(0) == 0x5d) {
+                sIn.i += 1;
+                break;
+            }
+            c = sIn.next();
+        }
+        if (c == 0) { return "unclosed '['"; }
+        this.aArg[iFirst] = this.aOp.len() - iFirst;
+        return "";
+    }
+
+    # If the regex begins with ".*" (if the input regex lacks an initial "^") and afterwards there are one or more
+    # matching characters, enter those matching characters into zInit[].  The re_match() routine can then search ahead
+    # in the input string looking for the initial match without having to run the whole regex engine over the string. Do
+    # not worry about trying to match unicode characters beyond plane 0 - those are very rare and this is just an
+    # optimization.
+    # C: the end of re_compile
+    pub modifier func findInit(): void {
+        var a: list[uint8] = [];
+        var i = 1;
+        while (a.len() < 10 && this.aOp[i] == RE_OP_MATCH) {
+            let x = this.aArg[i];
+            if (x <= 0x7f) {
+                a.push(x as uint8);
+            } else if (x <= 0x7ff) {
+                a.push((0xc0 | x >> 6) as uint8);
+                a.push((0x80 | x & 0x3f) as uint8);
+            } else if (x <= 0xffff) {
+                a.push((0xe0 | x >> 12) as uint8);
+                a.push((0x80 | x >> 6 & 0x3f) as uint8);
+                a.push((0x80 | x & 0x3f) as uint8);
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        this.zInit = if (a.len() > 0 && a[a.len() - 1] == 0) { a[0 : a.len() - 1] } else { a };
+    }
+}
+
+# Compile a textual regular expression in zIn[] into a compiled regular expression suitable for us by reMatch(). An
+# error is in zErr.
+# C: re_compile
+safe func reCompile(zIn: list[uint8], noCase: bool): ReCompiled {
+    let bStart = zIn.len() > 0 && zIn[0] == 0x5e as uint8;
+    let pRe = ReCompiled(ReInput(if (bStart) { zIn[1 : zIn.len()] } else { zIn }, noCase));
+    if (!bStart) { pRe.append(RE_OP_ANYSTAR, 0); }
+    let zErr = pRe.subcompileRe();
+    if (zErr != "") {
+        pRe.zErr = zErr;
+    } else if (pRe.sIn.i < pRe.sIn.z.len()) {
+        pRe.zErr = "unrecognized character";
+    } else {
+        pRe.append(RE_OP_ACCEPT, 0);
+        if (pRe.aOp[0] == RE_OP_ANYSTAR && !noCase) { pRe.findInit(); }
+    }
+    return pRe;
+}
+
+# True if the character c is in the class that is at x.
+func inClass(pRe: ReCompiled, x: int, c: int): bool {
+    let n = pRe.aArg[x];
+    var j = 1;
+    while (j < n) {
+        if (pRe.aOp[x + j] == RE_OP_CC_VALUE) {
+            if (pRe.aArg[x + j] == c) { return true; }
+        } else {
+            if (pRe.aArg[x + j] <= c && pRe.aArg[x + j + 1] >= c) { return true; }
+            j += 1;
+        }
+        j += 1;
+    }
+    return false;
+}
+
+# Run a compiled regular expression on the input string zIn[].  Return true on a match and false if there is no match.
+# C: re_match
+safe func reMatch(pRe: ReCompiled, zIn: list[uint8]): bool {
+    let sIn = ReInput(zIn, pRe.sIn.noCase);
+    var c = RE_START;
+
+    # Look for the initial prefix match, if there is one.
+    let nInit = pRe.zInit.len();
+    if (nInit > 0) {
+        var i = 0;
+        while (i + nInit <= zIn.len() && (zIn[i] != pRe.zInit[0] || zIn[i : i + nInit] != pRe.zInit)) { i += 1; }
+        if (i + nInit > zIn.len()) { return false; }
+        sIn.i = i;
+        c = RE_START - 1;
+    }
+
+    var pNext = ReStateSet();
+    pNext.add(0);
+    while (c != RE_EOF && pNext.aState.len() > 0) {
+        let cPrev = c;
+        c = sIn.next();
+        let pThis = pNext;
+        pNext = ReStateSet();
+        var i = 0;
+        while (i < pThis.aState.len()) {
+            let x = pThis.aState[i];
+            i += 1;
+            let op = pRe.aOp[x];
+            if (op == RE_OP_MATCH) {
+                if (pRe.aArg[x] == c) { pNext.add(x + 1); }
+            } else if (op == RE_OP_ANYSTAR) {
+                pNext.add(x);
+                pThis.add(x + 1);
+            } else if (op == RE_OP_FORK) {
+                pThis.add(x + pRe.aArg[x]);
+                pThis.add(x + 1);
+            } else if (op == RE_OP_GOTO) {
+                pThis.add(x + pRe.aArg[x]);
+            } else if (op == RE_OP_ACCEPT) {
+                return true;
+            } else if (op == RE_OP_ATSTART) {
+                if (cPrev == RE_START) { pThis.add(x + 1); }
+            } else if (op == RE_OP_BOUNDARY) {
+                if (reWordChar(c) != reWordChar(cPrev)) { pThis.add(x + 1); }
+            } else if (op == RE_OP_CC_INC) {
+                if (inClass(pRe, x, c)) { pNext.add(x + pRe.aArg[x]); }
+            } else if (op == RE_OP_CC_EXC) {
+                if (c != 0 && !inClass(pRe, x, c)) { pNext.add(x + pRe.aArg[x]); }
+            } else if (match (op) {
+                2 => { c != 0 }                          # RE_OP_ANY
+                11 => { reWordChar(c) }                  # RE_OP_WORD
+                12 => { !reWordChar(c) && c != 0 }       # RE_OP_NOTWORD
+                13 => { reDigitChar(c) }                 # RE_OP_DIGIT
+                14 => { !reDigitChar(c) && c != 0 }      # RE_OP_NOTDIGIT
+                15 => { reSpaceChar(c) }                 # RE_OP_SPACE
+                _ => { !reSpaceChar(c) && c != 0 }       # RE_OP_NOTSPACE
+            }) {
+                pNext.add(x + 1);
+            }
+        }
+    }
+    for (x0 in pNext.aState) {
+        var x = x0;
+        while (pRe.aOp[x] == RE_OP_GOTO) { x += pRe.aArg[x]; }
+        if (pRe.aOp[x] == RE_OP_ACCEPT) { return true; }
+    }
+    return false;
+}
+
+# Implementation of the regexp() SQL function.  This function implements the build-in REGEXP operator.  The first
+# argument to the function is the pattern and the second argument is the string.  So, the SQL statements:
+#
+#       A REGEXP B
+#
+# is implemented as regexp(B,A).
+# C: re_sql_func
+safe func reSqlFunc(context: Sqlite3Context, argv: list[Mem], noCase: bool): void {
+    var pFound: Option[ReCompiled] = None;
+    match (getAuxdata(context, 0)) {
+        Some(AuxPtr.Data(x)) => { pFound = Some(x.p as ReCompiled); }
+        _ => {}
+    }
+    let setAux = pFound == None;             # True to invoke sqlite3_set_auxdata()
+    let pRe = match (pFound) {
+        Some(p) => { p }
+        None => {
+            match (valueTextBytes(argv[0])) {
+                Some(zPattern) => { reCompile(zPattern, noCase) }
+                None => { return; }
+            }
+        }
+    };
+    if (pRe.zErr != "") {
+        resultErrorS(context, pRe.zErr);
+        return;
+    }
+    match (valueTextBytes(argv[1])) {
+        Some(zStr) => { resultInt(context, if (reMatch(pRe, zStr)) { 1 } else { 0 }); }
+        None => {}
+    }
+    if (setAux) { setAuxdata(context, 0, AuxPtr.Data(AuxObject(pRe)), noDestroy, false); }
+}
+
+safe func regexpFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void { reSqlFunc(context, argv, false); }
+
+safe func regexpiFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void { reSqlFunc(context, argv, true); }
+
+# Invoke this routine to register the regexp() function with the SQLite database connection.
+# C: sqlite3_regexp_init
+pub safe func regexpInit(db: Sqlite3): int {
+    let flags = SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC;
+    scalar(db, "regexp", 2, flags, regexpFunc);
+    # The regexpi(PATTERN,STRING) function is a case-insensitive version of regexp(PATTERN,STRING).
+    return scalar(db, "regexpi", 2, flags, regexpiFunc);
+}

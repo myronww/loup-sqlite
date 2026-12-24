@@ -1,0 +1,680 @@
+@mode(host.native)
+
+# Port of shell.c (SQLite 3.46.0), the state of the shell and the output of values: ShellState, the quoting of text for
+# each output mode, the authorizers, the lines of a schema, and the graph of EXPLAIN QUERY PLAN.
+#
+# Left out: the fields for sessions (.session needs the session extension) and for .expert.
+
+from sqlite.compile.auth import (setAuthorizer);
+from sqlite.consts import (SQLITE_ATTACH, SQLITE_FUNCTION, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.funcs.core import (strGlob);
+from sqlite.os.unixproc import (interruptCount);
+from sqlite.parse.complete import (complete);
+from sqlite.shell.stdio import (CFile, argI, argS, argT, cstrArg, eputf, format, oputb, oputf, oputz, shellExit,
+                                skipValidUtf8, sputf, stdout);
+from sqlite.shell.util import (Prompts, Timer, argText, at, from_, isSpace);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, snprintf);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbeapi import (resultValue);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (Mem);
+from sqlite.api.main import (progressHandler);
+
+# Allowed values for ShellState.autoEQP
+pub const AUTOEQP_off: int = 0;           # Automatic EXPLAIN QUERY PLAN is off
+pub const AUTOEQP_on: int = 1;            # Automatic EQP is on
+pub const AUTOEQP_trigger: int = 2;       # On and also show plans for triggers
+pub const AUTOEQP_full: int = 3;          # Show full EXPLAIN
+
+# Allowed values for ShellState.openMode
+pub const SHELL_OPEN_UNSPEC: int = 0;       # No open-mode specified
+pub const SHELL_OPEN_NORMAL: int = 1;       # Normal database file
+pub const SHELL_OPEN_APPENDVFS: int = 2;    # Use appendvfs
+pub const SHELL_OPEN_ZIPFILE: int = 3;      # Use the zipfile virtual table
+pub const SHELL_OPEN_READONLY: int = 4;     # Open a normal database read-only
+pub const SHELL_OPEN_DESERIALIZE: int = 5;  # Open using sqlite3_deserialize()
+pub const SHELL_OPEN_HEXDB: int = 6;        # Use "dbtotxt" output as data source
+
+# Allowed values for ShellState.eTraceType
+pub const SHELL_TRACE_PLAIN: int = 0;       # Show input SQL text
+pub const SHELL_TRACE_EXPANDED: int = 1;    # Show expanded SQL text
+pub const SHELL_TRACE_NORMALIZED: int = 2;  # Show normalized SQL text
+
+# Bits in the ShellState.flgProgress variable
+pub const SHELL_PROGRESS_QUIET: int = 0x01;  # Omit announcing every progress callback
+pub const SHELL_PROGRESS_RESET: int = 0x02;  # Reset the count when the progress callback limit is reached, and for each
+                                             # top-level SQL statement
+pub const SHELL_PROGRESS_ONCE: int = 0x04;   # Cancel the --limit after firing once
+
+# These are the allowed shellFlgs values
+pub const SHFLG_Pagecache: int = 0x00000001;      # The --pagecache option is used
+pub const SHFLG_Lookaside: int = 0x00000002;      # Lookaside memory is used
+pub const SHFLG_Backslash: int = 0x00000004;      # The --backslash option is used
+pub const SHFLG_PreserveRowid: int = 0x00000008;  # .dump preserves rowid values
+pub const SHFLG_Newlines: int = 0x00000010;       # .dump --newline flag
+pub const SHFLG_CountChanges: int = 0x00000020;   # .changes setting
+pub const SHFLG_Echo: int = 0x00000040;           # .echo on/off, or --echo setting
+pub const SHFLG_HeaderSet: int = 0x00000080;      # showHeader has been specified
+pub const SHFLG_DumpDataOnly: int = 0x00000100;   # .dump show data only
+pub const SHFLG_DumpNoSys: int = 0x00000200;      # .dump omits system tables
+pub const SHFLG_TestingMode: int = 0x00000400;    # allow unsafe testing features
+
+# These are the allowed modes.
+pub const MODE_Line: int = 0;       # One column per line.  Blank line between records
+pub const MODE_Column: int = 1;     # One record per line in neat columns
+pub const MODE_List: int = 2;       # One record per line with a separator
+pub const MODE_Semi: int = 3;       # Same as MODE_List but append ";" to each line
+pub const MODE_Html: int = 4;       # Generate an XHTML table
+pub const MODE_Insert: int = 5;     # Generate SQL "insert" statements
+pub const MODE_Quote: int = 6;      # Quote values as for SQL
+pub const MODE_Tcl: int = 7;        # Generate ANSI-C or TCL quoted elements
+pub const MODE_Csv: int = 8;        # Quote strings, numbers are plain
+pub const MODE_Explain: int = 9;    # Like MODE_Column, but do not truncate data
+pub const MODE_Ascii: int = 10;     # Use ASCII unit and record separators (0x1F/0x1E)
+pub const MODE_Pretty: int = 11;    # Pretty-print schemas
+pub const MODE_EQP: int = 12;       # Converts EXPLAIN QUERY PLAN output into a graph
+pub const MODE_Json: int = 13;      # Output JSON
+pub const MODE_Markdown: int = 14;  # Markdown formatting
+pub const MODE_Table: int = 15;     # MySQL-style table formatting
+pub const MODE_Box: int = 16;       # Unicode box-drawing characters
+pub const MODE_Count: int = 17;     # Output only a count of the rows of output
+pub const MODE_Off: int = 18;       # No query output shown
+pub const MODE_ScanExp: int = 19;   # Like MODE_Explain, but for ".scanstats vm"
+
+pub const modeDescr: list[string] = ["line", "column", "list", "semi", "html", "insert", "quote", "tcl", "csv",
+                                     "explain", "ascii", "prettyprint", "eqp", "json", "markdown", "table", "box",
+                                     "count", "off"];
+
+# These are the column/row/line separators used by the various import/export modes.
+pub const SEP_Column: string = "|";
+pub const SEP_Row: string = "\n";
+pub const SEP_Tab: string = "\t";
+pub const SEP_Space: string = " ";
+pub const SEP_Comma: string = ",";
+pub const SEP_CrLf: string = "\r\n";
+pub const SEP_Unit: string = "\u{1F}";
+pub const SEP_Record: string = "\u{1E}";
+
+# Limit input nesting via .read or any other input redirect. It's not too expensive, so a generous allowance can be
+# made.
+pub const MAX_INPUT_NESTING: int = 25;
+
+# How many steps of the virtual machine run between two looks at whether Ctrl-C was pressed
+const INTERRUPT_OPS: int = 1000;
+
+# A single line in the EQP output
+# C: struct EQPGraphRow
+pub class EQPGraphRow {
+    pub var iEqpId: int;           # ID for this row
+    pub var iParentId: int;        # ID of the parent row
+    pub var zText: list[uint8];    # Text to display for this row
+
+    pub new(iEqpId: int, iParentId: int, zText: list[uint8]) {
+        this.iEqpId = iEqpId;
+        this.iParentId = iParentId;
+        this.zText = zText;
+    }
+}
+
+# Storage space for auxiliary database connections
+# C: struct AuxDb
+pub class AuxDb {
+    pub var db: Option[Sqlite3] = None;                   # Connection pointer
+    pub var zDbFilename: Option[list[uint8]] = None;      # Filename used to open the connection
+
+    pub new() {}
+}
+
+# State information about the database connection is contained in an instance of the following structure.
+# C: struct ShellState
+pub class ShellState {
+    pub var db: Option[Sqlite3] = None;    # The database
+    pub var autoExplain: bool = false;     # Automatically turn on .explain mode
+    pub var autoEQP: int = 0;              # Run EXPLAIN QUERY PLAN prior to each SQL stmt
+    pub var autoEQPtest: bool = false;     # autoEQP is in test mode
+    pub var autoEQPtrace: bool = false;    # autoEQP is in trace mode
+    pub var scanstatsOn: int = 0;          # True to display scan stats before each finalize
+    pub var openMode: int = 0;             # SHELL_OPEN_NORMAL, _APPENDVFS, or _ZIPFILE
+    pub var doXdgOpen: bool = false;       # Invoke start/open/xdg-open in output_reset()
+    pub var eTraceType: int = 0;           # SHELL_TRACE_* value for type of trace
+    pub var bSafeMode: bool = false;       # True to prohibit unsafe operations
+    pub var bSafeModePersist: bool = false; # The long-term value of bSafeMode
+    pub var eRestoreState: int = 0;        # See comments above doAutoDetectRestore()
+    # Parameters affecting columnar mode result display (defaulting together) (C: cmOpts)
+    pub var iWrap: int = 0;                # In columnar modes, wrap lines reaching this limit
+    pub var bQuote: bool = false;          # Quote results for .mode box and table
+    pub var bWordWrap: bool = false;       # In columnar modes, wrap at word boundaries
+    pub var statsOn: int = 0;              # True to display memory stats before each finalize
+    pub var inputNesting: int = 0;         # Track nesting level of .read and other redirects
+    pub var outCount: int = 0;             # Revert to stdout when reaching zero
+    pub var cnt: int = 0;                  # Number of records displayed so far
+    pub var lineno: int = 0;               # Line number of last line read from in
+    pub var openFlags: int = 0;            # Additional flags to open.  (SQLITE_OPEN_NOFOLLOW)
+    pub var pIn: Option[CFile] = None;     # Read commands from this stream
+    pub var out: CFile = stdout();         # Write results here
+    pub var traceOut: Option[CFile] = None; # Output for sqlite3_trace()
+    pub var nErr: int = 0;                 # Number of errors seen
+    pub var mode: int = 0;                 # An output mode setting
+    pub var modePrior: int = 0;            # Saved mode
+    pub var cMode: int = 0;                # temporary output mode for the current query
+    pub var normalMode: int = 0;           # Output mode before ".explain on"
+    pub var writableSchema: bool = false;  # True if PRAGMA writable_schema=ON
+    pub var showHeader: bool = false;      # True to show column names in List or Column mode
+    pub var nCheck: int = 0;               # Number of ".check" commands run
+    pub var nProgressOps: int = 0;         # The first argument of the last .progress
+    pub var nProgress: int = 0;            # Number of progress callbacks encountered
+    pub var mxProgress: int = 0;           # Maximum progress callbacks before failing
+    pub var flgProgress: int = 0;          # Flags for the progress callback
+    pub var shellFlgs: int = 0;            # Various flags
+    pub var priorShFlgs: int = 0;          # Saved copy of flags
+    pub var szMax: int = 0;                # --maxsize argument to .open
+    pub var zDestTable: Option[list[uint8]] = None;  # Name of destination table when MODE_Insert
+    pub var zTempFile: Option[list[uint8]] = None;   # Temporary file that might need deleting
+    pub var zTestcase: list[uint8] = [];   # Name of current test case
+    pub var colSeparator: list[uint8] = [];  # Column separator character for several modes
+    pub var rowSeparator: list[uint8] = [];  # Row separator character for MODE_Ascii
+    pub var colSepPrior: list[uint8] = [];   # Saved column separator
+    pub var rowSepPrior: list[uint8] = [];   # Saved row separator
+    pub var colWidth: list[int] = [];      # Requested width of each column in columnar modes
+    pub var actualWidth: list[int] = [];   # Actual width of each column
+    pub var nullValue: list[uint8] = [];   # The text to print when a NULL comes back from the database
+    pub var outfile: list[uint8] = [];     # Filename for *out
+    pub var pStmt: Option[Vdbe] = None;    # Current statement if any.
+    pub var pLog: Option[CFile] = None;    # Write log output here
+    pub var aAuxDb: list[AuxDb] = [AuxDb(), AuxDb(), AuxDb(), AuxDb(), AuxDb()];  # All database connections
+    pub var iAuxDb: int = 0;               # Currently active database connection (C: pAuxDb)
+    pub var aiIndent: list[int] = [];      # Array of indents used in MODE_Explain
+    pub var iIndent: int = 0;              # Index of current op in aiIndent[]
+    pub var zNonce: Option[list[uint8]] = None;  # Nonce for temporary safe-mode escapes
+    pub var aEqpRow: list[EQPGraphRow] = [];     # Information for the graphical EXPLAIN QUERY PLAN (C: sGraph)
+
+    # The static variables of shell.c that belong to a run of the shell
+    pub var pr: Prompts = Prompts();       # The prompts, and stdin_is_interactive
+    pub var timer: Timer = Timer();
+    pub var bailOnError: bool = false;     # C: bail_on_error
+
+    pub new() {}
+
+    # C: ShellHasFlag
+    pub func hasFlag(x: int): bool { return (this.shellFlgs & x) != 0; }
+
+    # C: ShellSetFlag, ShellClearFlag
+    pub modifier func setFlag(x: int, on: bool): void {
+        this.shellFlgs = if (on) { this.shellFlgs | x } else { this.shellFlgs & (bnot x) };
+    }
+
+    # The open connection. (open_db has run before anything that uses it.)
+    pub func conn(): Sqlite3 {
+        match (this.db) {
+            Some(db) => { return db; }
+            None => { throw Exception("no database is open"); }
+        }
+    }
+}
+
+# A callback for the sqlite3_log() interface.
+# C: shellLog
+pub safe func shellLog(p: ShellState, iErrCode: int, zMsg: list[uint8]): void {
+    match (p.pLog) {
+        Some(f0) => {
+            let f = f0;
+            sputf(f, "(%d) %s\n", [argI(iErrCode), argT(zMsg)]);
+            f.flush();
+        }
+        None => {}
+    }
+}
+
+# SQL function:  shell_putsnl(X)
+#
+# Write the text X to the screen (or whatever output is being directed) adding a newline at the end, and then return X.
+# C: shellPutsFunc
+pub safe func shellPutsFunc(pCtx: Sqlite3Context, nVal: int, apVal: list[Mem]): void {
+    oputf("%s\n", [cstrArg(argText(apVal[0]))]);
+    resultValue(pCtx, apVal[0]);
+}
+
+# If in safe mode, print an error message described by the arguments and exit immediately.
+# C: failIfSafeMode
+pub safe func failIfSafeMode(p: ShellState, zErrMsg: string, args: list[PrintfArg]): void {
+    if (p.bSafeMode) {
+        eputf("line %d: %s\n", [argI(p.lineno), argT(format(zErrMsg, args))]);
+        shellExit(1);
+    }
+}
+
+# Save or restore the current output mode
+# C: outputModePush
+pub safe func outputModePush(p0: ShellState): void {
+    let p = p0;
+    p.modePrior = p.mode;
+    p.priorShFlgs = p.shellFlgs;
+    p.colSepPrior = p.colSeparator;
+    p.rowSepPrior = p.rowSeparator;
+}
+
+# C: outputModePop
+pub safe func outputModePop(p0: ShellState): void {
+    let p = p0;
+    p.mode = p.modePrior;
+    p.shellFlgs = p.priorShFlgs;
+    p.colSeparator = p.colSepPrior;
+    p.rowSeparator = p.rowSepPrior;
+}
+
+# Output the given string as a hex-encoded blob (eg. X'1234' )
+# C: output_hex_blob
+pub safe func outputHexBlob(aBlob: list[uint8]): void {
+    let aHex = textBytes("0123456789abcdef");
+    var z = textBytes("X'");
+    for (c in aBlob) {
+        z.push(aHex[c as int >> 4]);
+        z.push(aHex[c as int & 15]);
+    }
+    z.push(0x27 as uint8);
+    oputb(z);
+}
+
+# True if zPart is somewhere in z.
+# C: strstr
+pub func contains(z: list[uint8], zPart: list[uint8]): bool {
+    let n = zPart.len();
+    if (n == 0) { return true; }
+    for (i in 0..z.len() - n + 1) {
+        if (z[i] == zPart[0]) {
+            var j = 1;
+            while (j < n && z[i + j] == zPart[j]) { j += 1; }
+            if (j == n) { return true; }
+        }
+    }
+    return false;
+}
+
+# Find a string that is not found anywhere in z[].
+#
+# Try to use zA and zB first.  If both of those are already found in z[] then make up some string.
+# C: unused_string
+safe func unusedString(z: list[uint8], zA: string, zB: string): list[uint8] {
+    if (!contains(z, textBytes(zA))) { return textBytes(zA); }
+    if (!contains(z, textBytes(zB))) { return textBytes(zB); }
+    var i = 0;
+    while (true) {
+        let zBuf = snprintf(20, "(%s%u)", [argS(zA), argI(i)]);
+        i += 1;
+        if (!contains(z, zBuf)) { return zBuf; }
+    }
+}
+
+# Output the given string as a quoted string using SQL quoting conventions.
+#
+# See also: output_quoted_escaped_string()
+# C: output_quoted_string
+pub safe func outputQuotedString(z: list[uint8]): void {
+    var r: list[uint8] = [0x27 as uint8];
+    for (c in z) {
+        r.push(c);
+        if (c == 0x27 as uint8) { r.push(c); }
+    }
+    r.push(0x27 as uint8);
+    oputb(r);
+}
+
+# Output the given string as a quoted string using SQL quoting conventions. Additionallly , escape the "\n" and "\r"
+# characters so that they do not get corrupted by end-of-line translation facilities in some operating systems.
+#
+# This is like output_quoted_string() but with the addition of the \r\n escape mechanism.
+# C: output_quoted_escaped_string
+pub safe func outputQuotedEscapedString(z: list[uint8]): void {
+    var hasNL = false;
+    var hasCR = false;
+    for (c in z) {
+        if (c == 0x0a as uint8) { hasNL = true; }
+        if (c == 0x0d as uint8) { hasCR = true; }
+    }
+    if (!hasNL && !hasCR) {
+        outputQuotedString(z);
+        return;
+    }
+    let zNL = if (hasNL) { unusedString(z, "\\n", "\\012") } else { [] };
+    let zCR = if (hasCR) { unusedString(z, "\\r", "\\015") } else { [] };
+    if (hasNL) { oputz("replace("); }
+    if (hasCR) { oputz("replace("); }
+    var r: list[uint8] = [0x27 as uint8];
+    for (c in z) {
+        if (c == 0x0a as uint8) {
+            for (x in zNL) { r.push(x); }
+        } else if (c == 0x0d as uint8) {
+            for (x in zCR) { r.push(x); }
+        } else {
+            r.push(c);
+            if (c == 0x27 as uint8) { r.push(c); }
+        }
+    }
+    r.push(0x27 as uint8);
+    oputb(r);
+    if (hasCR) { oputf(",'%s',char(13))", [argT(zCR)]); }
+    if (hasNL) { oputf(",'%s',char(10))", [argT(zNL)]); }
+}
+
+# Where the first of the characters zAny is in z[i..iEnd), or iEnd.
+# C: anyOfInStr
+func anyOfInStr(z: list[uint8], i0: int, iEnd: int, zAny: list[uint8]): int {
+    var i = i0;
+    while (i < iEnd) {
+        for (c in zAny) {
+            if (z[i] == c) { return i; }
+        }
+        i += 1;
+    }
+    return iEnd;
+}
+
+# The letter after the backslash for a character that C and JSON escape with one, or 0.
+func escapeLetter(c: int): int {
+    return match (c) {
+        0x22 => { 0x22 }
+        0x5c => { 0x5c }
+        0x09 => { 0x74 }
+        0x0a => { 0x6e }
+        0x0d => { 0x72 }
+        0x0c => { 0x66 }
+        _ => { 0 }
+    };
+}
+
+# Output the given string as a quoted according to C or TCL quoting rules.
+# C: output_c_string
+pub safe func outputCString(z: list[uint8]): void {
+    let zDQBSRO: list[uint8] = [0x22, 0x5c, 0x7f];   # double-quote, backslash, rubout
+    oputz("\"");
+    var i = 0;
+    while (i < z.len()) {
+        let iPast = skipValidUtf8(z, i, z.len() - i, -1);
+        let iEnd = anyOfInStr(z, i, iPast, zDQBSRO);
+        if (iEnd > i) { oputb(z[i : iEnd]); }
+        if (iEnd >= z.len()) { break; }
+        let c = z[iEnd] as int;
+        let cbsSay = escapeLetter(c);
+        if (cbsSay != 0) {
+            oputb([0x5c as uint8, cbsSay as uint8]);
+        } else {
+            oputf("\\%03o", [argI(c)]);
+        }
+        i = iEnd + 1;
+    }
+    oputz("\"");
+}
+
+# Output the given string as a quoted according to JSON quoting rules.
+#
+# (As in 3.46.0, the escapes for control characters and for bytes that are not UTF-8 lack their backslash, and such a
+# byte is sign-extended.)
+# C: output_json_string
+pub safe func outputJsonString(z: list[uint8]): void {
+    let zDQBS: list[uint8] = [0x22, 0x5c];
+    oputz("\"");
+    var i = 0;
+    while (i < z.len()) {
+        let iPast = skipValidUtf8(z, i, z.len() - i, -1);
+        let iEnd = anyOfInStr(z, i, iPast, zDQBS);
+        if (iEnd > i) { oputb(z[i : iEnd]); }
+        if (iEnd >= z.len()) { break; }
+        let c = z[iEnd] as int;
+        let cbsSay = if (c == 8) { 0x62 } else { escapeLetter(c) };
+        if (cbsSay != 0) {
+            oputb([0x5c as uint8, cbsSay as uint8]);
+        } else {
+            oputf("u%04x", [argI(if (c >= 0x80) { 0xffffff00 | c } else { c })]);
+        }
+        i = iEnd + 1;
+    }
+    oputz("\"");
+}
+
+# Output the given string with characters that are special to HTML escaped.
+# C: output_html_string
+pub safe func outputHtmlString(z: list[uint8]): void {
+    var i = 0;
+    for (j in 0..z.len()) {
+        let zEsc = match (z[j] as int) {
+            0x3c => { "&lt;" }
+            0x26 => { "&amp;" }
+            0x3e => { "&gt;" }
+            0x22 => { "&quot;" }
+            0x27 => { "&#39;" }
+            _ => { "" }
+        };
+        if (zEsc == "") { continue; }
+        oputb(z[i : j]);
+        oputz(zEsc);
+        i = j + 1;
+    }
+    oputb(z[i : z.len()]);
+}
+
+# Output a single term of CSV.  Actually, p.colSeparator is used for the separator, which may or may not be a comma.
+# p.nullValue is the null value.  Strings are quoted if necessary.  The separator is only issued if bSep is true.
+# C: output_csv
+pub safe func outputCsv(p: ShellState, pZ: Option[list[uint8]], bSep: bool): void {
+    match (pZ) {
+        None => { oputb(p.nullValue); }
+        Some(z) => {
+            # Everything but '!' to '~' without '"' and "'" is quoted (C: needCsvQuote), and an empty string
+            var bQuote = z.len() == 0;
+            for (c0 in z) {
+                let c = c0 as int;
+                if (c <= 0x20 || c >= 0x7f || c == 0x22 || c == 0x27) {
+                    bQuote = true;
+                    break;
+                }
+            }
+            if (bQuote || contains(z, p.colSeparator)) {
+                oputf("\"%w\"", [argT(z)]);
+            } else {
+                oputb(z);
+            }
+        }
+    }
+    if (bSep) { oputb(p.colSeparator); }
+}
+
+# This authorizer runs in safe mode.
+# C: safeModeAuth
+pub safe func safeModeAuth(p: ShellState, op: int, zA2: Option[list[uint8]]): int {
+    if (op == SQLITE_ATTACH) {
+        failIfSafeMode(p, "cannot run ATTACH in safe mode", []);
+    } else if (op == SQLITE_FUNCTION) {
+        let azProhibitedFunctions = ["edit", "fts3_tokenizer", "load_extension", "readfile", "writefile", "zipfile",
+                                     "zipfile_cds"];
+        match (zA2) {
+            Some(z) => {
+                for (zFunc in azProhibitedFunctions) {
+                    if (strICmp(z, textBytes(zFunc)) == 0) {
+                        failIfSafeMode(p, "cannot use the %s() function in safe mode", [argS(zFunc)]);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return SQLITE_OK;
+}
+
+const azAction: list[string] = ["", "CREATE_INDEX", "CREATE_TABLE", "CREATE_TEMP_INDEX", "CREATE_TEMP_TABLE",
+    "CREATE_TEMP_TRIGGER", "CREATE_TEMP_VIEW", "CREATE_TRIGGER", "CREATE_VIEW", "DELETE", "DROP_INDEX", "DROP_TABLE",
+    "DROP_TEMP_INDEX", "DROP_TEMP_TABLE", "DROP_TEMP_TRIGGER", "DROP_TEMP_VIEW", "DROP_TRIGGER", "DROP_VIEW", "INSERT",
+    "PRAGMA", "READ", "SELECT", "TRANSACTION", "UPDATE", "ATTACH", "DETACH", "ALTER_TABLE", "REINDEX", "ANALYZE",
+    "CREATE_VTABLE", "DROP_VTABLE", "FUNCTION", "SAVEPOINT", "RECURSIVE"];
+
+# When the ".auth ON" is set, the following authorizer callback is invoked.  It always returns SQLITE_OK.
+# C: shellAuth
+pub safe func shellAuth(p: ShellState, op: int, zA1: Option[list[uint8]], zA2: Option[list[uint8]],
+                        zA3: Option[list[uint8]], zA4: Option[list[uint8]]): int {
+    oputf("authorizer: %s", [argS(azAction[op])]);
+    for (z in [zA1, zA2, zA3, zA4]) {
+        oputz(" ");
+        match (z) {
+            Some(x) => { outputCString(x); }
+            None => { oputz("NULL"); }
+        }
+    }
+    oputz("\n");
+    if (p.bSafeMode) { safeModeAuth(p, op, zA2); }
+    return SQLITE_OK;
+}
+
+# Sets the authorizer that the state asks for: that of .auth with bAuth, else that of the safe mode, or none.
+pub safe func installAuthorizer(p: ShellState, bAuth: bool): void {
+    if (bAuth) {
+        setAuthorizer(p.conn(), func(op: int, zA1: Option[list[uint8]], zA2: Option[list[uint8]],
+                                     zA3: Option[list[uint8]], zA4: Option[list[uint8]]): int {
+            return shellAuth(p, op, zA1, zA2, zA3, zA4);
+        }, true);
+    } else {
+        setAuthorizer(p.conn(), func(op: int, zA1: Option[list[uint8]], zA2: Option[list[uint8]],
+                                     zA3: Option[list[uint8]], zA4: Option[list[uint8]]): int {
+            return safeModeAuth(p, op, zA2);
+        }, p.bSafeModePersist);
+    }
+}
+
+# Print a schema statement.  Part of MODE_Semi and MODE_Pretty output.
+#
+# This routine converts some CREATE TABLE statements for shadow tables in FTS3/4/5 into CREATE TABLE IF NOT EXISTS
+# statements.
+#
+# If the schema statement in z[] contains a start-of-comment and if sqlite3_complete() returns false, try to terminate
+# the comment before printing the result.  https://sqlite.org/forum/forumpost/d7be961c5c
+# C: printSchemaLine
+pub safe func printSchemaLine(z0: list[uint8], zTail: string): void {
+    var z = z0;
+    if (zTail.startsWith(";") && (contains(z, textBytes("/*")) || contains(z, textBytes("--")))) {
+        for (zTerm in ["", "*/", "\n"]) {
+            let zNew = z0 + textBytes(zTerm);
+            let zAll = zNew + textBytes(";");
+            if (complete(fromList(zAll), 0, zAll.len())) {
+                z = zNew;
+                break;
+            }
+        }
+    }
+    if (strGlob(Some(textBytes("CREATE TABLE ['\"]*")), Some(z)) == 0) {
+        oputz("CREATE TABLE IF NOT EXISTS ");
+        oputb(from_(z, 13));
+    } else {
+        oputb(z);
+    }
+    oputz(zTail);
+}
+
+# Return true if string z[] has nothing but whitespace and comments to the end of the first line.
+# C: wsToEol
+pub func wsToEol(z: list[uint8], i0: int): bool {
+    for (i in i0..z.len()) {
+        let c = z[i] as int;
+        if (c == 0x0a) { return true; }
+        if (isSpace(c)) { continue; }
+        return c == 0x2d && at(z, i + 1) == 0x2d;
+    }
+    return true;
+}
+
+# Add a new entry to the EXPLAIN QUERY PLAN data
+# C: eqp_append
+pub safe func eqpAppend(p0: ShellState, iEqpId: int, p2: int, zText: list[uint8]): void {
+    let p = p0;
+    if (p.autoEQPtest) { oputf("%d,%d,%s\n", [argI(iEqpId), argI(p2), argT(zText)]); }
+    p.aEqpRow.push(EQPGraphRow(iEqpId, p2, zText));
+}
+
+# Return the index of the next EXPLAIN QUERY PLAN line with iEqpId that occurs at i or later, or -1
+# C: eqp_next_row
+func eqpNextRow(p: ShellState, iEqpId: int, i0: int): int {
+    for (i in i0..p.aEqpRow.len()) {
+        if (p.aEqpRow[i].iParentId == iEqpId) { return i; }
+    }
+    return -1;
+}
+
+# Render a single level of the graph that has iEqpId as its parent.  Called recursively to render sublevels.
+# C: eqp_render_level
+safe func eqpRenderLevel(p: ShellState, iEqpId: int, iFirst: int, zPrefix: string): void {
+    var i = eqpNextRow(p, iEqpId, iFirst);
+    while (i >= 0) {
+        let iNext = eqpNextRow(p, iEqpId, i + 1);
+        oputf("%s%s%s\n", [argS(zPrefix), argS(if (iNext >= 0) { "|--" } else { "`--" }), argT(p.aEqpRow[i].zText)]);
+        if (zPrefix.len() < 93) {   # (C: sizeof(zPrefix)-7)
+            eqpRenderLevel(p, p.aEqpRow[i].iEqpId, iFirst, zPrefix + (if (iNext >= 0) { "|  " } else { "   " }));
+        }
+        i = iNext;
+    }
+}
+
+# Display and reset the EXPLAIN QUERY PLAN data
+# C: eqp_render, eqp_reset
+pub safe func eqpRender(p0: ShellState, nCycle: int): void {
+    let p = p0;
+    if (p.aEqpRow.len() == 0) { return; }
+    var iFirst = 0;
+    let zText = p.aEqpRow[0].zText;
+    if (at(zText, 0) == 0x2d) {
+        if (p.aEqpRow.len() == 1) {
+            p.aEqpRow = [];
+            return;
+        }
+        oputf("%s\n", [argT(from_(zText, 3))]);
+        iFirst = 1;
+    } else if (nCycle > 0) {
+        oputf("QUERY PLAN (cycles=%lld [100%%])\n", [argI(nCycle)]);
+    } else {
+        oputz("QUERY PLAN\n");
+    }
+    eqpRenderLevel(p, 0, iFirst, "");
+    p.aEqpRow = [];
+}
+
+# Progress handler callback.
+# C: progress_handler
+safe func shellProgress(p0: ShellState): int {
+    let p = p0;
+    p.nProgress += 1;
+    if (p.nProgress >= p.mxProgress && p.mxProgress > 0) {
+        oputf("Progress limit reached (%u)\n", [argI(p.nProgress)]);
+        if ((p.flgProgress & SHELL_PROGRESS_RESET) != 0) { p.nProgress = 0; }
+        if ((p.flgProgress & SHELL_PROGRESS_ONCE) != 0) { p.mxProgress = 0; }
+        return 1;
+    }
+    if ((p.flgProgress & SHELL_PROGRESS_QUIET) == 0) { oputf("Progress %u\n", [argI(p.nProgress)]); }
+    return 0;
+}
+
+# Sets the progress handler: that of .progress, if it is on, and the check for Ctrl-C. (C's signal handler calls
+# sqlite3_interrupt(). The port's only counts, as it must not run Loup code.)
+pub safe func installProgress(p: ShellState): void {
+    let nUser = p.nProgressOps;
+    progressHandler(p.conn(), if (nUser > 0) { nUser } else { INTERRUPT_OPS }, func(): int {
+        if (interruptCount() > 0) { return 1; }
+        return if (nUser > 0) { shellProgress(p) } else { 0 };
+    }, true);
+}
+
+# Print N dashes
+# C: print_dashes
+pub safe func printDashes(n: int): void {
+    var z: list[uint8] = [];
+    for (i in 0..n) { z.push(0x2d as uint8); }
+    oputb(z);
+}
+
+# Print a markdown or table-style row separator using ascii-art
+# C: print_row_separator
+pub safe func printRowSeparator(p: ShellState, nArg: int, zSep: string): void {
+    for (i in 0..nArg) {
+        oputz(zSep);
+        printDashes(p.actualWidth[i] + 2);
+    }
+    if (nArg > 0) { oputz(zSep); }
+    oputz("\n");
+}

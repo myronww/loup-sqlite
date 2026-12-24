@@ -1,0 +1,326 @@
+@mode(host.native)
+
+# Port of ext/misc/series.c (SQLite 3.46.0): the generate_series() table-valued function, which gives the same results
+# as the eponymous function in PostgreSQL, within the limitation that its arguments are signed 64-bit integers.
+#
+# Considering its equivalents to generate_series(start,stop,step): A value V[n] sequence is produced for integer n
+# ascending from 0 where
+#
+#     ( V[n] == start + n * step  &&  sgn(V[n] - stop) * sgn(step) >= 0 )
+#
+# for each produced value (independent of production time ordering.)
+#
+# All parameters must be either integer or convertable to integer. The start parameter is required. The stop parameter
+# defaults to (1<<32)-1 (aka 4294967295 or 0xffffffff). The step parameter defaults to 1 and 0 is treated as 1.
+#
+# HOW IT WORKS
+#
+# The generate_series "function" is really a virtual table with the following schema:
+#
+#     CREATE TABLE generate_series(value, start HIDDEN, stop HIDDEN, step HIDDEN);
+#
+# The virtual table also has a rowid, logically equivalent to n+1 where "n" is the ascending integer in the aforesaid
+# production definition.
+#
+# The xBestIndex method looks for equality constraints against the hidden start, stop, and step columns, and if present,
+# it uses those constraints to bound the sequence of generated values. It returns a small cost when both start and stop
+# are available, and a very large cost if either start or stop are unavailable.  This encourages the query planner to
+# order joins such that the bounds of the series are well-defined.
+#
+# The counts of the sequence are unsigned (uint64) as in C, and the arithmetic on the values wraps.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_LIMIT,
+                           SQLITE_INDEX_CONSTRAINT_OFFSET, SQLITE_NULL, SQLITE_OK, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (noDestroy, wrapAdd, wrapMul);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (textBytes);
+from sqlite.vdbe.vdbeapi import (resultInt64, valueInt64);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+const SMALLEST_INT64: int = -9223372036854775807 - 1;
+const LARGEST_UINT64: uint64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+# Column numbers
+const SERIES_COLUMN_START: int = 1;
+const SERIES_COLUMN_STOP: int = 2;
+const SERIES_COLUMN_STEP: int = 3;
+
+func toU64(x: int): uint64 { return ((x as wrapping int64) as wrapping uint64) as uint64; }
+
+func toI64(x: uint64): int { return ((x as wrapping uint64) as wrapping int64) as int; }
+
+# C: struct series_cursor, struct SequenceSpec
+class SeriesCursor implements VtabCursorMethods {
+    var iBase: int = 0;               # Starting value ("start")
+    var iTerm: int = 0;               # Given terminal value ("stop")
+    var iStep: int = 0;               # Increment ("step")
+    var uSeqIndexMax: uint64 = 0;     # maximum sequence index (aka "n")
+    var uSeqIndexNow: uint64 = 0;     # Current index during generation
+    var iValueNow: int = 0;           # Current value during generation
+    var isNotEOF: bool = false;       # Sequence generation not exhausted
+    var isReversing: bool = false;    # Sequence is being reverse generated
+
+    pub new() {}
+
+    # Prepare the cursor for use in generating an integer series given initialized iBase, iTerm and iStep values.
+    # Sequence is initialized per given isReversing. Other members are computed.
+    # C: setupSequence, genSeqMember (whose sum modulo 2^64 needs no steps here)
+    modifier func setupSequence(): void {
+        let iStep = this.iStep;
+        this.uSeqIndexMax = 0;
+        this.isNotEOF = false;
+        if (this.iTerm < this.iBase) {
+            let nuspan = ((this.iBase as wrapping int64) - (this.iTerm as wrapping int64)) as int;
+            if (iStep < 0) {
+                this.isNotEOF = true;
+                if (iStep > SMALLEST_INT64) {
+                    this.uSeqIndexMax = toU64(nuspan) / toU64(-iStep);
+                } else if (toU64(nuspan) == LARGEST_UINT64) {
+                    this.uSeqIndexMax = 1;
+                }
+            }
+        } else if (this.iTerm > this.iBase) {
+            let puspan = ((this.iTerm as wrapping int64) - (this.iBase as wrapping int64)) as int;
+            if (iStep > 0) {
+                this.isNotEOF = true;
+                this.uSeqIndexMax = toU64(puspan) / toU64(iStep);
+            }
+        } else {
+            this.isNotEOF = true;
+        }
+        this.uSeqIndexNow = if (this.isReversing) { this.uSeqIndexMax } else { 0 as uint64 };
+        this.iValueNow = if (this.isReversing) {
+            wrapAdd(this.iBase, wrapMul(toI64(this.uSeqIndexMax), iStep))
+        } else {
+            this.iBase
+        };
+    }
+
+    # C: seriesClose
+    pub safe modifier func close(cur: Sqlite3VtabCursor): int { return SQLITE_OK; }
+
+    # Advance a series_cursor to its next row of output.
+    # C: seriesNext, progressSequence
+    pub safe modifier func next(cur: Sqlite3VtabCursor): int {
+        if (!this.isNotEOF) { return SQLITE_OK; }
+        if (this.isReversing) {
+            if (this.uSeqIndexNow > 0) {
+                this.uSeqIndexNow -= 1;
+                this.iValueNow = ((this.iValueNow as wrapping int64) - (this.iStep as wrapping int64)) as int;
+            } else {
+                this.isNotEOF = false;
+            }
+        } else if (this.uSeqIndexNow < this.uSeqIndexMax) {
+            this.uSeqIndexNow += 1;
+            this.iValueNow = wrapAdd(this.iValueNow, this.iStep);
+        } else {
+            this.isNotEOF = false;
+        }
+        return SQLITE_OK;
+    }
+
+    # C: seriesColumn
+    pub safe modifier func column(cur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        resultInt64(ctx, if (i == SERIES_COLUMN_START) { this.iBase }
+                         else if (i == SERIES_COLUMN_STOP) { this.iTerm }
+                         else if (i == SERIES_COLUMN_STEP) { this.iStep } else { this.iValueNow });
+        return SQLITE_OK;
+    }
+
+    # Return the rowid for the current row, logically equivalent to n+1 where "n" is the ascending integer in the
+    # aforesaid production definition.
+    # C: seriesRowid
+    pub safe modifier func rowid(cur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = wrapAdd(toI64(this.uSeqIndexNow), 1);
+        return SQLITE_OK;
+    }
+
+    # C: seriesEof
+    pub safe modifier func eof(cur: Sqlite3VtabCursor): int { return if (this.isNotEOF) { 0 } else { 1 }; }
+
+    # The query plan selected by seriesBestIndex is passed in the idxNum parameter.  (idxStr is not used in this
+    # implementation.)  idxNum is a bitmask showing which constraints are available:
+    #
+    #   0x01:    start=VALUE
+    #   0x02:    stop=VALUE
+    #   0x04:    step=VALUE
+    #   0x08:    descending order
+    #   0x10:    ascending order
+    #   0x20:    LIMIT  VALUE
+    #   0x40:    OFFSET  VALUE
+    # C: seriesFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum0: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[Mem]): int {
+        var idxNum = idxNum0;
+        var i = 0;
+        this.iBase = 0;
+        this.iTerm = 0xffffffff;
+        this.iStep = 1;
+        if ((idxNum & 0x01) != 0) {
+            this.iBase = valueInt64(argv[i]);
+            i += 1;
+        }
+        if ((idxNum & 0x02) != 0) {
+            this.iTerm = valueInt64(argv[i]);
+            i += 1;
+        }
+        if ((idxNum & 0x04) != 0) {
+            this.iStep = valueInt64(argv[i]);
+            i += 1;
+            if (this.iStep == 0) {
+                this.iStep = 1;
+            } else if (this.iStep < 0 && (idxNum & 0x10) == 0) {
+                idxNum = idxNum | 0x08;
+            }
+        }
+        if ((idxNum & 0x20) != 0) {
+            let iLimit = valueInt64(argv[i]);
+            i += 1;
+            if ((idxNum & 0x40) != 0) {
+                let iOffset = valueInt64(argv[i]);
+                if (iOffset > 0) { this.iBase = wrapAdd(this.iBase, wrapMul(this.iStep, iOffset)); }
+            }
+            if (iLimit >= 0) {
+                let iTerm = wrapAdd(this.iBase, wrapMul(iLimit - 1, this.iStep));
+                if (if (this.iStep < 0) { iTerm > this.iTerm } else { iTerm < this.iTerm }) { this.iTerm = iTerm; }
+            }
+        }
+        for (k in 0..argc) {
+            if (valueType(argv[k]) == SQLITE_NULL) {
+                # If any of the constraints have a NULL value, then return no rows. See ticket
+                # https://www.sqlite.org/src/info/fac496b61722daf2
+                this.iBase = 1;
+                this.iTerm = 0;
+                this.iStep = 1;
+                break;
+            }
+        }
+        this.isReversing = if ((idxNum & 0x08) != 0) { this.iStep > 0 } else { this.iStep < 0 };
+        this.setupSequence();
+        return SQLITE_OK;
+    }
+}
+
+class SeriesTable : VtabBase {
+    pub new() { super(); }
+
+    # C: seriesOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, SeriesCursor()));
+        return SQLITE_OK;
+    }
+
+    # In this implementation idxNum is used to represent the query plan, by the bits that seriesFilter reads. idxStr is
+    # unused.
+    # C: seriesBestIndex
+    pub override safe modifier func bestIndex(pVTab0: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pVTab = pVTab0;
+        let pIdxInfo = pIdxInfo0;
+        var idxNum = 0;                                 # The query plan bitmask
+        var bStartSeen = false;                         # EQ constraint seen on the START column
+        var unusableMask = 0;                           # Mask of unusable constraints
+        var nArg = 0;                                   # Number of arguments that seriesFilter() expects
+        var aIdx: list[int] = [-1, -1, -1, -1, -1];     # Constraints on start, stop, step, LIMIT, OFFSET
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let pConstraint = pIdxInfo.aConstraint[i];
+            let op = pConstraint.op;
+            if (op >= SQLITE_INDEX_CONSTRAINT_LIMIT && op <= SQLITE_INDEX_CONSTRAINT_OFFSET) {
+                if (!pConstraint.usable) {
+                    # do nothing
+                } else if (op == SQLITE_INDEX_CONSTRAINT_LIMIT) {
+                    aIdx[3] = i;
+                    idxNum = idxNum | 0x20;
+                } else {
+                    aIdx[4] = i;
+                    idxNum = idxNum | 0x40;
+                }
+                continue;
+            }
+            if (pConstraint.iColumn < SERIES_COLUMN_START) { continue; }
+            let iCol = pConstraint.iColumn - SERIES_COLUMN_START;    # 0 for start, 1 for stop, 2 for step
+            let iMask = 1 << iCol;
+            if (iCol == 0 && op == SQLITE_INDEX_CONSTRAINT_EQ) { bStartSeen = true; }
+            if (!pConstraint.usable) {
+                unusableMask = unusableMask | iMask;
+            } else if (op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                idxNum = idxNum | iMask;
+                aIdx[iCol] = i;
+            }
+        }
+        if (aIdx[3] == 0) {
+            # Ignore OFFSET if LIMIT is omitted (C's test is this, which is not that)
+            idxNum = idxNum & (bnot 0x60);
+            aIdx[4] = 0;
+        }
+        for (j in aIdx) {
+            if (j >= 0) {
+                nArg += 1;
+                let u = pIdxInfo.aConstraintUsage[j];
+                u.argvIndex = nArg;
+                u.omit = true;
+            }
+        }
+        # The current generate_column() implementation requires at least one argument (the START value).
+        if (!bStartSeen) {
+            pVTab.zErrMsg = Some(textBytes("first argument to \"generate_series()\" missing or unusable"));
+            return SQLITE_ERROR;
+        }
+        if ((unusableMask & (bnot idxNum)) != 0) {
+            # The start, stop, and step columns are inputs.  Therefore if there are unusable constraints on any of
+            # start, stop, or step then this plan is unusable
+            return SQLITE_CONSTRAINT;
+        }
+        if ((idxNum & 0x03) == 0x03) {
+            # Both start= and stop= boundaries are available.  This is the the preferred case
+            pIdxInfo.estimatedCost = if ((idxNum & 4) != 0) { 1.0 } else { 2.0 };
+            pIdxInfo.estimatedRows = 1000;
+            if (pIdxInfo.aOrderBy.len() >= 1 && pIdxInfo.aOrderBy[0].iColumn == 0) {
+                idxNum = idxNum | (if (pIdxInfo.aOrderBy[0].desc) { 0x08 } else { 0x10 });
+                pIdxInfo.orderByConsumed = true;
+            }
+        } else if ((idxNum & 0x21) == 0x21) {
+            # We have start= and LIMIT
+            pIdxInfo.estimatedRows = 2500;
+        } else {
+            # If either boundary is missing, we have to generate a huge span of numbers.  Make this case very expensive
+            # so that the query planner will work hard to avoid it.
+            pIdxInfo.estimatedRows = 2147483647;
+        }
+        pIdxInfo.idxNum = idxNum;
+        return SQLITE_OK;
+    }
+}
+
+# C: seriesModule
+class SeriesModule implements VtabModule {
+    pub new() {}
+
+    # C: seriesConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let rc = declareVtab(db, textBytes("CREATE TABLE x(value,start hidden,stop hidden,step hidden)"));
+        if (rc == SQLITE_OK) {
+            pOut.pVtab = Some(newVtab(SeriesTable()));
+            vtabConfig(db, SQLITE_VTAB_INNOCUOUS, 0);
+        }
+        return rc;
+    }
+
+    # This means that it is not possible to do a CREATE VIRTUAL TABLE command with "generate_series" as the USING
+    # argument: the module does not say that it has this (hasCreate).
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int { return SQLITE_ERROR; }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# C: sqlite3_series_init
+pub safe func seriesInit(db: Sqlite3): int {
+    return createModule(db, textBytes("generate_series"), Some(newVtabModule(SeriesModule())), noDestroy, false);
+}

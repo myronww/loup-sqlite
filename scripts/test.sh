@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run every loup-sqlite gate: type-check the packages, run their tests (interpreted and native), rerun the platform
-# probes, check the oracle's goldens against reference SQLite (when oracle/build.sh has run), and run C SQLite and the
-# port on one database (when oracle/kat/gen.sh has run).
+# probes, check the oracle's goldens against reference SQLite (when oracle/build.sh has run), compare the shell with C's
+# answers, and run C SQLite and the port on one database (when oracle/kat/gen.sh has run).
 #
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
@@ -37,6 +37,10 @@ step "lint (packages)"
 if grep -rnE '^\s*\([A-Za-z_][A-Za-z0-9_]*\s*,[^)]*\)\s*=[^=]' "$ROOT/packages" --include='*.lphc' --include='*.lpscr' --include='*.loup'; then
     echo "destructuring assignment found: write let (a, b) = ...; x = a; y = b; instead"; fail=1
 else echo "ok"; fi
+
+step "import circles (packages)"
+# The native compiler does not report them, and mixes up functions of one name (ask B17).
+if python3 "$ROOT/scripts/check-cycles.py"; then echo "ok"; else fail=1; fi
 
 step "generated code (packages/sqlite)"
 # The opcode table and the interpreter's dispatch are what scripts/gen-opcodes.py writes from the amalgamation.
@@ -77,6 +81,11 @@ if [[ "${1:-}" != "--unit" ]]; then
     else
         echo "skipped: oracle not built (run oracle/build.sh)"
     fi
+fi
+
+if [[ "${1:-}" != "--unit" ]]; then
+    step "the shell (apps/sqlite3)"
+    LOUP="$LOUP" python3 "$ROOT/scripts/shell-tests.py" || fail=1
 fi
 
 if [[ "${1:-}" != "--unit" ]]; then

@@ -1,0 +1,549 @@
+@mode(host.native)
+
+# Port of ext/misc/decimal.c (SQLite 3.46.0), routines to implement arbitrary-precision decimal math.
+#
+# The focus here is on simplicity and correctness, not performance.
+
+from sqlite.api.extend import (FunctionImpl, createCollationV1, createFunction);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DETERMINISTIC, SQLITE_FLOAT, SQLITE_INNOCUOUS, SQLITE_INTEGER,
+                           SQLITE_NULL, SQLITE_TEXT, SQLITE_UTF8);
+from sqlite.db import (DataPtr, Sqlite3);
+from sqlite.ext.misc.common import (blobBytes, blobDouble, doubleParts, scalar);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.util.bytes import (ByteBuf, textBytes);
+from sqlite.util.ctype import (isSpace);
+from sqlite.util.printf import (PrintfArg, snprintf);
+from sqlite.vdbe.vdbeapi import (aggregateObject, resultErrorNomem, resultInt, resultNull, setAggregateObject,
+                                 valueDouble, valueInt);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (Mem, valueType);
+
+const SIZEOF_DECIMAL: int = 24;
+
+# A decimal object
+# C: struct Decimal
+class Decimal implements DataPtr {
+    pub var sign: bool = false;       # false for positive, true for negative
+    pub var oom: bool = false;        # True if an OOM is encountered, or an operand is missing
+    pub var nFrac: int = 0;           # Number of digits to the right of the decimal point
+    pub var a: list[int] = [];        # Array of digits.  Most significant first. (C: also nDigit)
+
+    pub new() {}
+
+    # n zeros in front of the digits.
+    pub modifier func zerosBefore(n: int): void { this.a = zeros(n) + this.a; }
+
+    # n zeros after the digits.
+    pub modifier func zerosAfter(n: int): void { for (i in 0..n) { this.a.push(0); } }
+}
+
+func zeros(n: int): list[int] {
+    var a: list[int] = [];
+    for (i in 0..n) { a.push(0); }
+    return a;
+}
+
+# The byte z[i], 0 after the last one.
+func at(z: list[uint8], i: int): int { return if (i < z.len()) { z[i] as int } else { 0 }; }
+
+# Allocate a new Decimal object initialized to the text in zIn[].
+# C: decimalNewFromText
+safe func decimalNewFromText(zIn: list[uint8]): Decimal {
+    let p = Decimal();
+    let n = zIn.len();
+    var iExp = 0;
+    var nFrac = 0;
+    var i = 0;
+    while (isSpace(at(zIn, i))) { i += 1; }
+    if (at(zIn, i) == 0x2d) {
+        p.sign = true;
+        i += 1;
+    } else if (at(zIn, i) == 0x2b) {
+        i += 1;
+    }
+    while (i < n && zIn[i] == 0x30 as uint8) { i += 1; }
+    while (i < n) {
+        let c = zIn[i] as int;
+        if (c >= 0x30 && c <= 0x39) {
+            p.a.push(c - 0x30);
+        } else if (c == 0x2e) {
+            nFrac = p.a.len() + 1;
+        } else if ((c | 0x20) == 0x65) {
+            var j = i + 1;
+            var neg = false;
+            if (j >= n) { break; }
+            if (at(zIn, j) == 0x2d) {
+                neg = true;
+                j += 1;
+            } else if (at(zIn, j) == 0x2b) {
+                j += 1;
+            }
+            while (j < n && iExp < 1000000) {
+                let d = zIn[j] as int;
+                if (d >= 0x30 && d <= 0x39) { iExp = iExp * 10 + d - 0x30; }
+                j += 1;
+            }
+            if (neg) { iExp = -iExp; }
+            break;
+        }
+        i += 1;
+    }
+    if (nFrac != 0) { nFrac = p.a.len() - (nFrac - 1); }
+    if (iExp > 0) {
+        if (nFrac > 0) {
+            if (iExp <= nFrac) {
+                nFrac -= iExp;
+                iExp = 0;
+            } else {
+                iExp -= nFrac;
+                nFrac = 0;
+            }
+        }
+        p.zerosAfter(iExp);
+    } else if (iExp < 0) {
+        iExp = -iExp;
+        let nExtra = p.a.len() - nFrac - 1;
+        if (nExtra != 0) {
+            if (nExtra >= iExp) {
+                nFrac += iExp;
+                iExp = 0;
+            } else {
+                iExp -= nExtra;
+                nFrac = p.a.len() - 1;
+            }
+        }
+        if (iExp > 0) {
+            p.zerosBefore(iExp);
+            nFrac += iExp;
+        }
+    }
+    p.nFrac = nFrac;
+    return p;
+}
+
+# Allocate a new Decimal object from an sqlite3_value.  Return the new object, or None if there is an error.
+#
+# If the pIn argument is SQLITE_TEXT or SQLITE_INTEGER, it is converted directly into a Decimal.  For SQLITE_FLOAT or
+# for SQLITE_BLOB of length 8 bytes, the resulting double value is expanded into its decimal equivalent. If pIn is NULL
+# or if it is a BLOB that is not exactly 8 bytes in length, then None is returned.
+# C: decimal_new
+safe func decimalNew(pIn: Mem, bTextOnly: bool): Option[Decimal] {
+    let eType = valueType(pIn);
+    if (eType == SQLITE_NULL) { return None; }
+    if (bTextOnly || eType == SQLITE_TEXT || eType == SQLITE_INTEGER) {
+        return Some(decimalNewFromText(blobBytes(pIn)));
+    }
+    if (eType == SQLITE_FLOAT) { return decimalFromDouble(valueDouble(pIn)); }
+    match (blobDouble(pIn)) {
+        Some(r) => { return decimalFromDouble(r); }
+        None => { return None; }
+    }
+}
+
+# Make the given Decimal the result.
+# C: decimal_result
+safe func decimalResult(pCtx: Sqlite3Context, p0: Option[Decimal]): void {
+    let p = match (p0) {
+        Some(x) => { x }
+        None => {
+            resultErrorNomem(pCtx);
+            return;
+        }
+    };
+    if (p.oom) {
+        resultErrorNomem(pCtx);
+        return;
+    }
+    let nDigit = p.a.len();
+    var z: list[uint8] = [];
+    if (nDigit == 0 || (nDigit == 1 && p.a[0] == 0)) { p.sign = false; }
+    if (p.sign) { z.push(0x2d as uint8); }
+    var n = nDigit - p.nFrac;
+    if (n <= 0) { z.push(0x30 as uint8); }
+    var j = 0;
+    while (n > 1 && p.a[j] == 0) {
+        j += 1;
+        n -= 1;
+    }
+    while (n > 0) {
+        z.push((p.a[j] + 0x30) as uint8);
+        j += 1;
+        n -= 1;
+    }
+    if (p.nFrac != 0) {
+        z.push(0x2e as uint8);
+        while (j < nDigit) {
+            z.push((p.a[j] + 0x30) as uint8);
+            j += 1;
+        }
+    }
+    resultTextOf(pCtx, z, 0);
+}
+
+# Make the given Decimal the result in an format similar to  '%+#e'. In other words, show exponential notation with
+# leading and trailing zeros omitted.
+# C: decimal_result_sci
+safe func decimalResultSci(pCtx: Sqlite3Context, p0: Option[Decimal]): void {
+    let p = match (p0) {
+        Some(x) => { x }
+        None => {
+            resultErrorNomem(pCtx);
+            return;
+        }
+    };
+    if (p.oom) {
+        resultErrorNomem(pCtx);
+        return;
+    }
+    var nDigit = p.a.len();                   # Number of digits not counting trailing zeros
+    while (nDigit > 0 && p.a[nDigit - 1] == 0) { nDigit -= 1; }
+    var nZero = 0;                            # Number of leading zeros
+    while (nZero < nDigit && p.a[nZero] == 0) { nZero += 1; }
+    var nFrac = p.nFrac + (nDigit - p.a.len());   # Digits to the right of the decimal point
+    nDigit -= nZero;
+    var a: list[int] = [0];                   # Array of digits
+    if (nDigit == 0) {
+        nDigit = 1;
+        nFrac = 0;
+    } else {
+        a = p.a[nZero : nZero + nDigit];
+    }
+    var z: list[uint8] = [];
+    z.push((if (p.sign) { 0x2d } else { 0x2b }) as uint8);
+    z.push((a[0] + 0x30) as uint8);
+    z.push(0x2e as uint8);
+    if (nDigit == 1) { z.push(0x30 as uint8); }
+    for (i in 1..nDigit) { z.push((a[i] + 0x30) as uint8); }
+    resultTextOf(pCtx, z + snprintf(20, "e%+03d", [PrintfArg.Int(nDigit - nFrac - 1)]), 0);
+}
+
+# As memcmp, of the first n digits.
+func compareDigits(a: list[int], b: list[int], n: int): int {
+    for (i in 0..n) { if (a[i] != b[i]) { return a[i] - b[i]; } }
+    return 0;
+}
+
+# Compare to Decimal objects.  Return negative, 0, or positive if the first object is less than, equal to, or greater
+# than the second.
+# C: decimal_cmp
+func decimalCmp(pA0: Decimal, pB0: Decimal): int {
+    if (pA0.sign != pB0.sign) { return if (pA0.sign) { -1 } else { 1 }; }
+    let pA = if (pA0.sign) { pB0 } else { pA0 };
+    let pB = if (pA0.sign) { pA0 } else { pB0 };
+    let nASig = pA.a.len() - pA.nFrac;
+    let nBSig = pB.a.len() - pB.nFrac;
+    if (nASig != nBSig) { return nASig - nBSig; }
+    let rc = compareDigits(pA.a, pB.a, if (pA.a.len() < pB.a.len()) { pA.a.len() } else { pB.a.len() });
+    return if (rc == 0) { pA.a.len() - pB.a.len() } else { rc };
+}
+
+# SQL Function:   decimal_cmp(X, Y)
+#
+# Return negative, zero, or positive if X is less then, equal to, or greater than Y.
+# C: decimalCmpFunc
+safe func decimalCmpFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    match (decimalNew(argv[0], true)) {
+        Some(pA) => {
+            match (decimalNew(argv[1], true)) {
+                Some(pB) => {
+                    let rc = decimalCmp(pA, pB);
+                    resultInt(context, if (rc < 0) { -1 } else if (rc > 0) { 1 } else { 0 });
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# Expand the Decimal so that it has a least nDigit digits and nFrac digits to the right of the decimal point.
+# C: decimal_expand
+safe func decimalExpand(p0: Decimal, nDigit: int, nFrac: int): void {
+    let p = p0;
+    let nAddFrac = nFrac - p.nFrac;
+    let nAddSig = (nDigit - p.a.len()) - nAddFrac;
+    if (nAddSig > 0) { p.zerosBefore(nAddSig); }
+    p.zerosAfter(nAddFrac);
+    p.nFrac += nAddFrac;
+}
+
+# Add the value pB into pA.   A := A + B.
+#
+# Both pA and pB might become denormalized by this routine.
+# C: decimal_add
+safe func decimalAdd(pA0: Decimal, pB: Option[Decimal]): void {
+    let pA = pA0;
+    match (pB) {
+        Some(b0) => {
+            let b = b0;
+            if (pA.oom || b.oom) {
+                pA.oom = true;
+                return;
+            }
+            var nSig = pA.a.len() - pA.nFrac;
+            if (nSig != 0 && pA.a[0] == 0) { nSig -= 1; }
+            if (nSig < b.a.len() - b.nFrac) { nSig = b.a.len() - b.nFrac; }
+            let nFrac = if (pA.nFrac < b.nFrac) { b.nFrac } else { pA.nFrac };
+            let nDigit = nSig + nFrac + 1;
+            decimalExpand(pA, nDigit, nFrac);
+            decimalExpand(b, nDigit, nFrac);
+            var i = nDigit - 1;
+            if (pA.sign == b.sign) {
+                var carry = 0;
+                while (i >= 0) {
+                    let x = pA.a[i] + b.a[i] + carry;
+                    carry = if (x >= 10) { 1 } else { 0 };
+                    pA.a[i] = x - 10 * carry;
+                    i -= 1;
+                }
+            } else {
+                var aA = pA.a;
+                var aB = b.a;
+                if (compareDigits(pA.a, b.a, nDigit) < 0) {
+                    aA = b.a;
+                    aB = pA.a;
+                    pA.sign = !pA.sign;
+                }
+                var aOut: list[int] = zeros(nDigit);
+                var iBorrow = 0;
+                while (i >= 0) {
+                    let x = aA[i] - aB[i] - iBorrow;
+                    iBorrow = if (x < 0) { 1 } else { 0 };
+                    aOut[i] = x + 10 * iBorrow;
+                    i -= 1;
+                }
+                pA.a = aOut;
+            }
+        }
+        None => { pA.oom = true; }
+    }
+}
+
+# Multiply A by B.   A := A * B
+#
+# All significant digits after the decimal point are retained. Trailing zeros after the decimal point are omitted as
+# long as the number of digits after the decimal point is no less than either the number of digits in either input.
+# C: decimalMul
+safe func decimalMul(pA0: Decimal, pB: Decimal): void {
+    let pA = pA0;
+    let nA = pA.a.len();
+    let nB = pB.a.len();
+    let aA = pA.a;
+    let aB = pB.a;
+    var acc: list[int] = zeros(nA + nB + 2);
+    let minFrac = if (pB.nFrac < pA.nFrac) { pB.nFrac } else { pA.nFrac };
+    var i = nA - 1;
+    while (i >= 0) {
+        let f = aA[i];
+        var carry = 0;
+        var j = nB - 1;
+        var k = i + j + 3;
+        while (j >= 0) {
+            let x = acc[k] + f * aB[j] + carry;
+            acc[k] = x % 10;
+            carry = x / 10;
+            j -= 1;
+            k -= 1;
+        }
+        let x = acc[k] + carry;
+        acc[k] = x % 10;
+        acc[k - 1] += x / 10;
+        i -= 1;
+    }
+    var nFrac = pA.nFrac + pB.nFrac;
+    var nDigit = acc.len();
+    while (nFrac > minFrac && acc[nDigit - 1] == 0) {
+        nFrac -= 1;
+        nDigit -= 1;
+    }
+    pA.a = acc[0 : nDigit];
+    pA.nFrac = nFrac;
+    pA.sign = pA.sign != pB.sign;
+}
+
+# Create a new Decimal object that contains an integer power of 2.
+# C: decimalPow2
+safe func decimalPow2(N0: int): Option[Decimal] {
+    var N = N0;
+    if (N < -20000 || N > 20000) { return None; }
+    let pA = decimalNewFromText(textBytes("1.0"));
+    if (N == 0) { return Some(pA); }
+    let pX = decimalNewFromText(textBytes(if (N > 0) { "2.0" } else { "0.5" }));
+    if (N < 0) { N = -N; }
+    while (true) {
+        if ((N & 1) != 0) { decimalMul(pA, pX); }
+        N = N >> 1;
+        if (N == 0) { break; }
+        decimalMul(pX, pX);
+    }
+    return Some(pA);
+}
+
+# Use an IEEE754 binary64 ("double") to generate a new Decimal object.
+# C: decimalFromDouble
+safe func decimalFromDouble(r: float): Option[Decimal] {
+    let t = doubleParts(r);
+    # (C leaves e at 0 for zero, and so multiplies 0 by 1)
+    let e = if (t.0 == 0 && t.1 == 0) { 0 } else { t.1 - 1075 };
+    if (e > 971) { return None; }        # A NaN or an Infinity
+    let pA = decimalNewFromText(snprintf(100, "%lld", [PrintfArg.Int(t.0)]));
+    match (decimalPow2(e)) {
+        Some(pX) => { decimalMul(pA, pX); }
+        None => {}
+    }
+    return Some(pA);
+}
+
+# SQL Function:   decimal(X)
+# OR:             decimal_exp(X)
+#
+# Convert input X into decimal and then back into text.
+#
+# If X is originally a float, then a full decimal expansion of that floating point value is done.  Or if X is an 8-byte
+# blob, it is interpreted as a float and similarly expanded.
+#
+# The decimal_exp(X) function returns the result in exponential notation. decimal(X) returns a complete decimal, without
+# the e+NNN at the end.
+# C: decimalFunc
+safe func decimalFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let p = decimalNew(argv[0], false);
+    if (p != None) { decimalResult(context, p); }
+}
+
+safe func decimalExpFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let p = decimalNew(argv[0], false);
+    if (p != None) { decimalResultSci(context, p); }
+}
+
+# Compare text in decimal order.
+# C: decimalCollFunc
+safe func decimalCollFunc(nKey1: int, pKey1: ByteBuf, off1: int, nKey2: int, pKey2: ByteBuf, off2: int): int {
+    return decimalCmp(decimalNewFromText(pKey1.d[off1 : off1 + nKey1]),
+                      decimalNewFromText(pKey2.d[off2 : off2 + nKey2]));
+}
+
+# SQL Function:   decimal_add(X, Y)
+#                 decimal_sub(X, Y)
+#
+# Return the sum or difference of X and Y.
+# C: decimalAddFunc, decimalSubFunc
+safe func decimalAddFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pA = decimalNew(argv[0], true);
+    let pB = decimalNew(argv[1], true);
+    match (pA) {
+        Some(a) => { decimalAdd(a, pB); }
+        None => {}
+    }
+    decimalResult(context, pA);
+}
+
+safe func decimalSubFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pA = decimalNew(argv[0], true);
+    let pB = decimalNew(argv[1], true);
+    match (pB) {
+        Some(b0) => {
+            let b = b0;
+            b.sign = !b.sign;
+            match (pA) {
+                Some(a) => { decimalAdd(a, pB); }
+                None => {}
+            }
+            decimalResult(context, pA);
+        }
+        None => {}
+    }
+}
+
+# Aggregate funcion:   decimal_sum(X)
+#
+# Works like sum() except that it uses decimal arithmetic for unlimited precision.
+# C: decimalSumStep
+safe func decimalSumStep(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (aggregateObject(context, SIZEOF_DECIMAL) == None) {
+        let pNew = Decimal();
+        pNew.zerosAfter(1);
+        setAggregateObject(context, pNew);
+    }
+    if (valueType(argv[0]) == SQLITE_NULL) { return; }
+    addToSum(context, decimalNew(argv[0], true));
+}
+
+# C: decimalSumInverse
+safe func decimalSumInverse(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (valueType(argv[0]) == SQLITE_NULL) { return; }
+    let pArg = decimalNew(argv[0], true);
+    match (pArg) {
+        Some(x0) => {
+            let x = x0;
+            x.sign = !x.sign;
+        }
+        None => {}
+    }
+    addToSum(context, pArg);
+}
+
+safe func addToSum(context: Sqlite3Context, pArg: Option[Decimal]): void {
+    match (aggregateObject(context, SIZEOF_DECIMAL)) {
+        Some(p) => { decimalAdd(p as Decimal, pArg); }
+        None => {}
+    }
+}
+
+# C: decimalSumValue, decimalSumFinalize
+safe func decimalSumValue(context: Sqlite3Context): void {
+    match (aggregateObject(context, 0)) {
+        Some(p) => {
+            let x = p as Decimal;
+            decimalResult(context, Some(x));
+        }
+        None => {}
+    }
+}
+
+# SQL Function:   decimal_mul(X, Y)
+#
+# Return the product of X and Y.
+# C: decimalMulFunc
+safe func decimalMulFunc(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    let pA = decimalNew(argv[0], true);
+    match (pA) {
+        Some(a) => {
+            match (decimalNew(argv[1], true)) {
+                Some(b) => {
+                    decimalMul(a, b);
+                    decimalResult(context, pA);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# SQL Function:   decimal_pow2(N)
+#
+# Return the N-th power of 2.  N must be an integer.
+# C: decimalPow2Func
+safe func decimalPow2Func(context: Sqlite3Context, argc: int, argv: list[Mem]): void {
+    if (valueType(argv[0]) == SQLITE_INTEGER) { decimalResultSci(context, decimalPow2(valueInt(argv[0]))); }
+}
+
+# C: sqlite3_decimal_init
+pub safe func decimalInit(db: Sqlite3): int {
+    let flags = SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC;
+    scalar(db, "decimal", 1, flags, decimalFunc);
+    scalar(db, "decimal_exp", 1, flags, decimalExpFunc);
+    scalar(db, "decimal_cmp", 2, flags, decimalCmpFunc);
+    scalar(db, "decimal_add", 2, flags, decimalAddFunc);
+    scalar(db, "decimal_sub", 2, flags, decimalSubFunc);
+    scalar(db, "decimal_mul", 2, flags, decimalMulFunc);
+    scalar(db, "decimal_pow2", 1, flags, decimalPow2Func);
+    let f = FunctionImpl();
+    f.setStep(decimalSumStep);
+    f.setFinal(decimalSumValue);
+    f.setValue(decimalSumValue);
+    f.setInverse(decimalSumInverse);
+    let rc = createFunction(db, textBytes("decimal_sum"), 1, flags, f);
+    if (rc != 0) { return rc; }
+    return createCollationV1(db, textBytes("decimal"), SQLITE_UTF8, decimalCollFunc, true);
+}
