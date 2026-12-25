@@ -1,0 +1,668 @@
+@mode(host.native)
+
+# Port of sqlite3session.c (SQLite 3.46.0 amalgamation), changegroups, which combine changesets into one, and the
+# rebaser, which adjusts a changeset to conflicts that were resolved where it has been applied already.
+
+from sqlite.compile.prepare import (PrepareOut);
+from sqlite.consts import (SQLITE_DELETE, SQLITE_ERROR, SQLITE_INSERT, SQLITE_MISUSE, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_SCHEMA, SQLITE_UPDATE);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.session.buffer import (SessionBuffer, byteAt, sameBytes, sessionSerialLen);
+from sqlite.ext.session.changeset import (ChangesetIter, changesetFinalize, changesetStart, changesetStartStrm,
+                                          sessionChangesetNext, sessionSkipRecord);
+from sqlite.ext.session.sessionint import (SessionChange, SessionTable, sessionAppendTableHdr, sessionChangeEqual,
+                                           sessionChangeHash, sessionGrowHash, sessionInitTable, sessionLinkChange,
+                                           sessionMergeRecord, sessionMergeUpdate, sessionPrepareDfltStmt,
+                                           strmChunkSize);
+from sqlite.util.bytes import (ByteBuf);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize);
+from sqlite.vdbe.vdbeapi import (columnType);
+
+# C: struct sqlite3_changegroup
+pub class Changegroup {
+    pub var bPatch: bool = false;                # True to accumulate patchsets
+    pub var aTable: list[SessionTable] = [];     # List of tables in current patch
+    pub var db: Option[Sqlite3] = None;          # Configured by changegroupSchema()
+    pub var zDb: list[uint8] = [];               # Configured by changegroupSchema()
+
+    pub new() {}
+}
+
+# Changeset rebaser handle.
+# C: struct sqlite3_rebaser
+pub class Rebaser {
+    pub var grp: Changegroup;                    # Hash table
+
+    pub new() { this.grp = Changegroup(); }
+}
+
+func noOutput(pData: ByteBuf, nData: int): int { return SQLITE_OK; }
+
+# The first change to a row: a copy, in which, for a rebaser, the values that a conflict handler replaced are marked
+# with 0xFF.
+# C: a part of sessionChangeMerge
+safe func sessionFirstChange(pTab: SessionTable, bRebase: bool, op: int, bIndirect: int, aRec: ByteBuf, iRec: int,
+                             nRec: int): SessionChange {
+    let pOut = SessionBuffer();
+    if (bIndirect == 0 || !bRebase) {
+        pOut.appendBytes(aRec, iRec, nRec);
+    } else {
+        var i = iRec;
+        for (iCol in 0..pTab.nCol) {
+            let nIn = sessionSerialLen(aRec, i);
+            if (byteAt(aRec, i) == 0) {
+                pOut.appendByte(0);
+            } else if (!pTab.isPK(iCol)) {
+                pOut.appendByte(0xFF);
+            } else {
+                pOut.appendBytes(aRec, i, nIn);
+            }
+            i += nIn;
+        }
+    }
+    return SessionChange(op, bIndirect, pOut.bytesFrom(0));
+}
+
+# Merges two changes of a rebase blob to the same row.
+# C: a part of sessionChangeMerge
+safe func sessionRebaseMerge(pTab: SessionTable, pExist: SessionChange, op2: int, bIndirect: int, aRec: ByteBuf,
+                             iRec: int): Option[SessionChange] {
+    # As in C, which means to keep the change here, but loses it.
+    if (pExist.op == SQLITE_DELETE && pExist.bIndirect != 0) { return None; }
+    let pOut = SessionBuffer();
+    let a1 = pExist.aRecord;
+    var i1 = 0;
+    var i2 = iRec;
+    for (iCol in 0..pTab.nCol) {
+        let n1 = sessionSerialLen(a1, i1);
+        let n2 = sessionSerialLen(aRec, i2);
+        if (byteAt(a1, i1) == 0xFF || (!pTab.isPK(iCol) && bIndirect != 0)) {
+            pOut.appendByte(0xFF);
+        } else if (byteAt(aRec, i2) == 0) {
+            pOut.appendBytes(a1, i1, n1);
+        } else {
+            pOut.appendBytes(aRec, i2, n2);
+        }
+        i1 += n1;
+        i2 += n2;
+    }
+    let bInd = if (bIndirect != 0 || pExist.bIndirect != 0) { 1 } else { 0 };
+    return Some(SessionChange(op2, bInd, pOut.bytesFrom(0)));
+}
+
+# This function is called to merge two changes to the same row together as part of an changesetConcat() operation. The
+# merged change is returned, or None if nothing is left. The second one is of the kind op2, and its record is at
+# aRec[iRec].
+# C: sessionChangeMerge
+safe func sessionChangeMerge(pTab: SessionTable, bRebase: bool, bPatchset: bool, oExist: Option[SessionChange],
+                             op2: int, bIndirect: int, aRec: ByteBuf, iRec: int, nRec: int): Option[SessionChange] {
+    if (oExist == None) { return Some(sessionFirstChange(pTab, bRebase, op2, bIndirect, aRec, iRec, nRec)); }
+    let pExist = oExist.unwrap();
+    if (bRebase) { return sessionRebaseMerge(pTab, pExist, op2, bIndirect, aRec, iRec); }
+
+    #   op1=INSERT, op2=INSERT      ->      Unsupported. Discard op2.
+    #   op1=INSERT, op2=UPDATE      ->      INSERT.
+    #   op1=INSERT, op2=DELETE      ->      (none)
+    #
+    #   op1=UPDATE, op2=INSERT      ->      Unsupported. Discard op2.
+    #   op1=UPDATE, op2=UPDATE      ->      UPDATE.
+    #   op1=UPDATE, op2=DELETE      ->      DELETE.
+    #
+    #   op1=DELETE, op2=INSERT      ->      UPDATE.
+    #   op1=DELETE, op2=UPDATE      ->      Unsupported. Discard op2.
+    #   op1=DELETE, op2=DELETE      ->      Unsupported. Discard op2.
+    let op1 = pExist.op;
+    if ((op2 == SQLITE_INSERT && op1 != SQLITE_DELETE) || (op1 == SQLITE_DELETE && op2 != SQLITE_INSERT)) {
+        return oExist;
+    }
+    if (op1 == SQLITE_INSERT && op2 == SQLITE_DELETE) { return None; }
+
+    let aExist = pExist.aRecord;
+    let pOut = SessionBuffer();
+    let nCol = pTab.nCol;
+    var op = SQLITE_UPDATE;
+    var bLeft = true;                              # False if the two cancel each other out
+    if (op1 == SQLITE_INSERT) {                    # INSERT + UPDATE
+        op = SQLITE_INSERT;
+        let iNew = if (bPatchset) { iRec } else { sessionSkipRecord(aRec, iRec, nCol) };
+        sessionMergeRecord(pOut, nCol, aExist, 0, aRec, iNew);
+    } else if (op1 == SQLITE_DELETE) {             # DELETE + INSERT
+        if (bPatchset) {
+            pOut.appendBytes(aRec, iRec, nRec);
+        } else {
+            bLeft = sessionMergeUpdate(pOut, pTab, bPatchset, false, aExist, 0, aExist, 0, aRec, iRec, aRec, iRec);
+        }
+    } else if (op2 == SQLITE_UPDATE) {             # UPDATE + UPDATE
+        let i1 = if (bPatchset) { 0 } else { sessionSkipRecord(aExist, 0, nCol) };
+        let i2 = if (bPatchset) { iRec } else { sessionSkipRecord(aRec, iRec, nCol) };
+        bLeft = sessionMergeUpdate(pOut, pTab, bPatchset, true, aRec, iRec, aExist, 0, aExist, i1, aRec, i2);
+    } else {                                       # UPDATE + DELETE
+        op = SQLITE_DELETE;
+        if (bPatchset) {
+            pOut.appendBytes(aRec, iRec, nRec);
+        } else {
+            sessionMergeRecord(pOut, nCol, aRec, iRec, aExist, 0);
+        }
+    }
+    if (!bLeft) { return None; }
+    let bInd = if (bIndirect != 0 && pExist.bIndirect != 0) { 1 } else { 0 };
+    return Some(SessionChange(op, bInd, pOut.bytesFrom(0)));
+}
+
+# Check if a changeset entry with nCol columns and the PK array passed as the final argument to this function is
+# compatible with SessionTable pTab. If so, return true. Otherwise, if they are incompatible in some way, return false.
+# C: sessionChangesetCheckCompat
+func sessionChangesetCheckCompat(pTab: SessionTable, nCol: int, abPK: ByteBuf): bool {
+    if (pTab.hasCol && nCol < pTab.nCol) {
+        for (ii in 0..pTab.nCol) {
+            let bPK = if (ii < nCol) { byteAt(abPK, ii) } else { 0 };
+            if (byteAt(pTab.abPK, ii) != bPK) { return false; }
+        }
+        return true;
+    }
+    return pTab.nCol == nCol && sameBytes(abPK, 0, nCol, pTab.abPK, 0, nCol);
+}
+
+# Writes the change at aRec[iRec], which has nCol columns, to pOut with those that the table has beyond them.
+#
+# The statement for the default values is prepared, but as in C it is not run. So each of them reads as NULL.
+# C: sessionChangesetExtendRecord
+safe func sessionChangesetExtendRecord(pGrp: Changegroup, pTab0: SessionTable, nCol: int, op: int, aRec: ByteBuf,
+                                       iRec: int, nRec: int, pOut0: SessionBuffer): int {
+    let pTab = pTab0;
+    let pOut = pOut0;
+    let nMissing = pTab.nCol - nCol;
+    if (op == SQLITE_INSERT || (op == SQLITE_DELETE && !pGrp.bPatch)) {
+        # Append the missing default column values to the record.
+        pOut.appendBytes(aRec, iRec, nRec);
+        if (pTab.pDfltStmt == None) {
+            let pPrep = PrepareOut();
+            let rc = sessionPrepareDfltStmt(pGrp.db.unwrap(), pTab, pPrep);
+            pTab.pDfltStmt = pPrep.pStmt;
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        let pStmt = pTab.pDfltStmt.unwrap();
+        for (ii in nCol..pTab.nCol) { pOut.appendByte(columnType(pStmt, ii)); }
+    } else if (op == SQLITE_UPDATE) {
+        # Append missing "undefined" entries to the old.* record. And, if this is an UPDATE, to the new.* record as
+        # well.
+        var iOff = 0;
+        if (!pGrp.bPatch) {
+            for (ii in 0..nCol) { iOff += sessionSerialLen(aRec, iRec + iOff); }
+            pOut.appendBytes(aRec, iRec, iOff);
+            for (ii in 0..nMissing) { pOut.appendByte(0); }
+        }
+        pOut.appendBytes(aRec, iRec + iOff, nRec - iOff);
+        for (ii in 0..nMissing) { pOut.appendByte(0); }
+    } else {
+        pOut.appendBytes(aRec, iRec, nRec);
+    }
+    return SQLITE_OK;
+}
+
+# Locate or create a SessionTable object that may be used to add the change currently pointed to by iterator pIter to
+# changegroup pGrp: (an error code, the table).
+# C: sessionChangesetFindTable
+safe func sessionChangesetFindTable(pGrp0: Changegroup, pIter: ChangesetIter): (int, Option[SessionTable]) {
+    let pGrp = pGrp0;
+    var oTab: Option[SessionTable] = None;
+    # Search the list for an existing table
+    for (pOld in pGrp.aTable) {
+        if (strICmp(pOld.zName, pIter.zTab) == 0) {
+            oTab = Some(pOld);
+            break;
+        }
+    }
+    # If one was not found above, create a new table now
+    if (oTab == None) {
+        let pNew = SessionTable(pIter.zTab);
+        match (pGrp.db) {
+            Some(db) => {
+                let rc = sessionInitTable(None, pNew, db, pGrp.zDb);
+                if (rc != SQLITE_OK) { return (rc, None); }
+            }
+            None => {
+                pNew.nCol = pIter.nCol;
+                pNew.abPK = pIter.abPK;
+                pNew.hasPK = true;
+            }
+        }
+        # The new object must be linked on to the end of the list, not simply added to the start of it. This is to
+        # ensure that the tables within the output of changegroupOutput() are in the right order.
+        pGrp.aTable.push(pNew);
+        oTab = Some(pNew);
+    }
+    # Check that the table is compatible.
+    let pTab = oTab.unwrap();
+    return (if (sessionChangesetCheckCompat(pTab, pIter.nCol, pIter.abPK)) { SQLITE_OK } else { SQLITE_SCHEMA }, oTab);
+}
+
+# Takes the change to the same row as the one at aRec[iRec] out of the hash table of pTab.
+# C: a part of sessionOneChangeToHash
+safe func sessionTakeChange(pTab0: SessionTable, iHash: int, bPatchset: bool, op: int, aRec: ByteBuf,
+                            iRec: int): Option[SessionChange] {
+    let pTab = pTab0;
+    var oPrev: Option[SessionChange] = None;
+    var oChange = pTab.apChange[iHash];
+    while (true) {
+        match (oChange) {
+            Some(p) => {
+                let bPkOnly1 = bPatchset && p.op == SQLITE_DELETE;
+                let bPkOnly2 = bPatchset && op == SQLITE_DELETE;
+                if (sessionChangeEqual(pTab, bPkOnly1, p.aRecord, 0, bPkOnly2, aRec, iRec)) {
+                    match (oPrev) {
+                        Some(pPrev0) => {
+                            let pPrev = pPrev0;
+                            pPrev.pNext = p.pNext;
+                        }
+                        None => { pTab.apChange[iHash] = p.pNext; }
+                    }
+                    pTab.nEntry -= 1;
+                    return oChange;
+                }
+                oPrev = oChange;
+                oChange = p.pNext;
+            }
+            None => { return None; }
+        }
+    }
+}
+
+# Add the change currently indicated by iterator pIter to the hash table belonging to changegroup pGrp.
+# C: sessionOneChangeToHash
+safe func sessionOneChangeToHash(pGrp0: Changegroup, pIter: ChangesetIter, bRebase: bool): int {
+    let pGrp = pGrp0;
+    # Ensure that only changesets, or only patchsets, but not a mixture of both, are being combined. It is an error to
+    # try to combine a changeset and a patchset.
+    if (pGrp.aTable.len() == 0) {
+        pGrp.bPatch = pIter.bPatchset;
+    } else if (pIter.bPatchset != pGrp.bPatch) {
+        return SQLITE_ERROR;
+    }
+    let pIn = pIter.in_;
+    let op = pIter.op;
+    let rTab = sessionChangesetFindTable(pGrp, pIter);
+    if (rTab.0 != SQLITE_OK) { return rTab.0; }
+    let pTab = rTab.1.unwrap();
+
+    var aRec = pIn.aData;
+    var iRec = pIn.iCurrent + 2;
+    var nRec = pIn.iNext - pIn.iCurrent - 2;
+    if (pIter.nCol < pTab.nCol) {
+        let pBuf = SessionBuffer();
+        let rc = sessionChangesetExtendRecord(pGrp, pTab, pIter.nCol, op, aRec, iRec, nRec, pBuf);
+        if (rc != SQLITE_OK) { return rc; }
+        aRec = pBuf.a;
+        iRec = 0;
+        nRec = pBuf.n;
+    }
+    sessionGrowHash(None, pIter.bPatchset, pTab);
+
+    # Search for existing entry. If found, remove it from the hash table. Code below may link it back in.
+    let iHash = sessionChangeHash(pTab, pIter.bPatchset && op == SQLITE_DELETE, aRec, iRec, pTab.apChange.len());
+    let oExist = sessionTakeChange(pTab, iHash, pIter.bPatchset, op, aRec, iRec);
+    let oChange = sessionChangeMerge(pTab, bRebase, pIter.bPatchset, oExist, op, pIter.bIndirect, aRec, iRec, nRec);
+    match (oChange) {
+        Some(pChange) => { sessionLinkChange(pTab, iHash, pChange); }
+        None => {}
+    }
+    return pIter.rc;
+}
+
+# Add all changes in the changeset traversed by the iterator passed as the first argument to the changegroup hash
+# tables.
+# C: sessionChangesetToHash
+safe func sessionChangesetToHash(pIter: ChangesetIter, pGrp: Changegroup, bRebase: bool): int {
+    while (sessionChangesetNext(pIter, true) == SQLITE_ROW) {
+        let rc = sessionOneChangeToHash(pGrp, pIter, bRebase);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    return pIter.rc;
+}
+
+# Serialize a changeset (or patchset) based on all changesets (or patchsets) added to the changegroup object passed as
+# the first argument: (an error code, the changeset).
+#
+# If bStream is true, then the changeset/patchset is returned to the user via one or more calls to xOutput, as with the
+# other streaming interfaces.
+# C: sessionChangegroupOutput
+safe func sessionChangegroupOutput(pGrp: Changegroup, xOutput: fn(ByteBuf, int): int, bStream: bool): (int, ByteBuf) {
+    let buf = SessionBuffer();
+    # Create the serialized output changeset based on the contents of the hash tables attached to the SessionTable
+    # objects.
+    for (pTab in pGrp.aTable) {
+        if (pTab.nEntry == 0) { continue; }
+        sessionAppendTableHdr(buf, pGrp.bPatch, pTab.nCol, pTab.abPK, pTab.zName);
+        for (i in 0..pTab.apChange.len()) {
+            var oChange = pTab.apChange[i];
+            while (true) {
+                match (oChange) {
+                    Some(p) => {
+                        buf.appendByte(p.op);
+                        buf.appendByte(p.bIndirect);
+                        buf.appendBytes(p.aRecord, 0, p.aRecord.len());
+                        if (bStream && buf.n >= strmChunkSize()) {
+                            let rc = xOutput(buf.a, buf.n);
+                            buf.n = 0;
+                            if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+                        }
+                        oChange = p.pNext;
+                    }
+                    None => { break; }
+                }
+            }
+        }
+    }
+    if (bStream) { return (if (buf.n > 0) { xOutput(buf.a, buf.n) } else { SQLITE_OK }, ByteBuf(0)); }
+    let aOut = buf.bytesFrom(0);
+    return (SQLITE_OK, aOut);
+}
+
+# Allocate a new, empty, changegroup.
+# C: sqlite3changegroup_new
+pub safe func changegroupNew(): Changegroup { return Changegroup(); }
+
+# Provide a database schema to the changegroup object.
+# C: sqlite3changegroup_schema
+pub safe func changegroupSchema(pGrp0: Changegroup, db: Sqlite3, zDb: list[uint8]): int {
+    let pGrp = pGrp0;
+    # Cannot add a schema after one or more calls to changegroupAdd(), or after changegroupSchema() has already been
+    # called.
+    if (pGrp.aTable.len() > 0 || pGrp.db != None) { return SQLITE_MISUSE; }
+    pGrp.zDb = zDb;
+    pGrp.db = Some(db);
+    return SQLITE_OK;
+}
+
+# Add the changeset currently stored in buffer aData to a changeset-group.
+# C: sqlite3changegroup_add
+pub safe func changegroupAdd(pGrp: Changegroup, aData: ByteBuf): int {
+    let pIter = changesetStart(aData);
+    let rc = sessionChangesetToHash(pIter, pGrp, false);
+    changesetFinalize(pIter);
+    return rc;
+}
+
+# Add a single change to a changeset-group.
+# C: sqlite3changegroup_add_change
+pub safe func changegroupAddChange(pGrp: Changegroup, pIter: ChangesetIter): int {
+    if (pIter.in_.iCurrent == pIter.in_.iNext || pIter.rc != SQLITE_OK || pIter.bInvert) {
+        # Iterator does not point to any valid entry or is an INVERT iterator.
+        return SQLITE_ERROR;
+    }
+    return sessionOneChangeToHash(pGrp, pIter, false);
+}
+
+# Obtain a buffer containing a changeset representing the concatenation of all changesets added to the group so far.
+# C: sqlite3changegroup_output
+pub safe func changegroupOutput(pGrp: Changegroup): (int, ByteBuf) {
+    return sessionChangegroupOutput(pGrp, noOutput, false);
+}
+
+# Streaming versions of changegroupAdd().
+# C: sqlite3changegroup_add_strm
+pub safe func changegroupAddStrm(pGrp: Changegroup, xInput: fn(ByteBuf, int): int): int {
+    let pIter = changesetStartStrm(xInput);
+    let rc = sessionChangesetToHash(pIter, pGrp, false);
+    changesetFinalize(pIter);
+    return rc;
+}
+
+# Streaming versions of changegroupOutput().
+# C: sqlite3changegroup_output_strm
+pub safe func changegroupOutputStrm(pGrp: Changegroup, xOutput: fn(ByteBuf, int): int): int {
+    let r = sessionChangegroupOutput(pGrp, xOutput, true);
+    return r.0;
+}
+
+# Delete a changegroup object. It must be done before a connection given to changegroupSchema() is closed.
+# C: sqlite3changegroup_delete, sessionDeleteTable
+pub safe func changegroupDelete(pGrp0: Changegroup): void {
+    let pGrp = pGrp0;
+    for (pTab0 in pGrp.aTable) {
+        let pTab = pTab0;
+        finalize(pTab.pDfltStmt);
+        pTab.pDfltStmt = None;
+    }
+    pGrp.aTable = [];
+    pGrp.db = None;
+}
+
+# Combine two changesets together: (an error code, a changeset with the changes of both).
+# C: sqlite3changeset_concat
+pub safe func changesetConcat(aLeft: ByteBuf, aRight: ByteBuf): (int, ByteBuf) {
+    let pGrp = Changegroup();
+    var rc = changegroupAdd(pGrp, aLeft);
+    if (rc == SQLITE_OK) { rc = changegroupAdd(pGrp, aRight); }
+    if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+    return changegroupOutput(pGrp);
+}
+
+# Streaming version of changesetConcat().
+# C: sqlite3changeset_concat_strm
+pub safe func changesetConcatStrm(xInputA: fn(ByteBuf, int): int, xInputB: fn(ByteBuf, int): int,
+                                  xOutput: fn(ByteBuf, int): int): int {
+    let pGrp = Changegroup();
+    var rc = changegroupAddStrm(pGrp, xInputA);
+    if (rc == SQLITE_OK) { rc = changegroupAddStrm(pGrp, xInputB); }
+    if (rc == SQLITE_OK) { rc = changegroupOutputStrm(pGrp, xOutput); }
+    return rc;
+}
+
+# a1[i10] and a2[i20] must both contain a sessions module record nCol fields in size. This function appends an nCol
+# sessions module record to buffer pBuf that is a copy of a1, except that for each field that is undefined in a1[], swap
+# in the field from a2[].
+# C: sessionAppendRecordMerge
+safe func sessionAppendRecordMerge(pBuf0: SessionBuffer, nCol: int, a1: ByteBuf, i10: int, a2: ByteBuf,
+                                   i20: int): void {
+    let pBuf = pBuf0;
+    var i1 = i10;
+    var i2 = i20;
+    for (iCol in 0..nCol) {
+        let nn1 = sessionSerialLen(a1, i1);
+        let nn2 = sessionSerialLen(a2, i2);
+        if (byteAt(a1, i1) == 0 || byteAt(a1, i1) == 0xFF) {
+            pBuf.appendBytes(a2, i2, nn2);
+        } else {
+            pBuf.appendBytes(a1, i1, nn1);
+        }
+        i1 += nn1;
+        i2 += nn2;
+    }
+}
+
+# This function is called when rebasing a local UPDATE change against one or more remote UPDATE changes. aRec[iRec]
+# contains the current old.* and new.* records for the change. The rebase buffer (a single record) is in aChange. The
+# rebased change is appended to buffer pBuf.
+#
+# Rebasing the UPDATE involves:
+#
+#   * Removing any changes to fields for which the corresponding field in the rebase buffer is set to "replaced" (type
+#     0xFF). If this means the UPDATE change updates no fields, nothing is appended to the output buffer.
+#
+#   * For each field modified by the local change for which the corresponding field in the rebase buffer is not
+#     "undefined" (0x00) or "replaced" (0xFF), the old.* value is replaced by the value in the rebase buffer.
+# C: sessionAppendPartialUpdate
+safe func sessionAppendPartialUpdate(pBuf0: SessionBuffer, pIter: ChangesetIter, aRec: ByteBuf, iRec: int,
+                                     aChange: ByteBuf): void {
+    let pBuf = pBuf0;
+    let nRewind = pBuf.n;
+    var bData = false;
+    var i1 = iRec;
+    var i2 = 0;
+    pBuf.appendByte(SQLITE_UPDATE);
+    pBuf.appendByte(pIter.bIndirect);
+    for (i in 0..pIter.nCol) {
+        let n1 = sessionSerialLen(aRec, i1);
+        let n2 = sessionSerialLen(aChange, i2);
+        let bPK = byteAt(pIter.abPK, i) != 0;
+        if (bPK || byteAt(aChange, i2) == 0) {
+            if (!bPK && byteAt(aRec, i1) != 0) { bData = true; }
+            pBuf.appendBytes(aRec, i1, n1);
+        } else if (byteAt(aChange, i2) != 0xFF && byteAt(aRec, i1) != 0) {
+            bData = true;
+            pBuf.appendBytes(aChange, i2, n2);
+        } else {
+            pBuf.appendByte(0);
+        }
+        i1 += n1;
+        i2 += n2;
+    }
+    if (!bData) {
+        pBuf.n = nRewind;
+        return;
+    }
+    i2 = 0;
+    for (i in 0..pIter.nCol) {
+        let n1 = sessionSerialLen(aRec, i1);
+        if (byteAt(pIter.abPK, i) != 0 || byteAt(aChange, i2) != 0xFF) {
+            pBuf.appendBytes(aRec, i1, n1);
+        } else {
+            pBuf.appendByte(0);
+        }
+        i1 += n1;
+        i2 += sessionSerialLen(aChange, i2);
+    }
+}
+
+# Rebases the change of the iterator against the conflict pChange. False if it is to be copied as it is.
+# C: a part of sessionRebase
+safe func sessionRebaseOne(sOut0: SessionBuffer, pIter: ChangesetIter, pChange: SessionChange): bool {
+    let sOut = sOut0;
+    let aRec = pIter.in_.aData;
+    let iRec = pIter.iRec;
+    let nCol = pIter.nCol;
+    if (pIter.op == SQLITE_INSERT) {
+        if (pChange.op != SQLITE_INSERT) { return false; }
+        if (pChange.bIndirect == 0) {
+            sOut.appendByte(SQLITE_UPDATE);
+            sOut.appendByte(pIter.bIndirect);
+            sOut.appendBytes(pChange.aRecord, 0, pChange.aRecord.len());
+            sOut.appendBytes(aRec, iRec, pIter.nRec);
+        }
+    } else if (pIter.op == SQLITE_UPDATE) {
+        if (pChange.op == SQLITE_DELETE) {
+            if (pChange.bIndirect == 0) {
+                let iNew = sessionSkipRecord(aRec, iRec, nCol);
+                sOut.appendByte(SQLITE_INSERT);
+                sOut.appendByte(pIter.bIndirect);
+                sessionAppendRecordMerge(sOut, nCol, aRec, iNew, pChange.aRecord, 0);
+            }
+        } else {
+            sessionAppendPartialUpdate(sOut, pIter, aRec, iRec, pChange.aRecord);
+        }
+    } else if (pChange.op == SQLITE_INSERT) {
+        sOut.appendByte(SQLITE_DELETE);
+        sOut.appendByte(pIter.bIndirect);
+        sessionAppendRecordMerge(sOut, nCol, pChange.aRecord, 0, aRec, iRec);
+    }
+    return true;
+}
+
+# The change of the hash table of pTab to the row of the change of the iterator.
+safe func sessionFindChange(pTab: SessionTable, pIter: ChangesetIter): Option[SessionChange] {
+    if (pTab.apChange.len() == 0) { return None; }
+    let aRec = pIter.in_.aData;
+    let iHash = sessionChangeHash(pTab, false, aRec, pIter.iRec, pTab.apChange.len());
+    var oChange = pTab.apChange[iHash];
+    while (true) {
+        match (oChange) {
+            Some(p) => {
+                if (sessionChangeEqual(pTab, false, aRec, pIter.iRec, false, p.aRecord, 0)) { return oChange; }
+                oChange = p.pNext;
+            }
+            None => { return None; }
+        }
+    }
+}
+
+# pIter is configured to iterate through a changeset. This function rebases that changeset according to the current
+# configuration of the rebaser object passed as the first argument: (an error code, the changeset). If bStream is true,
+# it is returned to the caller by invoking xOutput zero or more times.
+#
+# As in C, an error of the iterator is not reported: the changes before it are.
+# C: sessionRebase
+safe func sessionRebase(p: Rebaser, pIter0: ChangesetIter, xOutput: fn(ByteBuf, int): int,
+                        bStream: bool): (int, ByteBuf) {
+    let pIter = pIter0;
+    var oTab: Option[SessionTable] = None;
+    let sOut = SessionBuffer();
+    while (true) {
+        pIter.bNew = false;
+        if (sessionChangesetNext(pIter, true) != SQLITE_ROW) { break; }
+        if (pIter.bNew) {
+            oTab = None;
+            for (pTab in p.grp.aTable) {
+                if (strICmp(pTab.zName, pIter.zTab) == 0) {
+                    oTab = Some(pTab);
+                    break;
+                }
+            }
+            # A patchset may not be rebased
+            if (pIter.bPatchset) { return (SQLITE_ERROR, ByteBuf(0)); }
+
+            # Append a table header to the output for this new table
+            sessionAppendTableHdr(sOut, false, pIter.nCol, pIter.abPK, pIter.zTab);
+        }
+        var bDone = false;
+        match (oTab) {
+            Some(pTab) => {
+                let oChange = sessionFindChange(pTab, pIter);
+                match (oChange) {
+                    Some(pChange) => { bDone = sessionRebaseOne(sOut, pIter, pChange); }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        if (!bDone) {
+            sOut.appendByte(pIter.op);
+            sOut.appendByte(pIter.bIndirect);
+            sOut.appendBytes(pIter.in_.aData, pIter.iRec, pIter.nRec);
+        }
+        if (bStream && sOut.n > strmChunkSize()) {
+            let rc = xOutput(sOut.a, sOut.n);
+            sOut.n = 0;
+            if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+        }
+    }
+    if (bStream) { return (if (sOut.n > 0) { xOutput(sOut.a, sOut.n) } else { SQLITE_OK }, ByteBuf(0)); }
+    let aOut = sOut.bytesFrom(0);
+    return (SQLITE_OK, aOut);
+}
+
+# Create a new rebaser object.
+# C: sqlite3rebaser_create
+pub safe func rebaserCreate(): Rebaser { return Rebaser(); }
+
+# Call this one or more times to configure a rebaser, with what changesetApplyV2() returned.
+# C: sqlite3rebaser_configure
+pub safe func rebaserConfigure(p: Rebaser, aRebase: ByteBuf): int {
+    let pIter = changesetStart(aRebase);
+    let rc = sessionChangesetToHash(pIter, p.grp, true);
+    changesetFinalize(pIter);
+    return rc;
+}
+
+# Rebase a changeset according to current rebaser configuration
+# C: sqlite3rebaser_rebase
+pub safe func rebaserRebase(p: Rebaser, aIn: ByteBuf): (int, ByteBuf) {
+    let pIter = changesetStart(aIn);
+    let r = sessionRebase(p, pIter, noOutput, false);
+    changesetFinalize(pIter);
+    return r;
+}
+
+# Streaming version of rebaserRebase().
+# C: sqlite3rebaser_rebase_strm
+pub safe func rebaserRebaseStrm(p: Rebaser, xInput: fn(ByteBuf, int): int, xOutput: fn(ByteBuf, int): int): int {
+    let pIter = changesetStartStrm(xInput);
+    let r = sessionRebase(p, pIter, xOutput, true);
+    changesetFinalize(pIter);
+    return r.0;
+}
+
+# Destroy a rebaser object
+# C: sqlite3rebaser_delete
+pub safe func rebaserDelete(p: Rebaser): void { changegroupDelete(p.grp); }

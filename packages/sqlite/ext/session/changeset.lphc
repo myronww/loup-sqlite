@@ -1,0 +1,684 @@
+@mode(host.native)
+
+# Port of sqlite3session.c (SQLite 3.46.0 amalgamation), reading a changeset: the input, in one piece or as a stream,
+# the iterator over its changes, and the inversion of a changeset. The formats are described in
+# sqlite.ext.session.sessionint.
+#
+# Not as in C (decision 0020): a record or the header of a table that ends behind the end of the input is
+# SQLITE_CORRUPT. C reads on behind the buffer or, for a table's name without its end, never returns.
+
+from sqlite.consts import (SQLITE_BLOB, SQLITE_CHANGESETSTART_INVERT, SQLITE_CORRUPT, SQLITE_DELETE, SQLITE_DONE,
+                           SQLITE_FLOAT, SQLITE_INSERT, SQLITE_INTEGER, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK,
+                           SQLITE_RANGE, SQLITE_ROW, SQLITE_TEXT, SQLITE_UPDATE, SQLITE_UTF8);
+from sqlite.ext.session.buffer import (SessionBuffer, byteAt, realOfBits, sessionGetI64, sessionVarintGet);
+from sqlite.ext.session.sessionint import (strmChunkSize);
+from sqlite.util.bytes import (ByteBuf, fromSlice, move);
+from sqlite.vdbe.vdbeapi import (columnValue);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MEM_Null, MemCell, memInit, memSetDouble, memSetInt64, valueSetStr, xdelStatic);
+
+const OP_T: int = 0x54;
+const OP_P: int = 0x50;
+
+pub func noInput(pData: ByteBuf, nData: int): int { return SQLITE_OK; }
+
+# An object of this type is used internally as an abstraction for input data. Input data may be supplied either as a
+# single large buffer (e.g. changesetStart()) or using a stream function (e.g. changesetStartStrm()): xInput gets an
+# empty buffer and the number of bytes that are wanted, puts at most as many into the buffer, or none at the end, and
+# returns an error code.
+# C: struct SessionInput
+pub class SessionInput {
+    pub var iCurrent: int = 0;                 # Offset in aData[] of current change
+    pub var iNext: int = 0;                    # Offset in aData[] of next change
+    pub var aData: ByteBuf;                    # Buffer containing changeset
+    pub var nData: int = 0;                    # Number of bytes in aData
+    pub var buf: SessionBuffer;                # Current read buffer
+    pub var xInput: fn(ByteBuf, int): int = noInput;   # Input stream call
+    pub var bStream: bool = false;             # True if xInput is there
+    pub var bEof: bool = true;                 # Set to true after xInput finished
+
+    pub new(aData: ByteBuf, nData: int) {
+        this.aData = aData;
+        this.nData = nData;
+        this.buf = SessionBuffer();
+    }
+
+    # The byte k behind the next one to read.
+    pub func peek(k: int): int {
+        return if (this.iNext + k < this.nData) { byteAt(this.aData, this.iNext + k) } else { 0 };
+    }
+
+    # If this is a streaming object and the buffer is full, discard some data to free up space: what is before the
+    # current change. C discards what is before iNext, unless told not to by bNoDiscard. changegroupAddStrm() and
+    # changegroupAddChange(), which go back to iCurrent, do not tell it, so C reads other bytes there.
+    # C: sessionDiscardData
+    pub safe modifier func discardData(): void {
+        let nDrop = this.iCurrent;
+        if (this.bStream && nDrop >= strmChunkSize()) {
+            let nMove = this.buf.n - nDrop;
+            if (nMove > 0) { move(edits: this.buf.a, 0, nDrop, nMove); }
+            this.buf.n = if (nMove > 0) { nMove } else { 0 };
+            this.iNext -= nDrop;
+            this.iCurrent = 0;
+            this.nData = this.buf.n;
+        }
+    }
+
+    # Ensure that there are at least nByte bytes available in the buffer. Or, if there are not nByte bytes remaining in
+    # the input, that all available data is in the buffer.
+    #
+    # Return an SQLite error code if an error occurs, or SQLITE_OK otherwise.
+    # C: sessionInputBuffer
+    pub safe modifier func ensure(nByte: int): int {
+        var rc = SQLITE_OK;
+        if (!this.bStream) { return rc; }
+        while (!this.bEof && this.iNext + nByte >= this.nData && rc == SQLITE_OK) {
+            this.discardData();
+            let aNew = ByteBuf(0);
+            rc = this.xInput(aNew, strmChunkSize());
+            if (aNew.len() == 0) { this.bEof = true; } else { this.buf.appendList(aNew.d); }
+            this.aData = this.buf.a;
+            this.nData = this.buf.n;
+        }
+        return rc;
+    }
+
+    # The input pointer currently points to the second byte of a table-header. Specifically, to the following:
+    #
+    #   + number of columns in table (varint)
+    #   + array of PK flags (1 byte per column),
+    #   + table name (nul terminated).
+    #
+    # This function ensures that all of the above is present in the input buffer (i.e. that it can be accessed without
+    # any calls to xInput()): (an error code, the number of bytes of it). The input pointer is not moved.
+    # C: sessionChangesetBufferTblhdr
+    pub safe modifier func bufferTblhdr(): (int, int) {
+        var rc = this.ensure(9);
+        if (rc != SQLITE_OK) { return (rc, 0); }
+        let r = sessionVarintGet(this.aData, this.iNext);
+        let nCol = r.1;
+        # The hard upper limit for the number of columns in an SQLite database table is, according to sqliteLimit.h,
+        # 32676. So consider any table-header that purports to have more than 65536 columns to be corrupt.
+        if (nCol < 0 || nCol > 65536) { return (SQLITE_CORRUPT, 0); }
+        rc = this.ensure(r.0 + nCol + 100);
+        var nRead = r.0 + nCol;
+        while (rc == SQLITE_OK) {
+            while (this.iNext + nRead < this.nData && byteAt(this.aData, this.iNext + nRead) != 0) { nRead += 1; }
+            if (this.iNext + nRead < this.nData) { break; }
+            if (this.bEof) { return (SQLITE_CORRUPT, 0); }
+            rc = this.ensure(nRead + 100);
+        }
+        return (rc, nRead + 1);
+    }
+
+    # The input pointer currently points to the first byte of the first field of a record consisting of nCol columns.
+    # This function ensures the entire record is buffered: (an error code, the size of the record in bytes). It does not
+    # move the input pointer.
+    # C: sessionChangesetBufferRecord
+    pub safe modifier func bufferRecord(nCol: int): (int, int) {
+        var nByte = 0;
+        for (i in 0..nCol) {
+            var rc = this.ensure(nByte + 10);
+            if (rc != SQLITE_OK) { return (rc, 0); }
+            let eType = this.peek(nByte);
+            nByte += 1;
+            if (eType == SQLITE_TEXT || eType == SQLITE_BLOB) {
+                let r = sessionVarintGet(this.aData, this.iNext + nByte);
+                if (r.1 < 0) { return (SQLITE_CORRUPT, 0); }
+                nByte += r.0 + r.1;
+                rc = this.ensure(nByte);
+                if (rc != SQLITE_OK) { return (rc, 0); }
+            } else if (eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) {
+                nByte += 8;
+            }
+            if (this.iNext + nByte > this.nData) { return (SQLITE_CORRUPT, 0); }
+        }
+        return (SQLITE_OK, nByte);
+    }
+
+    # Deserialize the type and value at the input pointer, and move it behind them: (an error code, the value). It is
+    # None if it is not included in the record (i.e. because the record is part of an UPDATE change and the field was
+    # not modified).
+    # C: sessionReadRecord, one round of its loop
+    safe modifier func readValue(): (int, Option[MemCell]) {
+        var rc = this.ensure(9);
+        if (rc != SQLITE_OK) { return (rc, None); }
+        if (this.iNext >= this.nData) { return (SQLITE_CORRUPT, None); }
+        let eType = byteAt(this.aData, this.iNext);
+        this.iNext += 1;
+        if (eType == 0) { return (SQLITE_OK, None); }
+        let pVal = memInit(None, MEM_Null);
+        if (eType == SQLITE_TEXT || eType == SQLITE_BLOB) {
+            let r = sessionVarintGet(this.aData, this.iNext);
+            let nByte = r.1;
+            this.iNext += r.0;
+            rc = this.ensure(nByte);
+            if (rc != SQLITE_OK) { return (rc, None); }
+            if (nByte < 0 || nByte > this.nData - this.iNext) { return (SQLITE_CORRUPT, None); }
+            let aCopy = fromSlice(this.aData.d, this.iNext, this.iNext + nByte);
+            valueSetStr(edits: pVal, nByte, Some(aCopy), 0, if (eType == SQLITE_TEXT) { SQLITE_UTF8 } else { 0 },
+                        xdelStatic());
+            this.iNext += nByte;
+        } else if (eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) {
+            if (this.nData - this.iNext < 8) { return (SQLITE_CORRUPT, None); }
+            let v = sessionGetI64(this.aData, this.iNext);
+            if (eType == SQLITE_INTEGER) {
+                memSetInt64(edits: pVal, v);
+            } else {
+                memSetDouble(edits: pVal, realOfBits(v));
+            }
+            this.iNext += 8;
+        }
+        return (SQLITE_OK, Some(pVal));
+    }
+
+    # Deserialize a single record. See "RECORD FORMAT" for details: (an error code, the values, true if all of them are
+    # undefined). The input pointer is moved behind it.
+    #
+    # If bPkOnly is false, then the record contains nCol values. Otherwise, it contains only the PK fields (in other
+    # words, it is a patchset DELETE record), which abPK tells.
+    # C: sessionReadRecord
+    pub safe modifier func readRecord(nCol: int, bPkOnly: bool, abPK: ByteBuf): RecordValues {
+        let rec = RecordValues();
+        for (i in 0..nCol) {
+            var oVal: Option[MemCell] = None;
+            if (rec.rc == SQLITE_OK && (!bPkOnly || byteAt(abPK, i) != 0)) {
+                let r = this.readValue();
+                rec.rc = r.0;
+                oVal = r.1;
+                if (oVal != None) { rec.bEmpty = false; }
+            }
+            rec.apVal.push(oVal);
+        }
+        return rec;
+    }
+}
+
+# What readRecord returns.
+pub class RecordValues {
+    pub var rc: int = SQLITE_OK;
+    pub var apVal: list[Option[MemCell]] = [];
+    pub var bEmpty: bool = true;
+
+    pub new() {}
+}
+
+# Structure for changeset iterators.
+# C: struct sqlite3_changeset_iter
+pub class ChangesetIter {
+    pub var in_: SessionInput;                   # Input buffer or stream
+    pub var bPatchset: bool = false;             # True if this is a patchset
+    pub var bInvert: bool = false;               # True to invert changeset
+    pub var bSkipEmpty: bool = false;            # Skip noop UPDATE changes
+    pub var rc: int = SQLITE_OK;                 # Iterator error code
+    pub var pConflict: Option[Vdbe] = None;      # Points to conflicting row, if any
+    pub var hasTab: bool = false;                # True if there is a current table
+    pub var zTab: list[uint8] = [];              # Current table
+    pub var nCol: int = 0;                       # Number of columns in zTab
+    pub var op: int = 0;                         # Current operation
+    pub var bIndirect: int = 0;                  # True if current change was indirect
+    pub var abPK: ByteBuf;                       # Primary key array
+    pub var apOld: list[Option[MemCell]] = [];   # old.* values
+    pub var apNew: list[Option[MemCell]] = [];   # new.* values
+    pub var iRec: int = 0;                       # The record that sessionChangesetNext found, in in_.aData (C: *paRec)
+    pub var nRec: int = 0;                       # Size of that record (C: *pnRec)
+    pub var bNew: bool = false;                  # Set to true when it reads the header of a table (C: *pbNew)
+
+    pub new(in_: SessionInput) {
+        this.in_ = in_;
+        this.abPK = ByteBuf(0);
+    }
+
+    # Forgets the values.
+    pub safe modifier func clearValues(): void {
+        this.apOld = [];
+        this.apNew = [];
+        for (i in 0..this.nCol) {
+            this.apOld.push(None);
+            this.apNew.push(None);
+        }
+    }
+}
+
+# Create an iterator used to iterate through the contents of a changeset: the first nChangeset bytes of the buffer.
+# C: sessionChangesetStart
+pub safe func sessionChangesetStart(aChangeset: ByteBuf, nChangeset: int, bInvert: bool,
+                                    bSkipEmpty: bool): ChangesetIter {
+    let pIn = SessionInput(aChangeset, nChangeset);
+    let pRet = ChangesetIter(pIn);
+    pRet.bInvert = bInvert;
+    pRet.bSkipEmpty = bSkipEmpty;
+    return pRet;
+}
+
+# The same with a stream.
+pub safe func sessionChangesetStartStrm(xInput: fn(ByteBuf, int): int, bInvert: bool,
+                                        bSkipEmpty: bool): ChangesetIter {
+    let pIn = streamInput(xInput);
+    let pRet = ChangesetIter(pIn);
+    pRet.bInvert = bInvert;
+    pRet.bSkipEmpty = bSkipEmpty;
+    return pRet;
+}
+
+safe func streamInput(xInput: fn(ByteBuf, int): int): SessionInput {
+    let pIn = SessionInput(ByteBuf(0), 0);
+    pIn.xInput = xInput;
+    pIn.bStream = true;
+    pIn.bEof = false;
+    return pIn;
+}
+
+# C: sqlite3changeset_start
+pub safe func changesetStart(aChangeset: ByteBuf): ChangesetIter {
+    return sessionChangesetStart(aChangeset, aChangeset.len(), false, false);
+}
+
+# C: sqlite3changeset_start_v2
+pub safe func changesetStartV2(aChangeset: ByteBuf, flags: int): ChangesetIter {
+    return sessionChangesetStart(aChangeset, aChangeset.len(), (flags & SQLITE_CHANGESETSTART_INVERT) != 0, false);
+}
+
+# Streaming version of changesetStart().
+# C: sqlite3changeset_start_strm
+pub safe func changesetStartStrm(xInput: fn(ByteBuf, int): int): ChangesetIter {
+    return sessionChangesetStartStrm(xInput, false, false);
+}
+
+# C: sqlite3changeset_start_v2_strm
+pub safe func changesetStartV2Strm(xInput: fn(ByteBuf, int): int, flags: int): ChangesetIter {
+    return sessionChangesetStartStrm(xInput, (flags & SQLITE_CHANGESETSTART_INVERT) != 0, false);
+}
+
+# Return the offset behind the record at a[i], which contains nCol values.
+# C: sessionSkipRecord
+pub func sessionSkipRecord(a: ByteBuf, i0: int, nCol: int): int {
+    var i = i0;
+    for (iCol in 0..nCol) {
+        let eType = byteAt(a, i);
+        i += 1;
+        if (eType == SQLITE_TEXT || eType == SQLITE_BLOB) {
+            let r = sessionVarintGet(a, i);
+            i += r.0 + (if (r.1 > 0) { r.1 } else { 0 });
+        } else if (eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) {
+            i += 8;
+        }
+    }
+    return i;
+}
+
+# This function decodes the table-header behind the input pointer and populates nCol, zTab and abPK accordingly. The
+# arrays of values are resized according to the new value of nCol. The input pointer is left pointing to the byte
+# following the table header.
+# C: sessionChangesetReadTblhdr
+safe func sessionChangesetReadTblhdr(p0: ChangesetIter): int {
+    let p = p0;
+    let pIn = p.in_;
+    let rHdr = pIn.bufferTblhdr();
+    p.rc = rHdr.0;
+    if (p.rc != SQLITE_OK) { return p.rc; }
+    let r = sessionVarintGet(pIn.aData, pIn.iNext);
+    p.nCol = r.1;
+    if (p.nCol <= 0) {
+        p.rc = SQLITE_CORRUPT;
+        return p.rc;
+    }
+    let iPK = pIn.iNext + r.0;
+    let iEnd = pIn.iNext + rHdr.1;
+    p.abPK = fromSlice(pIn.aData.d, iPK, iPK + p.nCol);
+    p.zTab = pIn.aData.d[iPK + p.nCol : iEnd - 1];
+    p.hasTab = true;
+    pIn.iNext = iEnd;
+    p.clearValues();
+    return p.rc;
+}
+
+# Advance the changeset iterator to the next change. The differences between this function and sessionChangesetNext()
+# are that
+#
+#   * If the change is a no-op UPDATE (an UPDATE that modifies no columns), this function returns true with the code.
+#
+#   * If the iterator is configured to skip no-op UPDATEs, sessionChangesetNext() does that. This function does not.
+# C: sessionChangesetNextOne
+safe func sessionChangesetNextOne(p0: ChangesetIter, bRecord: bool): (int, bool) {
+    let p = p0;
+    let pIn = p.in_;
+
+    # If the iterator is in the error-state, return immediately.
+    if (p.rc != SQLITE_OK) { return (p.rc, false); }
+
+    # Free the current values, if any.
+    if (p.hasTab) { p.clearValues(); }
+
+    # Make sure the buffer contains at least 10 bytes of input data, or all remaining data if there are less than 10
+    # bytes available. This is sufficient either for the 'T' or 'P' byte and the varint that follows it, or for the two
+    # single byte values otherwise.
+    p.rc = pIn.ensure(2);
+    if (p.rc != SQLITE_OK) { return (p.rc, false); }
+
+    pIn.iCurrent = pIn.iNext;
+    pIn.discardData();
+
+    # If the iterator is already at the end of the changeset, return DONE.
+    if (pIn.iNext >= pIn.nData) { return (SQLITE_DONE, false); }
+
+    var op = pIn.peek(0);
+    pIn.iNext += 1;
+    while (op == OP_T || op == OP_P) {
+        p.bNew = true;
+        p.bPatchset = op == OP_P;
+        if (sessionChangesetReadTblhdr(p) != SQLITE_OK) { return (p.rc, false); }
+        p.rc = pIn.ensure(2);
+        if (p.rc != SQLITE_OK) { return (p.rc, false); }
+        pIn.iCurrent = pIn.iNext;
+        if (pIn.iNext >= pIn.nData) { return (SQLITE_DONE, false); }
+        op = pIn.peek(0);
+        pIn.iNext += 1;
+    }
+
+    if (!p.hasTab || (p.bPatchset && p.bInvert)) {
+        # The first record in the changeset is not a table header. Must be a corrupt changeset.
+        p.rc = SQLITE_CORRUPT;
+        return (p.rc, false);
+    }
+
+    p.op = op;
+    p.bIndirect = pIn.peek(0);
+    pIn.iNext += 1;
+    if (op != SQLITE_UPDATE && op != SQLITE_DELETE && op != SQLITE_INSERT) {
+        p.rc = SQLITE_CORRUPT;
+        return (p.rc, false);
+    }
+
+    if (bRecord) {
+        var nVal = p.nCol;            # Number of values to buffer
+        if (!p.bPatchset && op == SQLITE_UPDATE) {
+            nVal = p.nCol * 2;
+        } else if (p.bPatchset && op == SQLITE_DELETE) {
+            nVal = 0;
+            for (i in 0..p.nCol) { if (byteAt(p.abPK, i) != 0) { nVal += 1; } }
+        }
+        let rRec = pIn.bufferRecord(nVal);
+        p.rc = rRec.0;
+        if (p.rc != SQLITE_OK) { return (p.rc, false); }
+        p.iRec = pIn.iNext;
+        p.nRec = rRec.1;
+        pIn.iNext += p.nRec;
+        return (SQLITE_ROW, false);
+    }
+    return sessionReadChange(p);
+}
+
+# Reads the values of the change whose operation is read.
+safe func sessionReadChange(p0: ChangesetIter): (int, bool) {
+    let p = p0;
+    var bEmpty = false;
+    # If this is an UPDATE or DELETE, read the old.* record.
+    if (p.op != SQLITE_INSERT && (!p.bPatchset || p.op == SQLITE_DELETE)) {
+        let rOld = p.in_.readRecord(p.nCol, p.bPatchset, p.abPK);
+        p.rc = rOld.rc;
+        if (p.bInvert) { p.apNew = rOld.apVal; } else { p.apOld = rOld.apVal; }
+        if (p.rc != SQLITE_OK) { return (p.rc, false); }
+    }
+
+    # If this is an INSERT or UPDATE, read the new.* record.
+    if (p.op != SQLITE_DELETE) {
+        let rNew = p.in_.readRecord(p.nCol, false, p.abPK);
+        p.rc = rNew.rc;
+        if (p.bInvert) { p.apOld = rNew.apVal; } else { p.apNew = rNew.apVal; }
+        bEmpty = rNew.bEmpty;
+        if (p.rc != SQLITE_OK) { return (p.rc, false); }
+    }
+
+    if ((p.bPatchset || p.bInvert) && p.op == SQLITE_UPDATE) {
+        # If this is an UPDATE that is part of a patchset, then all PK and modified fields are present in the new.*
+        # record. The old.* record is currently completely empty. This block shifts the PK fields from new.* to old.*,
+        # to accommodate the code that reads these arrays.
+        for (i in 0..p.nCol) {
+            if (byteAt(p.abPK, i) != 0) {
+                p.apOld[i] = p.apNew[i];
+                if (p.apOld[i] == None) {
+                    p.rc = SQLITE_CORRUPT;
+                    return (p.rc, false);
+                }
+                p.apNew[i] = None;
+            }
+        }
+    } else if (p.bInvert) {
+        if (p.op == SQLITE_INSERT) {
+            p.op = SQLITE_DELETE;
+        } else if (p.op == SQLITE_DELETE) {
+            p.op = SQLITE_INSERT;
+        }
+    }
+
+    # If this is an UPDATE that is part of a changeset, then check that there are no fields in the old.* record that are
+    # not (a) PK fields, or (b) also present in the new.* record.
+    #
+    # Such records are technically corrupt, but the rebaser was at one point generating them. Under most circumstances
+    # this is benign, but can cause spurious SQLITE_RANGE errors when applying the changeset.
+    if (!p.bPatchset && p.op == SQLITE_UPDATE) {
+        for (i in 0..p.nCol) {
+            if (byteAt(p.abPK, i) == 0 && p.apNew[i] == None) { p.apOld[i] = None; }
+        }
+    }
+    return (SQLITE_ROW, bEmpty);
+}
+
+# Advance the changeset iterator to the next change.
+#
+# If bRecord is false, then this function works like the public API changesetNext(). If SQLITE_ROW is returned, then
+# changesetNew() and changesetOld() may be used to query for values. Otherwise, the place and the size of the change
+# record are in iRec and nRec.
+#
+# Either way, this function returns SQLITE_ROW if the iterator is successfully advanced to the next change in the
+# changeset, an SQLite error code if an error occurs, or SQLITE_DONE if there are no further changes in the changeset.
+# C: sessionChangesetNext
+pub safe func sessionChangesetNext(p: ChangesetIter, bRecord: bool): int {
+    while (true) {
+        let r = sessionChangesetNextOne(p, bRecord);
+        if (r.0 != SQLITE_ROW || !p.bSkipEmpty || !r.1) { return r.0; }
+    }
+}
+
+# Advance an iterator created by changesetStart() to the next change in the changeset. This function may return
+# SQLITE_ROW, SQLITE_DONE or SQLITE_CORRUPT.
+#
+# This function may not be called on iterators passed to a conflict handler callback by changesetApply().
+# C: sqlite3changeset_next
+pub safe func changesetNext(p: ChangesetIter): int { return sessionChangesetNext(p, false); }
+
+# The following function extracts information on the current change from a changeset iterator: the name of the table,
+# its number of columns, the operation, and whether the change is indirect. It may only be called after changesetNext()
+# has returned SQLITE_ROW.
+# C: sqlite3changeset_op
+pub func changesetOp(pIter: ChangesetIter): (list[uint8], int, int, int) {
+    return (pIter.zTab, pIter.nCol, pIter.op, pIter.bIndirect);
+}
+
+# Return information regarding the PRIMARY KEY in the database table affected by the change that pIter currently points
+# to: a byte for each column, which is not 0 for those of the key. This function may only be called after
+# changesetNext() returns SQLITE_ROW.
+# C: sqlite3changeset_pk
+pub func changesetPk(pIter: ChangesetIter): ByteBuf { return pIter.abPK; }
+
+# This function may only be called while the iterator is pointing to an SQLITE_UPDATE or SQLITE_DELETE change (see
+# changesetOp()). Otherwise, SQLITE_MISUSE is returned.
+#
+# It returns the iVal'th value in the old.* record. Or, if that particular value is not included in the record (because
+# the change is an UPDATE and the field was not modified and is not a PK column), None.
+#
+# If value iVal is out-of-range, SQLITE_RANGE is returned.
+# C: sqlite3changeset_old
+pub func changesetOld(pIter: ChangesetIter, iVal: int): (int, Option[MemCell]) {
+    if (pIter.op != SQLITE_UPDATE && pIter.op != SQLITE_DELETE) { return (SQLITE_MISUSE, None); }
+    if (iVal < 0 || iVal >= pIter.nCol) { return (SQLITE_RANGE, None); }
+    return (SQLITE_OK, pIter.apOld[iVal]);
+}
+
+# This function may only be called while the iterator is pointing to an SQLITE_UPDATE or SQLITE_INSERT change (see
+# changesetOp()). Otherwise, SQLITE_MISUSE is returned.
+#
+# It returns the iVal'th value in the new.* record. Or, if that particular value is not included in the record (because
+# the change is an UPDATE and the field was not modified), None.
+#
+# If value iVal is out-of-range, SQLITE_RANGE is returned.
+# C: sqlite3changeset_new
+pub func changesetNew(pIter: ChangesetIter, iVal: int): (int, Option[MemCell]) {
+    if (pIter.op != SQLITE_UPDATE && pIter.op != SQLITE_INSERT) { return (SQLITE_MISUSE, None); }
+    if (iVal < 0 || iVal >= pIter.nCol) { return (SQLITE_RANGE, None); }
+    return (SQLITE_OK, pIter.apNew[iVal]);
+}
+
+# This function may only be called with a changeset iterator that has been passed to an SQLITE_CHANGESET_DATA or
+# SQLITE_CHANGESET_CONFLICT conflict-handler function. Otherwise, SQLITE_MISUSE is returned.
+#
+# If successful, it returns the iVal'th value of the conflicting record. If value iVal is out-of-range or some other
+# error occurs, an SQLite error code is returned. Otherwise, SQLITE_OK.
+# C: sqlite3changeset_conflict
+pub safe func changesetConflict(pIter: ChangesetIter, iVal: int): (int, Option[MemCell]) {
+    match (pIter.pConflict) {
+        Some(pStmt) => {
+            if (iVal < 0 || iVal >= pIter.nCol) { return (SQLITE_RANGE, None); }
+            return (SQLITE_OK, Some(columnValue(pStmt, iVal)));
+        }
+        None => { return (SQLITE_MISUSE, None); }
+    }
+}
+
+# This function may only be called with an iterator passed to an SQLITE_CHANGESET_FOREIGN_KEY conflict handler callback.
+# In this case it returns the total number of known foreign key violations in the destination database and SQLITE_OK.
+#
+# In all other cases this function returns SQLITE_MISUSE.
+# C: sqlite3changeset_fk_conflicts
+pub func changesetFkConflicts(pIter: ChangesetIter): (int, int) {
+    if (pIter.pConflict != None || pIter.hasTab) { return (SQLITE_MISUSE, 0); }
+    return (SQLITE_OK, pIter.nCol);
+}
+
+# Finalize an iterator allocated with changesetStart(): returns its error code.
+#
+# This function may not be called on iterators passed to a conflict handler callback by changesetApply().
+# C: sqlite3changeset_finalize
+pub safe func changesetFinalize(p0: ChangesetIter): int {
+    let p = p0;
+    p.apOld = [];
+    p.apNew = [];
+    p.in_.xInput = noInput;
+    return p.rc;
+}
+
+# Appends the inverse of the change at the input pointer, or of a table header, to pOut.
+safe func sessionInvertOne(pIn0: SessionInput, pOut0: SessionBuffer, tab0: InvertTable): int {
+    let pIn = pIn0;
+    let pOut = pOut0;
+    let tab = tab0;
+    let eType = pIn.peek(0);
+    if (eType == OP_T) {
+        # A 'table' record consists of:
+        #
+        #   * A constant 'T' character,
+        #   * Number of columns in said table (a varint),
+        #   * An array of nCol bytes (sPK),
+        #   * A nul-terminated table name.
+        pIn.iNext += 1;
+        let rHdr = pIn.bufferTblhdr();
+        if (rHdr.0 != SQLITE_OK) { return rHdr.0; }
+        let r = sessionVarintGet(pIn.aData, pIn.iNext);
+        tab.nCol = r.1;
+        tab.abPK = fromSlice(pIn.aData.d, pIn.iNext + r.0, pIn.iNext + r.0 + tab.nCol);
+        pOut.appendByte(eType);
+        pOut.appendBytes(pIn.aData, pIn.iNext, rHdr.1);
+        pIn.iNext += rHdr.1;
+    } else if (eType == SQLITE_INSERT || eType == SQLITE_DELETE) {
+        let bIndirect = pIn.peek(1);
+        pIn.iNext += 2;
+        let rRec = pIn.bufferRecord(tab.nCol);
+        if (rRec.0 != SQLITE_OK) { return rRec.0; }
+        pOut.appendByte(if (eType == SQLITE_DELETE) { SQLITE_INSERT } else { SQLITE_DELETE });
+        pOut.appendByte(bIndirect);
+        pOut.appendBytes(pIn.aData, pIn.iNext, rRec.1);
+        pIn.iNext += rRec.1;
+    } else if (eType == SQLITE_UPDATE) {
+        # As in C, whose sqlite3_malloc64(0) returns NULL.
+        if (tab.nCol == 0) { return SQLITE_NOMEM; }
+
+        # Write the header for the new UPDATE change. Same as the original.
+        pOut.appendByte(eType);
+        pOut.appendByte(pIn.peek(1));
+
+        # Read the old.* and new.* records for the update change.
+        pIn.iNext += 2;
+        let rOld = pIn.readRecord(tab.nCol, false, tab.abPK);
+        if (rOld.rc != SQLITE_OK) { return rOld.rc; }
+        let rNew = pIn.readRecord(tab.nCol, false, tab.abPK);
+        if (rNew.rc != SQLITE_OK) { return rNew.rc; }
+
+        # Write the new old.* record. Consists of the PK columns from the original old.* record, and the other values
+        # from the original new.* record.
+        for (iCol in 0..tab.nCol) {
+            let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { rOld.apVal[iCol] } else { rNew.apVal[iCol] });
+            if (rc != SQLITE_OK) { return rc; }
+        }
+
+        # Write the new new.* record. Consists of a copy of all values from the original old.* record, except for the PK
+        # columns, which are set to "undefined".
+        for (iCol in 0..tab.nCol) {
+            let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { None } else { rOld.apVal[iCol] });
+            if (rc != SQLITE_OK) { return rc; }
+        }
+    } else {
+        return SQLITE_CORRUPT;
+    }
+    return SQLITE_OK;
+}
+
+# The table of the changes that sessionInvertOne reads.
+class InvertTable {
+    pub var nCol: int = 0;
+    pub var abPK: ByteBuf;
+
+    pub new() { this.abPK = ByteBuf(0); }
+}
+
+# C: sessionChangesetInvert
+safe func sessionChangesetInvert(pInput0: SessionInput, xOutput: fn(ByteBuf, int): int, bStream: bool): (int, ByteBuf) {
+    let pInput = pInput0;
+    let sOut = SessionBuffer();
+    let tab = InvertTable();
+    while (true) {
+        # Test for EOF.
+        var rc = pInput.ensure(2);
+        if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+        if (pInput.iNext >= pInput.nData) { break; }
+        rc = sessionInvertOne(pInput, sOut, tab);
+        if (rc == SQLITE_OK && bStream && sOut.n >= strmChunkSize()) {
+            rc = xOutput(sOut.a, sOut.n);
+            sOut.n = 0;
+        }
+        if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+    }
+    if (bStream) {
+        if (sOut.n > 0) { return (xOutput(sOut.a, sOut.n), ByteBuf(0)); }
+        return (SQLITE_OK, ByteBuf(0));
+    }
+    let aOut = sOut.bytesFrom(0);
+    return (SQLITE_OK, aOut);
+}
+
+func noOutput(pData: ByteBuf, nData: int): int { return SQLITE_OK; }
+
+# Invert a changeset object: (an error code, a changeset that undoes the changes).
+# C: sqlite3changeset_invert
+pub safe func changesetInvert(aChangeset: ByteBuf): (int, ByteBuf) {
+    let sInput = SessionInput(aChangeset, aChangeset.len());
+    return sessionChangesetInvert(sInput, noOutput, false);
+}
+
+# Streaming version of changesetInvert(): xOutput gets the next bytes, and how many they are.
+# C: sqlite3changeset_invert_strm
+pub safe func changesetInvertStrm(xInput: fn(ByteBuf, int): int, xOutput: fn(ByteBuf, int): int): int {
+    let sInput = streamInput(xInput);
+    let r = sessionChangesetInvert(sInput, xOutput, true);
+    return r.0;
+}

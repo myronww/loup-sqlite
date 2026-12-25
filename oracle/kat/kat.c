@@ -8455,6 +8455,7 @@ static void katAttach(void){
 **   @vtab           gives the connection the modules of testvtab.h
 **   @fts5           gives FTS5 the function and the tokenizer of testfts5.h
 **   @rtree          gives R-Tree the callbacks of testrtree.h
+**   @ses, @csb, @csa, @csg, @csr  sessions and changesets: see testsession.h
 **   @vfail M N RC   makes the N-th call of the method M of these modules from here on fail with RC
 **   @shm N          the shared memory of the files opened from here on: 0 none, 1 read and write, 2 read only
 **   @shmst FILE     prints the shared memory of a file (kvShmState)     @shmput FILE OFF HEX  changes bytes of it
@@ -8528,6 +8529,7 @@ static void ksValue(sqlite3_value *p){
 #include "testvtab.h"
 #include "testfts5.h"
 #include "testrtree.h"
+#include "testsession.h"
 static void ksRow(sqlite3_stmt *st){
   int k, nc = sqlite3_column_count(st);
   printf("row");
@@ -8676,7 +8678,7 @@ static void ksCommand(char *zLine){
   char *a[4];
   int n = 0, i;
   sqlite3 *db = ksDb[ksCur];
-  if( kzCommand(zLine) ) return;
+  if( kzCommand(zLine) || tsCommand(db, zLine) ) return;
   a[n++] = zLine;
   while( n<4 && (zLine = strchr(zLine, ' '))!=0 ){
     *zLine++ = 0;

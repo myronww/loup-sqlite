@@ -1,0 +1,283 @@
+@mode(host.native)
+
+# Port of the lowest part of sqlite3session.c (SQLite 3.46.0 amalgamation): the varints, integers and values of a
+# changeset, and the buffer in which one is made.
+#
+# RECORD FORMAT:
+#
+# The following record format is similar to (but not compatible with) that used in SQLite database files. This format is
+# used as part of the change-set binary format, and so must be architecture independent.
+#
+# Unlike the SQLite database record format, each field is self-contained - there is no separation of header and data.
+# Each field begins with a single byte describing its type, as follows:
+#
+#       0x00: Undefined value.
+#       0x01: Integer value.
+#       0x02: Real value.
+#       0x03: Text value.
+#       0x04: Blob value.
+#       0x05: SQL NULL value.
+#
+# Note that the above match the definitions of SQLITE_INTEGER, SQLITE_TEXT and so on in sqlite3.h. For undefined and
+# NULL values, the field consists only of the single type byte. For other types of values, the type byte is followed by:
+#
+#   Text values:     a varint containing the number of bytes in the value (encoded using UTF-8), followed by a buffer
+#                    containing the UTF-8 representation of the text value. There is no nul terminator.
+#   Blob values:     a varint containing the number of bytes in the value, followed by a buffer containing the value.
+#   Integer values:  an 8-byte big-endian integer value.
+#   Real values:     an 8-byte big-endian IEEE 754-2008 real value.
+#
+# Varint values are encoded in the same way as varints in the SQLite record format.
+#
+# Not as in C: what is read behind the end of a buffer is zero (decision 0020).
+#
+# Left out: the error code that C passes to the functions that append, as there is no failure to allocate.
+
+from sqlite.consts import (SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
+                           SQLITE_TEXT);
+from sqlite.util.bytes import (ByteBuf, copy, fromSlice, getBE, getVarint32, putBE, putByte, putList, putVarint32,
+                               resize, textBytes, varintLen);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.util.util import (floatBits, floatFromBits);
+from sqlite.vdbe.vdbeapi import (columnBlob, columnDouble, columnInt64, columnText, columnType, valueBlob, valueBytes,
+                                 valueDouble, valueInt64, valueTextUtf8);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, valueType);
+
+# The byte at a[i], 0 behind the end of the buffer.
+pub func byteAt(a: ByteBuf, i: int): int {
+    if (i < 0 || i >= a.d.len()) { return 0; }
+    return a.d[i] as int;
+}
+
+# A copy of the n bytes at a[i].
+func bytesAt(a: ByteBuf, i: int, n: int): ByteBuf {
+    let b = ByteBuf(n);
+    for (k in 0..n) { putByte(edits: b, k, byteAt(a, i + k)); }
+    return b;
+}
+
+# Return the number of bytes required to store value iVal as a varint.
+# C: sessionVarintLen
+pub func sessionVarintLen(iVal: int): int { return varintLen(iVal as uint64); }
+
+# Read a varint value from a[i]. Return the number of bytes read, and the value, which is negative if it does not fit
+# into 31 bits.
+# C: sessionVarintGet
+pub func sessionVarintGet(a: ByteBuf, i: int): (int, int) {
+    let bWhole = i >= 0 && i + 9 <= a.d.len();
+    let r = if (bWhole) { getVarint32(a, i) } else { getVarint32(bytesAt(a, i, 9), 0) };
+    return (r.0, if (r.1 >= 0x80000000) { r.1 - 0x100000000 } else { r.1 });
+}
+
+# Read a 64-bit big-endian integer value from a[i].
+# C: sessionGetI64
+pub func sessionGetI64(a: ByteBuf, i: int): int {
+    let bWhole = i >= 0 && i + 8 <= a.d.len();
+    let v = if (bWhole) { getBE(a, i, 8) } else { getBE(bytesAt(a, i, 8), 0, 8) };
+    return ((v as wrapping uint64) as wrapping int64) as int;
+}
+
+# The 64 bits of a real value as an integer, and the other way round.
+# C: memcpy(&i, &r, 8)
+pub func bitsOfReal(r: float): int { return ((floatBits(r) as wrapping uint64) as wrapping int64) as int; }
+pub func realOfBits(i: int): float { return floatFromBits(((i as wrapping int64) as wrapping uint64) as uint64); }
+
+# The buffer passed as the first argument contains a serialized SQL value at a[i]. Return the number of bytes of space
+# occupied by the value (including the type byte).
+# C: sessionSerialLen
+pub func sessionSerialLen(a: ByteBuf, i: int): int {
+    let e = byteAt(a, i);
+    if (e == 0 || e == 0xFF || e == SQLITE_NULL) { return 1; }
+    if (e == SQLITE_INTEGER || e == SQLITE_FLOAT) { return 9; }
+    let r = sessionVarintGet(a, i + 1);
+    return r.0 + 1 + (if (r.1 > 0) { r.1 } else { 0 });
+}
+
+# True if the n1 bytes at a[i] are the n2 bytes at b[j].
+# C: n1==n2 && 0==memcmp(&a[i], &b[j], n1)
+pub func sameBytes(a: ByteBuf, i: int, n1: int, b: ByteBuf, j: int, n2: int): bool {
+    if (n1 != n2) { return false; }
+    for (k in 0..n1) {
+        if (byteAt(a, i + k) != byteAt(b, j + k)) { return false; }
+    }
+    return true;
+}
+
+# The formatted text. An error, which only a text longer than SQLITE_MAX_LENGTH gives, makes it empty.
+# C: sqlite3_mprintf
+pub safe func sessionMprintf(zFmt: string, args: list[PrintfArg]): list[uint8] {
+    match (mprintf(zFmt, args)) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+# Makes sure that a value can be serialized: text is changed to UTF-8. (an error code, the number of bytes of its
+# serialized form). A value of None is an undefined one.
+#
+# If no error occurs, SQLITE_OK is returned. Or, if an OOM error occurs within a call to sqlite3_value_text() (may fail
+# if the db is utf-16)) SQLITE_NOMEM is returned.
+# C: sessionSerializeValue, with a buffer of NULL
+pub safe func serializedLen(pValue: Option[MemCell]): (int, int) {
+    match (pValue) {
+        Some(pVal0) => {
+            let pVal = pVal0;
+            let eType = valueType(pVal);
+            if (eType == SQLITE_NULL) { return (SQLITE_OK, 1); }
+            if (eType == SQLITE_INTEGER || eType == SQLITE_FLOAT) { return (SQLITE_OK, 9); }
+            let bBytes = if (eType == SQLITE_TEXT) { valueTextUtf8(edits: pVal) } else { valueBlob(edits: pVal) };
+            let n = valueBytes(edits: pVal);
+            if (!bBytes && (eType != SQLITE_BLOB || n > 0)) { return (SQLITE_NOMEM, 0); }
+            return (SQLITE_OK, 1 + sessionVarintLen(n) + n);
+        }
+        None => { return (SQLITE_OK, 1); }
+    }
+}
+
+# Used to build strings or binary records: a[0, n) are the bytes, and what follows them is room for more.
+# C: struct SessionBuffer
+pub class SessionBuffer {
+    pub var a: ByteBuf;
+    pub var n: int = 0;
+
+    pub new() { this.a = ByteBuf(0); }
+
+    # Ensure that there is room in the buffer to append nByte bytes of data.
+    # C: sessionBufferGrow
+    pub safe modifier func grow(nByte: int): void {
+        let nReq = this.n + nByte;
+        if (nReq > this.a.d.len()) {
+            var nNew = if (this.a.d.len() > 0) { this.a.d.len() } else { 128 };
+            while (nNew < nReq) { nNew = nNew * 2; }
+            resize(edits: this.a, nNew);
+        }
+    }
+
+    # C: sessionAppendByte
+    pub safe modifier func appendByte(v: int): void {
+        this.grow(1);
+        putByte(edits: this.a, this.n, v);
+        this.n += 1;
+    }
+
+    # C: sessionAppendVarint
+    pub safe modifier func appendVarint(v: int): void {
+        this.grow(9);
+        this.n += putVarint32(edits: this.a, this.n, v);
+    }
+
+    # Append the n bytes at aBlob[i].
+    # C: sessionAppendBlob
+    pub safe modifier func appendBytes(aBlob: ByteBuf, i: int, nBlob: int): void {
+        if (nBlob <= 0) { return; }
+        this.grow(nBlob);
+        if (i >= 0 && i + nBlob <= aBlob.d.len()) {
+            copy(edits: this.a, this.n, aBlob, i, nBlob);
+        } else {
+            for (k in 0..nBlob) { putByte(edits: this.a, this.n + k, byteAt(aBlob, i + k)); }
+        }
+        this.n += nBlob;
+    }
+
+    # C: sessionAppendBlob
+    pub safe modifier func appendList(z: list[uint8]): void {
+        this.grow(z.len());
+        putList(edits: this.a, this.n, z);
+        this.n += z.len();
+    }
+
+    # C: sessionAppendStr
+    pub safe modifier func appendStr(zStr: string): void {
+        let z = textBytes(zStr);
+        this.appendList(z);
+    }
+
+    # Append the string zStr enclosed in quotes (") and with any embedded quote characters escaped to the buffer.
+    # C: sessionAppendIdent
+    pub safe modifier func appendIdent(zStr: list[uint8]): void {
+        this.appendByte(0x22);
+        for (c in zStr) {
+            if (c == 0x22 as uint8) { this.appendByte(0x22); }
+            this.appendByte(c as int);
+        }
+        this.appendByte(0x22);
+    }
+
+    # Append the string representation of integer iVal to the buffer.
+    # C: sessionAppendInteger
+    pub safe modifier func appendInteger(iVal: int): void { this.appendStr(str(iVal)); }
+
+    # Append an integer or the bits of a real value, with its type.
+    pub safe modifier func appendI64(eType: int, iVal: int): void {
+        this.grow(9);
+        putByte(edits: this.a, this.n, eType);
+        putBE(edits: this.a, this.n + 1, 8, (iVal as wrapping uint64) as uint64);
+        this.n += 9;
+    }
+
+    # Append the serialized form of a value (see RECORD FORMAT above), or a zero if it is None.
+    # C: sessionAppendValue, sessionSerializeValue
+    pub safe modifier func appendValue(pValue: Option[MemCell]): int {
+        let r = serializedLen(pValue);
+        if (r.0 != SQLITE_OK) { return r.0; }
+        match (pValue) {
+            Some(pVal0) => {
+                let pVal = pVal0;
+                let eType = valueType(pVal);
+                if (eType == SQLITE_NULL) {
+                    this.appendByte(eType);
+                } else if (eType == SQLITE_INTEGER) {
+                    this.appendI64(eType, valueInt64(pVal));
+                } else if (eType == SQLITE_FLOAT) {
+                    this.appendI64(eType, bitsOfReal(valueDouble(pVal)));
+                } else {
+                    let nVal = valueBytes(edits: pVal);
+                    this.appendByte(eType);
+                    this.appendVarint(nVal);
+                    this.appendBytes(pVal.z, pVal.zOff, nVal);
+                }
+            }
+            None => { this.appendByte(0); }
+        }
+        return SQLITE_OK;
+    }
+
+    # Append a length and what is so long. False if there is nothing.
+    safe modifier func appendText(oText: Option[list[uint8]]): bool {
+        match (oText) {
+            Some(z0) => {
+                let z = z0;
+                this.appendVarint(z.len());
+                this.appendList(z);
+                return true;
+            }
+            None => { return false; }
+        }
+    }
+
+    # Append the serialized version of the value stored in column iCol of the row that SQL statement pStmt currently
+    # points to to the buffer.
+    # C: sessionAppendCol
+    pub safe modifier func appendCol(pStmt: Vdbe, iCol: int): int {
+        let eType = columnType(pStmt, iCol);
+        if (eType == SQLITE_INTEGER) {
+            this.appendI64(eType, columnInt64(pStmt, iCol));
+        } else if (eType == SQLITE_FLOAT) {
+            this.appendI64(eType, bitsOfReal(columnDouble(pStmt, iCol)));
+        } else {
+            this.appendByte(eType);
+            if (eType == SQLITE_BLOB) {
+                let oBlob = columnBlob(pStmt, iCol);
+                if (!this.appendText(oBlob)) { this.appendVarint(0); }
+            } else if (eType == SQLITE_TEXT) {
+                let oText = columnText(pStmt, iCol);
+                if (!this.appendText(oText)) { return SQLITE_NOMEM; }
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # A copy of the bytes from i on.
+    pub func bytesFrom(i: int): ByteBuf { return fromSlice(this.a.d, i, this.n); }
+}

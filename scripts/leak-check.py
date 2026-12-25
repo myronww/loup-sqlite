@@ -39,6 +39,7 @@ CASES = {
     "update": "UPDATE p SET b=b+0 WHERE a=4;",
     "trigger": "UPDATE p SET c=c WHERE a=4;",
     "in-select": "SELECT count(*) FROM p WHERE b IN (SELECT a FROM p);",
+    "or": "SELECT count(*) FROM p WHERE b=1 OR c=2 AND a>3;",
     "join": "SELECT p.a, count(*) FROM p JOIN (SELECT b AS x FROM p) ON x=p.a GROUP BY p.a ORDER BY 2, 1 LIMIT 3;",
     "groups": "SELECT count(*), max(c) FROM p GROUP BY a;",
     "window": "SELECT a, sum(b) OVER (ORDER BY a) FROM p LIMIT 2;",
@@ -56,6 +57,17 @@ CASES = {
     "rtree-split": "BEGIN; INSERT INTO r SELECT id+500, x0+9, x1+9, y0, y1, a FROM r WHERE id<60; ROLLBACK;",
     "rtree-remove": "BEGIN; DELETE FROM r WHERE id%4; ROLLBACK; SELECT rtreecheck('r');",
     "geopoly": "SELECT count(*) FROM g WHERE geopoly_overlap(_shape, '[[0,0],[5,0],[5,5],[0,0]]'); SELECT geopoly_json('x');",
+    "session": """.session open main s
+.session s attach *
+UPDATE p SET b=b+1 WHERE a=3; INSERT INTO lg VALUES(1); DELETE FROM p WHERE a=5; INSERT INTO p VALUES(5, 0, 'c5');
+.session s changeset /dev/null
+.session s patchset /dev/null
+.session s close""",
+    "session-filter": """.session open main s
+.session s filter x* l?
+UPDATE p SET b=b+1 WHERE a=3;
+.session s isempty
+.session s close""",
 }
 
 

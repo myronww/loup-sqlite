@@ -1,0 +1,1090 @@
+@mode(host.native)
+
+# Port of sqlite3session.c (SQLite 3.46.0 amalgamation), the session object: it records which rows of its tables are
+# changed, and what they were before, with the pre-update hook, or finds out how two tables differ, and makes a
+# changeset or a patchset of that.
+
+from sqlite.api.hooks import (preupdateHookArg);
+from sqlite.compile.prepare import (PrepareOut, prepare, prepareV2);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DELETE, SQLITE_FLOAT, SQLITE_INSERT, SQLITE_INTEGER, SQLITE_MISUSE,
+                           SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_SCHEMA,
+                           SQLITE_SESSION_CONFIG_STRMSIZE, SQLITE_SESSION_OBJCONFIG_ROWID,
+                           SQLITE_SESSION_OBJCONFIG_SIZE, SQLITE_TEXT, SQLITE_UPDATE);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.session.buffer import (SessionBuffer, bitsOfReal, byteAt, realOfBits, sameBytes, serializedLen,
+                                       sessionGetI64, sessionMprintf, sessionSerialLen, sessionVarintGet,
+                                       sessionVarintLen);
+from sqlite.ext.session.sessionint import (SESSIONS_ROWID, SIZEOF_SESSIONCHANGE, SIZEOF_SESSIONTABLE, Session,
+                                           SessionChange, SessionDiffCtx, SessionTable, SessionTableInfo,
+                                           sessionAppendTableHdr, sessionExec, sessionGrowHash, sessionHashAppendBlob,
+                                           sessionHashAppendI64, sessionHashAppendType, sessionInitTable,
+                                           sessionLinkChange, sessionPrepareDfltStmt, sessionTableInfo,
+                                           setStrmChunkSize, strmChunkSize);
+from sqlite.mutex.mutex import (mutexEnter, mutexLeave);
+from sqlite.util.bytes import (ByteBuf, compare, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindDouble, bindInt64, bindText64, columnBlob, columnBytes, columnCount,
+                                 columnDouble, columnInt64, columnType, columnValue, preupdateBlobwrite, preupdateCount,
+                                 preupdateDepth, preupdateNew, preupdateOld, valueBlob, valueBytes, valueDouble,
+                                 valueInt64, valueTextUtf8);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MEM_Null, MemCell, memInit, valueSetStr, valueType, xdelStatic, xdelTransient);
+
+# The four functions with which a session looks at the change that the pre-update hook reports, or at a row of the
+# statements of sessionDiff().
+#
+# While a change to sqlite_stat1 is looked at, a zero-length blob is substituted each time a NULL value is read from the
+# "idx" column.
+# C: struct SessionHook, with sessionPreupdateOld, sessionDiffOld and sessionStat1Old
+safe func hookOld(pSession: Session, iVal: int): (int, Option[MemCell]) {
+    match (pSession.pDiff) {
+        Some(p) => {
+            let pVal = diffValue(p, iVal + p.nOldOff + p.nRowid);
+            if (isStat1Null(pSession, iVal, Some(pVal))) { return (SQLITE_OK, pSession.pZeroBlob); }
+            return (SQLITE_OK, Some(pVal));
+        }
+        None => {
+            var r = preupdateOld(pSession.db, iVal);
+            if (r.0 == SQLITE_OK && isStat1Null(pSession, iVal, r.1)) { r = (SQLITE_OK, pSession.pZeroBlob); }
+            return r;
+        }
+    }
+}
+
+# C: sessionPreupdateNew, sessionDiffNew, sessionStat1New
+safe func hookNew(pSession: Session, iVal: int): (int, Option[MemCell]) {
+    match (pSession.pDiff) {
+        Some(p) => {
+            let pVal = diffValue(p, iVal + p.nRowid);
+            if (isStat1Null(pSession, iVal, Some(pVal))) { return (SQLITE_OK, pSession.pZeroBlob); }
+            return (SQLITE_OK, Some(pVal));
+        }
+        None => {
+            var r = preupdateNew(pSession.db, iVal);
+            if (r.0 == SQLITE_OK && isStat1Null(pSession, iVal, r.1)) { r = (SQLITE_OK, pSession.pZeroBlob); }
+            return r;
+        }
+    }
+}
+
+safe func hookValue(pSession: Session, iVal: int, bNew: bool): (int, Option[MemCell]) {
+    if (bNew) { return hookNew(pSession, iVal); }
+    return hookOld(pSession, iVal);
+}
+
+safe func diffValue(p: SessionDiffCtx, i: int): MemCell { return columnValue(p.pStmt.unwrap(), i); }
+
+# True for a NULL in the "idx" column, while a change to sqlite_stat1 is looked at.
+safe func isStat1Null(pSession: Session, iVal: int, oVal: Option[MemCell]): bool {
+    if (!pSession.bStat1Hook || iVal != 1) { return false; }
+    match (oVal) {
+        Some(pVal) => { return valueType(pVal) == SQLITE_NULL; }
+        None => { return false; }
+    }
+}
+
+# C: sessionPreupdateCount, sessionDiffCount
+safe func hookCount(pSession: Session): int {
+    match (pSession.pDiff) {
+        Some(p) => { return (if (p.nOldOff != 0) { p.nOldOff } else { columnCount(p.pStmt) }) - p.nRowid; }
+        None => { return preupdateCount(pSession.db); }
+    }
+}
+
+# C: sessionPreupdateDepth, sessionDiffDepth
+safe func hookDepth(pSession: Session): int {
+    return if (pSession.pDiff != None) { 0 } else { preupdateDepth(pSession.db) };
+}
+
+# This function may only be called from within a pre-update callback. It calculates a hash based on the primary key
+# values of the old.* or new.* row currently available: (an error code, the hash, true if the primary key contains one
+# or more NULL values).
+# C: sessionPreupdateHash
+safe func sessionPreupdateHash(pSession: Session, iRowid: int, pTab: SessionTable, bNew: bool): (int, int, bool) {
+    var h = 0;
+    var bNullPK = false;
+    if (pTab.nRowid != 0) {
+        h = sessionHashAppendI64(h, iRowid);
+    } else {
+        for (i in 0..pTab.nCol) {
+            if (!pTab.isPK(i)) { continue; }
+            let r = hookValue(pSession, i, bNew);
+            if (r.0 != SQLITE_OK) { return (r.0, 0, false); }
+            match (r.1) {
+                Some(pVal0) => {
+                    let pVal = pVal0;
+                    let eType = valueType(pVal);
+                    h = sessionHashAppendType(h, eType);
+                    if (eType == SQLITE_INTEGER) {
+                        h = sessionHashAppendI64(h, valueInt64(pVal));
+                    } else if (eType == SQLITE_FLOAT) {
+                        h = sessionHashAppendI64(h, bitsOfReal(valueDouble(pVal)));
+                    } else if (eType == SQLITE_NULL) {
+                        bNullPK = true;
+                    } else {
+                        let rLen = serializedLen(r.1);   # changes text to UTF-8
+                        if (rLen.0 != SQLITE_OK) { return (rLen.0, 0, false); }
+                        h = sessionHashAppendBlob(h, valueBytes(edits: pVal), pVal.z, pVal.zOff);
+                    }
+                }
+                None => { return (SQLITE_NOMEM, 0, false); }
+            }
+        }
+    }
+    return (SQLITE_OK, h % pTab.apChange.len(), bNullPK);
+}
+
+# This function is only called from within a pre-update-hook callback. It determines if the current pre-update-hook
+# change affects the same row as the change stored in argument pChange. If so, it returns true. Otherwise if the
+# pre-update-hook does not affect the same row as pChange, it returns false.
+# C: sessionPreupdateEqual
+safe func sessionPreupdateEqual(pSession: Session, iRowid: int, pTab: SessionTable, pChange: SessionChange,
+                                op: int): bool {
+    let a = pChange.aRecord;
+    if (pTab.nRowid != 0) { return byteAt(a, 0) == SQLITE_INTEGER && sessionGetI64(a, 1) == iRowid; }
+    var i = 0;
+    for (iCol in 0..pTab.nCol) {
+        if (pTab.isPK(iCol)) {
+            let r = hookValue(pSession, iCol, op == SQLITE_INSERT);
+            match (r.1) {
+                Some(pVal) => { if (!sameValue(pVal, a, i)) { return false; } }
+                None => { return false; }
+            }
+        }
+        i += sessionSerialLen(a, i);
+    }
+    return true;
+}
+
+# True if pVal is the serialized value at a[i], which is no NULL: a SessionChange object never has one in a PK column.
+safe func sameValue(pVal: MemCell, a: ByteBuf, i: int): bool {
+    let eType = byteAt(a, i);
+    if (valueType(pVal) != eType) { return false; }
+    if (eType == SQLITE_INTEGER) { return valueInt64(pVal) == sessionGetI64(a, i + 1); }
+    if (eType == SQLITE_FLOAT) { return valueDouble(pVal) == realOfBits(sessionGetI64(a, i + 1)); }
+    return sameText(pVal, a, i);
+}
+
+# True if the text or blob pVal has the bytes of the serialized value of its type at a[i].
+safe func sameText(pVal0: MemCell, a: ByteBuf, i: int): bool {
+    let pVal = pVal0;
+    if (valueType(pVal) == SQLITE_TEXT) { valueTextUtf8(edits: pVal); } else { valueBlob(edits: pVal); }
+    let n = valueBytes(edits: pVal);
+    let r = sessionVarintGet(a, i + 1);
+    return sameBytes(a, i + 1 + r.0, r.1, pVal.z, pVal.zOff, n);
+}
+
+# Re-initialize table object pTab.
+# C: sessionReinitTable
+safe func sessionReinitTable(pSession0: Session, pTab0: SessionTable): int {
+    let pSession = pSession0;
+    let pTab = pTab0;
+    let pInfo = SessionTableInfo();
+    pSession.rc = sessionTableInfo(Some(pSession), pSession.db, pSession.zDb, pTab.zName, pSession.bImplicitPK, pInfo);
+    if (pSession.rc != SQLITE_OK) { return pSession.rc; }
+    let nCol = pInfo.nCol;
+    let nOldCol = pTab.nCol;
+    if (nOldCol > nCol || pTab.nRowid != pInfo.nRowid) {
+        pSession.rc = SQLITE_SCHEMA;
+        return SQLITE_SCHEMA;
+    }
+    for (ii in 0..nCol) {
+        let iWas = if (ii < nOldCol) { byteAt(pTab.abPK, ii) } else { 0 };
+        if (iWas != byteAt(pInfo.abPK, ii)) { pSession.rc = SQLITE_SCHEMA; }
+    }
+    if (pSession.rc == SQLITE_OK) {
+        pTab.azCol = pInfo.azCol;
+        pTab.nCol = nCol;
+        pTab.azDflt = pInfo.azDflt;
+        pTab.abPK = pInfo.abPK;
+    }
+    if (pSession.bEnableSize) {
+        pSession.nMaxChangesetSize += (nCol - nOldCol) + sessionVarintLen(nCol) - sessionVarintLen(nOldCol);
+    }
+    return pSession.rc;
+}
+
+# Session-change object p contains an old.* record with fewer than nCol fields. This function updates it with the
+# default values for the missing fields, which the statement pDflt selects.
+# C: sessionUpdateOneChange
+safe func sessionUpdateOneChange(pSession0: Session, p0: SessionChange, nCol: int, pDflt: Vdbe): int {
+    let pSession = pSession0;
+    let p = p0;
+    let rec = SessionBuffer();
+    rec.appendBytes(p.aRecord, 0, p.aRecord.len());
+    while (p.nRecordField < nCol) {
+        let nOld = rec.n;
+        let rc = rec.appendCol(pDflt, p.nRecordField);
+        if (rc != SQLITE_OK) { return rc; }
+        let nIncr = rec.n - nOld;
+        pSession.charge(SIZEOF_SESSIONCHANGE + rec.n);
+        pSession.uncharge(SIZEOF_SESSIONCHANGE + nOld);
+        p.nRecordField += 1;
+        p.nMaxSize += nIncr;
+        pSession.nMaxChangesetSize += nIncr;
+    }
+    p.aRecord = rec.bytesFrom(0);
+    return SQLITE_OK;
+}
+
+# Table pTab has one or more existing change-records with old.* records with fewer than pTab.nCol columns. This function
+# updates all such change-records with the default values for the missing columns.
+# C: sessionUpdateChanges
+safe func sessionUpdateChanges(pSession0: Session, pTab: SessionTable): int {
+    let pSession = pSession0;
+    let pOut = PrepareOut();
+    var rc = sessionPrepareDfltStmt(pSession.db, pTab, pOut);
+    if (rc == SQLITE_OK) {
+        let pStmt = pOut.pStmt.unwrap();
+        if (step(pStmt) == SQLITE_ROW) {
+            for (ii in 0..pTab.apChange.len()) {
+                var oChange = pTab.apChange[ii];
+                while (true) {
+                    match (oChange) {
+                        Some(p) => {
+                            if (p.nRecordField != pTab.nCol) {
+                                let rcOne = sessionUpdateOneChange(pSession, p, pTab.nCol, pStmt);
+                                if (rcOne != SQLITE_OK) { rc = rcOne; }
+                            }
+                            oChange = p.pNext;
+                        }
+                        None => { break; }
+                    }
+                }
+            }
+        }
+    }
+    pSession.rc = rc;
+    rc = finalize(pOut.pStmt);
+    if (pSession.rc == SQLITE_OK) { pSession.rc = rc; }
+    return pSession.rc;
+}
+
+# Updates pC.nMaxSize, and with it the size that the changeset can have at most.
+# C: sessionUpdateMaxSize
+safe func sessionUpdateMaxSize(op: int, pSession0: Session, pTab: SessionTable, pC0: SessionChange): int {
+    let pSession = pSession0;
+    let pC = pC0;
+    let nRecord = pC.aRecord.len();
+    var nNew = 2;
+    if (pC.op == SQLITE_INSERT) {
+        if (pTab.nRowid != 0) { nNew += 9; }
+        if (op != SQLITE_DELETE) {
+            for (ii in 0..pTab.nCol) {
+                let r = hookNew(pSession, ii);
+                let rLen = serializedLen(r.1);
+                nNew += rLen.1;
+            }
+        }
+    } else if (op == SQLITE_DELETE) {
+        nNew += nRecord;
+        if (preupdateBlobwrite(pSession.db) >= 0) { nNew += nRecord; }
+    } else {
+        let a = pC.aRecord;
+        var i = 0;
+        if (pTab.nRowid != 0) {
+            nNew += 9 + 1;
+            i += 9;
+        }
+        for (ii in pTab.nRowid..pTab.nCol) {
+            let r = hookNew(pSession, ii - pTab.nRowid);
+            let eType = byteAt(a, i);
+            let nOld = sessionSerialLen(a, i) - 1;
+            var bChanged = true;
+            match (r.1) {
+                Some(p) => { bChanged = eType != SQLITE_NULL || valueType(p) != SQLITE_NULL; }
+                None => { return SQLITE_NOMEM; }
+            }
+            match (r.1) {
+                Some(p) => { if (bChanged && sameValue(p, a, i)) { bChanged = false; } }
+                None => {}
+            }
+            i += 1 + nOld;
+
+            if (bChanged && pTab.isPK(ii)) {
+                nNew = nRecord + 2;
+                break;
+            }
+
+            if (bChanged) {
+                let rLen = serializedLen(r.1);
+                nNew += 1 + nOld + rLen.1;
+            } else if (pTab.isPK(ii)) {
+                nNew += 2 + nOld;
+            } else {
+                nNew += 2;
+            }
+        }
+    }
+
+    if (nNew > pC.nMaxSize) {
+        pSession.nMaxChangesetSize += nNew - pC.nMaxSize;
+        pC.nMaxSize = nNew;
+    }
+    return SQLITE_OK;
+}
+
+# This function is only called from with a pre-update-hook reporting a change on table pTab (attached to session
+# pSession). The type of change (UPDATE, INSERT, DELETE) is specified by the first argument.
+#
+# Unless one is already present or an error occurs, an entry is added to the changed-rows hash table associated with
+# table pTab.
+# C: sessionPreupdateOneChange
+safe func sessionPreupdateOneChange(op: int, iRowid: int, pSession0: Session, pTab: SessionTable): void {
+    let pSession = pSession0;
+    if (pSession.rc != SQLITE_OK) { return; }
+
+    # Load table details if required
+    if (sessionInitTable(Some(pSession), pTab, pSession.db, pSession.zDb) != 0) { return; }
+
+    # Check the number of columns in this xPreUpdate call matches the number of columns in the table.
+    let nExpect = hookCount(pSession);
+    if (pTab.nCol - pTab.nRowid < nExpect) {
+        if (sessionReinitTable(pSession, pTab) != SQLITE_OK) { return; }
+        if (sessionUpdateChanges(pSession, pTab) != SQLITE_OK) { return; }
+    }
+    if (pTab.nCol - pTab.nRowid != nExpect) {
+        pSession.rc = SQLITE_SCHEMA;
+        return;
+    }
+
+    # Grow the hash table if required
+    sessionGrowHash(Some(pSession), false, pTab);
+
+    if (pTab.bStat1) {
+        pSession.bStat1Hook = true;
+        if (pSession.pZeroBlob == None) {
+            let p = memInit(None, MEM_Null);
+            valueSetStr(edits: p, 0, Some(ByteBuf(0)), 0, 0, xdelStatic());
+            pSession.pZeroBlob = Some(p);
+        }
+    }
+    let rc = sessionRecordChange(op, iRowid, pSession, pTab);
+    pSession.bStat1Hook = false;
+
+    # If an error has occurred, mark the session object as failed.
+    if (rc != SQLITE_OK) { pSession.rc = rc; }
+}
+
+safe func sessionRecordChange(op: int, iRowid: int, pSession0: Session, pTab: SessionTable): int {
+    let pSession = pSession0;
+    # Calculate the hash-key for this change. If the primary key of the row includes a NULL value, exit early. Such
+    # changes are ignored by the session module.
+    let rHash = sessionPreupdateHash(pSession, iRowid, pTab, op == SQLITE_INSERT);
+    if (rHash.0 != SQLITE_OK) { return rHash.0; }
+    if (rHash.2) { return SQLITE_OK; }
+
+    # Search the hash table for an existing record for this row.
+    var oChange = pTab.apChange[rHash.1];
+    while (true) {
+        match (oChange) {
+            Some(p0) => {
+                if (sessionPreupdateEqual(pSession, iRowid, pTab, p0, op)) {
+                    let p = p0;
+                    # If the existing change is considered "indirect", but this current change is "direct", mark the
+                    # change object as direct.
+                    if (p.bIndirect != 0 && hookDepth(pSession) == 0 && !pSession.bIndirect) { p.bIndirect = 0; }
+                    if (pSession.bEnableSize) { return sessionUpdateMaxSize(op, pSession, pTab, p); }
+                    return SQLITE_OK;
+                }
+                oChange = p0.pNext;
+            }
+            None => { break; }
+        }
+    }
+
+    # Create a new change object containing all the old values (if this is an SQLITE_UPDATE or SQLITE_DELETE), or just
+    # the PK values (if this is an INSERT).
+    let rec = SessionBuffer();
+    if (pTab.nRowid != 0) { rec.appendI64(SQLITE_INTEGER, iRowid); }
+    for (i in 0..pTab.nCol - pTab.nRowid) {
+        let none: Option[MemCell] = None;
+        var rcVal = SQLITE_OK;
+        if (op != SQLITE_INSERT) {
+            let r = hookOld(pSession, i);
+            rcVal = rec.appendValue(r.1);
+        } else if (pTab.isPK(i)) {
+            let r = hookNew(pSession, i);
+            rcVal = rec.appendValue(r.1);
+        } else {
+            rcVal = rec.appendValue(none);
+        }
+        if (rcVal != SQLITE_OK) {
+            let pTabErr = pTab;
+            pTabErr.nEntry += 1;    # as in C, which has counted the change
+            return rcVal;
+        }
+    }
+    let aRecord = rec.bytesFrom(0);
+    let bIndirect = pSession.bIndirect || hookDepth(pSession) != 0;
+    let pC = SessionChange(op, if (bIndirect) { 1 } else { 0 }, aRecord);
+    pC.nRecordField = pTab.nCol;
+    pSession.charge(SIZEOF_SESSIONCHANGE + rec.n);
+
+    # Add the change to the hash-table
+    sessionLinkChange(pTab, rHash.1, pC);
+    if (pSession.bEnableSize) { return sessionUpdateMaxSize(op, pSession, pTab, pC); }
+    return SQLITE_OK;
+}
+
+# The table called zName of a session, or a new one if the session attaches tables by itself.
+# C: sessionFindTable
+safe func sessionFindTable(pSession: Session, zName: list[uint8]): Option[SessionTable] {
+    # Search for an existing table
+    for (pTab in pSession.aTable) {
+        if (strICmp(pTab.zName, zName) == 0) { return Some(pTab); }
+    }
+    # If there is a table-filter configured, invoke it. If it returns false, do not automatically add the new table.
+    if (pSession.bAutoAttach && (!pSession.hasTableFilter || pSession.xTableFilter(zName))) {
+        let oName = Some(zName);
+        sessionAttach(pSession, oName);
+        for (pTab in pSession.aTable) {
+            if (strICmp(pTab.zName, zName) == 0) { return Some(pTab); }
+        }
+    }
+    return None;
+}
+
+# The 'pre-update' hook registered by this module with SQLite databases.
+# C: xPreUpdate
+safe func xPreUpdate(db: Sqlite3, op: int, zDb: list[uint8], zName: list[uint8], iKey1: int, iKey2: int): void {
+    var oSession = firstSession(db);
+    while (true) {
+        match (oSession) {
+            Some(pSession) => {
+                # If this session is attached to a different database ("main", "temp" etc.), or if it is not currently
+                # enabled, there is nothing to do. Skip to the next session object attached to this database.
+                if (pSession.bEnable && pSession.rc == SQLITE_OK && strICmp(zDb, pSession.zDb) == 0) {
+                    match (sessionFindTable(pSession, zName)) {
+                        Some(pTab) => {
+                            sessionPreupdateOneChange(op, iKey1, pSession, pTab);
+                            if (op == SQLITE_UPDATE) {
+                                sessionPreupdateOneChange(SQLITE_INSERT, iKey2, pSession, pTab);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                oSession = pSession.pNext;
+            }
+            None => { break; }
+        }
+    }
+}
+
+safe func firstSession(db: Sqlite3): Option[Session] {
+    match (db.pPreUpdateArg) {
+        Some(p) => { return Some(p as Session); }
+        None => { return None; }
+    }
+}
+
+# An expression that is true for two rows with the same primary key, one of zTab in zDb1 and the other in zDb2.
+# C: sessionExprComparePK
+safe func sessionExprComparePK(zDb1: list[uint8], zDb2: list[uint8], pTab: SessionTable): list[uint8] {
+    let sql = SessionBuffer();
+    for (i in 0..pTab.nCol) {
+        if (pTab.isPK(i)) { appendComparison(sql, " AND ", "=", zDb1, zDb2, pTab, i); }
+    }
+    let z = sql.bytesFrom(0);
+    return z.d;
+}
+
+# An expression that is true for two such rows if another column of theirs differs.
+# C: sessionExprCompareOther
+safe func sessionExprCompareOther(zDb1: list[uint8], zDb2: list[uint8], pTab: SessionTable): list[uint8] {
+    let sql = SessionBuffer();
+    for (i in 0..pTab.nCol) {
+        if (!pTab.isPK(i)) { appendComparison(sql, " OR ", " IS NOT ", zDb1, zDb2, pTab, i); }
+    }
+    if (sql.n == 0) { sql.appendStr("0"); }
+    let z = sql.bytesFrom(0);
+    return z.d;
+}
+
+safe func appendComparison(sql0: SessionBuffer, zSep: string, zOp: string, zDb1: list[uint8], zDb2: list[uint8],
+                           pTab: SessionTable, i: int): void {
+    let sql = sql0;
+    if (sql.n > 0) { sql.appendStr(zSep); }
+    appendColumn(sql, zDb1, pTab, i);
+    sql.appendStr(zOp);
+    appendColumn(sql, zDb2, pTab, i);
+}
+
+safe func appendColumn(sql0: SessionBuffer, zDb: list[uint8], pTab: SessionTable, i: int): void {
+    let sql = sql0;
+    let args = [PrintfArg.Text(zDb), PrintfArg.Text(pTab.zName), PrintfArg.Text(pTab.azCol[i])];
+    let z = sessionMprintf("\"%w\".\"%w\".\"%w\"", args);
+    sql.appendList(z);
+}
+
+# Finds the rows that the first database has and the second one has not, which are changes of the kind op.
+# C: sessionDiffFindNew, sessionSelectFindNew
+safe func sessionDiffFindNew(op: int, pSession: Session, pTab: SessionTable, zDb1: list[uint8], zDb2: list[uint8],
+                             zExpr: list[uint8]): int {
+    let zSel = textBytes(if (pTab.nRowid != 0) { SESSIONS_ROWID + ", *" } else { "*" });
+    let args = [PrintfArg.Text(zSel), PrintfArg.Text(zDb1), PrintfArg.Text(pTab.zName), PrintfArg.Text(zDb2),
+                PrintfArg.Text(pTab.zName), PrintfArg.Text(zExpr)];
+    let zStmt = sessionMprintf("SELECT %s FROM \"%w\".\"%w\" WHERE NOT EXISTS ("
+                               + "  SELECT 1 FROM \"%w\".\"%w\" WHERE %s)", args);
+    return sessionDiffRun(op, pSession, pTab, zStmt, 0);
+}
+
+# Runs zStmt, whose rows are changes of the kind op. The old.* values are in the columns from nOldOff on.
+safe func sessionDiffRun(op: int, pSession: Session, pTab: SessionTable, zStmt: list[uint8], nOldOff: int): int {
+    let pOut = PrepareOut();
+    let zSql = fromList(zStmt);
+    let rc = prepare(pSession.db, zSql, 0, zSql.len(), pOut);
+    if (rc != SQLITE_OK) { return rc; }
+    let pStmt = pOut.pStmt.unwrap();
+    let pDiffCtx = pSession.pDiff.unwrap();
+    pDiffCtx.pStmt = Some(pStmt);
+    pDiffCtx.nOldOff = nOldOff;
+    if (nOldOff == 0) { pDiffCtx.nRowid = pTab.nRowid; }
+    while (step(pStmt) == SQLITE_ROW) {
+        let iRowid = if (pTab.nRowid != 0) { columnInt64(pStmt, 0) } else { 0 };
+        sessionPreupdateOneChange(op, iRowid, pSession, pTab);
+    }
+    pDiffCtx.pStmt = None;
+    return finalize(pOut.pStmt);
+}
+
+# Finds the rows that both databases have, but with other values.
+# C: sessionDiffFindModified
+safe func sessionDiffFindModified(pSession: Session, pTab: SessionTable, zFrom: list[uint8], zExpr: list[uint8]): int {
+    let zExpr2 = sessionExprCompareOther(pSession.zDb, zFrom, pTab);
+    # The fully-qualified (with both database and table name) column names (C: sessionAllCols)
+    let cols = SessionBuffer();
+    for (ii in 0..2 * pTab.nCol) {
+        if (ii > 0) { cols.appendStr(if (ii == pTab.nCol) { "," } else { ", " }); }
+        appendColumn(cols, if (ii < pTab.nCol) { pSession.zDb } else { zFrom }, pTab, ii % pTab.nCol);
+    }
+    let zCols = cols.bytesFrom(0);
+    let args = [PrintfArg.Text(zCols.d), PrintfArg.Text(pSession.zDb), PrintfArg.Text(pTab.zName),
+                PrintfArg.Text(zFrom), PrintfArg.Text(pTab.zName), PrintfArg.Text(zExpr), PrintfArg.Text(zExpr2)];
+    let zStmt = sessionMprintf("SELECT %s FROM \"%w\".\"%w\", \"%w\".\"%w\" WHERE %s AND (%s)", args);
+    return sessionDiffRun(SQLITE_UPDATE, pSession, pTab, zStmt, pTab.nCol);
+}
+
+# Load the differences between tables: what must be done to the table zTbl in the database zFrom to make it equal to
+# that in the session's database is recorded as if it had been done there. (an error code, a message).
+# C: sqlite3session_diff
+pub safe func sessionDiff(pSession0: Session, zFrom: list[uint8], zTbl: list[uint8]): (int, Option[list[uint8]]) {
+    let pSession = pSession0;
+    let d = SessionDiffCtx();
+    pSession.pDiff = Some(d);
+    mutexEnter(pSession.db.mutex);
+    defer mutexLeave(pSession.db.mutex);
+    let r = if (pSession.rc == SQLITE_OK) { sessionDiffTable(pSession, zFrom, zTbl) } else { (pSession.rc, false) };
+    pSession.pDiff = None;
+    if (r.1) {
+        let zErrMsg = textBytes("table schemas do not match");
+        return (r.0, Some(zErrMsg));
+    }
+    return (r.0, None);
+}
+
+# (an error code, true if it is because the schemas do not match)
+safe func sessionDiffTable(pSession: Session, zFrom: list[uint8], zTbl: list[uint8]): (int, bool) {
+    # Locate and if necessary initialize the target table object
+    let oTo = sessionFindTable(pSession, zTbl);
+    if (oTo == None) { return (SQLITE_OK, false); }
+    let pTo = oTo.unwrap();
+    if (sessionInitTable(Some(pSession), pTo, pSession.db, pSession.zDb) != 0) { return (pSession.rc, false); }
+
+    # Check the table schemas match
+    let pInfo = SessionTableInfo();
+    var rc = sessionTableInfo(None, pSession.db, zFrom, zTbl, pSession.bImplicitPK, pInfo);
+    var bHasPk = false;
+    var bMismatch = false;
+    if (rc == SQLITE_OK) {
+        if (pTo.nCol != pInfo.nCol) {
+            bMismatch = true;
+        } else {
+            for (i in 0..pInfo.nCol) {
+                if (byteAt(pTo.abPK, i) != byteAt(pInfo.abPK, i)) { bMismatch = true; }
+                if (strICmp(pInfo.azCol[i], pTo.azCol[i]) != 0) { bMismatch = true; }
+                if (byteAt(pInfo.abPK, i) != 0) { bHasPk = true; }
+            }
+        }
+    }
+    if (bMismatch) { rc = SQLITE_SCHEMA; }
+    # Ignore tables with no primary keys
+    if (!bHasPk || rc != SQLITE_OK) { return (rc, bMismatch); }
+
+    let zDb = pSession.zDb;
+    let zExpr = sessionExprComparePK(zDb, zFrom, pTo);
+    # Find new rows
+    rc = sessionDiffFindNew(SQLITE_INSERT, pSession, pTo, zDb, zFrom, zExpr);
+    # Find old rows
+    if (rc == SQLITE_OK) { rc = sessionDiffFindNew(SQLITE_DELETE, pSession, pTo, zFrom, zDb, zExpr); }
+    # Find modified rows
+    if (rc == SQLITE_OK) { rc = sessionDiffFindModified(pSession, pTo, zFrom, zExpr); }
+    return (rc, false);
+}
+
+# Create a session object. This session object will record changes to database zDb attached to connection db. It must be
+# deleted (sessionDelete) before the connection is closed.
+# C: sqlite3session_create
+pub safe func sessionCreate(db: Sqlite3, zDb0: list[uint8]): (int, Option[Session]) {
+    let zDb = zDb0;
+    let pNew = Session(db, zDb);
+    # Add the new session object to the linked list of session objects attached to database handle db. Do this under the
+    # cover of the db handle mutex.
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
+    let pOld = preupdateHookArg(db, xPreUpdate, true, Some(pNew));
+    match (pOld) {
+        Some(p) => { pNew.pNext = Some(p as Session); }
+        None => {}
+    }
+    return (SQLITE_OK, Some(pNew));
+}
+
+safe func noHook(db: Sqlite3, op: int, zDb: list[uint8], zTable: list[uint8], iKey1: int, iKey2: int): void {}
+
+# Delete a session object previously allocated using sessionCreate().
+# C: sqlite3session_delete
+pub safe func sessionDelete(pSession0: Session): void {
+    let pSession = pSession0;
+    let db = pSession.db;
+    # Unlink the session from the linked list of sessions attached to the database handle. Hold the db mutex while doing
+    # so.
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
+    let oHead = firstSession(db);
+    match (oHead) {
+        Some(pHead) => {
+            if (pHead == pSession) {
+                match (pSession.pNext) {
+                    Some(pNext) => { preupdateHookArg(db, xPreUpdate, true, Some(pNext)); }
+                    None => { preupdateHookArg(db, noHook, false, None); }
+                }
+            } else {
+                var oPrev = oHead;
+                while (true) {
+                    match (oPrev) {
+                        Some(pPrev0) => {
+                            let pPrev = pPrev0;
+                            if (pPrev.pNext == Some(pSession)) {
+                                pPrev.pNext = pSession.pNext;
+                                break;
+                            }
+                            oPrev = pPrev.pNext;
+                        }
+                        None => { break; }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    pSession.clear();
+}
+
+# Set a table filter on a Session Object: a table that is not attached is recorded only if xFilter returns true for its
+# name.
+# C: sqlite3session_table_filter
+pub safe func sessionTableFilter(pSession0: Session, xFilter: fn(list[uint8]): bool, has: bool): void {
+    let pSession = pSession0;
+    pSession.bAutoAttach = true;
+    pSession.xTableFilter = xFilter;
+    pSession.hasTableFilter = has;
+}
+
+# Attach a table to a session. All subsequent changes made to the table while the session object is enabled will be
+# recorded. Without a name, all tables are.
+#
+# Only tables that have a PRIMARY KEY defined may be attached. It does not matter if the PRIMARY KEY is an "INTEGER
+# PRIMARY KEY" (rowid alias) or not.
+# C: sqlite3session_attach
+pub safe func sessionAttach(pSession0: Session, zTab: Option[list[uint8]]): int {
+    let pSession = pSession0;
+    mutexEnter(pSession.db.mutex);
+    defer mutexLeave(pSession.db.mutex);
+    match (zTab) {
+        Some(zName) => {
+            # First search for an existing entry. If one is found, this call is a no-op. Return early.
+            for (pTab in pSession.aTable) {
+                if (strICmp(pTab.zName, zName) == 0) { return SQLITE_OK; }
+            }
+            # The new object must be linked onto the end of the list, not simply added to the start of it in order to
+            # ensure that tables appear in the correct order when a changeset or patchset is eventually generated.
+            let pNew = SessionTable(zName);
+            pSession.charge(SIZEOF_SESSIONTABLE + zName.len() + 1);
+            pSession.aTable.push(pNew);
+        }
+        None => { pSession.bAutoAttach = true; }
+    }
+    return SQLITE_OK;
+}
+
+# This function appends an update change to the buffer (see the comments under "CHANGESET FORMAT" in
+# sqlite.ext.session.sessionint). An update change consists of:
+#
+#   1 byte:  SQLITE_UPDATE (0x17)
+#   n bytes: old.* record (see RECORD FORMAT)
+#   m bytes: new.* record (see RECORD FORMAT)
+#
+# The SessionChange object p contains the values that were stored in the row when the session began (the old.* values).
+# The statement handle pStmt points at the current version of the row (the new.* values).
+#
+# If all of the old.* values are equal to their corresponding new.* value (i.e. nothing has changed), then no data at
+# all is appended to the buffer.
+#
+# Otherwise, the old.* record contains all primary key values and the original values of any fields that have been
+# modified. The new.* record contains the new values of only those fields that have been modified.
+# C: sessionAppendUpdate
+safe func sessionAppendUpdate(pBuf0: SessionBuffer, bPatchset: bool, pStmt: Vdbe, p: SessionChange,
+                              pTab: SessionTable): int {
+    let pBuf = pBuf0;
+    let buf2 = SessionBuffer();    # Buffer to accumulate new.* record in
+    let a = p.aRecord;
+    let nRewind = pBuf.n;
+    var bNoop = true;              # Set to false if any values are modified
+    var rc = SQLITE_OK;
+    var iCsr = 0;                  # Used to iterate through old.* values
+    pBuf.appendByte(SQLITE_UPDATE);
+    pBuf.appendByte(p.bIndirect);
+    for (i in 0..columnCount(Some(pStmt))) {
+        let eType = byteAt(a, iCsr);
+        let nAdvance = sessionSerialLen(a, iCsr);
+        var bChanged = true;
+        if (eType == columnType(pStmt, i)) {
+            if (eType == SQLITE_NULL) {
+                bChanged = false;
+            } else if (eType == SQLITE_INTEGER) {
+                bChanged = sessionGetI64(a, iCsr + 1) != columnInt64(pStmt, i);
+            } else if (eType == SQLITE_FLOAT) {
+                bChanged = realOfBits(sessionGetI64(a, iCsr + 1)) != columnDouble(pStmt, i);
+            } else {
+                let r = sessionVarintGet(a, iCsr + 1);
+                if (r.1 == columnBytes(pStmt, i)) {
+                    match (columnBlob(pStmt, i)) {
+                        Some(z) => {
+                            let zNew = fromList(z);
+                            bChanged = compare(a, iCsr + 1 + r.0, zNew, 0, r.1) != 0;
+                        }
+                        None => { bChanged = r.1 != 0; }
+                    }
+                }
+            }
+        }
+
+        # If at least one field has been modified, this is not a no-op.
+        if (bChanged) { bNoop = false; }
+
+        # Add a field to the old.* record. This is omitted if this module is currently generating a patchset.
+        if (!bPatchset) {
+            if (bChanged || pTab.isPK(i)) {
+                pBuf.appendBytes(a, iCsr, nAdvance);
+            } else {
+                pBuf.appendByte(0);
+            }
+        }
+
+        # Add a field to the new.* record. Or the only record if currently generating a patchset.
+        if (bChanged || (bPatchset && pTab.isPK(i))) {
+            let rcCol = buf2.appendCol(pStmt, i);
+            if (rc == SQLITE_OK) { rc = rcCol; }
+        } else {
+            buf2.appendByte(0);
+        }
+        iCsr += nAdvance;
+    }
+    if (bNoop) { pBuf.n = nRewind; } else { pBuf.appendBytes(buf2.a, 0, buf2.n); }
+    return rc;
+}
+
+# Append a DELETE change to the buffer passed as the first argument. Use the changeset format if argument bPatchset is
+# false, or the patchset format otherwise.
+# C: sessionAppendDelete
+safe func sessionAppendDelete(pBuf0: SessionBuffer, bPatchset: bool, p: SessionChange, pTab: SessionTable): void {
+    let pBuf = pBuf0;
+    let a = p.aRecord;
+    pBuf.appendByte(SQLITE_DELETE);
+    pBuf.appendByte(p.bIndirect);
+    if (!bPatchset) {
+        pBuf.appendBytes(a, 0, a.len());
+        return;
+    }
+    var i = 0;
+    for (iCol in 0..pTab.nCol) {
+        let n = sessionSerialLen(a, i);
+        if (pTab.isPK(iCol)) { pBuf.appendBytes(a, i, n); }
+        i += n;
+    }
+}
+
+# Formulate and prepare a SELECT statement to retrieve a row from table zTab in database zDb based on its primary key.
+# i.e.
+#
+#   SELECT *, <noop-test> FROM zDb.zTab WHERE (pk1, pk2,...) IS (?1, ?2,...)
+#
+# where <noop-test> is:
+#
+#   1 AND (?A OR ?1 IS <column>) AND ...
+#
+# for each non-pk <column>. It is there if bIgnoreNoop is true.
+# C: sessionSelectStmt
+pub safe func sessionSelectStmt(db: Sqlite3, bIgnoreNoop: bool, zDb: list[uint8], zTab: list[uint8], bRowid: bool,
+                                nCol: int, azCol: list[list[uint8]], abPK: ByteBuf, pOut: PrepareOut): int {
+    let nooptest = SessionBuffer();
+    let pkfield = SessionBuffer();
+    let pkvar = SessionBuffer();
+    var zCols = if (bRowid) { SESSIONS_ROWID + ", *" } else { "*" };
+    nooptest.appendStr(", 1");
+    let zStat1 = textBytes("sqlite_stat1");
+    if (strICmp(zStat1, zTab) == 0) {
+        nooptest.appendStr(" AND (?6 OR ?3 IS stat)");
+        pkfield.appendStr("tbl, idx");
+        pkvar.appendStr("?1, (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)");
+        zCols = "tbl, ?2, stat";
+    } else {
+        for (i in 0..nCol) {
+            if (byteAt(abPK, i) != 0) {
+                if (pkfield.n > 0) {
+                    pkfield.appendStr(", ");
+                    pkvar.appendStr(", ");
+                }
+                pkfield.appendIdent(azCol[i]);
+                pkvar.appendStr("?" + str(i + 1));
+            } else {
+                let args = [PrintfArg.Int(i + 1 + nCol), PrintfArg.Int(i + 1), PrintfArg.Text(zTab),
+                            PrintfArg.Text(azCol[i])];
+                let zTest = sessionMprintf(" AND (?%d OR ?%d IS %w.%w)", args);
+                nooptest.appendList(zTest);
+            }
+        }
+    }
+    let sql = SessionBuffer();
+    sql.appendStr("SELECT " + zCols);
+    if (bIgnoreNoop) { sql.appendBytes(nooptest.a, 0, nooptest.n); }
+    let args2 = [PrintfArg.Text(zDb), PrintfArg.Text(zTab)];
+    let zFrom = sessionMprintf(" FROM %Q.%Q WHERE (", args2);
+    sql.appendList(zFrom);
+    sql.appendBytes(pkfield.a, 0, pkfield.n);
+    sql.appendStr(") IS (");
+    sql.appendBytes(pkvar.a, 0, pkvar.n);
+    sql.appendStr(")");
+    return prepareV2(db, sql.a, 0, sql.n, pOut);
+}
+
+# Bind the PRIMARY KEY values from the change passed in argument pChange to the SELECT statement passed as the first
+# argument. The SELECT statement is as prepared by function sessionSelectStmt().
+#
+# Return SQLITE_OK if all PK values are successfully bound, or an SQLite error code (e.g. SQLITE_NOMEM) otherwise.
+# C: sessionSelectBind
+safe func sessionSelectBind(pSelect: Vdbe, pTab: SessionTable, pChange: SessionChange): int {
+    let a = pChange.aRecord;
+    var i = 0;
+    for (iCol in 0..pTab.nCol) {
+        if (pTab.isPK(iCol)) {
+            let eType = byteAt(a, i);
+            var rc = SQLITE_OK;
+            if (eType == SQLITE_INTEGER) {
+                rc = bindInt64(pSelect, iCol + 1, sessionGetI64(a, i + 1));
+            } else if (eType == SQLITE_FLOAT) {
+                rc = bindDouble(pSelect, iCol + 1, realOfBits(sessionGetI64(a, i + 1)));
+            } else if (eType == SQLITE_TEXT) {
+                let r = sessionVarintGet(a, i + 1);
+                rc = bindText64(pSelect, iCol + 1, Some(a), i + 1 + r.0, r.1, xdelTransient(), 1);
+            } else if (eType == SQLITE_BLOB) {
+                let r = sessionVarintGet(a, i + 1);
+                rc = bindBlob64(pSelect, iCol + 1, Some(a), i + 1 + r.0, r.1, xdelTransient());
+            }
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        i += sessionSerialLen(a, i);
+    }
+    return SQLITE_OK;
+}
+
+func noOutput(pData: ByteBuf, nData: int): int { return SQLITE_OK; }
+
+# Appends the change p to the buffer, whose new values pSel selects.
+safe func sessionAppendChange(buf0: SessionBuffer, bPatchset: bool, pSel: Vdbe, p: SessionChange,
+                              pTab: SessionTable): int {
+    let buf = buf0;
+    var rc = sessionSelectBind(pSel, pTab, p);
+    if (rc != SQLITE_OK) { return rc; }
+    if (step(pSel) == SQLITE_ROW) {
+        if (p.op == SQLITE_INSERT) {
+            buf.appendByte(SQLITE_INSERT);
+            buf.appendByte(p.bIndirect);
+            for (iCol in 0..pTab.nCol) {
+                if (rc == SQLITE_OK) { rc = buf.appendCol(pSel, iCol); }
+            }
+        } else {
+            rc = sessionAppendUpdate(buf, bPatchset, pSel, p, pTab);
+        }
+    } else if (p.op != SQLITE_INSERT) {
+        sessionAppendDelete(buf, bPatchset, p, pTab);
+    }
+    return if (rc == SQLITE_OK) { reset(Some(pSel)) } else { rc };
+}
+
+# Appends the changes to the table pTab to the buffer.
+safe func sessionAppendTable(pSession: Session, buf0: SessionBuffer, bPatchset: bool, pTab: SessionTable,
+                             xOutput: fn(ByteBuf, int): int, bStream: bool): int {
+    let buf = buf0;
+    let nRewind = buf.n;            # Initial size of write buffer
+    let nOldCol = pTab.nCol;
+
+    # Check the table schema is still Ok.
+    var rc = sessionReinitTable(pSession, pTab);
+    if (rc == SQLITE_OK && pTab.nCol != nOldCol) { rc = sessionUpdateChanges(pSession, pTab); }
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Write a table header
+    sessionAppendTableHdr(buf, bPatchset, pTab.nCol, pTab.abPK, pTab.zName);
+
+    # Build and compile a statement to execute:
+    let pOut = PrepareOut();
+    rc = sessionSelectStmt(pSession.db, false, pSession.zDb, pTab.zName, pTab.nRowid != 0, pTab.nCol, pTab.azCol,
+                           pTab.abPK, pOut);
+    if (rc != SQLITE_OK) { return rc; }
+    let pSel = pOut.pStmt.unwrap();
+    var nNoop = buf.n;              # Size of buffer after writing tbl header
+    for (i in 0..pTab.apChange.len()) {
+        var oChange = pTab.apChange[i];
+        while (rc == SQLITE_OK) {
+            match (oChange) {
+                Some(p) => {
+                    rc = sessionAppendChange(buf, bPatchset, pSel, p, pTab);
+
+                    # If the buffer is now larger than the chunk size, pass its contents to the xOutput() callback.
+                    if (bStream && rc == SQLITE_OK && buf.n > nNoop && buf.n > strmChunkSize()) {
+                        rc = xOutput(buf.a, buf.n);
+                        nNoop = -1;
+                        buf.n = 0;
+                    }
+                    oChange = p.pNext;
+                }
+                None => { break; }
+            }
+        }
+    }
+    finalize(pOut.pStmt);
+    if (buf.n == nNoop) { buf.n = nRewind; }
+    return rc;
+}
+
+# Generate either a changeset (if argument bPatchset is false) or a patchset (if it is true) based on the current
+# contents of the session object passed as the first argument: (an error code, the changeset, which is empty if there is
+# an error).
+#
+# If bStream is true, it is given to xOutput in parts.
+# C: sessionGenerateChangeset
+safe func sessionGenerateChangeset(pSession: Session, bPatchset: bool, xOutput: fn(ByteBuf, int): int,
+                                   bStream: bool): (int, ByteBuf) {
+    # If this session object is already in the error state, this call will be a no-op.
+    if (pSession.rc != SQLITE_OK) { return (pSession.rc, ByteBuf(0)); }
+    let db = pSession.db;
+    var rc = sessionExec(db, "SAVEPOINT changeset");
+    if (rc != SQLITE_OK) { return (rc, ByteBuf(0)); }
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
+    let buf = SessionBuffer();
+    for (pTab in pSession.aTable) {
+        if (rc == SQLITE_OK && pTab.nEntry != 0) {
+            rc = sessionAppendTable(pSession, buf, bPatchset, pTab, xOutput, bStream);
+        }
+    }
+    if (rc == SQLITE_OK && bStream && buf.n > 0) { rc = xOutput(buf.a, buf.n); }
+    sessionExec(db, "RELEASE changeset");
+    if (rc != SQLITE_OK || bStream) { return (rc, ByteBuf(0)); }
+    let aOut = buf.bytesFrom(0);
+    return (SQLITE_OK, aOut);
+}
+
+# Obtain a changeset object containing all changes recorded by the session object passed as the first argument.
+# C: sqlite3session_changeset
+pub safe func sessionChangeset(pSession: Session): (int, ByteBuf) {
+    return sessionGenerateChangeset(pSession, false, noOutput, false);
+}
+
+# Streaming version of sessionChangeset(): xOutput gets the next bytes, and how many they are.
+# C: sqlite3session_changeset_strm
+pub safe func sessionChangesetStrm(pSession: Session, xOutput: fn(ByteBuf, int): int): int {
+    let r = sessionGenerateChangeset(pSession, false, xOutput, true);
+    return r.0;
+}
+
+# Streaming version of sessionPatchset().
+# C: sqlite3session_patchset_strm
+pub safe func sessionPatchsetStrm(pSession: Session, xOutput: fn(ByteBuf, int): int): int {
+    let r = sessionGenerateChangeset(pSession, true, xOutput, true);
+    return r.0;
+}
+
+# Obtain a patchset object containing all changes recorded by the session object passed as the first argument.
+# C: sqlite3session_patchset
+pub safe func sessionPatchset(pSession: Session): (int, ByteBuf) {
+    return sessionGenerateChangeset(pSession, true, noOutput, false);
+}
+
+# Enable (1) or disable (0) the session object passed as the first argument, or only ask (-1).
+# C: sqlite3session_enable
+pub safe func sessionEnable(pSession0: Session, iEnable: int): bool {
+    let pSession = pSession0;
+    if (iEnable >= 0) { pSession.bEnable = iEnable != 0; }
+    return pSession.bEnable;
+}
+
+# Mark the changes from here on as indirect (1) or not (0), or only ask (-1).
+# C: sqlite3session_indirect
+pub safe func sessionIndirect(pSession0: Session, iIndirect: int): bool {
+    let pSession = pSession0;
+    if (iIndirect >= 0) { pSession.bIndirect = iIndirect != 0; }
+    return pSession.bIndirect;
+}
+
+# Return true if there have been no changes to monitored tables recorded by the session object passed as the only
+# argument.
+# C: sqlite3session_isempty
+pub func sessionIsempty(pSession: Session): bool {
+    for (pTab in pSession.aTable) {
+        if (pTab.nEntry > 0) { return false; }
+    }
+    return true;
+}
+
+# Return the amount of heap memory in use: what it would be in C.
+# C: sqlite3session_memory_used
+pub func sessionMemoryUsed(pSession: Session): int { return pSession.nMalloc; }
+
+# Configure the session object passed as the first argument: (an error code, the setting as it is then).
+# C: sqlite3session_object_config
+pub safe func sessionObjectConfig(pSession0: Session, op: int, iArg: int): (int, int) {
+    let pSession = pSession0;
+    if (op != SQLITE_SESSION_OBJCONFIG_SIZE && op != SQLITE_SESSION_OBJCONFIG_ROWID) { return (SQLITE_MISUSE, iArg); }
+    let bSize = op == SQLITE_SESSION_OBJCONFIG_SIZE;
+    var rc = SQLITE_OK;
+    if (iArg >= 0) {
+        if (pSession.aTable.len() > 0) {
+            rc = SQLITE_MISUSE;
+        } else if (bSize) {
+            pSession.bEnableSize = iArg != 0;
+        } else {
+            pSession.bImplicitPK = iArg != 0;
+        }
+    }
+    let bNow = if (bSize) { pSession.bEnableSize } else { pSession.bImplicitPK };
+    return (rc, if (bNow) { 1 } else { 0 });
+}
+
+# Return the maximum size of sessionChangeset() output.
+# C: sqlite3session_changeset_size
+pub func sessionChangesetSize(pSession: Session): int { return pSession.nMaxChangesetSize; }
+
+# Global configuration: (an error code, the setting as it is then). SQLITE_SESSION_CONFIG_STRMSIZE is the size of the
+# chunks of the streaming functions.
+# C: sqlite3session_config
+pub safe func sessionConfig(op: int, iArg: int): (int, int) {
+    if (op != SQLITE_SESSION_CONFIG_STRMSIZE) { return (SQLITE_MISUSE, iArg); }
+    if (iArg > 0) { setStrmChunkSize(iArg); }
+    return (SQLITE_OK, strmChunkSize());
+}

@@ -1,0 +1,823 @@
+@mode(host.native)
+
+# Port of sqlite3session.c (SQLite 3.46.0 amalgamation), sqlite3changeset_apply(): makes the changes of a changeset in
+# the main database of a connection. What to do with a change that does not fit is asked of a conflict handler.
+
+from sqlite.api.connection import (changes, dbStatus);
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.consts import (SQLITE_ABORT, SQLITE_CHANGESETAPPLY_FKNOACTION, SQLITE_CHANGESETAPPLY_IGNORENOOP,
+                           SQLITE_CHANGESETAPPLY_INVERT, SQLITE_CHANGESETAPPLY_NOSAVEPOINT, SQLITE_CHANGESET_ABORT,
+                           SQLITE_CHANGESET_CONFLICT, SQLITE_CHANGESET_DATA, SQLITE_CHANGESET_FOREIGN_KEY,
+                           SQLITE_CHANGESET_OMIT, SQLITE_CHANGESET_REPLACE, SQLITE_CONSTRAINT, SQLITE_CORRUPT,
+                           SQLITE_DBSTATUS_DEFERRED_FKS, SQLITE_DELETE, SQLITE_INSERT, SQLITE_MISUSE, SQLITE_OK,
+                           SQLITE_ROW, SQLITE_SCHEMA, SQLITE_UPDATE);
+from sqlite.db import (SQLITE_FkNoAction, Sqlite3);
+from sqlite.ext.session.buffer import (SessionBuffer, byteAt, sameBytes);
+from sqlite.ext.session.changeset import (ChangesetIter, changesetFinalize, changesetNew, changesetNext, changesetOld,
+                                          sessionChangesetStart, sessionChangesetStartStrm);
+from sqlite.ext.session.session import (sessionSelectStmt);
+from sqlite.ext.session.sessionint import (SessionTableInfo, sessionAppendTableHdr, sessionExec, sessionTableInfo);
+from sqlite.mutex.mutex import (mutexEnter, mutexLeave);
+from sqlite.util.bytes import (ByteBuf, putByte, textBytes);
+from sqlite.util.log import (sqliteLog);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindParameterCount, bindValue, clearBindings, columnCount, columnInt);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+
+# A prepared UPDATE statement, for the changes that modify the columns of aMask.
+# C: struct SessionUpdate
+class SessionUpdate {
+    pub var pStmt: Option[Vdbe];
+    pub var aMask: ByteBuf;
+
+    pub new(pStmt: Option[Vdbe], aMask: ByteBuf) {
+        this.pStmt = pStmt;
+        this.aMask = aMask;
+    }
+}
+
+# C: struct SessionApplyCtx
+class SessionApplyCtx {
+    pub var db: Sqlite3;
+    pub var pDelete: Option[Vdbe] = None;       # DELETE statement
+    pub var pInsert: Option[Vdbe] = None;       # INSERT statement
+    pub var pSelect: Option[Vdbe] = None;       # SELECT statement
+    pub var nCol: int = 0;                      # Size of azCol[] and abPK[] arrays
+    pub var azCol: list[list[uint8]] = [];      # Array of column names
+    pub var abPK: ByteBuf;                      # Boolean array - true if column is in PK
+    pub var aUp: list[SessionUpdate] = [];      # The UPDATE statements, the one that was used last first
+    pub var bStat1: bool = false;               # True if table is sqlite_stat1
+    pub var bDeferConstraints: bool = false;    # True to defer constraints
+    pub var bInvertConstraints: bool = false;   # Invert when iterating constraints buffer
+    pub var constraints: SessionBuffer;         # Deferred constraints are stored here
+    pub var rebase: SessionBuffer;              # Rebase information (if any) here
+    pub var bRebaseStarted: bool = false;       # If table header is already in rebase
+    pub var bRebase: bool = false;              # True to collect rebase information
+    pub var bIgnoreNoop: bool = false;          # True to ignore no-op conflicts
+    pub var bRowid: bool = false;
+    pub var bReplace: bool = false;             # What sessionApplyOneOp answers: remove the PK row and retry,
+    pub var bRetry: bool = false;               # or retry (C: its parameters pbReplace and pbRetry)
+
+    pub new(db: Sqlite3) {
+        this.db = db;
+        this.abPK = ByteBuf(0);
+        this.constraints = SessionBuffer();
+        this.rebase = SessionBuffer();
+    }
+
+    # Finalize the statements.
+    # C: sessionUpdateFree
+    pub safe modifier func freeStmts(): void {
+        for (pUp in this.aUp) { finalize(pUp.pStmt); }
+        this.aUp = [];
+        finalize(this.pDelete);
+        finalize(this.pInsert);
+        finalize(this.pSelect);
+        this.pDelete = None;
+        this.pInsert = None;
+        this.pSelect = None;
+    }
+
+    # Get ready for another table.
+    pub safe modifier func resetTable(): void {
+        this.freeStmts();
+        this.nCol = 0;
+        this.azCol = [];
+        this.abPK = ByteBuf(0);
+        this.bStat1 = false;
+        this.bDeferConstraints = true;
+        this.bRebaseStarted = false;
+        this.bRowid = false;
+        this.constraints = SessionBuffer();
+    }
+}
+
+# Number of prepared UPDATE statements to cache.
+const SESSION_UPDATE_CACHE_SZ: int = 12;
+
+# C: sqlite3_prepare_v2 of the text in buf
+safe func prepareBuf(db: Sqlite3, buf: SessionBuffer): (int, Option[Vdbe]) {
+    let pOut = PrepareOut();
+    let rc = prepareV2(db, buf.a, 0, buf.n, pOut);
+    return (rc, pOut.pStmt);
+}
+
+# C: sessionPrepare
+safe func sessionPrepare(db: Sqlite3, zSql: string): (int, Option[Vdbe]) {
+    let buf = SessionBuffer();
+    buf.appendStr(zSql);
+    return prepareBuf(db, buf);
+}
+
+# Find a prepared UPDATE statement suitable for the UPDATE step currently being visited by the iterator. The UPDATE is
+# of the form:
+#
+#   UPDATE tbl SET col = ?, col2 = ? WHERE pk1 IS ? AND pk2 IS ?
+# C: sessionUpdateFind
+safe func sessionUpdateFind(pIter: ChangesetIter, p0: SessionApplyCtx, bPatchset: bool): (int, Option[Vdbe]) {
+    let p = p0;
+    let nCol = pIter.nCol;
+    let aMask = ByteBuf(nCol + 1);
+    var bAny = false;
+    for (ii in 0..nCol) {
+        if (pIter.apNew[ii] != None) {
+            putByte(edits: aMask, ii, 1);
+            bAny = true;
+        }
+    }
+    if (!bAny) { return (SQLITE_CORRUPT, None); }
+    if (bPatchset) { putByte(edits: aMask, nCol, 1); }
+
+    for (i in 0..p.aUp.len()) {
+        let pFound = p.aUp[i];
+        if (sameBytes(aMask, 0, nCol + 1, pFound.aMask, 0, nCol + 1)) {
+            var aUp: list[SessionUpdate] = [pFound];
+            for (k in 0..p.aUp.len()) { if (k != i) { aUp.push(p.aUp[k]); } }
+            p.aUp = aUp;
+            return (SQLITE_OK, pFound.pStmt);
+        }
+    }
+    if (p.aUp.len() >= SESSION_UPDATE_CACHE_SZ) {
+        let pLast = p.aUp[p.aUp.len() - 1];
+        finalize(pLast.pStmt);
+        p.aUp = p.aUp[0 : p.aUp.len() - 1];
+    }
+
+    let zStat1 = textBytes("sqlite_stat1");
+    let bStat1 = strICmp(pIter.zTab, zStat1) == 0;
+    let buf = SessionBuffer();
+    buf.appendStr("UPDATE main.");
+    buf.appendIdent(pIter.zTab);
+    buf.appendStr(" SET ");
+
+    # Create the assignments part of the UPDATE
+    var zSep = "";
+    for (ii in 0..nCol) {
+        if (byteAt(p.abPK, ii) == 0 && pIter.apNew[ii] != None) {
+            buf.appendStr(zSep);
+            buf.appendIdent(p.azCol[ii]);
+            buf.appendStr(" = ?");
+            buf.appendInteger(ii * 2 + 1);
+            zSep = ", ";
+        }
+    }
+
+    # Create the WHERE clause part of the UPDATE
+    zSep = "";
+    buf.appendStr(" WHERE ");
+    for (ii in 0..nCol) {
+        if (byteAt(p.abPK, ii) != 0 || (!bPatchset && pIter.apOld[ii] != None)) {
+            buf.appendStr(zSep);
+            if (bStat1 && ii == 1) {
+                buf.appendStr("idx IS CASE WHEN length(?4)=0 AND typeof(?4)='blob' THEN NULL ELSE ?4 END ");
+            } else {
+                buf.appendIdent(p.azCol[ii]);
+                buf.appendStr(" IS ?");
+                buf.appendInteger(ii * 2 + 2);
+            }
+            zSep = " AND ";
+        }
+    }
+    let r = prepareBuf(p.db, buf);
+    if (r.0 != SQLITE_OK) { return r; }
+    var aUp2: list[SessionUpdate] = [SessionUpdate(r.1, aMask)];
+    for (pUp in p.aUp) { aUp2.push(pUp); }
+    p.aUp = aUp2;
+    return r;
+}
+
+# Formulate a statement to DELETE a row from database db. Assuming a table structure like this:
+#
+#     CREATE TABLE x(a, b, c, d, PRIMARY KEY(a, c));
+#
+# The DELETE statement looks like this:
+#
+#     DELETE FROM x WHERE a = :1 AND c = :3 AND (:5 OR b IS :2 AND d IS :4)
+#
+# Variable :5 (nCol+1) is a boolean. It should be set to 0 if we require matching b and d values, or 1 otherwise. The
+# second case comes up if the conflict handler is invoked with NOTFOUND and returns CHANGESET_REPLACE.
+#
+# If successful, SQLITE_OK is returned and SessionApplyCtx.pDelete is left pointing to the prepared version of the SQL
+# statement.
+# C: sessionDeleteRow
+safe func sessionDeleteRow(zTab: list[uint8], p0: SessionApplyCtx): int {
+    let p = p0;
+    let buf = SessionBuffer();
+    var zSep = "";
+    var nPk = 0;
+    buf.appendStr("DELETE FROM main.");
+    buf.appendIdent(zTab);
+    buf.appendStr(" WHERE ");
+    for (i in 0..p.nCol) {
+        if (byteAt(p.abPK, i) != 0) {
+            nPk += 1;
+            buf.appendStr(zSep);
+            buf.appendIdent(p.azCol[i]);
+            buf.appendStr(" = ?");
+            buf.appendInteger(i + 1);
+            zSep = " AND ";
+        }
+    }
+    if (nPk < p.nCol) {
+        buf.appendStr(" AND (?");
+        buf.appendInteger(p.nCol + 1);
+        buf.appendStr(" OR ");
+        zSep = "";
+        for (i in 0..p.nCol) {
+            if (byteAt(p.abPK, i) == 0) {
+                buf.appendStr(zSep);
+                buf.appendIdent(p.azCol[i]);
+                buf.appendStr(" IS ?");
+                buf.appendInteger(i + 1);
+                zSep = "AND ";
+            }
+        }
+        buf.appendStr(")");
+    }
+    let r = prepareBuf(p.db, buf);
+    p.pDelete = r.1;
+    return r.0;
+}
+
+# Formulate and prepare an SQL statement to query table zTab by primary key. Assuming the following table structure:
+#
+#     CREATE TABLE x(a, b, c, d, PRIMARY KEY(a, c));
+#
+# The SELECT statement looks like this:
+#
+#     SELECT * FROM x WHERE a = ?1 AND c = ?3
+#
+# If successful, SQLITE_OK is returned and SessionApplyCtx.pSelect is left pointing to the prepared version of the SQL
+# statement.
+# C: sessionSelectRow
+safe func sessionSelectRow(zTab: list[uint8], p0: SessionApplyCtx): int {
+    let p = p0;
+    let zMain = textBytes("main");
+    let pOut = PrepareOut();
+    let rc = sessionSelectStmt(p.db, p.bIgnoreNoop, zMain, zTab, p.bRowid, p.nCol, p.azCol, p.abPK, pOut);
+    p.pSelect = pOut.pStmt;
+    return rc;
+}
+
+# Formulate and prepare an INSERT statement to add a record to table zTab. For example:
+#
+#     INSERT INTO main."zTab" VALUES(?1, ?2, ?3 ...);
+#
+# If successful, SQLITE_OK is returned and SessionApplyCtx.pInsert is left pointing to the prepared version of the SQL
+# statement.
+# C: sessionInsertRow
+safe func sessionInsertRow(zTab: list[uint8], p0: SessionApplyCtx): int {
+    let p = p0;
+    let buf = SessionBuffer();
+    buf.appendStr("INSERT INTO main.");
+    buf.appendIdent(zTab);
+    buf.appendStr("(");
+    for (i in 0..p.nCol) {
+        if (i != 0) { buf.appendStr(", "); }
+        buf.appendIdent(p.azCol[i]);
+    }
+    buf.appendStr(") VALUES(?");
+    for (i in 1..p.nCol) { buf.appendStr(", ?"); }
+    buf.appendStr(")");
+    let r = prepareBuf(p.db, buf);
+    p.pInsert = r.1;
+    return r.0;
+}
+
+# Prepare statements for applying changes to the sqlite_stat1 table. These are similar to those created by
+# sessionSelectRow(), sessionInsertRow(), sessionUpdateRow() and sessionDeleteRow() for other tables.
+# C: sessionStat1Sql
+safe func sessionStat1Sql(p0: SessionApplyCtx): int {
+    let p = p0;
+    let zStat1 = textBytes("sqlite_stat1");
+    let rc = sessionSelectRow(zStat1, p);
+    if (rc != SQLITE_OK) { return rc; }
+    let rIns = sessionPrepare(p.db, "INSERT INTO main.sqlite_stat1 VALUES(?1, "
+                              + "CASE WHEN length(?2)=0 AND typeof(?2)='blob' THEN NULL ELSE ?2 END, ?3)");
+    p.pInsert = rIns.1;
+    if (rIns.0 != SQLITE_OK) { return rIns.0; }
+    let rDel = sessionPrepare(p.db, "DELETE FROM main.sqlite_stat1 WHERE tbl=?1 AND idx IS "
+                              + "CASE WHEN length(?2)=0 AND typeof(?2)='blob' THEN NULL ELSE ?2 END "
+                              + "AND (?4 OR stat IS ?3)");
+    p.pDelete = rDel.1;
+    return rDel.0;
+}
+
+safe func changesetValue(pIter: ChangesetIter, i: int, bNew: bool): (int, Option[MemCell]) {
+    if (bNew) { return changesetNew(pIter, i); }
+    return changesetOld(pIter, i);
+}
+
+# This function transfers the new.* (bNew) or old.* values from the current iterator entry to statement pStmt. The table
+# has nCol columns.
+#
+# Value $i from the iterator is bound to variable ($i+1) of statement pStmt. If bPkOnly is false, all values from 0 to
+# (nCol-1) are transfered to the statement. Otherwise, only those values for which abPK[$i] is true are read from the
+# iterator and bound to the statement.
+#
+# An SQLite error code is returned if an error occurs. Otherwise, SQLITE_OK.
+# C: sessionBindRow
+safe func sessionBindRow(pIter: ChangesetIter, bNew: bool, nCol: int, bPkOnly: bool, abPK: ByteBuf, pStmt: Vdbe): int {
+    for (i in 0..nCol) {
+        if (bPkOnly && byteAt(abPK, i) == 0) { continue; }
+        let r = changesetValue(pIter, i, bNew);
+        match (r.1) {
+            Some(pVal) => {
+                let rc = bindValue(pStmt, i + 1, pVal);
+                if (rc != SQLITE_OK) { return rc; }
+            }
+            # The value in the changeset was "undefined". This indicates a corrupt changeset blob.
+            None => { return SQLITE_CORRUPT; }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# SQL statement pSelect is as generated by the sessionSelectRow() function. This function binds the primary key values
+# from the change that changeset iterator pIter points to to the SELECT and attempts to seek to the table entry. If a
+# row is found, the SELECT statement left pointing at the row and SQLITE_ROW is returned. Otherwise, if no row is found
+# and no error has occured, the statement is reset and SQLITE_OK is returned. If an error occurs, the statement is reset
+# and an SQLite error code is returned.
+#
+# If this function returns SQLITE_ROW, the caller must eventually reset() statement pSelect. If any other value is
+# returned, the statement does not require a reset().
+#
+# If the iterator currently points to an INSERT record, bind values from the new.* record to the SELECT statement. Or,
+# if it points to a DELETE or UPDATE, bind values from the old.* record.
+# C: sessionSeekToRow
+safe func sessionSeekToRow(pIter: ChangesetIter, p: SessionApplyCtx): int {
+    let pSelect = p.pSelect.unwrap();
+    let nCol = pIter.nCol;
+    clearBindings(pSelect);
+    var rc = sessionBindRow(pIter, pIter.op == SQLITE_INSERT, nCol, true, p.abPK, pSelect);
+    if (pIter.op != SQLITE_DELETE && p.bIgnoreNoop) {
+        for (ii in 0..nCol) {
+            if (rc == SQLITE_OK && byteAt(p.abPK, ii) == 0) {
+                match (pIter.apNew[ii]) {
+                    Some(pVal) => {
+                        bindInt64(pSelect, ii + 1 + nCol, 0);
+                        rc = bindValue(pSelect, ii + 1, pVal);
+                    }
+                    None => { bindInt64(pSelect, ii + 1 + nCol, 1); }
+                }
+            }
+        }
+    }
+    if (rc == SQLITE_OK) {
+        rc = step(pSelect);
+        if (rc != SQLITE_ROW) { rc = reset(p.pSelect); }
+    }
+    return rc;
+}
+
+# This function is called from within changesetApplyV2() when a conflict is encountered and resolved using conflict
+# resolution mode eType (either SQLITE_CHANGESET_OMIT or SQLITE_CHANGESET_REPLACE).. It adds a conflict resolution
+# record to the buffer in SessionApplyCtx.rebase, which will eventually be returned to the caller of applyV2() as the
+# "rebase" buffer.
+#
+# Return SQLITE_OK if successful, or an SQLite error code otherwise.
+# C: sessionRebaseAdd
+safe func sessionRebaseAdd(p0: SessionApplyCtx, eType: int, pIter: ChangesetIter): int {
+    let p = p0;
+    if (!p.bRebase) { return SQLITE_OK; }
+    let pOut = p.rebase;
+    if (!p.bRebaseStarted) {
+        # Append a table-header to the rebase buffer
+        sessionAppendTableHdr(pOut, false, p.nCol, p.abPK, pIter.zTab);
+        p.bRebaseStarted = true;
+    }
+    pOut.appendByte(if (pIter.op == SQLITE_DELETE) { SQLITE_DELETE } else { SQLITE_INSERT });
+    pOut.appendByte(if (eType == SQLITE_CHANGESET_REPLACE) { 1 } else { 0 });
+    for (i in 0..p.nCol) {
+        let bOld = pIter.op == SQLITE_DELETE || (pIter.op == SQLITE_UPDATE && byteAt(p.abPK, i) != 0);
+        let rc = pOut.appendValue(if (bOld) { pIter.apOld[i] } else { pIter.apNew[i] });
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    return SQLITE_OK;
+}
+
+# Whether the conflict handler may ask for the change to be tried again, and what it is to set then.
+const PB_NONE: int = 0;
+const PB_REPLACE: int = 1;
+const PB_RETRY: int = 2;
+
+# Invoke the conflict handler for the change that the changeset iterator currently points to.
+#
+# Argument eType must be either CHANGESET_DATA or CHANGESET_CONFLICT. If argument ePb is PB_NONE, then the type of
+# conflict handler invoked depends solely on eType, as follows:
+#
+#    eType value                 Value passed to xConflict
+#    -------------------------------------------------
+#    CHANGESET_DATA              CHANGESET_NOTFOUND
+#    CHANGESET_CONFLICT          CHANGESET_CONSTRAINT
+#
+# Or, if it is not, then an attempt is made to find an existing record with the same primary key as the record about to
+# be deleted, updated or inserted. If such a record can be found, it is available to the conflict handler as the
+# "conflicting" record. In this case the type of conflict handler invoked is as follows:
+#
+#    eType value         PK Record found?   Value passed to xConflict
+#    ----------------------------------------------------------------
+#    CHANGESET_DATA      Yes                CHANGESET_DATA
+#    CHANGESET_DATA      No                 CHANGESET_NOTFOUND
+#    CHANGESET_CONFLICT  Yes                CHANGESET_CONFLICT
+#    CHANGESET_CONFLICT  No                 CHANGESET_CONSTRAINT
+#
+# If ePb is not PB_NONE, and a record with a matching PK is found, and the conflict handler function returns
+# SQLITE_CHANGESET_REPLACE, p.bReplace or p.bRetry is set to true before returning SQLITE_OK.
+#
+# If the conflict handler returns SQLITE_CHANGESET_ABORT, SQLITE_ABORT is returned. Or, if the conflict handler returns
+# an invalid value, SQLITE_MISUSE. If the conflict handler returns SQLITE_CHANGESET_OMIT, this function returns
+# SQLITE_OK.
+# C: sessionConflictHandler
+safe func sessionConflictHandler(eType: int, p0: SessionApplyCtx, pIter0: ChangesetIter,
+                                 xConflict: fn(int, ChangesetIter): int, ePb: int): int {
+    let p = p0;
+    let pIter = pIter0;
+    var res = 0;                    # Value returned by conflict handler
+
+    # Bind the new.* PRIMARY KEY values to the SELECT statement.
+    var rc = if (ePb != PB_NONE) { sessionSeekToRow(pIter, p) } else { SQLITE_OK };
+    if (rc == SQLITE_ROW) {
+        # There exists another row with the new.* primary key.
+        let pSelect = p.pSelect.unwrap();
+        if (p.bIgnoreNoop && columnInt(pSelect, columnCount(p.pSelect) - 1) != 0) {
+            res = SQLITE_CHANGESET_OMIT;
+        } else {
+            pIter.pConflict = p.pSelect;
+            res = xConflict(eType, pIter);
+            pIter.pConflict = None;
+        }
+        rc = reset(p.pSelect);
+    } else if (rc == SQLITE_OK) {
+        if (p.bDeferConstraints && eType == SQLITE_CHANGESET_CONFLICT) {
+            # Instead of invoking the conflict handler, append the change blob to the SessionApplyCtx.constraints
+            # buffer.
+            let pIn = pIter.in_;
+            let pCons = p.constraints;
+            pCons.appendBytes(pIn.aData, pIn.iCurrent, pIn.iNext - pIn.iCurrent);
+            return SQLITE_OK;
+        }
+        # No other row with the new.* primary key.
+        res = xConflict(eType + 1, pIter);
+        if (res == SQLITE_CHANGESET_REPLACE) { rc = SQLITE_MISUSE; }
+    }
+    if (rc != SQLITE_OK) { return rc; }
+
+    if (res == SQLITE_CHANGESET_REPLACE) {
+        if (ePb == PB_REPLACE) { p.bReplace = true; } else { p.bRetry = true; }
+    } else if (res == SQLITE_CHANGESET_ABORT) {
+        return SQLITE_ABORT;
+    } else if (res != SQLITE_CHANGESET_OMIT) {
+        return SQLITE_MISUSE;
+    }
+    return sessionRebaseAdd(p, res, pIter);
+}
+
+# Attempt to apply the change that the iterator passed as the first argument currently points to to the database. If a
+# conflict is encountered, invoke the conflict handler callback.
+#
+# If argument bFirst is false, then ignore any CHANGESET_DATA conflict. If one is encountered, update or delete the row
+# with the matching primary key instead. Or, if bFirst is true and a CHANGESET_DATA conflict occurs, invoke the conflict
+# handler. If it returns CHANGESET_REPLACE, set p.bRetry to true before returning. In this case the caller will invoke
+# this function again, this time with bFirst false.
+#
+# If argument bFirst is false and a CHANGESET_CONFLICT conflict is encountered invoke the conflict handler with
+# CHANGESET_CONSTRAINT instead. Or, if bFirst is true, invoke it with CHANGESET_CONFLICT. If such an invocation returns
+# SQLITE_CHANGESET_REPLACE, set p.bReplace to true before retrying. In this case the caller attempts to remove the
+# conflicting row before invoking this function again, this time with bFirst false.
+#
+# If any conflict handler returns SQLITE_CHANGESET_ABORT, this function returns SQLITE_ABORT. Otherwise, if no error
+# occurs, SQLITE_OK is returned.
+# C: sessionApplyOneOp
+safe func sessionApplyOneOp(pIter: ChangesetIter, p0: SessionApplyCtx, xConflict: fn(int, ChangesetIter): int,
+                            bFirst: bool): int {
+    let p = p0;
+    let op = pIter.op;
+    let nCol = pIter.nCol;
+    let ePbRetry = if (bFirst) { PB_RETRY } else { PB_NONE };
+    var rc = SQLITE_OK;
+    if (op == SQLITE_DELETE) {
+        # Bind values to the DELETE statement. If conflict handling is required, bind values for all columns and set
+        # bound variable (nCol+1) to true. Or, if conflict handling is not required, bind just the PK column values and,
+        # if it exists, set (nCol+1) to false. Conflict handling is not required if:
+        #
+        #   * this is a patchset, or
+        #   * bFirst is false, or
+        #   * all columns of the table are PK columns (in this case there is no (nCol+1) variable to bind to).
+        let pDelete = p.pDelete.unwrap();
+        rc = sessionBindRow(pIter, false, nCol, pIter.bPatchset, p.abPK, pDelete);
+        if (rc == SQLITE_OK && bindParameterCount(p.pDelete) > nCol) {
+            rc = bindInt64(pDelete, nCol + 1, if (!bFirst || pIter.bPatchset) { 1 } else { 0 });
+        }
+        if (rc != SQLITE_OK) { return rc; }
+
+        step(pDelete);
+        rc = reset(p.pDelete);
+        if (rc == SQLITE_OK && changes(p.db) == 0 && !p.bIgnoreNoop) {
+            rc = sessionConflictHandler(SQLITE_CHANGESET_DATA, p, pIter, xConflict, ePbRetry);
+        } else if ((rc & 0xff) == SQLITE_CONSTRAINT) {
+            rc = sessionConflictHandler(SQLITE_CHANGESET_CONFLICT, p, pIter, xConflict, PB_NONE);
+        }
+    } else if (op == SQLITE_UPDATE) {
+        let bPatchset = !bFirst || pIter.bPatchset;
+        let rUp = sessionUpdateFind(pIter, p, bPatchset);
+        if (rUp.0 != SQLITE_OK) { return rUp.0; }
+        let pUp = rUp.1.unwrap();
+
+        # Bind values to the UPDATE statement.
+        for (i in 0..nCol) {
+            if (byteAt(p.abPK, i) != 0 || !bPatchset) {
+                match (pIter.apOld[i]) {
+                    Some(pOld) => { rc = bindValue(pUp, i * 2 + 2, pOld); }
+                    None => {}
+                }
+            }
+            if (rc == SQLITE_OK) {
+                match (pIter.apNew[i]) {
+                    Some(pNew) => { rc = bindValue(pUp, i * 2 + 1, pNew); }
+                    None => {}
+                }
+            }
+            if (rc != SQLITE_OK) { return rc; }
+        }
+
+        # Attempt the UPDATE. In the case of a NOTFOUND or DATA conflict, the result will be SQLITE_OK with 0 rows
+        # modified.
+        step(pUp);
+        rc = reset(rUp.1);
+        if (rc == SQLITE_OK && changes(p.db) == 0) {
+            # A NOTFOUND or DATA error. Search the table to see if it contains a row with a matching primary key. If so,
+            # this is a DATA conflict. Otherwise, if there is no primary key match, it is a NOTFOUND.
+            rc = sessionConflictHandler(SQLITE_CHANGESET_DATA, p, pIter, xConflict, ePbRetry);
+        } else if ((rc & 0xff) == SQLITE_CONSTRAINT) {
+            # This is always a CONSTRAINT conflict.
+            rc = sessionConflictHandler(SQLITE_CHANGESET_CONFLICT, p, pIter, xConflict, PB_NONE);
+        }
+    } else {
+        if (p.bStat1) {
+            # Check if there is a conflicting row. For sqlite_stat1, this needs to be done using a SELECT, as there is
+            # no PRIMARY KEY in the database schema to throw an exception if a duplicate is inserted.
+            rc = sessionSeekToRow(pIter, p);
+            if (rc == SQLITE_ROW) {
+                rc = SQLITE_CONSTRAINT;
+                reset(p.pSelect);
+            }
+        }
+        if (rc == SQLITE_OK) {
+            let pInsert = p.pInsert.unwrap();
+            rc = sessionBindRow(pIter, true, nCol, false, p.abPK, pInsert);
+            if (rc != SQLITE_OK) { return rc; }
+            step(pInsert);
+            rc = reset(p.pInsert);
+        }
+        if ((rc & 0xff) == SQLITE_CONSTRAINT) {
+            rc = sessionConflictHandler(SQLITE_CHANGESET_CONFLICT, p, pIter, xConflict,
+                                        if (bFirst) { PB_REPLACE } else { PB_NONE });
+        }
+    }
+    return rc;
+}
+
+# Attempt to apply the change that the iterator passed as the first argument currently points to to the database. If a
+# conflict is encountered, invoke the conflict handler callback.
+#
+# The difference between this function and sessionApplyOneOp() is that this function handles the case where the
+# conflict-handler is invoked and returns SQLITE_CHANGESET_REPLACE - indicating that the change should be retried in
+# some manner.
+# C: sessionApplyOneWithRetry
+safe func sessionApplyOneWithRetry(pIter: ChangesetIter, pApply0: SessionApplyCtx,
+                                   xConflict: fn(int, ChangesetIter): int): int {
+    let pApply = pApply0;
+    pApply.bReplace = false;
+    pApply.bRetry = false;
+    var rc = sessionApplyOneOp(pIter, pApply, xConflict, true);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # If the bRetry flag is set, the change has not been applied due to an SQLITE_CHANGESET_DATA problem (i.e. this is
+    # an UPDATE or DELETE and a row with the correct PK is present in the db, but one or more other fields do not
+    # contain the expected values) and the conflict handler returned SQLITE_CHANGESET_REPLACE. In this case retry the
+    # operation, but pass false as the final argument so that sessionApplyOneOp() ignores the SQLITE_CHANGESET_DATA
+    # problem.
+    if (pApply.bRetry) { return sessionApplyOneOp(pIter, pApply, xConflict, false); }
+    if (!pApply.bReplace) { return rc; }
+
+    # If the bReplace flag is set, the change is an INSERT that has not been performed because the database already
+    # contains a row with the specified primary key and the conflict handler returned SQLITE_CHANGESET_REPLACE. In this
+    # case remove the conflicting row before reattempting the INSERT.
+    rc = sessionExec(pApply.db, "SAVEPOINT replace_op");
+    if (rc == SQLITE_OK) {
+        let pDelete = pApply.pDelete.unwrap();
+        rc = sessionBindRow(pIter, true, pApply.nCol, true, pApply.abPK, pDelete);
+        bindInt64(pDelete, pApply.nCol + 1, 1);
+        if (rc == SQLITE_OK) {
+            step(pDelete);
+            rc = reset(pApply.pDelete);
+        }
+    }
+    if (rc == SQLITE_OK) { rc = sessionApplyOneOp(pIter, pApply, xConflict, false); }
+    if (rc == SQLITE_OK) { rc = sessionExec(pApply.db, "RELEASE replace_op"); }
+    return rc;
+}
+
+# Retry the changes accumulated in the pApply.constraints buffer.
+# C: sessionRetryConstraints
+safe func sessionRetryConstraints(bPatchset: bool, zTab: list[uint8], pApply0: SessionApplyCtx,
+                                  xConflict: fn(int, ChangesetIter): int): int {
+    let pApply = pApply0;
+    while (pApply.constraints.n > 0) {
+        let cons = pApply.constraints;
+        pApply.constraints = SessionBuffer();
+        let pIter2 = sessionChangesetStart(cons.a, cons.n, pApply.bInvertConstraints, true);
+        pIter2.bPatchset = bPatchset;
+        pIter2.hasTab = true;
+        pIter2.zTab = zTab;
+        pIter2.nCol = pApply.nCol;
+        pIter2.abPK = pApply.abPK;
+        pIter2.clearValues();
+        var rc = SQLITE_OK;
+        while (rc == SQLITE_OK && changesetNext(pIter2) == SQLITE_ROW) {
+            rc = sessionApplyOneWithRetry(pIter2, pApply, xConflict);
+        }
+        let rc2 = changesetFinalize(pIter2);
+        if (rc == SQLITE_OK) { rc = rc2; }
+        if (rc != SQLITE_OK) { return rc; }
+        # No progress was made on the last round.
+        if (pApply.constraints.n >= cons.n) { pApply.bDeferConstraints = false; }
+    }
+    return SQLITE_OK;
+}
+
+# Gets ready to apply changes to the table of the iterator: (an error code, true if its changes are to be skipped).
+# C: a part of sessionChangesetApply
+safe func sessionApplyTable(pIter: ChangesetIter, pApply0: SessionApplyCtx, xFilter: fn(list[uint8]): bool,
+                            hasFilter: bool): (int, bool) {
+    let pApply = pApply0;
+    let zTab = pIter.zTab;
+    let nCol = pIter.nCol;
+    pApply.resetTable();
+
+    # If an xFilter() callback was specified, invoke it now. If the xFilter callback returns zero, skip this table. If
+    # it returns non-zero, proceed.
+    if (hasFilter && !xFilter(zTab)) { return (SQLITE_OK, true); }
+
+    let pInfo = SessionTableInfo();
+    let zMain = textBytes("main");
+    var rc = sessionTableInfo(None, pApply.db, zMain, zTab, true, pInfo);
+    if (rc != SQLITE_OK) { return (rc, false); }
+    pApply.nCol = pInfo.nCol;
+    pApply.azCol = pInfo.azCol;
+    pApply.abPK = pInfo.abPK;
+    pApply.bRowid = pInfo.nRowid != 0;
+    var nMinCol = 0;
+    for (i in 0..pInfo.nCol) { if (byteAt(pInfo.abPK, i) != 0) { nMinCol = i + 1; } }
+
+    if (pInfo.nCol == 0) {
+        let args = [PrintfArg.Text(zTab)];
+        sqliteLog(SQLITE_SCHEMA, "sqlite3changeset_apply(): no such table: %s", args);
+        return (SQLITE_OK, true);
+    }
+    if (pInfo.nCol < nCol) {
+        let args2 = [PrintfArg.Text(zTab), PrintfArg.Int(pInfo.nCol), PrintfArg.Int(nCol)];
+        sqliteLog(SQLITE_SCHEMA, "sqlite3changeset_apply(): table %s has %d columns, expected %d or more", args2);
+        return (SQLITE_OK, true);
+    }
+    if (nCol < nMinCol || !sameBytes(pInfo.abPK, 0, nCol, pIter.abPK, 0, nCol)) {
+        let args3 = [PrintfArg.Text(zTab)];
+        sqliteLog(SQLITE_SCHEMA, "sqlite3changeset_apply(): primary key mismatch for table %s", args3);
+        return (SQLITE_OK, true);
+    }
+    pApply.nCol = nCol;
+    let zStat1 = textBytes("sqlite_stat1");
+    if (strICmp(zTab, zStat1) == 0) {
+        rc = sessionStat1Sql(pApply);
+        pApply.bStat1 = rc == SQLITE_OK;
+        return (rc, false);
+    }
+    rc = sessionSelectRow(zTab, pApply);
+    if (rc == SQLITE_OK) { rc = sessionDeleteRow(zTab, pApply); }
+    if (rc == SQLITE_OK) { rc = sessionInsertRow(zTab, pApply); }
+    return (rc, false);
+}
+
+# Argument pIter is a changeset iterator that has been initialized, but not yet passed to changesetNext(). This function
+# applies the changeset to the main database attached to handle "db". The supplied conflict handler callback is invoked
+# to resolve any conflicts encountered while applying the change.
+#
+# Returns an error code and, if bRebase is true and nothing failed, the rebase information.
+# C: sessionChangesetApply
+safe func sessionChangesetApply(db: Sqlite3, pIter: ChangesetIter, xFilter: fn(list[uint8]): bool, hasFilter: bool,
+                                xConflict: fn(int, ChangesetIter): int, bRebase: bool, flags: int): (int, ByteBuf) {
+    let sApply = SessionApplyCtx(db);
+    sApply.bRebase = bRebase;
+    sApply.bInvertConstraints = (flags & SQLITE_CHANGESETAPPLY_INVERT) != 0;
+    sApply.bIgnoreNoop = (flags & SQLITE_CHANGESETAPPLY_IGNORENOOP) != 0;
+    let bSavepoint = (flags & SQLITE_CHANGESETAPPLY_NOSAVEPOINT) == 0;
+    mutexEnter(db.mutex);
+    defer mutexLeave(db.mutex);
+    var rc = if (bSavepoint) { sessionExec(db, "SAVEPOINT changeset_apply") } else { SQLITE_OK };
+    if (rc == SQLITE_OK) { rc = sessionExec(db, "PRAGMA defer_foreign_keys = 1"); }
+
+    var bTab = false;               # True if zTab is there
+    var zTab: list[uint8] = [];     # Name of current table
+    var schemaMismatch = false;
+    while (rc == SQLITE_OK && changesetNext(pIter) == SQLITE_ROW) {
+        if (!bTab || strICmp(pIter.zTab, zTab) != 0) {
+            rc = sessionRetryConstraints(pIter.bPatchset, zTab, sApply, xConflict);
+            if (rc != SQLITE_OK) { break; }
+            zTab = pIter.zTab;
+            bTab = true;
+            let r = sessionApplyTable(pIter, sApply, xFilter, hasFilter);
+            rc = r.0;
+            schemaMismatch = r.1;
+            if (rc != SQLITE_OK) { break; }
+        }
+
+        # If there is a schema mismatch on the current table, proceed to the next change. A log message has already been
+        # issued.
+        if (schemaMismatch) { continue; }
+        rc = sessionApplyOneWithRetry(pIter, sApply, xConflict);
+    }
+
+    let bPatchset = pIter.bPatchset;
+    let rcIter = changesetFinalize(pIter);
+    if (rc == SQLITE_OK) { rc = rcIter; }
+    if (rc == SQLITE_OK) { rc = sessionRetryConstraints(bPatchset, zTab, sApply, xConflict); }
+    if (rc == SQLITE_OK) {
+        let rFk = dbStatus(db, SQLITE_DBSTATUS_DEFERRED_FKS, false);
+        if (rFk.1 != 0) {
+            let sIter = sessionChangesetStart(ByteBuf(0), 0, false, false);
+            sIter.nCol = rFk.1;
+            if (xConflict(SQLITE_CHANGESET_FOREIGN_KEY, sIter) != SQLITE_CHANGESET_OMIT) { rc = SQLITE_CONSTRAINT; }
+        }
+    }
+    sessionExec(db, "PRAGMA defer_foreign_keys = 0");
+
+    if (bSavepoint) {
+        if (rc == SQLITE_OK) {
+            rc = sessionExec(db, "RELEASE changeset_apply");
+        } else {
+            sessionExec(db, "ROLLBACK TO changeset_apply");
+            sessionExec(db, "RELEASE changeset_apply");
+        }
+    }
+    sApply.freeStmts();
+    if (rc == SQLITE_OK && !bPatchset && bRebase) {
+        let aRebase = sApply.rebase.bytesFrom(0);
+        return (rc, aRebase);
+    }
+    return (rc, ByteBuf(0));
+}
+
+# Turns SQLITE_FkNoAction on or off, and has the schema read anew.
+safe func setFkNoAction(db0: Sqlite3, bOn: bool): void {
+    let db = db0;
+    db.flags = if (bOn) { db.flags | SQLITE_FkNoAction } else { db.flags & (bnot SQLITE_FkNoAction) };
+    let pSchema = db.aDb[0].pSchema;
+    pSchema.schema_cookie = (pSchema.schema_cookie - 32) & 0xFFFFFFFF;
+}
+
+# Apply the changeset to the main database attached to handle "db". Invoke the supplied conflict handler callback, which
+# is told one of SQLITE_CHANGESET_DATA to SQLITE_CHANGESET_FOREIGN_KEY and gets the iterator, to resolve any conflicts
+# encountered while applying the change. If hasFilter is true, only tables for whose name xFilter returns true are
+# changed. The flags are SQLITE_CHANGESETAPPLY_XXX.
+#
+# Returns an error code and, if bRebase is true, a rebase blob for rebaserConfigure().
+# C: sqlite3changeset_apply_v2
+pub safe func changesetApplyV2(db: Sqlite3, aChangeset: ByteBuf, xFilter: fn(list[uint8]): bool, hasFilter: bool,
+                               xConflict: fn(int, ChangesetIter): int, bRebase: bool, flags: int): (int, ByteBuf) {
+    let bInv = (flags & SQLITE_CHANGESETAPPLY_INVERT) != 0;
+    let pIter = sessionChangesetStart(aChangeset, aChangeset.len(), bInv, true);
+    let bNoAction = (flags & SQLITE_CHANGESETAPPLY_FKNOACTION) != 0;
+    let bWas = (db.flags & SQLITE_FkNoAction) != 0;
+    if (bNoAction) { setFkNoAction(db, true); }
+    let r = sessionChangesetApply(db, pIter, xFilter, hasFilter, xConflict, bRebase, flags);
+    if (bNoAction && !bWas) { setFkNoAction(db, false); }
+    return r;
+}
+
+# C: sqlite3changeset_apply
+pub safe func changesetApply(db: Sqlite3, aChangeset: ByteBuf, xFilter: fn(list[uint8]): bool, hasFilter: bool,
+                             xConflict: fn(int, ChangesetIter): int): int {
+    let r = changesetApplyV2(db, aChangeset, xFilter, hasFilter, xConflict, false, 0);
+    return r.0;
+}
+
+# Streaming version of changesetApplyV2(). As in C, SQLITE_CHANGESETAPPLY_FKNOACTION does nothing here.
+# C: sqlite3changeset_apply_v2_strm
+pub safe func changesetApplyV2Strm(db: Sqlite3, xInput: fn(ByteBuf, int): int, xFilter: fn(list[uint8]): bool,
+                                   hasFilter: bool, xConflict: fn(int, ChangesetIter): int, bRebase: bool,
+                                   flags: int): (int, ByteBuf) {
+    let pIter = sessionChangesetStartStrm(xInput, (flags & SQLITE_CHANGESETAPPLY_INVERT) != 0, true);
+    return sessionChangesetApply(db, pIter, xFilter, hasFilter, xConflict, bRebase, flags);
+}
+
+# C: sqlite3changeset_apply_strm
+pub safe func changesetApplyStrm(db: Sqlite3, xInput: fn(ByteBuf, int): int, xFilter: fn(list[uint8]): bool,
+                                 hasFilter: bool, xConflict: fn(int, ChangesetIter): int): int {
+    let r = changesetApplyV2Strm(db, xInput, xFilter, hasFilter, xConflict, false, 0);
+    return r.0;
+}

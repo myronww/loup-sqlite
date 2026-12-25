@@ -46,7 +46,8 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `api/` | main.c, table.c, vdbeblob.c, backup.c, the automatic extensions of loadext.c, sqlite3_serialize (memdb.c), the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
 | `ext/fts5/` | fts5.c, and its generated tables (`scripts/gen-fts5.py`; decision 0018) | E25 |
 | `ext/rtree/` | rtree.c and geopoly.c (decision 0019) | E27 |
-| `ext/fts3/`, `ext/session/`, ... | the other extensions | E26, E28, E29 |
+| `ext/session/` | sqlite3session.c (decision 0020) | E28 |
+| `ext/fts3/`, ... | the other extensions | E26, E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the
@@ -157,9 +158,10 @@ The native build counts references and does not look for circles, so what C free
 | `let z = format("..", [PrintfArg.Int(i)]);`: a list of enums written in a call that returns a list | `let args = [..]; let z = format("..", args);` |
 | `var o: Option[list[uint8]] = None;`, assigned later | `let noText: Option[list[uint8]] = None; var o = noText;` |
 | `o = f();` into such a variable | `let oNew = f(); o = oNew;` |
-| `f(if (b) { z } else { g() })`, `return if (b) { z } else { g() };` | An `if` statement |
+| `f(if (b) { z } else { g() })`, `return if (b) { z } else { g() };`, `let t = if (b) { g() } else { h() };` with tuples | An `if` statement, or a function with two `return`s |
 | `f(E.Case(g(), None))`: an enum built from a call's `Option` of a class | `let e = g(); f(E.Case(e, None));` |
 | In a generic class: `var o: Option[T] = None; .. o = Some(x); this.l.push(o);`, or pushing a parameter of type `Option[T]` | `match (o0) { Some(x) => { this.l.push(Some(x)); } None => {} }` |
+| `f(x).0`, `match (f(x).1)`, where the tuple holds an object or a list | `let r = f(x);` first |
 | `z[i:j]` of a parameter | `let z = z0;` first |
 | A tuple or an `Option` of a list from a function in a variable (`gInit(db)`) | An object that the function fills (`HookResult`) |
 | An `Option` or a list from a method of an interface (ask B20) | A class instance, or an object that it fills |

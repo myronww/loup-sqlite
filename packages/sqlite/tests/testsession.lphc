@@ -1,0 +1,475 @@
+@mode(host.native)
+
+# sqlite.tests.testsession: the commands of the end-to-end tests for sessions and changesets. oracle/kat/testsession.h
+# is the same in C, and describes them: the lines must be the same.
+
+from sqlite.consts import (SQLITE_CHANGESET_ABORT, SQLITE_CHANGESET_FOREIGN_KEY, SQLITE_CHANGESET_OMIT,
+                           SQLITE_CHANGESET_REPLACE, SQLITE_FULL, SQLITE_IOERR, SQLITE_MISUSE, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_SESSION_CONFIG_STRMSIZE);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.session.apply import (changesetApplyV2, changesetApplyV2Strm);
+from sqlite.ext.session.changegroup import (Changegroup, Rebaser, changegroupAdd, changegroupAddChange,
+                                            changegroupAddStrm, changegroupDelete, changegroupNew, changegroupOutput,
+                                            changegroupOutputStrm, changegroupSchema, changesetConcat,
+                                            changesetConcatStrm, rebaserConfigure, rebaserCreate, rebaserDelete,
+                                            rebaserRebase, rebaserRebaseStrm);
+from sqlite.ext.session.changeset import (ChangesetIter, changesetConflict, changesetFinalize, changesetFkConflicts,
+                                          changesetInvert, changesetInvertStrm, changesetNew, changesetNext,
+                                          changesetOld, changesetOp, changesetPk, changesetStart, changesetStartStrm,
+                                          changesetStartV2, changesetStartV2Strm);
+from sqlite.ext.session.session import (sessionAttach, sessionChangeset, sessionChangesetSize, sessionChangesetStrm,
+                                        sessionConfig, sessionCreate, sessionDelete, sessionDiff, sessionEnable,
+                                        sessionIndirect, sessionIsempty, sessionMemoryUsed, sessionObjectConfig,
+                                        sessionPatchset, sessionPatchsetStrm, sessionTableFilter);
+from sqlite.ext.session.sessionint import (Session, setStrmChunkSize, strmChunkSize);
+from sqlite.tests.kvfs import (hexOf, textOf);
+from sqlite.util.bytes import (ByteBuf, fromList, fromSlice, putByte, textBytes);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+# What the commands work on, and how they write lines and values.
+pub class TestSessions {
+    pub var aSes: list[Option[Session]] = [None, None, None, None];
+    pub var aGrp: list[Option[Changegroup]] = [None, None, None, None];
+    pub var aReb: list[Option[Rebaser]] = [None, None, None, None];
+    pub var aBuf: list[ByteBuf] = [];
+    pub var nPiece: int = 0;
+    pub var nFailAt: int = 0;
+    pub var nCall: int = 0;
+    pub var xPut: fn(string): void;
+    pub var xLine: fn(MemCell): string;
+    pub var xText: fn(list[uint8]): string;
+
+    pub new(xPut: fn(string): void, xLine: fn(MemCell): string, xText: fn(list[uint8]): string) {
+        this.xPut = xPut;
+        this.xLine = xLine;
+        this.xText = xText;
+        for (i in 0..10) { this.aBuf.push(ByteBuf(0)); }
+    }
+
+    # True if this call of a stream is to fail.
+    # C: tsFails
+    pub modifier func streamFails(): bool {
+        this.nCall += 1;
+        return this.nFailAt != 0 && this.nCall == this.nFailAt;
+    }
+}
+
+# C: struct TsIn
+class TestStream {
+    pub var a: list[uint8] = [];
+    pub var i: int = 0;
+
+    pub new() {}
+}
+
+func numberOf(s: string): int {
+    if (s == "") { return 0; }
+    if (s.startsWith("-")) { return 0 - numberOf(s[1 : s.len()]); }
+    var v = 0;
+    for (i in 0..s.len()) {
+        let d = "0123456789".indexOf(s[i : i + 1]);
+        if (d < 0 || i > 17) { break; }     # the bytes of @csb set are not a number
+        v = v * 10 + d;
+    }
+    return v;
+}
+
+func hexByte(v: int): string { return (if (v < 16) { "0" } else { "" }) + hexOf(v); }
+
+# C: tsHex
+func hexBytes(s: string): list[uint8] {
+    var a: list[uint8] = [];
+    var i = 0;
+    while (i + 1 < s.len()) {
+        let h = "0123456789abcdef".indexOf(s[i : i + 1]);
+        let l = "0123456789abcdef".indexOf(s[i + 1 : i + 2]);
+        a.push((h * 16 + l) as uint8);
+        i += 2;
+    }
+    return a;
+}
+
+func bit(b: bool): string { return if (b) { "1" } else { "0" }; }
+
+# C: tsInput
+safe func input(t0: TestSessions, i: int): fn(ByteBuf, int): int {
+    let t = t0;
+    let x = TestStream();
+    x.a = t.aBuf[i].d;
+    return func(pData0: ByteBuf, nWant: int): int {
+        safe {
+            let pData = pData0;
+            if (t.streamFails()) { return SQLITE_IOERR; }
+            var n = nWant;
+            if (t.nPiece != 0 && n > t.nPiece) { n = t.nPiece; }
+            if (n > x.a.len() - x.i) { n = x.a.len() - x.i; }
+            for (k in x.i..x.i + n) { pData.d.push(x.a[k]); }
+            x.i += n;
+            return SQLITE_OK;
+        }
+    };
+}
+
+# C: tsOutput
+safe func output(t0: TestSessions, x0: TestStream): fn(ByteBuf, int): int {
+    let t = t0;
+    let x = x0;
+    let xPut = t.xPut;
+    return func(pData: ByteBuf, n: int): int {
+        xPut("part " + str(n));
+        safe {
+            if (t.streamFails()) { return SQLITE_FULL; }
+            for (k in 0..n) { x.a.push(pData.d[k]); }
+        }
+        return SQLITE_OK;
+    };
+}
+
+# C: tsGot
+safe func got(t0: TestSessions, i: int, r: (int, ByteBuf)): void {
+    let t = t0;
+    t.aBuf[i] = r.1;
+    t.xPut("rc " + str(r.0) + " size " + str(r.1.len()));
+}
+
+# C: tsStreamed
+safe func streamed(t: TestSessions, i: int, rc: int, x: TestStream): void { got(t, i, (rc, fromList(x.a))); }
+
+# C: tsFilter
+func filter(t: TestSessions, zPrefix: string): fn(list[uint8]): bool {
+    let xPut = t.xPut;
+    return func(zTab: list[uint8]): bool {
+        let z = textOf(zTab);
+        xPut("filter " + z);
+        return z.startsWith(zPrefix);
+    };
+}
+
+safe func valueOf(zName: string, pIter: ChangesetIter, i: int): (int, Option[MemCell]) {
+    if (zName == "old") { return changesetOld(pIter, i); }
+    if (zName == "new") { return changesetNew(pIter, i); }
+    return changesetConflict(pIter, i);
+}
+
+# C: tsValues
+safe func values(t: TestSessions, zName: string, pIter: ChangesetIter, nCol: int): string {
+    var s = "";
+    for (i in 0..nCol) {
+        let r = valueOf(zName, pIter, i);
+        if (r.0 != SQLITE_OK) { return if (r.0 != SQLITE_MISUSE) { s + " " + zName + " " + str(r.0) } else { s }; }
+        if (i == 0) { s = " " + zName; }
+        match (r.1) {
+            Some(p) => { s = s + t.xLine(p); }
+            None => { s = s + " -"; }
+        }
+    }
+    return s;
+}
+
+# C: tsChange
+safe func changeLine(t: TestSessions, pIter: ChangesetIter): string {
+    let r = changesetOp(pIter);
+    let abPK = changesetPk(pIter);
+    var s = "change " + str(r.2) + " " + t.xText(r.0) + " " + str(r.1) + " indirect " + str(r.3) + " pk ";
+    for (b in abPK.d) { s = s + hexByte(b as int); }
+    s = s + values(t, "old", pIter, r.1) + values(t, "new", pIter, r.1) + values(t, "conflict", pIter, r.1);
+    let rNew = changesetNew(pIter, r.1);
+    let rOld = changesetOld(pIter, -1);
+    return s + " range " + str(rNew.0) + " " + str(rOld.0);
+}
+
+# C: tsConflict
+safe func conflict(t: TestSessions, zAnswers: string): fn(int, ChangesetIter): int {
+    let xPut = t.xPut;
+    return func(eConflict: int, pIter: ChangesetIter): int {
+        safe {
+            let r = changesetFkConflicts(pIter);
+            let nFk = if (r.0 == SQLITE_OK) { r.1 } else { -1 };
+            let s = "conflict " + str(eConflict) + " fk " + str(r.0) + " " + str(nFk) + " ";
+            xPut(s + (if (eConflict == SQLITE_CHANGESET_FOREIGN_KEY) { "" } else { changeLine(t, pIter) }));
+        }
+        let c = if (eConflict <= zAnswers.len()) { zAnswers[eConflict - 1 : eConflict] } else { "o" };
+        if (c == "o") { return SQLITE_CHANGESET_OMIT; }
+        if (c == "r") { return SQLITE_CHANGESET_REPLACE; }
+        return if (c == "a") { SQLITE_CHANGESET_ABORT } else { 77 };
+    };
+}
+
+# C: tsDump
+safe func dump(t: TestSessions, pIter: ChangesetIter): void {
+    var rc = changesetNext(pIter);
+    while (rc == SQLITE_ROW) {
+        t.xPut(changeLine(t, pIter));
+        rc = changesetNext(pIter);
+    }
+    let rc2 = changesetFinalize(pIter);
+    t.xPut("end " + str(rc) + " " + str(rc2));
+}
+
+# Deletes everything here.
+# C: tsReset
+pub safe func resetSessions(t0: TestSessions): void {
+    let t = t0;
+    for (i in 0..4) {
+        match (t.aSes[i]) { Some(p) => { sessionDelete(p); } None => {} }
+        match (t.aGrp[i]) { Some(p) => { changegroupDelete(p); } None => {} }
+        match (t.aReb[i]) { Some(p) => { rebaserDelete(p); } None => {} }
+        t.aSes[i] = None;
+        t.aGrp[i] = None;
+        t.aReb[i] = None;
+    }
+    for (i in 0..10) { t.aBuf[i] = ByteBuf(0); }
+    t.nPiece = 0;
+    t.nFailAt = 0;
+    t.nCall = 0;
+    sessionConfig(SQLITE_SESSION_CONFIG_STRMSIZE, 1024);
+}
+
+# C: tsSession
+safe func runSession(t0: TestSessions, db: Sqlite3, i: int, a: list[string]): void {
+    let t = t0;
+    let op = a[2];
+    let v = numberOf(a[3]);
+    if (op == "chunk") {
+        let r = sessionConfig(SQLITE_SESSION_CONFIG_STRMSIZE, v);
+        t.xPut("rc " + str(r.0) + " " + str(r.1));
+        return;
+    }
+    if (op == "piece") {
+        t.nPiece = v;
+        t.nFailAt = numberOf(a[4]);
+        t.nCall = 0;
+        return;
+    }
+    if (op == "reset") {
+        resetSessions(t);
+        return;
+    }
+    if (op == "create") {
+        let r = sessionCreate(db, textBytes(a[3]));
+        t.aSes[i] = r.1;
+        t.xPut("rc " + str(r.0));
+        return;
+    }
+    if (t.aSes[i] == None) {
+        t.xPut("no session");
+        return;
+    }
+    let p = t.aSes[i].unwrap();
+    if (op == "delete") {
+        sessionDelete(p);
+        t.aSes[i] = None;
+    } else if (op == "attach") {
+        let zTab = textBytes(a[3]);
+        t.xPut("rc " + str(sessionAttach(p, if (a[3] == "*") { None } else { Some(zTab) })));
+    } else if (op == "filter") {
+        sessionTableFilter(p, filter(t, a[3]), true);
+    } else if (op == "enable") {
+        t.xPut(bit(sessionEnable(p, v)));
+    } else if (op == "indirect") {
+        t.xPut(bit(sessionIndirect(p, v)));
+    } else if (op == "config") {
+        let r = sessionObjectConfig(p, v, numberOf(a[4]));
+        t.xPut("rc " + str(r.0) + " " + str(r.1));
+    } else if (op == "empty") {
+        t.xPut(bit(sessionIsempty(p)));
+    } else if (op == "mem") {
+        t.xPut(str(sessionMemoryUsed(p)));
+    } else if (op == "size") {
+        t.xPut(str(sessionChangesetSize(p)));
+    } else if (op == "diff") {
+        let r = sessionDiff(p, textBytes(a[3]), textBytes(a[4]));
+        t.xPut("rc " + str(r.0) + " " + (match (r.1) { Some(z) => { textOf(z) } None => { "-" } }));
+    } else if (op == "changeset") {
+        got(t, v, sessionChangeset(p));
+    } else if (op == "patchset") {
+        got(t, v, sessionPatchset(p));
+    } else {
+        let x = TestStream();
+        let xOutput = output(t, x);
+        let rc = if (op == "cstrm") { sessionChangesetStrm(p, xOutput) } else { sessionPatchsetStrm(p, xOutput) };
+        streamed(t, v, rc, x);
+    }
+}
+
+# C: tsBuffer
+safe func runBuffer(t0: TestSessions, i: int, a: list[string]): void {
+    let t = t0;
+    let op = a[2];
+    let v = numberOf(a[3]);
+    let w = numberOf(a[4]);
+    let b = t.aBuf[i];
+    if (op == "hex") {
+        var s = str(b.len()) + " ";
+        for (c in b.d) { s = s + hexByte(c as int); }
+        t.xPut(s);
+    } else if (op == "set") {
+        t.aBuf[i] = fromList(hexBytes(a[3]));
+    } else if (op == "put") {
+        let aNew = hexBytes(a[4]);
+        for (k in 0..aNew.len()) { if (v + k < b.len()) { putByte(edits: b, v + k, aNew[k] as int); } }
+    } else if (op == "cut") {
+        if (v < b.len()) { t.aBuf[i] = fromSlice(b.d, 0, v); }
+    } else if (op == "dump") {
+        if (v != 0) { dump(t, changesetStartV2(b, v)); } else { dump(t, changesetStart(b)); }
+    } else if (op == "dumps") {
+        let xIn = input(t, i);
+        if (v != 0) { dump(t, changesetStartV2Strm(xIn, v)); } else { dump(t, changesetStartStrm(xIn)); }
+    } else if (op == "invert") {
+        got(t, v, changesetInvert(b));
+    } else if (op == "concat") {
+        got(t, w, changesetConcat(b, t.aBuf[v]));
+    } else {
+        let x = TestStream();
+        if (op == "inverts") {
+            streamed(t, v, changesetInvertStrm(input(t, i), output(t, x)), x);
+        } else {
+            streamed(t, w, changesetConcatStrm(input(t, i), input(t, v), output(t, x)), x);
+        }
+    }
+}
+
+func everyTable(zTab: list[uint8]): bool { return true; }
+
+safe func apply(t: TestSessions, db: Sqlite3, i: int, bStrm: bool, xFilter: fn(list[uint8]): bool, bFilter: bool,
+                xConflict: fn(int, ChangesetIter): int, bReb: bool, flags: int): (int, ByteBuf) {
+    if (bStrm) {
+        let xInput = input(t, i);
+        return changesetApplyV2Strm(db, xInput, xFilter, bFilter, xConflict, bReb, flags);
+    }
+    return changesetApplyV2(db, t.aBuf[i], xFilter, bFilter, xConflict, bReb, flags);
+}
+
+# C: tsApply
+safe func runApply(t: TestSessions, db: Sqlite3, i: int, a: list[string]): void {
+    let flags = numberOf(a[3]);
+    let bReb = !a[4].startsWith("-");
+    let bFilter = !a[5].startsWith("-");
+    let xFilter = if (bFilter) { filter(t, a[5]) } else { everyTable };
+    let r = apply(t, db, i, a[6].startsWith("s"), xFilter, bFilter, conflict(t, a[2]), bReb, flags);
+    if (bReb) { got(t, numberOf(a[4]), r); } else { t.xPut("rc " + str(r.0)); }
+}
+
+# C: tsGroup
+safe func runGroup(t0: TestSessions, db: Sqlite3, i: int, a: list[string]): void {
+    let t = t0;
+    let op = a[2];
+    let v = numberOf(a[3]);
+    if (op == "new") {
+        t.aGrp[i] = Some(changegroupNew());
+        t.xPut("rc 0");
+        return;
+    }
+    if (t.aGrp[i] == None) {
+        t.xPut("no group");
+        return;
+    }
+    let p = t.aGrp[i].unwrap();
+    if (op == "schema") {
+        t.xPut("rc " + str(changegroupSchema(p, db, textBytes(a[3]))));
+    } else if (op == "add") {
+        t.xPut("rc " + str(changegroupAdd(p, t.aBuf[v])));
+    } else if (op == "adds") {
+        t.xPut("rc " + str(changegroupAddStrm(p, input(t, v))));
+    } else if (op == "addc") {
+        let pIter = changesetStart(t.aBuf[v]);
+        t.xPut("rc " + str(changegroupAddChange(p, pIter)));
+        while (changesetNext(pIter) == SQLITE_ROW) { t.xPut("rc " + str(changegroupAddChange(p, pIter))); }
+        t.xPut("end " + str(changesetFinalize(pIter)));
+    } else if (op == "out") {
+        got(t, v, changegroupOutput(p));
+    } else if (op == "outs") {
+        let x = TestStream();
+        streamed(t, v, changegroupOutputStrm(p, output(t, x)), x);
+    } else {
+        changegroupDelete(p);
+        t.aGrp[i] = None;
+    }
+}
+
+# C: tsRebase
+safe func runRebaser(t0: TestSessions, i: int, a: list[string]): void {
+    let t = t0;
+    let op = a[2];
+    let v = numberOf(a[3]);
+    let w = numberOf(a[4]);
+    if (op == "new") {
+        t.aReb[i] = Some(rebaserCreate());
+        t.xPut("rc 0");
+        return;
+    }
+    if (t.aReb[i] == None) {
+        t.xPut("no rebaser");
+        return;
+    }
+    let p = t.aReb[i].unwrap();
+    if (op == "conf") {
+        t.xPut("rc " + str(rebaserConfigure(p, t.aBuf[v])));
+    } else if (op == "rebase") {
+        got(t, w, rebaserRebase(p, t.aBuf[v]));
+    } else if (op == "rebases") {
+        let x = TestStream();
+        streamed(t, w, rebaserRebaseStrm(p, input(t, v), output(t, x)), x);
+    } else {
+        rebaserDelete(p);
+        t.aReb[i] = None;
+    }
+}
+
+# Runs the command if it is one of these.
+# C: tsCommand
+pub safe func runSessionCommand(t: TestSessions, oDb: Option[Sqlite3], zLine: string): bool {
+    if (!zLine.startsWith("@ses ") && !zLine.startsWith("@cs")) { return false; }
+    var a = zLine.split(" ");
+    while (a.len() < 8) { a.push(""); }
+    let cmd = a[0];
+    let i = numberOf(a[1]);
+    if (cmd == "@csb") {
+        runBuffer(t, i, a);
+    } else if (cmd == "@csr") {
+        runRebaser(t, i, a);
+    } else if (cmd == "@ses" && a[2] == "reset") {
+        resetSessions(t);
+    } else if (cmd == "@ses") {
+        runSession(t, oDb.unwrap(), i, a);
+    } else if (cmd == "@csa") {
+        runApply(t, oDb.unwrap(), i, a);
+    } else if (cmd == "@csg") {
+        runGroup(t, oDb.unwrap(), i, a);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+func hexText(b: ByteBuf): string {
+    var s = "";
+    for (c in b.d) { s = s + hexByte(c as int); }
+    return s;
+}
+
+# Two changesets, as hexadecimal text, combined whole.
+pub safe func concatWhole(zLeft: string, zRight: string): string {
+    let aLeft = fromList(hexBytes(zLeft));
+    let aRight = fromList(hexBytes(zRight));
+    let r = changesetConcat(aLeft, aRight);
+    return if (r.0 == SQLITE_OK) { hexText(r.1) } else { "error " + str(r.0) };
+}
+
+# The same with streams that give at most nPiece bytes at a time, and buffers of nChunk bytes.
+pub safe func concatParts(zLeft: string, zRight: string, nChunk: int, nPiece: int): string {
+    let t = TestSessions(func(s: string): void {}, func(p: MemCell): string { return ""; },
+                         func(z: list[uint8]): string { return ""; });
+    t.nPiece = nPiece;
+    t.aBuf[0] = fromList(hexBytes(zLeft));
+    t.aBuf[1] = fromList(hexBytes(zRight));
+    let x = TestStream();
+    let xLeft = input(t, 0);
+    let xRight = input(t, 1);
+    let xOutput = output(t, x);
+    let nOld = strmChunkSize();
+    setStrmChunkSize(nChunk);
+    let rc = changesetConcatStrm(xLeft, xRight, xOutput);
+    setStrmChunkSize(nOld);
+    return if (rc == SQLITE_OK) { hexText(fromList(x.a)) } else { "error " + str(rc) };
+}
