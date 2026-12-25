@@ -86,6 +86,8 @@ fi
 if [[ "${1:-}" != "--unit" ]]; then
     step "the shell (apps/sqlite3)"
     LOUP="$LOUP" python3 "$ROOT/scripts/shell-tests.py" || fail=1
+    step "memory that a statement keeps (scripts/leak-check.py)"
+    python3 "$ROOT/scripts/leak-check.py" || fail=1
 fi
 
 if [[ "${1:-}" != "--unit" ]]; then

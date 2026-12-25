@@ -45,15 +45,28 @@ const N_SORT_BUCKET: int = 32;
 # C: sqlite3_pcache_page (pBuf; pExtra holds the PgHdr)
 pub class PcachePage {
     pub var buf: ByteBuf;
-    # The front end's PgHdr; None until the front end sets it up. A cache module sets it to None whenever it
+    # The front end's PgHdr; None until the front end sets it up. A cache module calls dropHdr() whenever it
     # hands a page out new or recycled (C zeroes PgHdr.pPage there) and when it frees the page.
     pub var hdr: Option[PgHdr] = None;
-    # For the cache module's own use: pcache1 keeps its slot number here.
+    # For the cache module's own use: pcache1 keeps its slot number here. Negative for no page (PcacheInstance.fetch).
     pub var slot: int = 0;
 
     new(buf: ByteBuf, slot: int) {
         this.buf = buf;
         this.slot = slot;
+    }
+
+    # Forgets the PgHdr. Its links go as well: it and the b-tree's MemPage, which is its extra content, hold each other,
+    # and would never be freed. For a cache module, when it frees the page or hands it out anew.
+    pub safe modifier func dropHdr(): void {
+        match (this.hdr) {
+            Some(h) => {
+                h.pExtra = None;
+                h.pPager = None;
+            }
+            None => {}
+        }
+        this.hdr = None;
     }
 }
 
@@ -64,9 +77,10 @@ pub interface PcacheInstance {
     func cachesize(nMax: int): void;
     # The number of pages in the cache (xPagecount).
     func pagecount(): int;
-    # The page with key, or None. createFlag 0: only an existing page; 1: create one if that is cheap; 2: create
-    # one unless memory runs out (xFetch).
-    func fetch(key: int, createFlag: int): Option[PcachePage];
+    # The page with key, or one with a negative slot number (C: NULL). createFlag 0: only an existing page; 1:
+    # create one if that is cheap; 2: create one unless memory runs out (xFetch). No Option: natively, the Option
+    # that a method of an interface returns is never released (ask B20).
+    func fetch(key: int, createFlag: int): PcachePage;
     # Releases a page; discard: it is unlikely to be needed again (xUnpin).
     func unpin(page: PcachePage, discard: bool): void;
     # Changes a page's key (xRekey).
@@ -83,8 +97,16 @@ pub interface PcacheInstance {
 pub interface PcacheModule {
     func init(): int;
     func shutdown(): void;
-    # A new cache of pages of szPage bytes with szExtra bytes of extra space each, or None if out of memory.
-    func create(szPage: int, szExtra: int, purgeable: bool): Option[PcacheInstance];
+    # Sets pOut to a new cache of pages of szPage bytes with szExtra bytes of extra space each, or to None if out of
+    # memory (why not as its result: see PcacheInstance.fetch).
+    func create(szPage: int, szExtra: int, purgeable: bool, pOut: PcacheOut): void;
+}
+
+# What PcacheModule.create made.
+pub class PcacheOut {
+    pub var p: Option[PcacheInstance] = None;
+
+    pub new() {}
 }
 
 # C: sqlite3GlobalConfig.pcache2
@@ -213,7 +235,7 @@ pub class PgHdr {
     # C: sqlite3PcacheMove
     pub safe modifier func move(newPgno: int): void {
         let c = this.cache;
-        let found = c.inst().fetch(newPgno, 0);
+        let found = c.fetchPage(newPgno, 0);
         match (found) {
             Some(other) => {
                 match (other.hdr) {
@@ -289,6 +311,13 @@ pub class PCache {
     # Marks the cache as not opened yet (C: a zeroed PCache), on which setPageSize does nothing.
     pub modifier func blank(): void {
         this.szPage = 0;
+    }
+
+    # The page that the cache module finds or makes, or None.
+    func fetchPage(key: int, createFlag: int): Option[PcachePage] {
+        let page = this.inst().fetch(key, createFlag);
+        if (page.slot < 0) { return None; }
+        return Some(page);
     }
 
     func inst(): PcacheInstance {
@@ -378,9 +407,9 @@ pub class PCache {
     # C: sqlite3PcacheSetPageSize
     pub safe modifier func setPageSize(szPage: int): int {
         if (this.szPage != 0) {
-            # Held in a local for the whole call, against loup bug B5 (docs/platform/asks.md).
-            let made = moduleOf().create(szPage, this.szExtra + PGHDR_SIZE, this.bPurgeable);
-            match (made) {
+            let made = PcacheOut();
+            moduleOf().create(szPage, this.szExtra + PGHDR_SIZE, this.bPurgeable, made);
+            match (made.p) {
                 Some(pNew) => {
                     pNew.cachesize(this.numberOfCachePages());
                     match (this.pcache) {
@@ -404,7 +433,7 @@ pub class PCache {
         # eCreate: 0, do not create a page; 1, create one if that is cheap (the cache is purgeable and has dirty
         # pages); 2, create one even if that is difficult.
         let eCreate = createFlag & this.eCreate;
-        return this.inst().fetch(pgno, eCreate);
+        return this.fetchPage(pgno, eCreate);
     }
 
     # When fetch() could not create a page because no clean page was free and the cache is full, tries harder:
@@ -456,7 +485,7 @@ pub class PCache {
                 None => {}
             }
         }
-        let page = this.inst().fetch(pgno, 2);
+        let page = this.fetchPage(pgno, 2);
         return (if (page == None) { SQLITE_NOMEM } else { SQLITE_OK }, page);
     }
 
@@ -464,14 +493,12 @@ pub class PCache {
     # PgHdr: clean, unreferenced, with no pager data.
     # C: sqlite3PcacheFetchFinish, pcacheFetchFinishWithInit
     pub safe modifier func fetchFinish(pgno: int, edits page: PcachePage): PgHdr {
-        var h: PgHdr;
-        match (page.hdr) {
-            Some(x) => { h = x; }
-            None => {
-                h = PgHdr(page, this, pgno);
-                page.hdr = Some(h);
-            }
-        }
+        # A variable without a value, set in both branches, would keep a reference for good natively (ask B19).
+        let h = match (page.hdr) {
+            Some(x) => { x }
+            None => { PgHdr(page, this, pgno) }
+        };
+        if (page.hdr == None) { page.hdr = Some(h); }
         this.nRefSum += 1;
         h.nRef += 1;
         return h;
@@ -542,7 +569,7 @@ pub class PCache {
         }
         if (pgno == 0 && this.nRefSum != 0) {
             # Page 1 is in the cache, because pages are in use.
-            let found = this.inst().fetch(1, 0);
+            let found = this.fetchPage(1, 0);
             match (found) {
                 Some(page1) => {
                     fill(edits: page1.buf, 0, this.szPage, 0);

@@ -98,7 +98,7 @@ assertions use `debug.assert` (`expectEq(actual, expected, context)`).
 | `char*` SQL text | `list[uint8]` (UTF-8 bytes) | The tokenizer, error offsets and `sqlite3_error_offset` count bytes, as C does. Convert to `string` only at the public API |
 | TEXT and BLOB values | `ByteBuf` (bytes plus encoding) | TEXT may hold invalid UTF-8, or UTF-16; it is never a Loup `string` inside the engine |
 | Pointer into a buffer (`u8 *aData`, `pCell`) | `(ByteBuf, offset: int)` | Pointer arithmetic becomes offset arithmetic. Store the pair in fields where C stores a pointer |
-| Struct with identity, mutated through pointers (`Btree`, `BtCursor`, `Pager`, `PgHdr`, `Vdbe`, `Mem`, `Expr`, `Select`) | `class` | Shared by reference (ARC). Mutating methods are `modifier`, and callers use `safe { ... }` |
+| Struct with identity, mutated through pointers (`Btree`, `BtCursor`, `Pager`, `PgHdr`, `Vdbe`, `MemCell`, `Expr`, `Select`) | `class` | Shared by reference (ARC). Mutating methods are `modifier`, and callers use `safe { ... }` |
 | Small value struct copied by value in C (`IdxCover`, a `LogEst` pair) | `struct` | Copies are cheap and intended, but only for fields of value types: a struct cannot hold a class, and one holding a list copies the list as an enum payload, which leaks natively (ask B10, ak_F9N54AYT8KQG). Such a struct, as `Token` (text, offset, length), becomes a class whose instances are never changed: where C changes a copy, make a new one |
 | Linked list or tree pointer (`pNext`, `pLeft`) | `Option[T]` field (`T?`) | `None` replaces `NULL`. Natively, `p = Some(b)` into a local `Option` declared outside the block that made `b` can leave `p` pointing at freed memory after the block (ask B11): make the object at the function's top level and `return Some(b)`, or link it into a field. A generic method that stores its `Option[T]` parameter as given takes no reference to the object (ask B12, ak_3KTXRWHJR2QE), which is freed once the caller's reference goes: rewrap it (`match (data) { Some(x) => { stored = Some(x); } ... }`), as `Hash[T].insert` does. Likewise a function that stores a list parameter into a field as given (ask B13, ak_237PT7WSX77Z): store a copy |
 | Table of function pointers (`sqlite3_vfs`, `sqlite3_io_methods`, `sqlite3_pcache_methods2`, `sqlite3_mutex_methods`, `sqlite3_module`) | `interface` | One implementing class per C implementation. Declare interface methods plain and implement them with `modifier` methods: `modifier func` in an interface does not parse in 1.36.1 (ask ak_P6DHJXPR2WAH). Natively, `r = Some(i)` into a local `Option` of the interface takes no reference (ask ak_4JY38CDR4DKA): return `Some(i)` directly, or store into a field. A method that C leaves NULL is a `has…` flag beside the object (decision 0012) |
@@ -134,6 +134,37 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 | A constant table of named codes (`[TK_SELECT, TK_ID, ...]`) | Numbers, with the names in a comment or generated. A const list built from consts that an imported module imported reads empty in the 1.36.1 interpreter (ask ak_9T1V5PHTQVJC); the native lane catches it, the interpreter alone does not |
 | Two's complement negation of a `uint64` (C's `~v + 1`) | `(0 as wrapping uint64) - x`. `bnot x` of a `wrapping uint64` with the top bit set overflows in the 1.36.1 interpreter (ask ak_WBEY0C6Z69GH) |
 | Assignment inside a condition (`while( (rc = step())==SQLITE_ROW )`) | Assign first, then test: `rc = step(); while (rc == SQLITE_ROW) { ...; rc = step(); }` |
+
+### Memory: circles, and values that the native build does not release
+
+The native build counts references and does not look for circles, so what C frees explicitly the port must also let go of:
+
+- **Break a circle where C frees the object.** `parseObjectReset` cuts the back pointers of the syntax tree (`Window`,
+  `AggInfo`, compound `SELECT`s, which the parse lists in `aWindow`, `aAggInfo` and `aCompound`), `vdbeDelete` and
+  `frameDelete` empty the `Vdbe` and its frames, and the page cache drops a page's extra object. A new pointer to a parent
+  needs such a place.
+- **Name a list, an `Option` of one, or a tuple before using it.** The compiler of Loup 1.36.1 forgets to release many of
+  them otherwise (ask B19). An `Option` of a class is affected only in the two rows of
+  the table that say so.
+
+| Never released | Write |
+|---|---|
+| `return Some(f())`, `return Some(z[i:j])`, `x = Some(f())` | `let t = f(); return Some(t);` |
+| `return f();`, where `f` returns an `Option` of a list, or a tuple and is recursive | `match` on it and return `Some(t)` or `None`; `let r = f(); return (r.0, r.1);`, or a loop |
+| `f(g())`, `f(Some(z))`, `f(z[i:j])`, `z[i:j].len()`, `for (c in z[i:j])`, with a list or an `Option` of one | `let t = g(); f(t);` |
+| `let z = format("..", [PrintfArg.Int(i)]);`: a list of enums written in a call that returns a list | `let args = [..]; let z = format("..", args);` |
+| `var o: Option[list[uint8]] = None;`, assigned later | `let noText: Option[list[uint8]] = None; var o = noText;` |
+| `o = f();` into such a variable | `let oNew = f(); o = oNew;` |
+| `f(if (b) { z } else { g() })`, `return if (b) { z } else { g() };` | An `if` statement |
+| `f(E.Case(g(), None))`: an enum built from a call's `Option` of a class | `let e = g(); f(E.Case(e, None));` |
+| In a generic class: `var o: Option[T] = None; .. o = Some(x); this.l.push(o);`, or pushing a parameter of type `Option[T]` | `match (o0) { Some(x) => { this.l.push(Some(x)); } None => {} }` |
+| `z[i:j]` of a parameter | `let z = z0;` first |
+| A tuple or an `Option` of a list from a function in a variable (`gInit(db)`) | An object that the function fills (`HookResult`) |
+| An `Option` or a list from a method of an interface (ask B20) | A class instance, or an object that it fills |
+| Anything that holds a class of our own named `Mem` (ask B21) | Another name: `MemCell` |
+
+`scripts/leak-check.py` finds both kinds: it runs each of its statements thousands of times in the native shell. Add a
+statement for a feature it does not reach, and find the place with `valgrind --leak-check=full`.
 
 ## 6. Errors
 
