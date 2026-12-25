@@ -1,0 +1,229 @@
+@mode(host.native)
+
+# Port of the end of rtree.c (SQLite 3.46.0 amalgamation): the SQL functions rtreenode(), rtreedepth() and rtreecheck(),
+# the registration of all that a connection gets, and the interface for an application that searches an r-tree with
+# regions of its own (sqlite3rtree.h; decision 0019).
+
+from sqlite.api.extend import (FunctionImpl, createFunction);
+from sqlite.compile.vtab import (createModule);
+from sqlite.consts import (SQLITE_ANY, SQLITE_BLOB, SQLITE_OK, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rtree.check import (rtreeCheckTable);
+from sqlite.ext.rtree.geopoly import (geopolyFuncsInit);
+from sqlite.ext.rtree.geotable import (geopolyModule);
+from sqlite.ext.rtree.query import (RtreeGeomCallback, RtreeMatchArg, RtreeQueryInfo);
+from sqlite.ext.rtree.rtreeint import (RTREE_COORD_INT32, RTREE_COORD_REAL32, floatOfBits, readInt64);
+from sqlite.ext.rtree.table import (rtreeModule);
+from sqlite.funcs.args import (resultErrorS, resultTextOf, resultTextS);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, copy, get2, get4, textBytes);
+from sqlite.util.printf import (PrintfArg, SQLITE_MAX_LENGTH, strNew);
+from sqlite.vdbe.vdbeapi import (contextDbHandle, resultErrorCode, resultErrorNomem, resultInt, resultPointer,
+                                 resultText, valueBlob, valueBytes, valueDouble, valueDup, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (MemCell, valueFree, valueType, xdelStatic, xdelTransient);
+
+# Implementation of a scalar function that decodes r-tree nodes to human readable strings. This can be used for
+# debugging and analysis.
+#
+# The scalar function takes two arguments: (1) the number of dimensions to the rtree (between 1 and 5, inclusive) and
+# (2) a blob of data containing an r-tree node. For a two-dimensional r-tree structure called "rt", to deserialize all
+# nodes, a statement like:
+#
+#   SELECT rtreenode(2, data) FROM rt_node;
+#
+# The human readable string takes the form of a Tcl list with one entry for each cell in the r-tree node. Each entry is
+# itself a list, containing the 8-byte rowid/pageno followed by the <num-dimension>*2 coordinates.
+# C: rtreenode
+safe func rtreenode(ctx: Sqlite3Context, nArg: int, apArg: list[MemCell]): void {
+    let nDim = valueInt(apArg[0]) & 0xff;
+    if (nDim < 1 || nDim > 5) { return; }
+    let nBytesPerCell = 8 + 8 * nDim;
+    let pVal = apArg[1];
+    if (!valueBlob(edits: pVal)) { return; }
+    let nData = valueBytes(edits: pVal);
+    if (nData < 4) { return; }
+    # C's check below forgets the 4 bytes of the header, so that the last coordinate can be behind the blob: zero here
+    let zData = ByteBuf(nData + 4);
+    copy(edits: zData, 0, pVal.z, pVal.zOff, nData);
+    let nCell = get2(zData, 2);
+    if (nData < nCell * nBytesPerCell) { return; }
+
+    let pOut = strNew(SQLITE_MAX_LENGTH);
+    for (ii in 0..nCell) {
+        let iCell = 4 + ii * nBytesPerCell;
+        if (ii > 0) {
+            let zPart = textBytes(" ");
+            pOut.appendAll(zPart);
+        }
+        pOut.appendf("{%lld", [PrintfArg.Int(readInt64(zData, iCell))]);
+        for (jj in 0..nDim * 2) {
+            pOut.appendf(" %g", [PrintfArg.Float(floatOfBits(get4(zData, iCell + 8 + 4 * jj)))]);
+        }
+        let zPart = textBytes("}");
+        pOut.appendAll(zPart);
+    }
+    let errCode = pOut.accError;
+    let (oText, charge) = pOut.finishKeepCharge();
+    match (oText) {
+        Some(z) => { resultTextOf(ctx, z, charge); }
+        None => { resultText(ctx, None, 0, -1, xdelStatic()); }
+    }
+    resultErrorCode(ctx, errCode);
+}
+
+# This routine implements an SQL function that returns the "depth" parameter from the front of a blob that is an r-tree
+# node. For example:
+#
+#     SELECT rtreedepth(data) FROM rt_node WHERE nodeno=1;
+#
+# The depth value is 0 for all nodes other than the root node, and the root node always has nodeno=1, so the example
+# above is the primary use for this routine. This routine is intended for testing and analysis only.
+# C: rtreedepth
+safe func rtreedepth(ctx: Sqlite3Context, nArg: int, apArg: list[MemCell]): void {
+    let pVal = apArg[0];
+    if (valueType(pVal) != SQLITE_BLOB || valueBytes(edits: pVal) < 2) {
+        resultErrorS(ctx, "Invalid argument to rtreedepth()");
+    } else if (valueBlob(edits: pVal)) {
+        resultInt(ctx, get2(pVal.z, pVal.zOff));
+    } else {
+        resultErrorNomem(ctx);
+    }
+}
+
+# Usage:
+#
+#   rtreecheck(<rtree-table>);
+#   rtreecheck(<database>, <rtree-table>);
+#
+# Invoking this SQL function runs an integrity-check on the named rtree table (see sqlite.ext.rtree.check).
+# C: rtreecheck
+safe func rtreecheck(ctx: Sqlite3Context, nArg: int, apArg: list[MemCell]): void {
+    if (nArg != 1 && nArg != 2) {
+        resultErrorS(ctx, "wrong number of arguments to function rtreecheck()");
+        return;
+    }
+    let zMain = textBytes("main");
+    var oDb = Some(zMain);
+    if (nArg == 2) {
+        let oFirst = valueTextBytes(apArg[0]);
+        oDb = oFirst;
+    }
+    let oTab = valueTextBytes(apArg[nArg - 1]);
+    let (rc, zReport) = rtreeCheckTable(contextDbHandle(ctx), oDb, oTab);
+    if (rc != SQLITE_OK) {
+        resultErrorCode(ctx, rc);
+        return;
+    }
+    match (zReport) {
+        Some(z) => { resultReport(ctx, z); }
+        None => { resultTextS(ctx, "ok"); }
+    }
+}
+
+# C: sqlite3_result_text(ctx, zReport, -1, SQLITE_TRANSIENT)
+safe func resultReport(ctx: Sqlite3Context, z: list[uint8]): void {
+    let b = ByteBuf(z.len() + 1);
+    for (i in 0..z.len()) { b.d[i] = z[i]; }
+    resultText(ctx, Some(b), 0, z.len(), xdelTransient());
+}
+
+safe func noDestroy(): void {
+}
+
+# C: sqlite3_create_function(db, zName, nArg, SQLITE_UTF8, 0, xFunc, 0, 0)
+safe func addFunc(db: Sqlite3, zName: string, nArg: int,
+                  xFunc: fn(Sqlite3Context, int, list[MemCell]): void): int {
+    let f = FunctionImpl();
+    f.setFunc(xFunc);
+    let z = textBytes(zName);
+    return createFunction(db, z, nArg, SQLITE_UTF8, f);
+}
+
+# Register the r-tree module with database handle db. This creates the virtual table module "rtree" and the
+# debugging/analysis scalar function "rtreenode".
+# C: sqlite3RtreeInit
+pub safe func rtreeInit(db: Sqlite3): int {
+    var rc = addFunc(db, "rtreenode", 2, rtreenode);
+    if (rc == SQLITE_OK) { rc = addFunc(db, "rtreedepth", 1, rtreedepth); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "rtreecheck", -1, rtreecheck); }
+    if (rc == SQLITE_OK) {
+        let m = rtreeModule(RTREE_COORD_REAL32);
+        rc = createModule(db, textBytes("rtree"), Some(m), noDestroy, false);
+    }
+    if (rc == SQLITE_OK) {
+        let m2 = rtreeModule(RTREE_COORD_INT32);
+        rc = createModule(db, textBytes("rtree_i32"), Some(m2), noDestroy, false);
+    }
+    # C: sqlite3_geopoly_init
+    if (rc == SQLITE_OK) { rc = geopolyFuncsInit(db); }
+    if (rc == SQLITE_OK) {
+        let m3 = geopolyModule();
+        rc = createModule(db, textBytes("geopoly"), Some(m3), noDestroy, false);
+    }
+    return rc;
+}
+
+# Each call to rtreeGeometryCallback() or rtreeQueryCallback() creates an ordinary SQLite scalar function that is
+# implemented by this routine.
+#
+# All this function does is construct an RtreeMatchArg object that contains the geometry-checking callback routines and
+# a list of parameters to this function, then return that RtreeMatchArg object as a pointer value.
+#
+# The R-Tree MATCH operator will read the returned pointer, and use the RtreeMatchArg object to figure out which
+# elements of the R-Tree should be returned by the query.
+# C: geomCallback
+safe func geomCallback(cb: RtreeGeomCallback, ctx: Sqlite3Context, nArg: int, aArg: list[MemCell]): void {
+    let pBlob = RtreeMatchArg(cb);
+    var memErr = false;
+    for (i in 0..nArg) {
+        match (valueDup(aArg[i])) {
+            Some(p) => { pBlob.apSqlParam.push(p); }
+            None => { memErr = true; }
+        }
+        pBlob.aParam.push(valueDouble(aArg[i]));
+    }
+    let apSqlParam = pBlob.apSqlParam;
+    if (memErr) {
+        resultErrorNomem(ctx);
+        freeParams(apSqlParam);
+    } else {
+        resultPointer(ctx, pBlob, "RtreeMatchArg", func(): void { freeParams(apSqlParam); });
+    }
+}
+
+# This routine frees the values that geomCallback() copied.
+# C: rtreeMatchArgFree
+safe func freeParams(apSqlParam: list[MemCell]): void {
+    for (p0 in apSqlParam) {
+        let p = p0;
+        valueFree(edits: p);
+    }
+}
+
+# Register a new geometry function for use with the r-tree MATCH operator. xGeom gets the geometry, the number of
+# coordinates of a region and the coordinates, and sets its last argument to nonzero if the region can hold something
+# that matches.
+# C: sqlite3_rtree_geometry_callback
+pub safe func rtreeGeometryCallback(db: Sqlite3, zGeom: list[uint8],
+                                    xGeom: fn(RtreeQueryInfo, int, list[float], IntOut): int): int {
+    let cb = RtreeGeomCallback();
+    cb.xGeom = xGeom;
+    cb.hasGeom = true;
+    let f = FunctionImpl();
+    f.setFunc(func(ctx: Sqlite3Context, nArg: int, aArg: list[MemCell]): void { geomCallback(cb, ctx, nArg, aArg); });
+    return createFunction(db, zGeom, -1, SQLITE_ANY, f);
+}
+
+# Register a new 2nd-generation geometry function for use with the r-tree MATCH operator. xDestructor is called, if
+# hasDestructor, when the function is deleted.
+# C: sqlite3_rtree_query_callback
+pub safe func rtreeQueryCallback(db: Sqlite3, zQueryFunc: list[uint8], xQueryFunc: fn(RtreeQueryInfo): int,
+                                 xDestructor: fn(): void, hasDestructor: bool): int {
+    let cb = RtreeGeomCallback();
+    cb.xQueryFunc = xQueryFunc;
+    let f = FunctionImpl();
+    f.setFunc(func(ctx: Sqlite3Context, nArg: int, aArg: list[MemCell]): void { geomCallback(cb, ctx, nArg, aArg); });
+    if (hasDestructor) { f.setDestroy(xDestructor); }
+    return createFunction(db, zQueryFunc, -1, SQLITE_ANY, f);
+}

@@ -42,6 +42,10 @@ step "import circles (packages)"
 # The native compiler does not report them, and mixes up functions of one name (ask B17).
 if python3 "$ROOT/scripts/check-cycles.py"; then echo "ok"; else fail=1; fi
 
+step "method names (packages)"
+# A name that methods of other parameters share keeps the native build from releasing lists (ask B22).
+if python3 "$ROOT/scripts/check-method-names.py"; then echo "ok"; else fail=1; fi
+
 step "generated code (packages/sqlite)"
 # The opcode table and the interpreter's dispatch are what scripts/gen-opcodes.py writes from the amalgamation.
 if [[ -f "$ROOT/oracle/vendor/sqlite3.c" ]]; then

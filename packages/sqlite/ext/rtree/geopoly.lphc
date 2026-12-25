@@ -1,0 +1,906 @@
+@mode(host.native)
+
+# Port of the SQL functions of geopoly.c (SQLite 3.46.0 amalgamation): polygons, their two representations as values,
+# and what can be computed with them.
+#
+# This file implements an alternative R-Tree virtual table that uses polygons to express the boundaries of
+# 2-dimensional objects. The table is in sqlite.ext.rtree.geotable.
+#
+# Left out is GEOPOLY_ENABLE_DEBUG, so that geopoly_debug() does nothing. C computes with 32-bit floats where the
+# operands are coordinates: f32() rounds what a double held exactly.
+
+from sqlite.api.extend import (FunctionImpl, createFunction);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY, SQLITE_ERROR, SQLITE_INNOCUOUS,
+                           SQLITE_LIMIT_LENGTH, SQLITE_NOMEM, SQLITE_OK, SQLITE_TEXT, SQLITE_UTF8);
+from sqlite.db import (DataPtr, Sqlite3);
+from sqlite.ext.rtree.rtreeint import (bitsOfFloat, floatOfBits);
+from sqlite.funcs.args import (resultTextOf);
+from sqlite.util.bytes import (ByteBuf, fromList, fromSlice, getByte, textBytes);
+from sqlite.util.ctype import (isDigit);
+from sqlite.util.printf import (PrintfArg, StrAccum, strNew);
+from sqlite.util.util import (atoF);
+from sqlite.vdbe.vdbeapi import (aggregateObject, contextDbHandle, registerStep, resultBlob, resultDouble,
+                                 resultErrorNomem, resultInt, resultText, setAggregateObject, valueBlob, valueBytes,
+                                 valueDouble, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (MemCell, valueType, xdelStatic, xdelTransient);
+
+# Internal representation of a polygon.
+#
+# The polygon consists of a sequence of vertexes. There is a line segment between each pair of vertexes, and one final
+# segment from the last vertex back to the first. (This differs from the GeoJSON standard in which the final vertex is a
+# repeat of the first.)
+#
+# The polygon follows the right-hand rule. The area to the right of each segment is "outside" and the area to the left
+# is "inside".
+#
+# The on-disk representation consists of a 4-byte header followed by the values. The 4-byte header is:
+#
+#      encoding    (1 byte)   0=big-endian, 1=little-endian
+#      nvertex     (3 bytes)  Number of vertexes as a big-endian integer
+# C: struct GeoPoly
+pub class GeoPoly {
+    # 2*nVertex values. X (longitude) first, then Y. Each is the 32 bits of a float (C: also nVertex, hdr)
+    pub var a: list[int] = [];
+
+    pub new() {}
+
+    pub func nVertex(): int { return this.a.len() / 2; }
+
+    # C: GeoX
+    pub func x(i: int): float { return floatOfBits(this.a[i * 2]); }
+
+    # C: GeoY
+    pub func y(i: int): float { return floatOfBits(this.a[i * 2 + 1]); }
+
+    # Adds a vertex, given as bits.
+    pub modifier func add(x: int, y: int): void {
+        this.a.push(x);
+        this.a.push(y);
+    }
+
+    # The on-disk representation, little-endian.
+    # C: hdr and a, 4+8*nVertex bytes
+    pub func toBlob(): list[uint8] {
+        let n = this.nVertex();
+        var z: list[uint8] = [1 as uint8, ((n >> 16) & 0xff) as uint8, ((n >> 8) & 0xff) as uint8, (n & 0xff) as uint8];
+        for (v in this.a) {
+            z.push((v & 0xff) as uint8);
+            z.push(((v >> 8) & 0xff) as uint8);
+            z.push(((v >> 16) & 0xff) as uint8);
+            z.push(((v >> 24) & 0xff) as uint8);
+        }
+        return z;
+    }
+}
+
+# A double as a 32-bit float.
+# C: a cast to GeoCoord
+func f32(r: float): float {
+    let f = r as float32;
+    return f as float;
+}
+
+# State of a parse of a GeoJSON input.
+# C: struct GeoParse
+class GeoParse {
+    var z: list[uint8];                   # The input
+    pub var i: int = 0;                   # Where the unparsed input begins
+
+    pub new(z: list[uint8]) { this.z = z; }
+
+    # Byte i of the input, 0 at its end.
+    func at(i: int): int { return if (i < this.z.len()) { this.z[i] as int } else { 0 }; }
+
+    # Skip whitespace. Return the next non-whitespace character.
+    # C: geopolySkipSpace
+    pub modifier func skipSpace(): int {
+        while (true) {
+            let c = this.at(this.i);
+            if (c != 0x20 && c != 0x09 && c != 0x0a && c != 0x0d) { return c; }
+            this.i += 1;
+        }
+    }
+
+    # Parse out a number: whether there is one, and its value as bits. (A number with two exponents is one in C, and
+    # stays where it is; what follows it is then an error.)
+    # C: geopolyParseNumber
+    pub safe modifier func parseNumber(): (bool, int) {
+        var c = this.skipSpace();
+        let i0 = this.i;
+        var j = i0;
+        var seenDP = false;
+        var seenE = false;
+        if (c == 0x2d) {                  # '-'
+            j += 1;
+            c = this.at(j);
+        }
+        if (c == 0x30 && this.at(j + 1) >= 0x30 && this.at(j + 1) <= 0x39) { return (false, 0); }
+        while (true) {
+            c = this.at(j);
+            if (isDigit(c)) {
+                j += 1;
+                continue;
+            }
+            if (c == 0x2e) {              # '.'
+                if (this.at(j - 1) == 0x2d) { return (false, 0); }
+                if (seenDP) { return (false, 0); }
+                seenDP = true;
+                j += 1;
+                continue;
+            }
+            if (c == 0x65 || c == 0x45) {           # 'e', 'E'
+                if (this.at(j - 1) < 0x30) { return (false, 0); }
+                if (seenE) { return (true, 0); }
+                seenDP = true;
+                seenE = true;
+                c = this.at(j + 1);
+                if (c == 0x2b || c == 0x2d) {       # '+', '-'
+                    j += 1;
+                    c = this.at(j + 1);
+                }
+                if (c < 0x30 || c > 0x39) { return (false, 0); }
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        if (this.at(j - 1) < 0x30) { return (false, 0); }
+        let zNumber = fromSlice(this.z, i0, j);
+        let (eNumber, r) = atoF(zNumber, 0, j - i0, SQLITE_UTF8);
+        this.i = j;
+        return (true, bitsOfFloat(r));
+    }
+}
+
+# If the input is a well-formed JSON array of coordinates with at least four coordinates and where each coordinate is
+# itself a two-value array, then convert the JSON into a GeoPoly object and return that object.
+#
+# If any error occurs, return None. The result code is SQLITE_OK if the text does not begin like an array.
+# C: geopolyParseJson
+safe func geopolyParseJson(z: list[uint8]): (int, Option[GeoPoly]) {
+    let s = GeoParse(z);
+    let p = GeoPoly();
+    if (s.skipSpace() != 0x5b) { return (SQLITE_OK, None); }     # '['
+    s.i += 1;
+    while (s.skipSpace() == 0x5b) {
+        var ii = 0;
+        var x = 0;
+        s.i += 1;
+        while (true) {
+            let (bNumber, v) = s.parseNumber();
+            if (!bNumber) { break; }
+            if (ii == 0) { x = v; }
+            if (ii == 1) { p.add(x, v); }
+            ii += 1;
+            let c = s.skipSpace();
+            s.i += 1;
+            if (c == 0x2c) { continue; }                         # ','
+            if (c == 0x5d && ii >= 2) { break; }                 # ']'
+            return (SQLITE_ERROR, None);
+        }
+        if (s.skipSpace() == 0x2c) {
+            s.i += 1;
+            continue;
+        }
+        break;
+    }
+    let n = p.nVertex();
+    if (s.skipSpace() == 0x5d && n >= 4 && p.x(0) == p.x(n - 1) && p.y(0) == p.y(n - 1)) {
+        s.i += 1;
+        if (s.skipSpace() == 0) {
+            # Remove the redundant vertex at the end
+            p.a.pop();
+            p.a.pop();
+            return (SQLITE_OK, Some(p));
+        }
+    }
+    return (SQLITE_ERROR, None);
+}
+
+# Given a function parameter, try to interpret it as a polygon, either in the binary format or JSON text: a result code,
+# and a GeoPoly object if the input is a well-formed polygon.
+# C: geopolyFuncParam
+pub safe func geopolyFuncParam(pCtx: Option[Sqlite3Context], pVal0: MemCell): (int, Option[GeoPoly]) {
+    let pVal = pVal0;
+    let eType = valueType(pVal);
+    if (eType == SQLITE_BLOB && valueBytes(edits: pVal) >= 4 + 6 * 4) {
+        let nByte = valueBytes(edits: pVal);
+        if (!valueBlob(edits: pVal)) {
+            match (pCtx) {
+                Some(ctx) => { resultErrorNomem(ctx); }
+                None => {}
+            }
+            return (SQLITE_OK, None);
+        }
+        let a = fromSlice(pVal.z.d, pVal.zOff, pVal.zOff + nByte);
+        let nVertex = (getByte(a, 1) << 16) + (getByte(a, 2) << 8) + getByte(a, 3);
+        let e = getByte(a, 0);
+        if (e > 1 || nVertex * 2 * 4 + 4 != nByte) { return (SQLITE_OK, None); }
+        let p = GeoPoly();
+        for (i in 0..nVertex * 2) {
+            let b0 = getByte(a, 4 + i * 4);
+            let b1 = getByte(a, 5 + i * 4);
+            let b2 = getByte(a, 6 + i * 4);
+            let b3 = getByte(a, 7 + i * 4);
+            p.a.push(if (e == 1) { b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) }
+                     else { b3 | (b2 << 8) | (b1 << 16) | (b0 << 24) });
+        }
+        return (SQLITE_OK, Some(p));
+    }
+    if (eType == SQLITE_TEXT) {
+        match (valueTextBytes(pVal)) {
+            Some(zJson) => {
+                let (rc, p) = geopolyParseJson(zJson);
+                return (rc, p);
+            }
+            None => { return (SQLITE_NOMEM, None); }
+        }
+    }
+    return (SQLITE_ERROR, None);
+}
+
+# The polygon that argument pVal of a function is, if it is one.
+safe func polyOf(context: Sqlite3Context, pVal: MemCell): Option[GeoPoly] {
+    let oContext = Some(context);
+    let (rc, p) = geopolyFuncParam(oContext, pVal);
+    return p;
+}
+
+# C: sqlite3_result_blob(context, p->hdr, 4+8*p->nVertex, SQLITE_TRANSIENT)
+safe func resultPoly(context: Sqlite3Context, p: GeoPoly): void {
+    let z = fromList(p.toBlob());
+    resultBlob(context, Some(z), 0, z.len(), xdelTransient());
+}
+
+# C: sqlite3_result_text(context, sqlite3_str_finish(x), -1, sqlite3_free)
+safe func resultAccum(context: Sqlite3Context, x0: StrAccum): void {
+    let x = x0;
+    let (oText, charge) = x.finishKeepCharge();
+    match (oText) {
+        Some(z) => { resultTextOf(context, z, charge); }
+        None => { resultText(context, None, 0, -1, xdelStatic()); }
+    }
+}
+
+# Implementation of the geopoly_blob(X) function.
+#
+# If the input is a well-formed Geopoly BLOB or JSON string then return the BLOB representation of the polygon.
+# Otherwise return NULL.
+# C: geopolyBlobFunc
+safe func geopolyBlobFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => { resultPoly(context, p); }
+        None => {}
+    }
+}
+
+# The coordinates of vertex i, as arguments of a format.
+func vertexArgs(p: GeoPoly, i: int): list[PrintfArg] {
+    return [PrintfArg.Float(p.x(i)), PrintfArg.Float(p.y(i))];
+}
+
+# SQL function:     geopoly_json(X)
+#
+# Interpret X as a polygon and render it as a JSON array of coordinates. Or, if X is not a valid polygon, return NULL.
+# C: geopolyJsonFunc
+safe func geopolyJsonFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => {
+            let x = strNew(contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH]);
+            let zPart = textBytes("[");
+            x.appendAll(zPart);
+            for (i in 0..p.nVertex()) {
+                let args = vertexArgs(p, i);
+                x.appendf("[%!g,%!g],", args);
+            }
+            let args0 = vertexArgs(p, 0);
+            x.appendf("[%!g,%!g]]", args0);
+            resultAccum(context, x);
+        }
+        None => {}
+    }
+}
+
+# SQL function:     geopoly_svg(X, ....)
+#
+# Interpret X as a polygon and render it as a SVG <polyline>. Additional arguments are added as attributes to the
+# <polyline>.
+# C: geopolySvgFunc
+safe func geopolySvgFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    if (argc < 1) { return; }
+    match (polyOf(context, argv[0])) {
+        Some(p) => {
+            let x = strNew(contextDbHandle(context).aLimit[SQLITE_LIMIT_LENGTH]);
+            var cSep = 0x27;              # '\''
+            let zPart = textBytes("<polyline points=");
+            x.appendAll(zPart);
+            for (i in 0..p.nVertex()) {
+                let args = [PrintfArg.Int(cSep), PrintfArg.Float(p.x(i)), PrintfArg.Float(p.y(i))];
+                x.appendf("%c%g,%g", args);
+                cSep = 0x20;
+            }
+            let args0 = vertexArgs(p, 0);
+            x.appendf(" %g,%g'", args0);
+            for (i in 1..argc) {
+                match (valueTextBytes(argv[i])) {
+                    Some(z) => { if (z.len() > 0 && z[0] != 0) { x.appendf(" %s", [PrintfArg.Text(z)]); } }
+                    None => {}
+                }
+            }
+            let zEnd = textBytes("></polyline>");
+            x.appendAll(zEnd);
+            resultAccum(context, x);
+        }
+        None => {}
+    }
+}
+
+# SQL Function:      geopoly_xform(poly, A, B, C, D, E, F)
+#
+# Transform and/or translate a polygon as follows:
+#
+#      x1 = A*x0 + B*y0 + E
+#      y1 = C*x0 + D*y0 + F
+#
+# For a translation:
+#
+#      geopoly_xform(poly, 1, 0, 0, 1, x-offset, y-offset)
+#
+# Rotate by R around the point (0,0):
+#
+#      geopoly_xform(poly, cos(R), sin(R), -sin(R), cos(R), 0, 0)
+# C: geopolyXformFunc
+safe func geopolyXformFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => {
+            let A = valueDouble(argv[1]);
+            let B = valueDouble(argv[2]);
+            let C = valueDouble(argv[3]);
+            let D = valueDouble(argv[4]);
+            let E = valueDouble(argv[5]);
+            let F = valueDouble(argv[6]);
+            let pNew = GeoPoly();
+            for (ii in 0..p.nVertex()) {
+                let x0 = p.x(ii);
+                let y0 = p.y(ii);
+                pNew.add(bitsOfFloat(A * x0 + B * y0 + E), bitsOfFloat(C * x0 + D * y0 + F));
+            }
+            resultPoly(context, pNew);
+        }
+        None => {}
+    }
+}
+
+# Compute the area enclosed by the polygon.
+#
+# This routine can also be used to detect polygons that rotate in the wrong direction. Polygons are suppose to be
+# counter-clockwise (CCW). This routine returns a negative value for clockwise (CW) polygons.
+# C: geopolyArea
+func geopolyArea(p: GeoPoly): float {
+    var rArea = 0.0;
+    let n = p.nVertex();
+    for (ii in 0..n) {
+        let jj = if (ii == n - 1) { 0 } else { ii + 1 };
+        rArea += f32(f32(p.x(ii) - p.x(jj))            # (x0 - x1)
+                     * f32(p.y(ii) + p.y(jj)))         # (y0 + y1)
+                 * 0.5;
+    }
+    return rArea;
+}
+
+# Implementation of the geopoly_area(X) function.
+#
+# If the input is a well-formed Geopoly BLOB then return the area enclosed by the polygon. If the polygon circulates
+# clockwise instead of counterclockwise (as it should) then return the negative of the enclosed area. Otherwise return
+# NULL.
+# C: geopolyAreaFunc
+safe func geopolyAreaFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => { resultDouble(context, geopolyArea(p)); }
+        None => {}
+    }
+}
+
+# Implementation of the geopoly_ccw(X) function.
+#
+# If the rotation of polygon X is clockwise (incorrect) instead of counter-clockwise (the correct winding order
+# according to RFC7946) then reverse the order of the vertexes in polygon X.
+#
+# In other words, this routine returns a CCW polygon regardless of the winding order of its input.
+#
+# Use this routine to sanitize historical inputs that that sometimes contain polygons that wind in the wrong direction.
+# C: geopolyCcwFunc
+safe func geopolyCcwFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => {
+            if (geopolyArea(p) < 0.0) {
+                let pNew = GeoPoly();
+                let n = p.nVertex();
+                pNew.add(p.a[0], p.a[1]);
+                for (ii in 1..n) { pNew.add(p.a[(n - ii) * 2], p.a[(n - ii) * 2 + 1]); }
+                resultPoly(context, pNew);
+            } else {
+                resultPoly(context, p);
+            }
+        }
+        None => {}
+    }
+}
+
+const GEOPOLY_PI: float = 3.1415926535897932385;
+
+# Fast approximation for sine(X) for X between -0.5*pi and 2*pi
+# C: geopolySine
+func geopolySine(r0: float): float {
+    var r = r0;
+    if (r >= 1.5 * GEOPOLY_PI) { r -= 2.0 * GEOPOLY_PI; }
+    if (r >= 0.5 * GEOPOLY_PI) { return -geopolySine(r - GEOPOLY_PI); }
+    let r2 = r * r;
+    let r3 = r2 * r;
+    let r5 = r3 * r2;
+    return 0.9996949 * r - 0.1656700 * r3 + 0.0075134 * r5;
+}
+
+# Function:   geopoly_regular(X,Y,R,N)
+#
+# Construct a simple, convex, regular polygon centered at X, Y with circumradius R and with N sides.
+# C: geopolyRegularFunc
+safe func geopolyRegularFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let x = valueDouble(argv[0]);
+    let y = valueDouble(argv[1]);
+    let r = valueDouble(argv[2]);
+    var n = valueInt(argv[3]);
+    if (n < 3 || r <= 0.0) { return; }
+    if (n > 1000) { n = 1000; }
+    let p = GeoPoly();
+    for (i in 0..n) {
+        let rAngle = 2.0 * GEOPOLY_PI * (i as float) / (n as float);
+        p.add(bitsOfFloat(x - r * geopolySine(rAngle - 0.5 * GEOPOLY_PI)), bitsOfFloat(y + r * geopolySine(rAngle)));
+    }
+    resultPoly(context, p);
+}
+
+# The bounding box of a polygon as the bits of four coordinates: the smallest and the largest X, then those of Y.
+# C: geopolyBBox
+func polyBBox(p: GeoPoly): list[int] {
+    var a: list[int] = [p.a[0], p.a[0], p.a[1], p.a[1]];
+    for (ii in 2..p.a.len()) {
+        let k = (ii % 2) * 2;
+        let r = floatOfBits(p.a[ii]);
+        if (r < floatOfBits(a[k])) { a[k] = p.a[ii]; } else if (r > floatOfBits(a[k + 1])) { a[k + 1] = p.a[ii]; }
+    }
+    return a;
+}
+
+# The rectangle whose coordinates are those of a.
+# C: geopolyBBox (geopolyBboxFill)
+safe func bboxPoly(a: list[int]): GeoPoly {
+    let pOut = GeoPoly();
+    pOut.add(a[0], a[2]);
+    pOut.add(a[1], a[2]);
+    pOut.add(a[1], a[3]);
+    pOut.add(a[0], a[3]);
+    return pOut;
+}
+
+# The bounding box of polygon pPoly: a result code and four coordinates as in polyBBox, all zero if pPoly is not a
+# polygon.
+# C: geopolyBBox, with aCoord!=0
+pub safe func geopolyBBox(context: Option[Sqlite3Context], pPoly: MemCell): (int, list[int]) {
+    let (rc, oPoly) = geopolyFuncParam(context, pPoly);
+    match (oPoly) {
+        Some(p) => { return (SQLITE_OK, polyBBox(p)); }
+        None => { return (rc, [0, 0, 0, 0]); }
+    }
+}
+
+# Implementation of the geopoly_bbox(X) SQL function.
+# C: geopolyBBoxFunc
+safe func geopolyBBoxFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p) => { resultPoly(context, bboxPoly(polyBBox(p))); }
+        None => {}
+    }
+}
+
+# State vector for the geopoly_group_bbox() aggregate function.
+# C: struct GeoBBox
+class GeoBBox implements DataPtr {
+    pub var a: list[int];
+
+    pub new(a: list[int]) { this.a = a; }
+}
+
+# C: sizeof(GeoBBox)
+const SIZEOF_GEOBBOX: int = 20;
+
+# Implementation of the geopoly_group_bbox(X) aggregate SQL function.
+# C: geopolyBBoxStep
+safe func geopolyBBoxStep(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let (rc, a) = geopolyBBox(Some(context), argv[0]);
+    if (rc != SQLITE_OK) { return; }
+    match (aggregateObject(context, SIZEOF_GEOBBOX)) {
+        Some(p) => {
+            let pBBox = p as GeoBBox;
+            for (k in 0..4) {
+                let r = floatOfBits(a[k]);
+                let rOld = floatOfBits(pBBox.a[k]);
+                if (if (k % 2 == 0) { r < rOld } else { r > rOld }) { pBBox.a[k] = a[k]; }
+            }
+        }
+        None => { setAggregateObject(context, GeoBBox(a)); }
+    }
+}
+
+# C: geopolyBBoxFinal
+safe func geopolyBBoxFinal(context: Sqlite3Context): void {
+    match (aggregateObject(context, 0)) {
+        Some(p) => {
+            let pBBox = p as GeoBBox;
+            resultPoly(context, bboxPoly(pBBox.a));
+        }
+        None => {}
+    }
+}
+
+# Determine if point (x0,y0) is beneath line segment (x1,y1)->(x2,y2).
+# Returns:
+#
+#    +2  x0,y0 is on the line segement
+#
+#    +1  x0,y0 is beneath line segment
+#
+#    0   x0,y0 is not on or beneath the line segment or the line segment is vertical and x0,y0 is not on the line
+#    segment
+#
+# The left-most coordinate min(x1,x2) is not considered to be part of the line segment for the purposes of this
+# analysis.
+# C: pointBeneathLine
+func pointBeneathLine(x0: float, y0: float, x1: float, y1: float, x2: float, y2: float): int {
+    if (x0 == x1 && y0 == y1) { return 2; }
+    if (x1 < x2) {
+        if (x0 <= x1 || x0 > x2) { return 0; }
+    } else if (x1 > x2) {
+        if (x0 <= x2 || x0 > x1) { return 0; }
+    } else {
+        # Vertical line segment
+        if (x0 != x1) { return 0; }
+        if (y0 < y1 && y0 < y2) { return 0; }
+        if (y0 > y1 && y0 > y2) { return 0; }
+        return 2;
+    }
+    let y = y1 + (y2 - y1) * (x0 - x1) / (x2 - x1);
+    if (y0 == y) { return 2; }
+    return if (y0 < y) { 1 } else { 0 };
+}
+
+# SQL function:    geopoly_contains_point(P,X,Y)
+#
+# Return +2 if point X,Y is within polygon P.
+# Return +1 if point X,Y is on the polygon boundary.
+# Return 0 if point X,Y is outside the polygon
+# C: geopolyContainsPointFunc
+safe func geopolyContainsPointFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    match (polyOf(context, argv[0])) {
+        Some(p1) => {
+            let x0 = valueDouble(argv[1]);
+            let y0 = valueDouble(argv[2]);
+            let n = p1.nVertex();
+            var cnt = 0;
+            for (ii in 0..n) {
+                let jj = if (ii == n - 1) { 0 } else { ii + 1 };
+                let v = pointBeneathLine(x0, y0, p1.x(ii), p1.y(ii), p1.x(jj), p1.y(jj));
+                if (v == 2) {
+                    resultInt(context, 1);
+                    return;
+                }
+                cnt += v;
+            }
+            resultInt(context, if ((cnt & 1) == 0) { 0 } else { 2 });
+        }
+        None => {}
+    }
+}
+
+# Objects used by the overlap algorihm: all events and all segments of the two polygons. A list of events or segments is
+# linked by their indexes; -1 ends it.
+# C: struct GeoOverlap, struct GeoEvent, struct GeoSegment
+class GeoOverlap {
+    # The events
+    var ex: list[float] = [];             # X coordinate at which event occurs
+    var eType: list[int] = [];            # 0 for ADD, 1 for REMOVE
+    var eSeg: list[int] = [];             # The segment to be added or removed
+    var eNext: list[int] = [];            # Next event in the sorted list
+    # The segments
+    var C: list[float] = [];              # y = C*x + B
+    var B: list[float] = [];
+    var y: list[float] = [];              # Current y value
+    var y0: list[float] = [];             # Initial y value
+    var side: list[int] = [];             # 1 for p1, 2 for p2
+    var sNext: list[int] = [];            # Next segment in a list sorted by y
+
+    pub new() {}
+
+    modifier func addEvent(x: float, eType: int, iSeg: int): void {
+        this.ex.push(x);
+        this.eType.push(eType);
+        this.eSeg.push(iSeg);
+        this.eNext.push(-1);
+    }
+
+    # Add a single segment and its associated events.
+    # C: geopolyAddOneSegment
+    modifier func addOneSegment(xa: float, ya: float, xb: float, yb: float, side: int): void {
+        if (xa == xb) { return; }         # Ignore vertical segments
+        let bSwap = xa > xb;
+        let x0 = if (bSwap) { xb } else { xa };
+        let y0 = if (bSwap) { yb } else { ya };
+        let x1 = if (bSwap) { xa } else { xb };
+        let y1 = if (bSwap) { ya } else { yb };
+        let iSeg = this.C.len();
+        let c = f32(f32(y1 - y0) / f32(x1 - x0));
+        this.C.push(c);
+        this.B.push(y1 - x1 * c);
+        this.y.push(0.0);
+        this.y0.push(y0);
+        this.side.push(side);
+        this.sNext.push(-1);
+        this.addEvent(x0, 0, iSeg);
+        this.addEvent(x1, 1, iSeg);
+    }
+
+    # Insert all segments and events for polygon pPoly, which is on side side.
+    # C: geopolyAddSegments
+    pub modifier func addSegments(p: GeoPoly, side: int): void {
+        let n = p.nVertex();
+        for (i in 0..n) {
+            let j = if (i == n - 1) { 0 } else { i + 1 };
+            this.addOneSegment(p.x(i), p.y(i), p.x(j), p.y(j), side);
+        }
+    }
+
+    # Merge two lists of sorted events by X coordinate
+    # C: geopolyEventMerge
+    modifier func eventMerge(iLeft0: int, iRight0: int): int {
+        var iLeft = iLeft0;
+        var iRight = iRight0;
+        var iHead = -1;
+        var iLast = -1;
+        while (iRight >= 0 || iLeft >= 0) {
+            var iTake = iLeft;
+            if (iLeft < 0 || (iRight >= 0 && this.ex[iRight] <= this.ex[iLeft])) { iTake = iRight; }
+            if (iLast < 0) { iHead = iTake; } else { this.eNext[iLast] = iTake; }
+            if (iLeft < 0 || iRight < 0) { break; }     # The rest is linked already
+            iLast = iTake;
+            if (iTake == iRight) { iRight = this.eNext[iRight]; } else { iLeft = this.eNext[iLeft]; }
+        }
+        return iHead;
+    }
+
+    # Sort all events into a list.
+    # C: geopolySortEventsByX
+    pub modifier func sortEventsByX(): int {
+        var a: list[int] = [];
+        for (i in 0..this.ex.len()) {
+            var p = i;
+            this.eNext[p] = -1;
+            var j = 0;
+            while (j < a.len() && a[j] >= 0) {
+                p = this.eventMerge(a[j], p);
+                a[j] = -1;
+                j += 1;
+            }
+            if (j >= a.len()) { a.push(p); } else { a[j] = p; }
+        }
+        var p2 = -1;
+        for (x in a) { p2 = this.eventMerge(x, p2); }
+        return p2;
+    }
+
+    # Merge two lists of sorted segments by Y, and then by C.
+    # C: geopolySegmentMerge
+    modifier func segmentMerge(iLeft0: int, iRight0: int): int {
+        var iLeft = iLeft0;
+        var iRight = iRight0;
+        var iHead = -1;
+        var iLast = -1;
+        while (iRight >= 0 || iLeft >= 0) {
+            var iTake = iLeft;
+            if (iLeft < 0) {
+                iTake = iRight;
+            } else if (iRight >= 0) {
+                var r = this.y[iRight] - this.y[iLeft];
+                if (r == 0.0) { r = this.C[iRight] - this.C[iLeft]; }
+                if (r < 0.0) { iTake = iRight; }
+            }
+            if (iLast < 0) { iHead = iTake; } else { this.sNext[iLast] = iTake; }
+            if (iLeft < 0 || iRight < 0) { break; }     # The rest is linked already
+            iLast = iTake;
+            if (iTake == iRight) { iRight = this.sNext[iRight]; } else { iLeft = this.sNext[iLeft]; }
+        }
+        return iHead;
+    }
+
+    # Sort a list of segments in order of increasing Y and in the event of a tie, increasing C (slope).
+    # C: geopolySortSegmentsByYAndC
+    modifier func sortSegmentsByYAndC(iList0: int): int {
+        var iList = iList0;
+        var a: list[int] = [];
+        while (iList >= 0) {
+            var p = iList;
+            iList = this.sNext[iList];
+            this.sNext[p] = -1;
+            var i = 0;
+            while (i < a.len() && a[i] >= 0) {
+                p = this.segmentMerge(a[i], p);
+                a[i] = -1;
+                i += 1;
+            }
+            if (i >= a.len()) { a.push(p); } else { a[i] = p; }
+        }
+        var p2 = -1;
+        for (x in a) { p2 = this.segmentMerge(x, p2); }
+        return p2;
+    }
+
+    # Goes through the events: how the two polygons overlap.
+    # C: geopolyOverlap
+    pub modifier func overlap(): int {
+        var iEvent = this.sortEventsByX();
+        var rX = if (iEvent >= 0 && this.ex[iEvent] == 0.0) { -1.0 } else { 0.0 };
+        var needSort = false;
+        var iActive = -1;
+        var aOverlap: list[bool] = [false, false, false, false];
+        while (iEvent >= 0) {
+            if (this.ex[iEvent] != rX) {
+                var iPrev = -1;
+                var iMask = 0;
+                rX = this.ex[iEvent];
+                if (needSort) {
+                    iActive = this.sortSegmentsByYAndC(iActive);
+                    needSort = false;
+                }
+                var i = iActive;
+                while (i >= 0) {
+                    if (iPrev >= 0 && this.y[iPrev] != this.y[i]) { aOverlap[iMask] = true; }
+                    iMask = iMask ^ this.side[i];
+                    iPrev = i;
+                    i = this.sNext[i];
+                }
+                iPrev = -1;
+                i = iActive;
+                while (i >= 0) {
+                    let y = this.C[i] * rX + this.B[i];
+                    this.y[i] = y;
+                    if (iPrev >= 0) {
+                        if (this.y[iPrev] > y && this.side[iPrev] != this.side[i]) { return 1; }
+                        if (this.y[iPrev] != y) { aOverlap[iMask] = true; }
+                    }
+                    iMask = iMask ^ this.side[i];
+                    iPrev = i;
+                    i = this.sNext[i];
+                }
+            }
+            let iSeg = this.eSeg[iEvent];
+            if (this.eType[iEvent] == 0) {
+                # Add a segment
+                this.y[iSeg] = this.y0[iSeg];
+                this.sNext[iSeg] = iActive;
+                iActive = iSeg;
+                needSort = true;
+            } else if (iActive == iSeg) {
+                # Remove a segment
+                iActive = this.sNext[iSeg];
+            } else {
+                var k = iActive;
+                while (k >= 0) {
+                    if (this.sNext[k] == iSeg) {
+                        this.sNext[k] = this.sNext[iSeg];
+                        break;
+                    }
+                    k = this.sNext[k];
+                }
+            }
+            iEvent = this.eNext[iEvent];
+        }
+        if (!aOverlap[3]) { return 0; }
+        if (aOverlap[1] && !aOverlap[2]) { return 3; }
+        if (!aOverlap[1] && aOverlap[2]) { return 2; }
+        return if (!aOverlap[1] && !aOverlap[2]) { 4 } else { 1 };
+    }
+}
+
+# Determine the overlap between two polygons
+# C: geopolyOverlap
+safe func geopolyOverlap(p1: GeoPoly, p2: GeoPoly): int {
+    let p = GeoOverlap();
+    p.addSegments(p1, 1);
+    p.addSegments(p2, 2);
+    return p.overlap();
+}
+
+# How the polygons that are arguments 0 and 1 of a function overlap, -1 if one of them is no polygon.
+safe func overlapOfArgs(context: Sqlite3Context, argv: list[MemCell]): int {
+    let o1 = polyOf(context, argv[0]);
+    let o2 = polyOf(context, argv[1]);
+    if (o1 == None || o2 == None) { return -1; }
+    return geopolyOverlap(o1.unwrap(), o2.unwrap());
+}
+
+# SQL function:    geopoly_within(P1,P2)
+#
+# Return +2 if P1 and P2 are the same polygon
+# Return +1 if P2 is contained within P1
+# Return 0 if any part of P2 is on the outside of P1
+# C: geopolyWithinFunc
+safe func geopolyWithinFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let x = overlapOfArgs(context, argv);
+    if (x >= 0) { resultInt(context, if (x == 2) { 1 } else if (x == 4) { 2 } else { 0 }); }
+}
+
+# SQL function:    geopoly_overlap(P1,P2)
+#
+# Determine whether or not P1 and P2 overlap. Return value:
+#
+#   0     The two polygons are disjoint
+#   1     They overlap
+#   2     P1 is completely contained within P2
+#   3     P2 is completely contained within P1
+#   4     P1 and P2 are the same polygon
+#   NULL  Either P1 or P2 or both are not valid polygons
+# C: geopolyOverlapFunc
+safe func geopolyOverlapFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let x = overlapOfArgs(context, argv);
+    if (x >= 0) { resultInt(context, x); }
+}
+
+# Enable or disable debugging output
+# C: geopolyDebugFunc
+safe func geopolyDebugFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+}
+
+# The names of the implementations that geopoly's xFindFunction gives (decision 0012).
+pub const GEOPOLY_OVERLAP_FUNC: string = "geopolyOverlapFunc";
+pub const GEOPOLY_WITHIN_FUNC: string = "geopolyWithinFunc";
+
+# Registers the implementations that xFindFunction gives. Not in C, where it gives their addresses.
+pub safe func registerGeopolyOverloads(): void {
+    registerStep(GEOPOLY_OVERLAP_FUNC, geopolyOverlapFunc);
+    registerStep(GEOPOLY_WITHIN_FUNC, geopolyWithinFunc);
+}
+
+# Creates the function zName. bPure says that it is deterministic and innocuous.
+safe func addFunc(db: Sqlite3, zName: string, nArg: int, bPure: bool,
+                  xFunc: fn(Sqlite3Context, int, list[MemCell]): void): int {
+    let f = FunctionImpl();
+    f.setFunc(xFunc);
+    let enc = SQLITE_UTF8 | (if (bPure) { SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS } else { SQLITE_DIRECTONLY });
+    let z = textBytes(zName);
+    return createFunction(db, z, nArg, enc, f);
+}
+
+# Registers the functions of geopoly.
+# C: sqlite3_geopoly_init
+pub safe func geopolyFuncsInit(db: Sqlite3): int {
+    var rc = addFunc(db, "geopoly_area", 1, true, geopolyAreaFunc);
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_blob", 1, true, geopolyBlobFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_json", 1, true, geopolyJsonFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_svg", -1, true, geopolySvgFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_within", 2, true, geopolyWithinFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_contains_point", 3, true, geopolyContainsPointFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_overlap", 2, true, geopolyOverlapFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_debug", 1, false, geopolyDebugFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_bbox", 1, true, geopolyBBoxFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_xform", 7, true, geopolyXformFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_regular", 4, true, geopolyRegularFunc); }
+    if (rc == SQLITE_OK) { rc = addFunc(db, "geopoly_ccw", 1, true, geopolyCcwFunc); }
+    if (rc == SQLITE_OK) {
+        let f = FunctionImpl();
+        f.setStep(geopolyBBoxStep);
+        f.setFinal(geopolyBBoxFinal);
+        let enc = SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS;
+        rc = createFunction(db, textBytes("geopoly_group_bbox"), 1, enc, f);
+    }
+    return rc;
+}

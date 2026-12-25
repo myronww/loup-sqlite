@@ -45,7 +45,8 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `shell/` | shell.c; the program is `apps/sqlite3` | E30 |
 | `api/` | main.c, table.c, vdbeblob.c, backup.c, the automatic extensions of loadext.c, sqlite3_serialize (memdb.c), the run of OP_Vacuum (vacuum.c), and the idiomatic Loup API | E22, E24 |
 | `ext/fts5/` | fts5.c, and its generated tables (`scripts/gen-fts5.py`; decision 0018) | E25 |
-| `ext/rtree/`, `ext/session/`, ... | the other extensions | E26 to E29 |
+| `ext/rtree/` | rtree.c and geopoly.c (decision 0019) | E27 |
+| `ext/fts3/`, `ext/session/`, ... | the other extensions | E26, E28, E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the
@@ -140,7 +141,8 @@ as `edits b: ByteBuf`, and the caller says so: `put4(edits: page, off, v)`. Read
 The native build counts references and does not look for circles, so what C frees explicitly the port must also let go of:
 
 - **Break a circle where C frees the object.** `parseObjectReset` cuts the back pointers of the syntax tree (`Window`,
-  `AggInfo`, compound `SELECT`s, which the parse lists in `aWindow`, `aAggInfo` and `aCompound`), `vdbeDelete` and
+  `AggInfo`, compound `SELECT`s, which the parse lists in `aWindow`, `aAggInfo` and `aCompound`; a copy of a `SELECT` for
+  the schema has none), `btreeClose` lets go of page 1 and of the busy handler, `vdbeDelete` and
   `frameDelete` empty the `Vdbe` and its frames, and the page cache drops a page's extra object. A new pointer to a parent
   needs such a place.
 - **Name a list, an `Option` of one, or a tuple before using it.** The compiler of Loup 1.36.1 forgets to release many of
@@ -162,6 +164,10 @@ The native build counts references and does not look for circles, so what C free
 | A tuple or an `Option` of a list from a function in a variable (`gInit(db)`) | An object that the function fills (`HookResult`) |
 | An `Option` or a list from a method of an interface (ask B20) | A class instance, or an object that it fills |
 | Anything that holds a class of our own named `Mem` (ask B21) | Another name: `MemCell` |
+| `o.m(a)`, where `a` is a list parameter of the function itself and `m` a method of an interface (ask B22) | `let b = a; o.m(b);` |
+| `func() { .. a .. }`, a closure that uses a list parameter of the function itself (ask B22) | `let b = a;` first, and `b` in the closure |
+| `o.m(z)`, where a method `m` of any other class has other parameters (ask B22) | A name of its own; `scripts/check-method-names.py` finds them |
+| `var w: C;` without a value, set in each branch of an `if` (ask B19) | The value first, then `let w = C(v);` |
 
 `scripts/leak-check.py` finds both kinds: it runs each of its statements thousands of times in the native shell. Add a
 statement for a feature it does not reach, and find the place with `valgrind --leak-check=full`.

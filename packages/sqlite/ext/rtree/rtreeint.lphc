@@ -1,0 +1,554 @@
+@mode(host.native)
+
+# Port of the first part of rtree.c (SQLite 3.46.0 amalgamation): the objects of the r-tree module, and the nodes of
+# the tree: reading and writing them, and their cells.
+#
+# DATABASE FORMAT OF R-TREE TABLES
+#
+# The data structure for a single virtual r-tree table is stored in three native SQLite tables declared as follows. In
+# each case, the '%' character in the table name is replaced with the user-supplied name of the r-tree table.
+#
+#   CREATE TABLE %_node(nodeno INTEGER PRIMARY KEY, data BLOB)
+#   CREATE TABLE %_parent(nodeno INTEGER PRIMARY KEY, parentnode INTEGER)
+#   CREATE TABLE %_rowid(rowid INTEGER PRIMARY KEY, nodeno INTEGER, ...)
+#
+# The data for each node of the r-tree structure is stored in the %_node table. For each node that is not the root node
+# of the r-tree, there is an entry in the %_parent table associating the node with its parent. And for each row of data
+# in the table, there is an entry in the %_rowid table that maps from the entries rowid to the id of the node that it
+# is stored on. If the r-tree contains auxiliary columns, those are stored on the end of the %_rowid table.
+#
+# The root node of an r-tree always exists, even if the r-tree table is empty. The nodeno of the root node is always 1.
+# All other nodes in the table must be the same size as the root node. The content of each node is formatted as
+# follows:
+#
+#   1. If the node is the root node (node 1), then the first 2 bytes of the node contain the tree depth as a big-endian
+#      integer. For non-root nodes, the first 2 bytes are left unused.
+#
+#   2. The next 2 bytes contain the number of entries currently stored in the node.
+#
+#   3. The remainder of the node contains the node entries. Each entry consists of a single 8-byte integer followed by
+#      an even number of 4-byte coordinates. For leaf nodes the integer is the rowid of a record. For internal nodes it
+#      is the node number of a child page.
+#
+# A coordinate is kept as its 32 bits, as in C's union RtreeCoord: dcoord() gives its value. Left out are
+# SQLITE_RTREE_INT_ONLY and what is for SQLITE_DEBUG (Rtree.bCorrupt).
+
+from sqlite.api.blob import (Incrblob, blobBytes, blobClose, blobOpen, blobRead, blobReopen);
+from sqlite.api.connection import (lastInsertRowid);
+from sqlite.consts import (SQLITE_CORRUPT_VTAB, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.util.bytes import (ByteBuf, fill, get2, get4, getBE, move, put2, put4, putBE, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+
+# The rtree may have between 1 and RTREE_MAX_DIMENSIONS dimensions.
+pub const RTREE_MAX_DIMENSIONS: int = 5;
+
+# Maximum number of auxiliary columns
+pub const RTREE_MAX_AUX_COLUMN: int = 100;
+
+# Size of hash table Rtree.aHash. This hash table is not expected to ever contain very many entries, so a fixed number
+# of buckets is used.
+const HASHSIZE: int = 97;
+
+# The xBestIndex method of this virtual table requires an estimate of the number of rows in the virtual table to
+# calculate the costs of various strategies. If possible, this estimate is loaded from the sqlite_stat1 table (with
+# RTREE_MIN_ROWEST as a hard-coded minimum). Otherwise, if no sqlite_stat1 entry is available, use
+# RTREE_DEFAULT_ROWEST.
+pub const RTREE_DEFAULT_ROWEST: int = 1048576;
+pub const RTREE_MIN_ROWEST: int = 100;
+
+# Possible values for Rtree.eCoordType:
+pub const RTREE_COORD_REAL32: int = 0;
+pub const RTREE_COORD_INT32: int = 1;
+
+pub const RTREE_MAXCELLS: int = 51;
+
+# The smallest possible node-size is (512-64)==448 bytes. And the largest supported cell size is 48 bytes (8 byte rowid
+# + ten 4 byte coordinates). Therefore all non-root nodes must contain at least 3 entries. Since 3^40 is greater than
+# 2^64, an r-tree structure always has a depth of 40 or less.
+pub const RTREE_MAX_DEPTH: int = 40;
+
+# The largest number of cells that a node can have for a search to go through it: RtreeSearchPoint.iCell is a byte in C.
+# A node that rtree wrote has at most RTREE_MAXCELLS.
+const RTREE_MAX_SEARCH_CELLS: int = 255;
+
+# An rtree virtual-table object. The methods are those of RtreeTable (sqlite.ext.rtree.rtree).
+# C: struct Rtree
+pub class Rtree {
+    pub var db: Sqlite3;                  # Host database connection
+    pub var iNodeSize: int = 0;           # Size in bytes of each node in the node table
+    pub var nDim: int = 0;                # Number of dimensions
+    pub var nDim2: int = 0;               # Twice the number of dimensions
+    pub var eCoordType: int;              # RTREE_COORD_REAL32 or RTREE_COORD_INT32
+    pub var nBytesPerCell: int = 0;       # Bytes consumed per cell
+    pub var inWrTrans: bool = false;      # True if inside write transaction
+    pub var nAux: int = 0;                # # of auxiliary columns in %_rowid
+    pub var nAuxNotNull: int = 0;         # Number of initial not-null aux columns
+    pub var iDepth: int = 0;              # Current depth of the r-tree structure
+    pub var zDb: list[uint8];             # Name of database containing r-tree table
+    pub var zName: list[uint8];           # Name of r-tree table
+    pub var zNodeName: list[uint8];       # Name of the %_node table
+    pub var nBusy: int = 1;               # Current number of users of this structure
+    pub var nRowEst: int = 0;             # Estimated number of rows in this table
+    pub var nCursor: int = 0;             # Number of open cursors
+    pub var nNodeRef: int = 0;            # Number RtreeNodes with positive nRef
+    pub var zReadAuxSql: list[uint8] = [];   # SQL for statement to read aux data
+
+    # List of nodes removed during a CondenseTree operation. List is linked together via the pointer normally used for
+    # hash chains - RtreeNode.pNext. RtreeNode.iNode stores the depth of the sub-tree headed by the node (leaf nodes
+    # have RtreeNode.iNode==0).
+    pub var pDeleted: Option[RtreeNode] = None;
+
+    # Blob I/O on xxx_node
+    pub var pNodeBlob: Option[Incrblob] = None;
+
+    # Statements to read/write/delete a record from xxx_node
+    pub var pWriteNode: Option[Vdbe] = None;
+    pub var pDeleteNode: Option[Vdbe] = None;
+
+    # Statements to read/write/delete a record from xxx_rowid
+    pub var pReadRowid: Option[Vdbe] = None;
+    pub var pWriteRowid: Option[Vdbe] = None;
+    pub var pDeleteRowid: Option[Vdbe] = None;
+
+    # Statements to read/write/delete a record from xxx_parent
+    pub var pReadParent: Option[Vdbe] = None;
+    pub var pWriteParent: Option[Vdbe] = None;
+    pub var pDeleteParent: Option[Vdbe] = None;
+
+    # Statement for writing to the "aux:" fields, if there are any
+    pub var pWriteAux: Option[Vdbe] = None;
+
+    pub var aHash: list[Option[RtreeNode]] = [];   # Hash table of in-memory nodes.
+
+    pub new(db: Sqlite3, zDb: list[uint8], zName: list[uint8], eCoordType: int) {
+        this.db = db;
+        this.zDb = zDb;
+        this.zName = zName;
+        this.zNodeName = zName + textBytes("_node");
+        this.eCoordType = eCoordType;
+        for (i in 0..HASHSIZE) { this.aHash.push(None); }
+    }
+
+    # The minimum number of cells allowed for a node is a third of the maximum. In Gutman's notation:
+    #
+    #     m = M/3
+    #
+    # If an R*-tree "Reinsert" operation is required, the same number of cells are removed from the overfull node and
+    # reinserted into the tree.
+    # C: RTREE_MINCELLS
+    pub func minCells(): int { return this.maxCells() / 3; }
+
+    # The number of cells that a node has room for.
+    pub func maxCells(): int { return (this.iNodeSize - 4) / this.nBytesPerCell; }
+}
+
+# An rtree structure node.
+# C: struct RtreeNode
+pub class RtreeNode {
+    pub var pParent: Option[RtreeNode];   # Parent node
+    pub var iNode: int;                   # The node number
+    pub var nRef: int = 1;                # Number of references to this node
+    pub var isDirty: bool;                # True if the node needs to be written to disk
+    pub var zData: ByteBuf;               # Content of the node, as should be on disk
+    pub var pNext: Option[RtreeNode] = None;   # Next node in this hash collision chain
+
+    pub new(pParent: Option[RtreeNode], iNode: int, isDirty: bool, zData: ByteBuf) {
+        this.pParent = pParent;
+        this.iNode = iNode;
+        this.isDirty = isDirty;
+        this.zData = zData;
+    }
+
+    # Return the number of cells in a node
+    # C: NCELL
+    pub func nCell(): int { return get2(this.zData, 2); }
+}
+
+# A single cell from a node, deserialized
+# C: struct RtreeCell
+pub class RtreeCell {
+    pub var iRowid: int = 0;              # Node or entry ID
+    pub var aCoord: list[int] = [];       # Bounding box coordinates: the 32 bits of each
+
+    pub new() {
+        for (i in 0..RTREE_MAX_DIMENSIONS * 2) { this.aCoord.push(0); }
+    }
+
+    # C: memcpy(this, p, sizeof(RtreeCell))
+    pub modifier func setTo(p: RtreeCell): void {
+        this.iRowid = p.iRowid;
+        for (i in 0..RTREE_MAX_DIMENSIONS * 2) { this.aCoord[i] = p.aCoord[i]; }
+    }
+}
+
+@unsafe("float bits: IEEE 754 binary32 layout")
+func float32OfBits(b: uint32): float32 { return reinterpret[uint32, float32](b); }
+
+@unsafe("float bits: IEEE 754 binary32 layout")
+func bitsOfFloat32(f: float32): uint32 { return reinterpret[float32, uint32](f); }
+
+# The value of the 32-bit float whose bits are b.
+# C: RtreeCoord.f
+pub func floatOfBits(b: int): float { return float32OfBits(b as uint32) as float; }
+
+# The bits of r as a 32-bit float.
+pub func bitsOfFloat(r: float): int { return bitsOfFloat32(r as float32) as int; }
+
+# The value of the 32-bit signed integer whose bits are b.
+# C: RtreeCoord.i
+pub func intOfBits(b: int): int { return if (b >= 0x80000000) { b - 0x100000000 } else { b }; }
+
+# The value of a coordinate whose bits are b.
+# C: DCOORD, RTREE_DECODE_COORD
+pub func dcoord(eCoordType: int, b: int): float {
+    return if (eCoordType == RTREE_COORD_REAL32) { floatOfBits(b) } else { intOfBits(b) as float };
+}
+
+# C: readInt64
+pub func readInt64(b: ByteBuf, off: int): int { return getBE(b, off, 8) as wrapping int64 as int; }
+
+# C: writeInt64
+func writeInt64(edits b: ByteBuf, off: int, v: int): void { putBE(edits: b, off, 8, v as wrapping uint64 as uint64); }
+
+# The formatted text. An error, which only a text longer than SQLITE_MAX_LENGTH gives, makes it empty.
+# C: sqlite3_mprintf
+pub safe func rtreeMprintf(zFmt: string, args: list[PrintfArg]): list[uint8] {
+    match (mprintf(zFmt, args)) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+# Increment the reference count of node p.
+# C: nodeReference
+pub safe func nodeReference(p0: Option[RtreeNode]): void {
+    match (p0) {
+        Some(p1) => {
+            let p = p1;
+            p.nRef += 1;
+        }
+        None => {}
+    }
+}
+
+# Clear the content of node p (set all bytes to 0x00).
+# C: nodeZero
+pub safe func nodeZero(pRtree: Rtree, p0: RtreeNode): void {
+    let p = p0;
+    fill(edits: p.zData, 2, pRtree.iNodeSize - 2, 0);
+    p.isDirty = true;
+}
+
+# Given a node number iNode, return the corresponding key to use in the Rtree.aHash table.
+# C: nodeHash
+func nodeHash(iNode: int): int { return (iNode & 0xffffffff) % HASHSIZE; }
+
+# Search the node hash table for node iNode. If found, return a pointer to it. Otherwise, return 0.
+# C: nodeHashLookup
+pub func nodeHashLookup(pRtree: Rtree, iNode: int): Option[RtreeNode] {
+    var p = pRtree.aHash[nodeHash(iNode)];
+    while (true) {
+        match (p) {
+            Some(pNode) => {
+                if (pNode.iNode == iNode) { return p; }
+                p = pNode.pNext;
+            }
+            None => { return None; }
+        }
+    }
+}
+
+# Add node pNode to the node hash table.
+# C: nodeHashInsert
+safe func nodeHashInsert(pRtree0: Rtree, pNode0: RtreeNode): void {
+    let pRtree = pRtree0;
+    let pNode = pNode0;
+    let iHash = nodeHash(pNode.iNode);
+    pNode.pNext = pRtree.aHash[iHash];
+    pRtree.aHash[iHash] = Some(pNode);
+}
+
+# Remove node pNode from the node hash table.
+# C: nodeHashDelete
+pub safe func nodeHashDelete(pRtree0: Rtree, pNode0: RtreeNode): void {
+    let pRtree = pRtree0;
+    let pNode = pNode0;
+    if (pNode.iNode == 0) { return; }
+    let iHash = nodeHash(pNode.iNode);
+    var pPrev: Option[RtreeNode] = None;
+    var pp = pRtree.aHash[iHash];
+    while (true) {
+        match (pp) {
+            Some(p) => {
+                if (p == pNode) { break; }
+                pPrev = pp;
+                pp = p.pNext;
+            }
+            None => { return; }           # C: assert(*pp)
+        }
+    }
+    let pAfter = pNode.pNext;
+    pNode.pNext = None;
+    match (pPrev) {
+        Some(p0) => {
+            let p = p0;
+            p.pNext = pAfter;
+        }
+        None => { pRtree.aHash[iHash] = pAfter; }
+    }
+}
+
+# Allocate and return new r-tree node. Initially, (RtreeNode.iNode==0), indicating that node has not yet been assigned
+# a node number. It is assigned a node number when nodeWrite() is called to write the node contents out to the database.
+# C: nodeNew
+pub safe func nodeNew(pRtree0: Rtree, pParent: Option[RtreeNode]): RtreeNode {
+    let pRtree = pRtree0;
+    let pNode = RtreeNode(pParent, 0, true, ByteBuf(pRtree.iNodeSize));
+    pRtree.nNodeRef += 1;
+    nodeReference(pParent);
+    return pNode;
+}
+
+# Clear the Rtree.pNodeBlob object
+# C: nodeBlobReset
+pub safe func nodeBlobReset(pRtree0: Rtree): void {
+    let pRtree = pRtree0;
+    if (pRtree.pNodeBlob == None) { return; }
+    let pBlob = pRtree.pNodeBlob;
+    pRtree.pNodeBlob = None;
+    blobClose(pBlob);
+}
+
+# Obtain a reference to an r-tree node: node number iNode, whose parent is pParent if that is not None. The node, or
+# None and an error code.
+# C: nodeAcquire
+pub safe func nodeAcquire(pRtree0: Rtree, iNode: int, pParent: Option[RtreeNode]): (int, Option[RtreeNode]) {
+    let pRtree = pRtree0;
+    var rc = SQLITE_OK;
+
+    # Check if the requested node is already in the hash table. If so, increase its reference count and return it.
+    match (nodeHashLookup(pRtree, iNode)) {
+        Some(pNode0) => {
+            let pNode = pNode0;
+            if (pParent != None && !sameNode(pParent, pNode.pParent)) { return (SQLITE_CORRUPT_VTAB, None); }
+            pNode.nRef += 1;
+            return (SQLITE_OK, Some(pNode));
+        }
+        None => {}
+    }
+
+    match (pRtree.pNodeBlob) {
+        Some(pBlob) => {
+            pRtree.pNodeBlob = None;
+            rc = blobReopen(pBlob, iNode);
+            pRtree.pNodeBlob = Some(pBlob);
+            if (rc != SQLITE_OK) {
+                nodeBlobReset(pRtree);
+                if (rc == SQLITE_NOMEM) { return (SQLITE_NOMEM, None); }
+            }
+        }
+        None => {}
+    }
+    if (pRtree.pNodeBlob == None) {
+        let oDb = Some(pRtree.zDb);
+        let (rcO, pBlob) = blobOpen(pRtree.db, oDb, pRtree.zNodeName, textBytes("data"), iNode, false);
+        rc = rcO;
+        pRtree.pNodeBlob = pBlob;
+    }
+    # If unable to open an sqlite3_blob on the desired row, that can only be because the shadow tables hold erroneous
+    # data.
+    if (rc == SQLITE_ERROR) { rc = SQLITE_CORRUPT_VTAB; }
+    if (rc != SQLITE_OK) {
+        nodeBlobReset(pRtree);
+        return (rc, None);
+    }
+    let pBlob2 = pRtree.pNodeBlob.unwrap();
+    if (pRtree.iNodeSize != blobBytes(pBlob2)) { return (SQLITE_CORRUPT_VTAB, None); }
+    let pNode = RtreeNode(pParent, iNode, false, ByteBuf(pRtree.iNodeSize));
+    rc = blobRead(pBlob2, pNode.zData, 0, pRtree.iNodeSize, 0);
+
+    # If the root node was just loaded, set pRtree.iDepth to the height of the r-tree structure. A height of zero means
+    # all data is stored on the root node. A height of one means the children of the root node are the leaves, and so
+    # on. If the depth as specified on the root node is greater than RTREE_MAX_DEPTH, the r-tree structure must be
+    # corrupt.
+    if (rc == SQLITE_OK && iNode == 1) {
+        pRtree.iDepth = get2(pNode.zData, 0);
+        if (pRtree.iDepth > RTREE_MAX_DEPTH) { rc = SQLITE_CORRUPT_VTAB; }
+    }
+
+    # If no error has occurred so far, check if the "number of entries" field on the node is too large. If so, set the
+    # return code to SQLITE_CORRUPT_VTAB.
+    if (rc == SQLITE_OK) {
+        let nCell = pNode.nCell();
+        if (nCell > pRtree.maxCells() || nCell > RTREE_MAX_SEARCH_CELLS) { rc = SQLITE_CORRUPT_VTAB; }
+    }
+
+    if (rc != SQLITE_OK) {
+        nodeBlobReset(pRtree);
+        return (rc, None);
+    }
+    pRtree.nNodeRef += 1;
+    nodeReference(pParent);
+    nodeHashInsert(pRtree, pNode);
+    return (SQLITE_OK, Some(pNode));
+}
+
+# True if a and b are the same node, or none (C compares the pointers).
+pub func sameNode(a: Option[RtreeNode], b: Option[RtreeNode]): bool {
+    match (a) {
+        Some(x) => {
+            match (b) {
+                Some(y) => { return x == y; }
+                None => { return false; }
+            }
+        }
+        None => { return b == None; }
+    }
+}
+
+# Overwrite cell iCell of node pNode with the contents of pCell.
+# C: nodeOverwriteCell
+pub safe func nodeOverwriteCell(pRtree: Rtree, pNode0: RtreeNode, pCell: RtreeCell, iCell: int): void {
+    let pNode = pNode0;
+    var p = 4 + pRtree.nBytesPerCell * iCell;
+    writeInt64(edits: pNode.zData, p, pCell.iRowid);
+    p += 8;
+    for (ii in 0..pRtree.nDim2) {
+        put4(edits: pNode.zData, p, pCell.aCoord[ii]);
+        p += 4;
+    }
+    pNode.isDirty = true;
+}
+
+# Remove the cell with index iCell from node pNode.
+# C: nodeDeleteCell
+pub safe func nodeDeleteCell(pRtree: Rtree, pNode0: RtreeNode, iCell: int): void {
+    let pNode = pNode0;
+    let iDst = 4 + pRtree.nBytesPerCell * iCell;
+    let nCell = pNode.nCell();
+    move(edits: pNode.zData, iDst, iDst + pRtree.nBytesPerCell, (nCell - iCell - 1) * pRtree.nBytesPerCell);
+    put2(edits: pNode.zData, 2, nCell - 1);
+    pNode.isDirty = true;
+}
+
+# Insert the contents of cell pCell into node pNode. True if there is not enough free space in pNode.
+# C: nodeInsertCell
+pub safe func nodeInsertCell(pRtree: Rtree, pNode0: RtreeNode, pCell: RtreeCell): bool {
+    let pNode = pNode0;
+    let nMaxCell = pRtree.maxCells();     # Maximum number of cells for pNode
+    let nCell = pNode.nCell();            # Current number of cells in pNode
+    if (nCell < nMaxCell) {
+        nodeOverwriteCell(pRtree, pNode, pCell, nCell);
+        put2(edits: pNode.zData, 2, nCell + 1);
+        pNode.isDirty = true;
+    }
+    return nCell == nMaxCell;
+}
+
+# If the node is dirty, write it out to the database.
+# C: nodeWrite
+pub safe func nodeWrite(pRtree: Rtree, pNode0: RtreeNode): int {
+    let pNode = pNode0;
+    if (!pNode.isDirty) { return SQLITE_OK; }
+    let p = pRtree.pWriteNode.unwrap();
+    if (pNode.iNode != 0) { bindInt64(p, 1, pNode.iNode); } else { bindNull(p, 1); }
+    let oData = Some(pNode.zData);
+    bindBlob64(p, 2, oData, 0, pRtree.iNodeSize, xdelStatic());
+    step(p);
+    pNode.isDirty = false;
+    let rc = reset(pRtree.pWriteNode);
+    bindNull(p, 2);
+    if (pNode.iNode == 0 && rc == SQLITE_OK) {
+        pNode.iNode = lastInsertRowid(pRtree.db);
+        nodeHashInsert(pRtree, pNode);
+    }
+    return rc;
+}
+
+# Release a reference to a node. If the node is dirty and the reference count drops to zero, the node data is written
+# to the database.
+# C: nodeRelease
+pub safe func nodeRelease(pRtree0: Rtree, p0: Option[RtreeNode]): int {
+    let pRtree = pRtree0;
+    var rc = SQLITE_OK;
+    match (p0) {
+        Some(p1) => {
+            let pNode = p1;
+            pNode.nRef -= 1;
+            if (pNode.nRef == 0) {
+                pRtree.nNodeRef -= 1;
+                if (pNode.iNode == 1) { pRtree.iDepth = -1; }
+                if (pNode.pParent != None) { rc = nodeRelease(pRtree, pNode.pParent); }
+                if (rc == SQLITE_OK) { rc = nodeWrite(pRtree, pNode); }
+                nodeHashDelete(pRtree, pNode);
+                pNode.pParent = None;
+            }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Return the 64-bit integer value associated with cell iCell of node pNode. If pNode is a leaf node, this is a rowid. If
+# it is an internal node, then the 64-bit integer is a child page number.
+# C: nodeGetRowid
+pub func nodeGetRowid(pRtree: Rtree, pNode: RtreeNode, iCell: int): int {
+    return readInt64(pNode.zData, 4 + pRtree.nBytesPerCell * iCell);
+}
+
+# Return the bits of coordinate iCoord from cell iCell in node pNode.
+# C: nodeGetCoord
+pub func nodeGetCoord(pRtree: Rtree, pNode: RtreeNode, iCell: int, iCoord: int): int {
+    return get4(pNode.zData, 12 + pRtree.nBytesPerCell * iCell + 4 * iCoord);
+}
+
+# Deserialize cell iCell of node pNode. Populate pCell with the results.
+# C: nodeGetCell
+pub safe func nodeGetCell(pRtree: Rtree, pNode: RtreeNode, iCell: int, pCell0: RtreeCell): void {
+    let pCell = pCell0;
+    let iData = 4 + pRtree.nBytesPerCell * iCell;
+    pCell.iRowid = readInt64(pNode.zData, iData);
+    for (ii in 0..pRtree.nDim2) { pCell.aCoord[ii] = get4(pNode.zData, iData + 8 + 4 * ii); }
+}
+
+# Increment the r-tree reference count.
+# C: rtreeReference
+pub safe func rtreeReference(pRtree0: Rtree): void {
+    let pRtree = pRtree0;
+    pRtree.nBusy += 1;
+}
+
+# Decrement the r-tree reference count. When the reference count reaches zero the structure is deleted.
+# C: rtreeRelease
+pub safe func rtreeRelease(pRtree0: Rtree): void {
+    let pRtree = pRtree0;
+    pRtree.nBusy -= 1;
+    if (pRtree.nBusy != 0) { return; }
+    pRtree.inWrTrans = false;
+    nodeBlobReset(pRtree);
+    finalize(pRtree.pWriteNode);
+    finalize(pRtree.pDeleteNode);
+    finalize(pRtree.pReadRowid);
+    finalize(pRtree.pWriteRowid);
+    finalize(pRtree.pDeleteRowid);
+    finalize(pRtree.pReadParent);
+    finalize(pRtree.pWriteParent);
+    finalize(pRtree.pDeleteParent);
+    finalize(pRtree.pWriteAux);
+    pRtree.pWriteNode = None;
+    pRtree.pDeleteNode = None;
+    pRtree.pReadRowid = None;
+    pRtree.pWriteRowid = None;
+    pRtree.pDeleteRowid = None;
+    pRtree.pReadParent = None;
+    pRtree.pWriteParent = None;
+    pRtree.pDeleteParent = None;
+    pRtree.pWriteAux = None;
+    pRtree.aHash = [];
+    pRtree.pDeleted = None;
+}

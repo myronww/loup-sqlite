@@ -1,0 +1,314 @@
+@mode(host.native)
+
+# Port of the integrity check of rtree.c (SQLite 3.46.0 amalgamation), behind the function rtreecheck() and the
+# xIntegrity method.
+#
+# The integrity-check verifies the following:
+#
+#   1. For each cell in the r-tree structure (%_node table), that:
+#
+#       a) for each dimension, (coord1 <= coord2).
+#
+#       b) unless the cell is on the root node, that the cell is bounded by the parent cell on the parent node.
+#
+#       c) for leaf nodes, that there is an entry in the %_rowid table corresponding to the cell's rowid value that
+#          points to the correct node.
+#
+#       d) for cells on non-leaf nodes, that there is an entry in the %_parent table mapping from the cell's child node
+#          to the node that it resides on.
+#
+#   2. That there are the same number of entries in the %_rowid table as there are leaf cells in the r-tree structure,
+#      and that there is a leaf cell that corresponds to each entry in the %_rowid table.
+#
+#   3. That there are the same number of entries in the %_parent table as there are non-leaf cells in the r-tree
+#      structure, and that there is a non-leaf cell that corresponds to each entry in the %_parent table.
+
+from sqlite.compile.prepare import (PrepareOut, prepareV2);
+from sqlite.consts import (SQLITE_CORRUPT, SQLITE_DONE, SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rtree.rtreeint import (RTREE_COORD_INT32, RTREE_COORD_REAL32, RTREE_MAX_DEPTH, dcoord, readInt64,
+                                       rtreeMprintf);
+from sqlite.util.bytes import (ByteBuf, fromList, get2, get4, textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnBlob, columnBytes, columnCount, columnInt64, columnType);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+const RTREE_CHECK_MAX_ERROR: int = 100;
+
+# Context object passed between the various routines that make up the implementation of integrity-check function
+# rtreecheck().
+# C: struct RtreeCheck
+class RtreeCheck {
+    var db: Sqlite3;                      # Database handle
+    pub var aName: list[PrintfArg] = [];  # Names of the database and of the rtree table  (C: zDb, zTab)
+    pub var eCoordType: int = RTREE_COORD_REAL32;       # RTREE_COORD_INT32 for rtree_i32 table  (C: bInt)
+    pub var nDim: int = 0;                # Number of dimensions for this rtree tbl
+    var pGetNode: Option[Vdbe] = None;    # Statement used to retrieve nodes
+    var aCheckMapping: list[Option[Vdbe]] = [];         # Statements to query %_parent/%_rowid
+    pub var nLeaf: int = 0;               # Number of leaf cells in table
+    pub var nNonLeaf: int = 0;            # Number of non-leaf cells in table
+    pub var rc: int = SQLITE_OK;          # Return code
+    pub var zReport: Option[list[uint8]] = None;        # Message to report
+    var nErr: int = 0;                    # Number of lines in zReport
+
+    pub new(db: Sqlite3, zDb: Option[list[uint8]], zTab: Option[list[uint8]]) {
+        this.db = db;
+        this.aName.push(textArg(zDb));
+        this.aName.push(textArg(zTab));
+        this.aCheckMapping.push(None);
+        this.aCheckMapping.push(None);
+    }
+
+    # Reset SQL statement pStmt. If the reset() call returns an error, and this.rc==SQLITE_OK, set this.rc to the error
+    # code.
+    # C: rtreeCheckReset
+    safe modifier func resetStmt(pStmt: Option[Vdbe]): void {
+        let rc = reset(pStmt);
+        if (this.rc == SQLITE_OK) { this.rc = rc; }
+    }
+
+    # This function formats the string and attempts to compile it as an SQL statement.
+    #
+    # If successful, the new SQL statement is returned. Otherwise, None is returned and an error code left in this.rc.
+    # C: rtreeCheckPrepare
+    safe modifier func prepare(zFmt: string, args: list[PrintfArg]): Option[Vdbe] {
+        if (this.rc != SQLITE_OK) { return None; }
+        let pOut = PrepareOut();
+        let zText = rtreeMprintf(zFmt, args);
+        let z = fromList(zText);
+        this.rc = prepareV2(this.db, z, 0, z.len(), pOut);
+        return pOut.pStmt;
+    }
+
+    # This function formats the string and appends it to the report being accumuated in this.zReport.
+    # C: rtreeCheckAppendMsg
+    safe modifier func appendMsg(zFmt: string, args: list[PrintfArg]): void {
+        if (this.rc != SQLITE_OK || this.nErr >= RTREE_CHECK_MAX_ERROR) { return; }
+        let z = rtreeMprintf(zFmt, args);
+        match (this.zReport) {
+            Some(zOld) => { this.zReport = Some(zOld + textBytes("\n") + z); }
+            None => { this.zReport = Some(z); }
+        }
+        this.nErr += 1;
+    }
+
+    # This function is a no-op if there is already an error code stored in this.rc. None is returned in this case.
+    #
+    # Otherwise, the contents of rtree table node iNode are loaded from the database and returned. Or, if an error does
+    # occur, None is returned and an error code left in this.rc.
+    #
+    # A node without data is SQLITE_NOMEM, as in C, where sqlite3_malloc64(0) returns NULL.
+    # C: rtreeCheckGetNode
+    safe modifier func getNode(iNode: int): Option[ByteBuf] {
+        var pRet: Option[ByteBuf] = None;
+        if (this.rc == SQLITE_OK && this.pGetNode == None) {
+            this.pGetNode = this.prepare("SELECT data FROM %Q.'%q_node' WHERE nodeno=?", this.aName);
+        }
+        if (this.rc == SQLITE_OK) {
+            let p = this.pGetNode.unwrap();
+            bindInt64(p, 1, iNode);
+            if (step(p) == SQLITE_ROW) {
+                # The size first: it is the one that has a text in UTF-16 converted to UTF-8.
+                let nNode = columnBytes(p, 0);
+                match (columnBlob(p, 0)) {
+                    Some(z) => {
+                        if (nNode > 0) {
+                            let pNode = fromList(z);
+                            pRet = Some(pNode);
+                        }
+                    }
+                    None => {}
+                }
+                if (pRet == None) { this.rc = SQLITE_NOMEM; }
+            }
+            this.resetStmt(this.pGetNode);
+            if (this.rc == SQLITE_OK && pRet == None) {
+                this.appendMsg("Node %lld missing from database", [PrintfArg.Int(iNode)]);
+            }
+        }
+        return pRet;
+    }
+
+    # This function is used to check that the %_parent (if bLeaf==0) or %_rowid (if bLeaf==1) table contains a
+    # specified entry. The schemas of the two tables are:
+    #
+    #   CREATE TABLE %_parent(nodeno INTEGER PRIMARY KEY, parentnode INTEGER)
+    #   CREATE TABLE %_rowid(rowid INTEGER PRIMARY KEY, nodeno INTEGER, ...)
+    #
+    # In both cases, this function checks that there exists an entry with IPK value iKey and the second column set to
+    # iVal.
+    # C: rtreeCheckMapping
+    safe modifier func checkMapping(bLeaf: int, iKey: int, iVal: int): void {
+        let zName = textBytes(if (bLeaf != 0) { "%_rowid" } else { "%_parent" });
+        let zTbl = PrintfArg.Text(zName);
+        if (this.aCheckMapping[bLeaf] == None) {
+            let zSql = if (bLeaf != 0) { "SELECT nodeno FROM %Q.'%q_rowid' WHERE rowid=?1" }
+                       else { "SELECT parentnode FROM %Q.'%q_parent' WHERE nodeno=?1" };
+            this.aCheckMapping[bLeaf] = this.prepare(zSql, this.aName);
+        }
+        if (this.rc != SQLITE_OK) { return; }
+
+        let pStmt = this.aCheckMapping[bLeaf].unwrap();
+        bindInt64(pStmt, 1, iKey);
+        let rc = step(pStmt);
+        let argK = PrintfArg.Int(iKey);
+        let argV = PrintfArg.Int(iVal);
+        if (rc == SQLITE_DONE) {
+            this.appendMsg("Mapping (%lld -> %lld) missing from %s table", [argK, argV, zTbl]);
+        } else if (rc == SQLITE_ROW) {
+            let ii = columnInt64(pStmt, 0);
+            if (ii != iVal) {
+                this.appendMsg("Found (%lld -> %lld) in %s table, expected (%lld -> %lld)",
+                               [argK, PrintfArg.Int(ii), zTbl, argK, argV]);
+            }
+        }
+        this.resetStmt(this.aCheckMapping[bLeaf]);
+    }
+
+    # The coordinates at iCell of a are those of a cell on an rtree page. This function checks that the coordinates are
+    # internally consistent (no x1>x2 conditions) and adds an error message to the report if they are not.
+    #
+    # Additionally, if aParent is not None, then the coordinates at iParent of it are those on the parent page that
+    # bound the page containing the cell. In this case it is also verified that the two sets of coordinates are
+    # mutually consistent and an error message added to the report if they are not.
+    # C: rtreeCheckCellCoord
+    safe modifier func checkCellCoord(iNode: int, iCell: int, a: ByteBuf, iOff: int, aParent: Option[ByteBuf],
+                                      iParent: int): void {
+        let e = this.eCoordType;
+        for (i in 0..this.nDim) {
+            let args = [PrintfArg.Int(i), PrintfArg.Int(iCell), PrintfArg.Int(iNode)];
+            let c1 = dcoord(e, get4(a, iOff + 8 * i));
+            let c2 = dcoord(e, get4(a, iOff + 8 * i + 4));
+            if (c1 > c2) { this.appendMsg("Dimension %d of cell %d on node %lld is corrupt", args); }
+            match (aParent) {
+                Some(p) => {
+                    let p1 = dcoord(e, get4(p, iParent + 8 * i));
+                    let p2 = dcoord(e, get4(p, iParent + 8 * i + 4));
+                    if (c1 < p1 || c2 > p2) {
+                        this.appendMsg("Dimension %d of cell %d on node %lld is corrupt relative to parent", args);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    # Run rtreecheck() checks on node iNode, which is at depth iDepth within the r-tree structure. The coordinates at
+    # iParent of aParent are those that bound node iNode on the parent node, None for the root node.
+    #
+    # If any problems are discovered, an error message is appended to the report.
+    # C: rtreeCheckNode
+    pub safe modifier func checkNode(iDepth0: int, aParent: Option[ByteBuf], iParent: int, iNode: int): void {
+        let oNode = this.getNode(iNode);
+        if (oNode == None) { return; }
+        let aNode = oNode.unwrap();
+        let nNode = aNode.len();
+        let argNode = PrintfArg.Int(iNode);
+        let argSize = PrintfArg.Int(nNode);
+        var iDepth = iDepth0;
+        if (nNode < 4) {
+            this.appendMsg("Node %lld is too small (%d bytes)", [argNode, argSize]);
+            return;
+        }
+        if (aParent == None) {
+            iDepth = get2(aNode, 0);
+            if (iDepth > RTREE_MAX_DEPTH) {
+                this.appendMsg("Rtree depth out of range (%d)", [PrintfArg.Int(iDepth)]);
+                return;
+            }
+        }
+        let nCell = get2(aNode, 2);
+        let nByte = 8 + this.nDim * 2 * 4;
+        if (4 + nCell * nByte > nNode) {
+            this.appendMsg("Node %lld is too small for cell count of %d (%d bytes)",
+                           [argNode, PrintfArg.Int(nCell), argSize]);
+            return;
+        }
+        for (i in 0..nCell) {
+            let iCell = 4 + i * nByte;
+            let iVal = readInt64(aNode, iCell);
+            this.checkCellCoord(iNode, i, aNode, iCell + 8, aParent, iParent);
+            if (iDepth > 0) {
+                this.checkMapping(0, iVal, iNode);
+                this.checkNode(iDepth - 1, oNode, iCell + 8, iVal);
+                this.nNonLeaf += 1;
+            } else {
+                this.checkMapping(1, iVal, iNode);
+                this.nLeaf += 1;
+            }
+        }
+    }
+
+    # The first argument to this function must be either "_rowid" or "_parent". This function checks that the number of
+    # entries in the %_rowid or %_parent table is exactly nExpect. If not, it adds an error message to the report.
+    # C: rtreeCheckCount
+    pub safe modifier func checkCount(zTbl: string, nExpect: int): void {
+        let zName = textBytes(zTbl);
+        let argT = PrintfArg.Text(zName);
+        let args = [this.aName[0], this.aName[1], argT];
+        let pOpt = this.prepare("SELECT count(*) FROM %Q.'%q%s'", args);
+        match (pOpt) {
+            Some(pCount) => {
+                if (step(pCount) == SQLITE_ROW) {
+                    let nActual = columnInt64(pCount, 0);
+                    if (nActual != nExpect) {
+                        this.appendMsg("Wrong number of entries in %%%s table - expected %lld, actual %lld",
+                                       [argT, PrintfArg.Int(nExpect), PrintfArg.Int(nActual)]);
+                    }
+                }
+                this.rc = finalize(pOpt);
+            }
+            None => {}
+        }
+    }
+
+    # Finalize SQL statements used by the integrity-check
+    # C: rtreeCheckTable
+    pub safe modifier func close(): void {
+        finalize(this.pGetNode);
+        finalize(this.aCheckMapping[0]);
+        finalize(this.aCheckMapping[1]);
+    }
+}
+
+# This function does the bulk of the work for the rtree integrity-check. It is called by rtreecheck(), which is the SQL
+# function implementation. Returns a result code and the text of the report.
+# C: rtreeCheckTable
+pub safe func rtreeCheckTable(db: Sqlite3, zDb: Option[list[uint8]],
+                              zTab: Option[list[uint8]]): (int, Option[list[uint8]]) {
+    let check = RtreeCheck(db, zDb, zTab);     # Common context for various routines
+    var nAux = 0;                              # Number of extra columns.
+
+    # Find the number of auxiliary columns
+    let pStmt = check.prepare("SELECT * FROM %Q.'%q_rowid'", check.aName);
+    if (pStmt != None) {
+        nAux = columnCount(pStmt) - 2;
+        finalize(pStmt);
+    } else if (check.rc != SQLITE_NOMEM) {
+        check.rc = SQLITE_OK;
+    }
+
+    # Find number of dimensions in the rtree table.
+    let pStmt2 = check.prepare("SELECT * FROM %Q.%Q", check.aName);
+    if (pStmt2 != None) {
+        let p = pStmt2.unwrap();
+        check.nDim = (columnCount(pStmt2) - 1 - nAux) / 2;
+        if (check.nDim < 1) {
+            check.appendMsg("Schema corrupt or not an rtree", []);
+        } else if (step(p) == SQLITE_ROW) {
+            if (columnType(p, 1) == SQLITE_INTEGER) { check.eCoordType = RTREE_COORD_INT32; }
+        }
+        let rc = finalize(pStmt2);
+        if (rc != SQLITE_CORRUPT) { check.rc = rc; }
+    }
+
+    # Do the actual integrity-check
+    if (check.nDim >= 1) {
+        if (check.rc == SQLITE_OK) { check.checkNode(0, None, 0, 1); }
+        check.checkCount("_rowid", check.nLeaf);
+        check.checkCount("_parent", check.nNonLeaf);
+    }
+    check.close();
+    return (check.rc, check.zReport);
+}

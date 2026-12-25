@@ -1,0 +1,403 @@
+@mode(host.native)
+
+# Port of the virtual table module "geopoly" of geopoly.c (SQLite 3.46.0 amalgamation): an r-tree with the bounding
+# boxes of polygons, whose first auxiliary column, _shape, is the polygon.
+
+from sqlite.compile.objects import (Sqlite3Module, Sqlite3Vtab);
+from sqlite.compile.prepare import (errMsg);
+from sqlite.compile.vtab import (declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_FUNCTION,
+                           SQLITE_INDEX_SCAN_UNIQUE, SQLITE_LIMIT_LENGTH, SQLITE_LOCKED_VTAB, SQLITE_NOMEM,
+                           SQLITE_NULL, SQLITE_OK, SQLITE_TEXT, SQLITE_VTAB_CONSTRAINT_SUPPORT, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rtree.geopoly import (GEOPOLY_OVERLAP_FUNC, GEOPOLY_WITHIN_FUNC, geopolyBBox, geopolyFuncParam);
+from sqlite.ext.rtree.query import (RtreeConstraint, RtreeCursor, RTREE_GE, RTREE_LE);
+from sqlite.ext.rtree.rtreeint import (Rtree, RtreeCell, RTREE_COORD_REAL32, floatOfBits, rtreeReference,
+                                       rtreeRelease);
+from sqlite.ext.rtree.table import (RtreeTable, getNodeSize, newRtreeModule, rtreeCheckRowid, rtreeShadowName,
+                                    rtreeSqlInit);
+from sqlite.ext.rtree.tree import (insertBelow, rtreeDeleteRowid, rtreeNewRowid);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg, strNew);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob, bindInt64, bindNull, bindValue, valueInt64, valueNochange, vtabNochange);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabCursorMethods, VtabCursorOut,
+                                 VtabFuncOut, VtabModule, VtabOut, newVtab);
+from sqlite.vdbe.vdbemem import (MemCell, valueType);
+
+# A table of the module geopoly. What it does not define here it has from rtree, as in C.
+# C: geopolyModule
+class GeopolyTable : RtreeTable {
+    pub new(pRtree: Rtree) { super(pRtree); }
+
+    # C: rtreeOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        this.pRtree.nCursor += 1;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, GeopolyCursorMethods(RtreeCursor(this.pRtree))));
+        return SQLITE_OK;
+    }
+
+    # Rtree virtual table module xBestIndex method. There are three table scan strategies to choose from (in order from
+    # most to least desirable):
+    #
+    #   idxNum     idxStr        Strategy
+    #   ------------------------------------------------
+    #     1        "rowid"       Direct lookup by rowid.
+    #     2        "rtree"       R-tree overlap query using geopoly_overlap()
+    #     3        "rtree"       R-tree within query using geopoly_within()
+    #     4        "fullscan"    full-table scan.
+    #   ------------------------------------------------
+    # C: geopolyBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pInfo0: IndexInfo): int {
+        let pIdxInfo = pInfo0;
+        var iRowidTerm = -1;
+        var iFuncTerm = -1;
+        var idxNum = 0;
+
+        for (ii in 0..pIdxInfo.aConstraint.len()) {
+            let p = pIdxInfo.aConstraint[ii];
+            if (!p.usable) { continue; }
+            if (p.iColumn < 0 && p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                iRowidTerm = ii;
+                break;
+            }
+            if (p.iColumn == 0 && p.op >= SQLITE_INDEX_CONSTRAINT_FUNCTION) {
+                # p.op==SQLITE_INDEX_CONSTRAINT_FUNCTION for geopoly_overlap()
+                # p.op==(SQLITE_INDEX_CONTRAINT_FUNCTION+1) for geopoly_within().
+                # See findFunction()
+                iFuncTerm = ii;
+                idxNum = p.op - SQLITE_INDEX_CONSTRAINT_FUNCTION + 2;
+            }
+        }
+
+        if (iRowidTerm >= 0) {
+            pIdxInfo.idxNum = 1;
+            let zIdx = textBytes("rowid");
+            pIdxInfo.idxStr = Some(zIdx);
+            let pUsage = pIdxInfo.aConstraintUsage[iRowidTerm];
+            pUsage.argvIndex = 1;
+            pUsage.omit = true;
+            pIdxInfo.estimatedCost = 30.0;
+            pIdxInfo.estimatedRows = 1;
+            pIdxInfo.idxFlags = SQLITE_INDEX_SCAN_UNIQUE;
+            return SQLITE_OK;
+        }
+        if (iFuncTerm >= 0) {
+            pIdxInfo.idxNum = idxNum;
+            let zIdx = textBytes("rtree");
+            pIdxInfo.idxStr = Some(zIdx);
+            let pUsage2 = pIdxInfo.aConstraintUsage[iFuncTerm];
+            pUsage2.argvIndex = 1;
+            pUsage2.omit = false;
+            pIdxInfo.estimatedCost = 300.0;
+            pIdxInfo.estimatedRows = 10;
+            return SQLITE_OK;
+        }
+        pIdxInfo.idxNum = 4;
+        let zIdx = textBytes("fullscan");
+        pIdxInfo.idxStr = Some(zIdx);
+        pIdxInfo.estimatedCost = 3000000.0;
+        pIdxInfo.estimatedRows = 100000;
+        return SQLITE_OK;
+    }
+
+    # The xUpdate method for GEOPOLY module virtual tables.
+    #
+    # For DELETE:
+    #
+    #     argv[0] = the rowid to be deleted
+    #
+    # For INSERT:
+    #
+    #     argv[0] = SQL NULL
+    #     argv[1] = rowid to insert, or an SQL NULL to select automatically
+    #     argv[2] = _shape column
+    #     argv[3] = first application-defined column....
+    #
+    # For UPDATE:
+    #
+    #     argv[0] = rowid to modify.  Never NULL
+    #     argv[1] = rowid after the change.  Never NULL
+    #     argv[2] = new value for _shape
+    #     argv[3] = new value for first application-defined column....
+    # C: geopolyUpdate
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nData: int, aData: list[MemCell],
+                                           pRowid: IntOut): int {
+        let pRtree = this.pRtree;
+
+        # Unable to write to the btree while another cursor is reading from it, since the write might do a rebalance
+        # which would disrupt the read cursor.
+        if (pRtree.nNodeRef != 0) { return SQLITE_LOCKED_VTAB; }
+        rtreeReference(pRtree);
+        let rc = this.updateShape(pVtab, nData, aData, pRowid);
+        rtreeRelease(pRtree);
+        return rc;
+    }
+
+    # C: geopolyUpdate
+    safe modifier func updateShape(pVtab0: Sqlite3Vtab, nData: int, aData: list[MemCell], pRowid0: IntOut): int {
+        let pVtab = pVtab0;
+        let pRowid = pRowid0;
+        let pRtree = this.pRtree;
+        var rc = SQLITE_OK;
+        let cell = RtreeCell();                                              # New cell to insert if nData>1
+        let oldRowidValid = valueType(aData[0]) != SQLITE_NULL;              # True if oldRowid is valid
+        let oldRowid = if (oldRowidValid) { valueInt64(aData[0]) } else { 0 };
+        let newRowidValid = nData > 1 && valueType(aData[1]) != SQLITE_NULL; # True if newRowid is valid
+        let newRowid = if (newRowidValid) { valueInt64(aData[1]) } else { 0 };
+        var coordChange = false;                                             # Change in coordinates
+        cell.iRowid = newRowid;
+
+        if (nData > 1                                # not a DELETE
+            && (!oldRowidValid                       # INSERT
+                || !valueNochange(aData[2])          # UPDATE _shape
+                || oldRowid != newRowid)) {          # Rowid change
+            let (rcB, aCoord) = geopolyBBox(None, aData[2]);
+            if (rcB != SQLITE_OK) {
+                if (rcB == SQLITE_ERROR) {
+                    let zErr = textBytes("_shape does not contain a valid polygon");
+                    pVtab.zErrMsg = Some(zErr);
+                }
+                return rcB;
+            }
+            for (k in 0..4) { cell.aCoord[k] = aCoord[k]; }
+            coordChange = true;
+
+            # If a rowid value was supplied, check if it is already present in the table. If so, the constraint has
+            # failed.
+            if (newRowidValid && (!oldRowidValid || oldRowid != newRowid)) {
+                rc = rtreeCheckRowid(pVtab, pRtree, cell.iRowid).0;
+            }
+        }
+
+        # If aData[0] is not an SQL NULL value, it is the rowid of a record to delete from the r-tree table. The
+        # following block does just that.
+        if (rc == SQLITE_OK && (nData == 1 || (coordChange && oldRowidValid))) {
+            rc = rtreeDeleteRowid(pRtree, oldRowid);
+        }
+
+        # If the aData[] array contains more than one element, elements (aData[2]..aData[argc-1]) contain a new record
+        # to insert into the r-tree structure.
+        if (rc == SQLITE_OK && nData > 1 && coordChange) {
+            # Insert the new record into the r-tree
+            if (!newRowidValid) {
+                let (rcN, iNew) = rtreeNewRowid(pRtree);
+                rc = rcN;
+                cell.iRowid = iNew;
+            }
+            pRowid.v = cell.iRowid;
+            if (rc == SQLITE_OK) { rc = insertBelow(pRtree, cell, 0); }
+        }
+
+        # Change the data
+        if (rc == SQLITE_OK && nData > 1) {
+            let pUp = pRtree.pWriteAux.unwrap();
+            var nChange = 0;
+            bindInt64(pUp, 1, cell.iRowid);
+            if (valueNochange(aData[2])) {
+                bindNull(pUp, 2);
+            } else {
+                var bBound = false;
+                if (valueType(aData[2]) == SQLITE_TEXT) {
+                    let (rcP, oPoly) = geopolyFuncParam(None, aData[2]);
+                    match (oPoly) {
+                        Some(p) => {
+                            if (rcP == SQLITE_OK) {
+                                bindBlob(pUp, 2, p.toBlob());
+                                bBound = true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if (!bBound) { bindValue(pUp, 2, aData[2]); }
+                nChange = 1;
+            }
+            for (jj in 1..nData - 2) {
+                nChange += 1;
+                bindValue(pUp, jj + 2, aData[jj + 2]);
+            }
+            if (nChange != 0) {
+                step(pUp);
+                rc = reset(pRtree.pWriteAux);
+            }
+        }
+        return rc;
+    }
+
+    # Report that geopoly_overlap() is an overloaded function suitable for use in xBestIndex.
+    # C: geopolyFindFunction
+    pub override safe modifier func findFunction(pVtab: Sqlite3Vtab, nArg: int, zName: list[uint8],
+                                                 pOut0: VtabFuncOut): int {
+        let pOut = pOut0;
+        if (strICmp(zName, textBytes("geopoly_overlap")) == 0) {
+            pOut.xFunc = GEOPOLY_OVERLAP_FUNC;
+            return SQLITE_INDEX_CONSTRAINT_FUNCTION;
+        }
+        if (strICmp(zName, textBytes("geopoly_within")) == 0) {
+            pOut.xFunc = GEOPOLY_WITHIN_FUNC;
+            return SQLITE_INDEX_CONSTRAINT_FUNCTION + 1;
+        }
+        return 0;
+    }
+}
+
+# Sets up the constraints of cursor pCsr that find the bounding boxes for polygon pPoly.
+# C: geopolyFilter
+safe func setupBBox(pCsr0: RtreeCursor, idxNum: int, pPoly: MemCell): int {
+    let pCsr = pCsr0;
+    let (rc, bbox) = geopolyBBox(None, pPoly);
+    if (rc != SQLITE_OK) { return rc; }
+    let mnX = floatOfBits(bbox[0]);
+    let mxX = floatOfBits(bbox[1]);
+    let mnY = floatOfBits(bbox[2]);
+    let mxY = floatOfBits(bbox[3]);
+    if (idxNum == 2) {
+        # Overlap query
+        pCsr.aConstraint = [RtreeConstraint(RTREE_LE, 0, mxX), RtreeConstraint(RTREE_GE, 1, mnX),
+                            RtreeConstraint(RTREE_LE, 2, mxY), RtreeConstraint(RTREE_GE, 3, mnY)];
+    } else {
+        # Within query
+        pCsr.aConstraint = [RtreeConstraint(RTREE_GE, 0, mnX), RtreeConstraint(RTREE_LE, 1, mxX),
+                            RtreeConstraint(RTREE_GE, 2, mnY), RtreeConstraint(RTREE_LE, 3, mxY)];
+    }
+    return SQLITE_OK;
+}
+
+# The methods of a cursor.
+# C: geopolyModule
+class GeopolyCursorMethods implements VtabCursorMethods {
+    var pCsr: RtreeCursor;
+
+    pub new(pCsr: RtreeCursor) { this.pCsr = pCsr; }
+
+    # C: rtreeClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int { return this.pCsr.close(); }
+
+    # GEOPOLY virtual table module xFilter method.
+    #
+    # Query plans:
+    #
+    #      1         rowid lookup
+    #      2         search for objects overlapping the same bounding box that contains polygon argv[0]
+    #      3         search for objects overlapping the same bounding box that contains polygon argv[0]
+    #      4         full table scan
+    # C: geopolyFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[MemCell]): int {
+        # Special case - lookup by rowid.
+        if (idxNum == 1) { return this.pCsr.filterRowid(valueInt64(argv[0]), true); }
+        # Normal case - r-tree scan. Set up the RtreeCursor.aConstraint array with the configured constraints.
+        let apArg = argv;
+        return this.pCsr.filterScan(func(p: RtreeCursor): int {
+            return if (idxNum <= 3) { setupBBox(p, idxNum, apArg[0]) } else { SQLITE_OK };
+        });
+    }
+
+    # C: rtreeNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int { return this.pCsr.next(); }
+
+    # C: rtreeEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int { return if (this.pCsr.atEOF) { 1 } else { 0 }; }
+
+    # C: geopolyColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        return this.pCsr.geopolyColumn(ctx, i, vtabNochange(ctx));
+    }
+
+    # C: rtreeRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        let (rc, iRowid) = this.pCsr.rowid();
+        if (rc == SQLITE_OK) { pRowid.v = iRowid; }
+        return rc;
+    }
+}
+
+# The module geopoly.
+# C: geopolyModule
+class GeopolyModule implements VtabModule {
+    pub new() {}
+
+    # GEOPOLY virtual table module xCreate method.
+    # C: geopolyCreate
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(db, azArg, pOut, true);
+    }
+
+    # GEOPOLY virtual table module xConnect method.
+    # C: geopolyConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(db, azArg, pOut, false);
+    }
+
+    # C: rtreeShadowName
+    pub func shadowName(zName: list[uint8]): int { return rtreeShadowName(zName); }
+
+    # This function is the implementation of both the xConnect and xCreate methods of the geopoly virtual table.
+    #
+    #   argv[0]   -> module name
+    #   argv[1]   -> database name
+    #   argv[2]   -> table name
+    #   argv[...] -> column names...
+    # C: geopolyInit
+    safe modifier func initTable(db: Sqlite3, argv: list[list[uint8]], pOut0: VtabOut, isCreate: bool): int {
+        let pOut = pOut0;
+        vtabConfig(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+        vtabConfig(db, SQLITE_VTAB_INNOCUOUS, 0);
+
+        let pRtree = Rtree(db, argv[1], argv[2], RTREE_COORD_REAL32);
+        pRtree.nDim = 2;
+        pRtree.nDim2 = 4;
+        pRtree.nBytesPerCell = 8 + pRtree.nDim2 * 4;
+
+        # Create/Connect to the underlying relational database schema. If that is successful, call declareVtab() to
+        # configure the r-tree table schema.
+        let pSql = strNew(db.aLimit[SQLITE_LIMIT_LENGTH]);
+        pSql.appendf("CREATE TABLE x(_shape", []);
+        pRtree.nAux = 1;                  # Add one for _shape
+        pRtree.nAuxNotNull = 1;           # The _shape column is always not-null
+        for (ii in 3..argv.len()) {
+            pRtree.nAux += 1;
+            pSql.appendf(",%s", [PrintfArg.Text(argv[ii])]);
+        }
+        pSql.appendf(");", []);
+        var rc = SQLITE_NOMEM;
+        match (pSql.finish()) {
+            Some(zSql) => {
+                rc = declareVtab(db, zSql);
+                if (rc != SQLITE_OK) {
+                    let zErr = errMsg(db);
+                    pOut.zErr = Some(zErr);
+                }
+            }
+            None => {}
+        }
+
+        # Figure out the node size to use.
+        if (rc == SQLITE_OK) { rc = getNodeSize(db, pRtree, isCreate, pOut); }
+        if (rc == SQLITE_OK) {
+            rc = rtreeSqlInit(pRtree, db, isCreate);
+            if (rc != SQLITE_OK) {
+                let zErr = errMsg(db);
+                pOut.zErr = Some(zErr);
+            }
+        }
+        if (rc != SQLITE_OK) {
+            rtreeRelease(pRtree);
+            return rc;
+        }
+        pOut.pVtab = Some(newVtab(GeopolyTable(pRtree)));
+        return SQLITE_OK;
+    }
+}
+
+# C: geopolyModule
+pub safe func geopolyModule(): Sqlite3Module {
+    let m = newRtreeModule(GeopolyModule(), 3);
+    m.hasFindFunction = true;
+    return m;
+}

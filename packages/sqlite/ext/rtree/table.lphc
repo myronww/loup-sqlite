@@ -1,0 +1,847 @@
+@mode(host.native)
+
+# Port of the virtual table modules "rtree" and "rtree_i32" of rtree.c (SQLite 3.46.0 amalgamation): the methods of
+# their tables and cursors. The module "geopoly" is made of the same parts (sqlite.ext.rtree.geotable).
+
+from sqlite.api.connection import (ColumnMetadata, tableColumnMetadata);
+from sqlite.compile.objects import (Sqlite3Module, Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, errMsg, exec, prepareV2, prepareV3);
+from sqlite.compile.vtab import (declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_CORRUPT_VTAB, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ,
+                           SQLITE_INDEX_CONSTRAINT_GE, SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE,
+                           SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_SCAN_UNIQUE,
+                           SQLITE_LIMIT_LENGTH, SQLITE_LOCKED_VTAB, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
+                           SQLITE_PREPARE_NO_VTAB, SQLITE_PREPARE_PERSISTENT, SQLITE_REPLACE, SQLITE_ROW,
+                           SQLITE_VTAB_CONSTRAINT_SUPPORT, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rtree.check import (rtreeCheckTable);
+from sqlite.ext.rtree.query import (RtreeCursor, RTREE_EQ, RTREE_GE, RTREE_GT, RTREE_LE, RTREE_LT, RTREE_MATCH,
+                                    rtreeFilter);
+from sqlite.ext.rtree.rtreeint import (Rtree, RtreeCell, RTREE_COORD_INT32, RTREE_COORD_REAL32, RTREE_DEFAULT_ROWEST,
+                                       RTREE_MAX_AUX_COLUMN, RTREE_MAX_DIMENSIONS, RTREE_MAXCELLS, RTREE_MIN_ROWEST,
+                                       bitsOfFloat, floatOfBits, nodeBlobReset, rtreeMprintf, rtreeReference,
+                                       rtreeRelease);
+from sqlite.ext.rtree.tree import (insertBelow, rtreeDeleteRowid, rtreeNewRowid);
+from sqlite.os.os import (IntOut);
+from sqlite.parse.tokenize import (getToken);
+from sqlite.util.bytes import (fromList, fromSlice, textBytes);
+from sqlite.util.printf import (PrintfArg, strNew, textArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindValue, columnInt, columnInt64, columnName, valueDouble, valueInt,
+                                 valueInt64);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (MemCell, valueType);
+from sqlite.vtab.vtab import (vtabOnConflict);
+
+# Rounding constants for float->double conversion.
+const RNDTOWARDS: float = 1.0 - 1.0 / 8388608.0;   # Round towards zero
+const RNDAWAY: float = 1.0 + 1.0 / 8388608.0;      # Round away from zero
+
+# The number of bytes that rtreeBestIndex has for idxStr: two for each constraint.
+const SIZEOF_IDXSTR: int = RTREE_MAX_DIMENSIONS * 8;
+
+# C: azSql in rtreeSqlInit
+const AZ_SQL: list[string] = [
+    # Write the xxx_node table
+    "INSERT OR REPLACE INTO '%q'.'%q_node' VALUES(?1, ?2)",
+    "DELETE FROM '%q'.'%q_node' WHERE nodeno = ?1",
+
+    # Read and write the xxx_rowid table
+    "SELECT nodeno FROM '%q'.'%q_rowid' WHERE rowid = ?1",
+    "INSERT OR REPLACE INTO '%q'.'%q_rowid' VALUES(?1, ?2)",
+    "DELETE FROM '%q'.'%q_rowid' WHERE rowid = ?1",
+
+    # Read and write the xxx_parent table
+    "SELECT parentnode FROM '%q'.'%q_parent' WHERE nodeno = ?1",
+    "INSERT OR REPLACE INTO '%q'.'%q_parent' VALUES(?1, ?2)",
+    "DELETE FROM '%q'.'%q_parent' WHERE nodeno = ?1"
+];
+
+func noRow(azCol: list[Option[list[uint8]]], azName: list[list[uint8]]): int {
+    return 0;
+}
+
+# The name of the database and of the table, n times over, as arguments of a format.
+func namesOf(pRtree: Rtree, n: int): list[PrintfArg] {
+    var a: list[PrintfArg] = [];
+    for (i in 0..n) {
+        a.push(PrintfArg.Text(pRtree.zDb));
+        a.push(PrintfArg.Text(pRtree.zName));
+    }
+    return a;
+}
+
+# Convert an sqlite3_value into the bits of a coordinate while taking care to round toward negative or positive,
+# respectively.
+# C: rtreeValueDown
+safe func rtreeValueDown(v: MemCell): int {
+    let d = valueDouble(v);
+    let f = bitsOfFloat(d);
+    if (floatOfBits(f) > d) { return bitsOfFloat(d * (if (d < 0.0) { RNDAWAY } else { RNDTOWARDS })); }
+    return f;
+}
+
+# C: rtreeValueUp
+safe func rtreeValueUp(v: MemCell): int {
+    let d = valueDouble(v);
+    let f = bitsOfFloat(d);
+    if (floatOfBits(f) < d) { return bitsOfFloat(d * (if (d < 0.0) { RNDTOWARDS } else { RNDAWAY })); }
+    return f;
+}
+
+# A constraint has failed while inserting a row into an rtree table. Assuming no OOM error occurs, this function sets
+# the error message (at pVtab.zErrMsg) to an appropriate value and returns SQLITE_CONSTRAINT.
+#
+# Parameter iCol is the index of the leftmost column involved in the constraint failure. If it is 0, then the
+# constraint that failed is the unique constraint on the id column. Otherwise, it is the rtree (c1<=c2) constraint on
+# columns iCol and iCol+1 that has failed.
+# C: rtreeConstraintError
+pub safe func rtreeConstraintError(pVtab0: Sqlite3Vtab, pRtree: Rtree, iCol: int): int {
+    let pVtab = pVtab0;
+    let pOut = PrepareOut();
+    let names = namesOf(pRtree, 1);
+    let zText = rtreeMprintf("SELECT * FROM %Q.%Q", names);
+    let zSql = fromList(zText);
+    let rc = prepareV2(pRtree.db, zSql, 0, zSql.len(), pOut);
+    if (rc == SQLITE_OK) {
+        let pStmt = pOut.pStmt.unwrap();
+        if (iCol == 0) {
+            let args = [PrintfArg.Text(pRtree.zName), textArg(columnName(pStmt, 0))];
+            let zErr = rtreeMprintf("UNIQUE constraint failed: %s.%s", args);
+            pVtab.zErrMsg = Some(zErr);
+        } else {
+            let args2 = [PrintfArg.Text(pRtree.zName), textArg(columnName(pStmt, iCol)),
+                         textArg(columnName(pStmt, iCol + 1))];
+            let zErr = rtreeMprintf("rtree constraint failed: %s.(%s<=%s)", args2);
+            pVtab.zErrMsg = Some(zErr);
+        }
+    }
+    finalize(pOut.pStmt);
+    return if (rc == SQLITE_OK) { SQLITE_CONSTRAINT } else { rc };
+}
+
+# Makes way for a new row with rowid iRowid, if a row has it: removes that row if the conflict-handling mode is
+# REPLACE, and fails otherwise. True if there was such a row that stays.
+# C: rtreeUpdate, geopolyUpdate
+pub safe func rtreeCheckRowid(pVtab: Sqlite3Vtab, pRtree: Rtree, iRowid: int): (int, bool) {
+    let p = pRtree.pReadRowid.unwrap();
+    bindInt64(p, 1, iRowid);
+    let steprc = step(p);
+    let rc = reset(pRtree.pReadRowid);
+    if (steprc == SQLITE_ROW) {
+        if (vtabOnConflict(pRtree.db) == SQLITE_REPLACE) { return (rtreeDeleteRowid(pRtree, iRowid), false); }
+        return (rtreeConstraintError(pVtab, pRtree, 0), true);
+    }
+    return (rc, false);
+}
+
+# A table of the module rtree or rtree_i32.
+# C: struct Rtree (base), rtreeModule
+pub class RtreeTable : VtabBase {
+    pub var pRtree: Rtree;
+
+    pub new(pRtree: Rtree) {
+        super();
+        this.pRtree = pRtree;
+    }
+
+    # Rtree virtual table module xDisconnect method.
+    # C: rtreeDisconnect
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        rtreeRelease(this.pRtree);
+        return SQLITE_OK;
+    }
+
+    # Rtree virtual table module xDestroy method.
+    # C: rtreeDestroy
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int {
+        let pRtree = this.pRtree;
+        let names = namesOf(pRtree, 3);
+        let zCreate = rtreeMprintf("DROP TABLE '%q'.'%q_node';"
+                                   + "DROP TABLE '%q'.'%q_rowid';"
+                                   + "DROP TABLE '%q'.'%q_parent';", names);
+        nodeBlobReset(pRtree);
+        let r = exec(pRtree.db, zCreate, noRow, false);
+        let rc = r.0;
+        if (rc == SQLITE_OK) { rtreeRelease(pRtree); }
+        return rc;
+    }
+
+    # Rtree virtual table module xOpen method.
+    # C: rtreeOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        this.pRtree.nCursor += 1;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, RtreeCursorMethods(RtreeCursor(this.pRtree))));
+        return SQLITE_OK;
+    }
+
+    # Rtree virtual table module xBestIndex method. There are three table scan strategies to choose from (in order from
+    # most to least desirable):
+    #
+    #   idxNum     idxStr        Strategy
+    #   ------------------------------------------------
+    #     1        Unused        Direct lookup by rowid.
+    #     2        See below     R-tree query or full-table scan.
+    #   ------------------------------------------------
+    #
+    # If strategy 1 is used, then idxStr is not meaningful. If strategy 2 is used, idxStr is formatted to contain 2
+    # bytes for each constraint used. The first two bytes of idxStr correspond to the constraint in
+    # sqlite3_index_info.aConstraintUsage[] with (argvIndex==1) etc.
+    #
+    # The first of each pair of bytes in idxStr identifies the constraint operator as follows:
+    #
+    #   Operator    Byte Value
+    #   ----------------------
+    #      =        0x41 ('A')
+    #     <=        0x42 ('B')
+    #      <        0x43 ('C')
+    #     >=        0x44 ('D')
+    #      >        0x45 ('E')
+    #   MATCH       0x46 ('F')
+    #   ----------------------
+    #
+    # The second of each pair of bytes identifies the coordinate column to which the constraint applies. The leftmost
+    # coordinate column is 'a', the second from the left 'b' etc.
+    # C: rtreeBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pInfo0: IndexInfo): int {
+        let pIdxInfo = pInfo0;
+        var zIdxStr: list[uint8] = [];
+
+        # Check if there exists a MATCH constraint - even an unusable one. If there is, do not consider the
+        # lookup-by-rowid plan as using such a plan would require the VDBE to evaluate the MATCH constraint, which is
+        # not currently possible.
+        var bMatch = false;
+        for (p in pIdxInfo.aConstraint) {
+            if (p.op == SQLITE_INDEX_CONSTRAINT_MATCH) { bMatch = true; }
+        }
+
+        for (ii in 0..pIdxInfo.aConstraint.len()) {
+            if (zIdxStr.len() >= SIZEOF_IDXSTR) { break; }
+            let p = pIdxInfo.aConstraint[ii];
+            if (!p.usable) { continue; }
+            let pUsage = pIdxInfo.aConstraintUsage[ii];
+
+            if (!bMatch && p.iColumn <= 0 && p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                # We have an equality constraint on the rowid. Use strategy 1.
+                for (jj in 0..ii) {
+                    let pOther = pIdxInfo.aConstraintUsage[jj];
+                    pOther.argvIndex = 0;
+                    pOther.omit = false;
+                }
+                pIdxInfo.idxNum = 1;
+                pUsage.argvIndex = 1;
+                pUsage.omit = true;
+
+                # This strategy involves a two rowid lookups on an B-Tree structures and then a linear search of an
+                # R-Tree node. This should be considered almost as quick as a direct rowid lookup (for which sqlite
+                # uses an internal cost of 0.0). It is expected to return a single row.
+                pIdxInfo.estimatedCost = 30.0;
+                pIdxInfo.estimatedRows = 1;
+                pIdxInfo.idxFlags = SQLITE_INDEX_SCAN_UNIQUE;
+                return SQLITE_OK;
+            }
+
+            if ((p.iColumn > 0 && p.iColumn <= this.pRtree.nDim2) || p.op == SQLITE_INDEX_CONSTRAINT_MATCH) {
+                var op = 0;
+                var doOmit = true;
+                if (p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                    op = RTREE_EQ;
+                    doOmit = false;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_GT) {
+                    op = RTREE_GT;
+                    doOmit = false;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_LE) {
+                    op = RTREE_LE;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_LT) {
+                    op = RTREE_LT;
+                    doOmit = false;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_GE) {
+                    op = RTREE_GE;
+                } else if (p.op == SQLITE_INDEX_CONSTRAINT_MATCH) {
+                    op = RTREE_MATCH;
+                }
+                if (op != 0) {
+                    zIdxStr.push(op as uint8);
+                    zIdxStr.push(((p.iColumn - 1 + 0x30) & 0xff) as uint8);
+                    pUsage.argvIndex = zIdxStr.len() / 2;
+                    pUsage.omit = doOmit;
+                }
+            }
+        }
+
+        pIdxInfo.idxNum = 2;
+        let nCons = zIdxStr.len() / 2;
+        if (nCons > 0) { pIdxInfo.idxStr = Some(zIdxStr); }
+        let nRow = this.pRtree.nRowEst >> nCons;      # Estimated rows returned by this scan
+        pIdxInfo.estimatedCost = 6.0 * (nRow as float);
+        pIdxInfo.estimatedRows = nRow;
+        return SQLITE_OK;
+    }
+
+    # The xUpdate method for rtree module virtual tables.
+    # C: rtreeUpdate
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nData: int, aData: list[MemCell],
+                                           pRowid: IntOut): int {
+        let pRtree = this.pRtree;
+
+        # Unable to write to the btree while another cursor is reading from it, since the write might do a rebalance
+        # which would disrupt the read cursor.
+        if (pRtree.nNodeRef != 0) { return SQLITE_LOCKED_VTAB; }
+        rtreeReference(pRtree);
+        let rc = this.updateRow(pVtab, nData, aData, pRowid);
+        rtreeRelease(pRtree);
+        return rc;
+    }
+
+    # C: rtreeUpdate
+    safe modifier func updateRow(pVtab: Sqlite3Vtab, nData: int, aData: list[MemCell], pRowid0: IntOut): int {
+        let pRtree = this.pRtree;
+        let pRowid = pRowid0;
+        var rc = SQLITE_OK;
+        let cell = RtreeCell();           # New cell to insert if nData>1
+        var bHaveRowid = false;           # Set to true after new rowid is determined
+
+        # Constraint handling. A write operation on an r-tree table may return SQLITE_CONSTRAINT for two reasons:
+        #
+        #   1. A duplicate rowid value, or
+        #   2. The supplied data violates the "x2>=x1" constraint.
+        #
+        # In the first case, if the conflict-handling mode is REPLACE, then the conflicting row can be removed before
+        # proceeding. In the second case, SQLITE_CONSTRAINT must be returned regardless of the conflict-handling mode
+        # specified by the user.
+        if (nData > 1) {
+            # Populate the cell.aCoord[] array. The first coordinate is aData[3].
+            #
+            # NB: nData can only be less than nDim*2+3 if the rtree is mis-declared with "column" that are interpreted
+            # as table constraints. Example:  CREATE VIRTUAL TABLE bad USING rtree(x,y,CHECK(y>5)); This problem was
+            # discovered after years of use, so we silently ignore these kinds of misdeclared tables to avoid breaking
+            # any legacy.
+            let nn = if (nData - 4 > pRtree.nDim2) { pRtree.nDim2 } else { nData - 4 };
+            var ii = 0;
+            while (ii < nn) {
+                var bBad = false;
+                if (pRtree.eCoordType == RTREE_COORD_REAL32) {
+                    let b1 = rtreeValueDown(aData[ii + 3]);
+                    let b2 = rtreeValueUp(aData[ii + 4]);
+                    cell.aCoord[ii] = b1;
+                    cell.aCoord[ii + 1] = b2;
+                    bBad = floatOfBits(b1) > floatOfBits(b2);
+                } else {
+                    let i1 = valueInt(aData[ii + 3]);
+                    let i2 = valueInt(aData[ii + 4]);
+                    cell.aCoord[ii] = i1 & 0xffffffff;
+                    cell.aCoord[ii + 1] = i2 & 0xffffffff;
+                    bBad = i1 > i2;
+                }
+                if (bBad) { return rtreeConstraintError(pVtab, pRtree, ii + 1); }
+                ii += 2;
+            }
+
+            # If a rowid value was supplied, check if it is already present in the table. If so, the constraint has
+            # failed.
+            if (valueType(aData[2]) != SQLITE_NULL) {
+                cell.iRowid = valueInt64(aData[2]);
+                if (valueType(aData[0]) == SQLITE_NULL || valueInt64(aData[0]) != cell.iRowid) {
+                    let (rcC, bExists) = rtreeCheckRowid(pVtab, pRtree, cell.iRowid);
+                    rc = rcC;
+                    if (bExists) { return rc; }
+                }
+                bHaveRowid = true;
+            }
+        }
+
+        # If aData[0] is not an SQL NULL value, it is the rowid of a record to delete from the r-tree table. The
+        # following block does just that.
+        if (valueType(aData[0]) != SQLITE_NULL) { rc = rtreeDeleteRowid(pRtree, valueInt64(aData[0])); }
+
+        # If the aData[] array contains more than one element, elements (aData[2]..aData[argc-1]) contain a new record
+        # to insert into the r-tree structure.
+        if (rc == SQLITE_OK && nData > 1) {
+            # Figure out the rowid of the new row.
+            if (!bHaveRowid) {
+                let (rcN, iNew) = rtreeNewRowid(pRtree);
+                rc = rcN;
+                cell.iRowid = iNew;
+            }
+            pRowid.v = cell.iRowid;
+
+            # Insert the new record into the r-tree
+            if (rc == SQLITE_OK) { rc = insertBelow(pRtree, cell, 0); }
+            if (rc == SQLITE_OK && pRtree.nAux != 0) {
+                let pUp = pRtree.pWriteAux.unwrap();
+                bindInt64(pUp, 1, pRowid.v);
+                for (jj in 0..pRtree.nAux) { bindValue(pUp, jj + 2, aData[pRtree.nDim2 + 3 + jj]); }
+                step(pUp);
+                rc = reset(pRtree.pWriteAux);
+            }
+        }
+        return rc;
+    }
+
+    # Called when a transaction starts.
+    # C: rtreeBeginTransaction
+    pub override safe modifier func begin(pVtab: Sqlite3Vtab): int {
+        this.pRtree.inWrTrans = true;
+        return SQLITE_OK;
+    }
+
+    # Called when a transaction completes (either by COMMIT or ROLLBACK). The sqlite3_blob object should be released at
+    # this point.
+    # C: rtreeEndTransaction
+    safe modifier func endTransaction(): int {
+        this.pRtree.inWrTrans = false;
+        nodeBlobReset(this.pRtree);
+        return SQLITE_OK;
+    }
+
+    # C: rtreeEndTransaction
+    pub override safe modifier func sync(pVtab: Sqlite3Vtab): int { return this.endTransaction(); }
+
+    # C: rtreeEndTransaction
+    pub override safe modifier func commit(pVtab: Sqlite3Vtab): int { return this.endTransaction(); }
+
+    # C: rtreeRollback
+    pub override safe modifier func rollback(pVtab: Sqlite3Vtab): int { return this.endTransaction(); }
+
+    # The xRename method for rtree module virtual tables.
+    # C: rtreeRename
+    pub override safe modifier func rename(pVtab: Sqlite3Vtab, zNewName: list[uint8]): int {
+        let pRtree = this.pRtree;
+        var args: list[PrintfArg] = [];
+        for (i in 0..3) {
+            args.push(PrintfArg.Text(pRtree.zDb));
+            args.push(PrintfArg.Text(pRtree.zName));
+            args.push(PrintfArg.Text(zNewName));
+        }
+        let zSql = rtreeMprintf("ALTER TABLE %Q.'%q_node'   RENAME TO \"%w_node\";"
+                                + "ALTER TABLE %Q.'%q_parent' RENAME TO \"%w_parent\";"
+                                + "ALTER TABLE %Q.'%q_rowid'  RENAME TO \"%w_rowid\";", args);
+        nodeBlobReset(pRtree);
+        let r = exec(pRtree.db, zSql, noRow, false);
+        return r.0;
+    }
+
+    # The xSavepoint method.
+    #
+    # This module does not need to do anything to support savepoints. However, it uses this hook to close any open blob
+    # handle. This is done because a DROP TABLE command - which fortunately always opens a savepoint - cannot succeed
+    # if there are any open blob handles. i.e. if the blob handle were not closed here, the following would fail:
+    #
+    #   BEGIN;
+    #     INSERT INTO rtree...
+    #     DROP TABLE <tablename>;    -- Would fail with SQLITE_LOCKED
+    #   COMMIT;
+    # C: rtreeSavepoint
+    pub override safe modifier func savepoint(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        let pRtree = this.pRtree;
+        let iwt = pRtree.inWrTrans;
+        pRtree.inWrTrans = false;
+        nodeBlobReset(pRtree);
+        pRtree.inWrTrans = iwt;
+        return SQLITE_OK;
+    }
+
+    # Implementation of the xIntegrity method for Rtree.
+    # C: rtreeIntegrity
+    pub override safe modifier func integrity(pVtab: Sqlite3Vtab, zSchema: list[uint8], zTabName: list[uint8],
+                                              isQuick: int, pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let pRtree = this.pRtree;
+        let oDb = Some(pRtree.zDb);
+        let oName = Some(pRtree.zName);
+        let (rc, zReport) = rtreeCheckTable(pRtree.db, oDb, oName);
+        pOut.zErr = zReport;
+        if (rc == SQLITE_OK) {
+            match (zReport) {
+                Some(z) => {
+                    let args = [PrintfArg.Text(pRtree.zDb), PrintfArg.Text(pRtree.zName), PrintfArg.Text(z)];
+                    let zErr = rtreeMprintf("In RTree %s.%s:\n%s", args);
+                    pOut.zErr = Some(zErr);
+                }
+                None => {}
+            }
+        }
+        return rc;
+    }
+}
+
+# The methods of a cursor.
+# C: rtreeModule
+class RtreeCursorMethods implements VtabCursorMethods {
+    var pCsr: RtreeCursor;
+
+    pub new(pCsr: RtreeCursor) { this.pCsr = pCsr; }
+
+    # C: rtreeClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int { return this.pCsr.close(); }
+
+    # C: rtreeFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[MemCell]): int {
+        match (idxStr) {
+            Some(z) => { return rtreeFilter(this.pCsr, idxNum, z, argc, argv); }
+            None => { return rtreeFilter(this.pCsr, idxNum, [], argc, argv); }
+        }
+    }
+
+    # C: rtreeNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int { return this.pCsr.next(); }
+
+    # Rtree virtual table module xEof method. Return non-zero if the cursor does not currently point to a valid record
+    # (i.e if the scan has finished), or zero otherwise.
+    # C: rtreeEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int { return if (this.pCsr.atEOF) { 1 } else { 0 }; }
+
+    # C: rtreeColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        return this.pCsr.column(ctx, i);
+    }
+
+    # C: rtreeRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        let (rc, iRowid) = this.pCsr.rowid();
+        if (rc == SQLITE_OK) { pRowid.v = iRowid; }
+        return rc;
+    }
+}
+
+# This function populates the pRtree.nRowEst variable with an estimate of the number of rows in the virtual table. If
+# possible, this is based on sqlite_stat1 data. Otherwise, use RTREE_DEFAULT_ROWEST.
+# C: rtreeQueryStat1
+safe func rtreeQueryStat1(db: Sqlite3, pRtree0: Rtree): int {
+    let pRtree = pRtree0;
+    let oDb = Some(pRtree.zDb);
+    var rc = tableColumnMetadata(db, oDb, textBytes("sqlite_stat1"), None, ColumnMetadata());
+    if (rc != SQLITE_OK) {
+        pRtree.nRowEst = RTREE_DEFAULT_ROWEST;
+        return if (rc == SQLITE_ERROR) { SQLITE_OK } else { rc };
+    }
+    var nRow = RTREE_MIN_ROWEST;
+    let pOut = PrepareOut();
+    let names = namesOf(pRtree, 1);
+    let zText = rtreeMprintf("SELECT stat FROM %Q.sqlite_stat1 WHERE tbl = '%q_rowid'", names);
+    let zSql = fromList(zText);
+    rc = prepareV2(db, zSql, 0, zSql.len(), pOut);
+    if (rc == SQLITE_OK) {
+        let p = pOut.pStmt.unwrap();
+        if (step(p) == SQLITE_ROW) { nRow = columnInt64(p, 0); }
+        rc = finalize(pOut.pStmt);
+    }
+    pRtree.nRowEst = if (nRow > RTREE_MIN_ROWEST) { nRow } else { RTREE_MIN_ROWEST };
+    return rc;
+}
+
+# C: rtreeSqlInit
+pub safe func rtreeSqlInit(pRtree0: Rtree, db: Sqlite3, isCreate: bool): int {
+    let pRtree = pRtree0;
+    let f = SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NO_VTAB;
+    let names = namesOf(pRtree, 1);
+
+    if (isCreate) {
+        let p = strNew(db.aLimit[SQLITE_LIMIT_LENGTH]);
+        p.appendf("CREATE TABLE \"%w\".\"%w_rowid\"(rowid INTEGER PRIMARY KEY,nodeno", names);
+        for (ii in 0..pRtree.nAux) { p.appendf(",a%d", [PrintfArg.Int(ii)]); }
+        p.appendf(");CREATE TABLE \"%w\".\"%w_node\"(nodeno INTEGER PRIMARY KEY,data);", names);
+        p.appendf("CREATE TABLE \"%w\".\"%w_parent\"(nodeno INTEGER PRIMARY KEY,parentnode);", names);
+        let args = [PrintfArg.Text(pRtree.zDb), PrintfArg.Text(pRtree.zName), PrintfArg.Int(pRtree.iNodeSize)];
+        p.appendf("INSERT INTO \"%w\".\"%w_node\"VALUES(1,zeroblob(%d))", args);
+        match (p.finish()) {
+            Some(zCreate) => {
+                let r = exec(db, zCreate, noRow, false);
+                let rcX = r.0;
+                if (rcX != SQLITE_OK) { return rcX; }
+            }
+            None => { return SQLITE_NOMEM; }
+        }
+    }
+
+    var rc = rtreeQueryStat1(db, pRtree);
+    var appStmt: list[Option[Vdbe]] = [];
+    for (i in 0..AZ_SQL.len()) {
+        let pOut = PrepareOut();
+        if (rc == SQLITE_OK) {
+            var zFormat = AZ_SQL[i];
+            if (i == 3 && pRtree.nAux != 0) {
+                # An UPSERT is very slightly slower than REPLACE, but it is needed if there are auxiliary columns
+                zFormat = "INSERT INTO\"%w\".\"%w_rowid\"(rowid,nodeno)VALUES(?1,?2)"
+                          + "ON CONFLICT(rowid)DO UPDATE SET nodeno=excluded.nodeno";
+            }
+            let zText = rtreeMprintf(zFormat, names);
+            let zSql = fromList(zText);
+            rc = prepareV3(db, zSql, 0, zSql.len(), f, pOut);
+        }
+        appStmt.push(pOut.pStmt);
+    }
+    pRtree.pWriteNode = appStmt[0];
+    pRtree.pDeleteNode = appStmt[1];
+    pRtree.pReadRowid = appStmt[2];
+    pRtree.pWriteRowid = appStmt[3];
+    pRtree.pDeleteRowid = appStmt[4];
+    pRtree.pReadParent = appStmt[5];
+    pRtree.pWriteParent = appStmt[6];
+    pRtree.pDeleteParent = appStmt[7];
+
+    if (pRtree.nAux != 0 && rc != SQLITE_NOMEM) {
+        pRtree.zReadAuxSql = rtreeMprintf("SELECT * FROM \"%w\".\"%w_rowid\" WHERE rowid=?1", names);
+        let p = strNew(db.aLimit[SQLITE_LIMIT_LENGTH]);
+        p.appendf("UPDATE \"%w\".\"%w_rowid\"SET ", names);
+        for (ii in 0..pRtree.nAux) {
+            if (ii != 0) {
+                let zPart = textBytes(",");
+                p.appendAll(zPart);
+            }
+            let argI = PrintfArg.Int(ii);
+            let argP = PrintfArg.Int(ii + 2);
+            if (ii < pRtree.nAuxNotNull) {
+                p.appendf("a%d=coalesce(?%d,a%d)", [argI, argP, argI]);
+            } else {
+                p.appendf("a%d=?%d", [argI, argP]);
+            }
+        }
+        p.appendf(" WHERE rowid=?1", []);
+        match (p.finish()) {
+            Some(z) => {
+                let zUp = fromList(z);
+                let pOut2 = PrepareOut();
+                rc = prepareV3(db, zUp, 0, zUp.len(), f, pOut2);
+                pRtree.pWriteAux = pOut2.pStmt;
+            }
+            None => { rc = SQLITE_NOMEM; }
+        }
+    }
+    return rc;
+}
+
+# The second argument to this function contains the text of an SQL statement that returns a single integer value. The
+# statement is compiled and executed using database connection db. Returns a result code and the integer, 0 if the
+# statement returned no row.
+# C: getIntFromStmt
+safe func getIntFromStmt(db: Sqlite3, zText: list[uint8]): (int, int) {
+    let pOut = PrepareOut();
+    let zSql = fromList(zText);
+    let rc = prepareV2(db, zSql, 0, zSql.len(), pOut);
+    if (rc != SQLITE_OK) { return (rc, 0); }
+    let pStmt = pOut.pStmt.unwrap();
+    var iVal = 0;
+    if (step(pStmt) == SQLITE_ROW) { iVal = columnInt(pStmt, 0); }
+    return (finalize(pOut.pStmt), iVal);
+}
+
+# This function is called from within the xConnect() or xCreate() method to determine the node-size used by the rtree
+# table being created or connected to. If successful, pRtree.iNodeSize is populated and SQLITE_OK returned. Otherwise,
+# an SQLite error code is returned, and pOut gets a message.
+#
+# If this function is being called as part of an xConnect(), then the rtree table already exists. In this case the
+# node-size is determined by inspecting the root node of the tree.
+#
+# Otherwise, for an xCreate(), use 64 bytes less than the database page-size. This ensures that each node is stored on
+# a single database page. If the database page-size is so large that more than RTREE_MAXCELLS entries would fit in a
+# single node, use a smaller node-size.
+# C: getNodeSize
+pub safe func getNodeSize(db: Sqlite3, pRtree0: Rtree, isCreate: bool, pOut0: VtabOut): int {
+    let pRtree = pRtree0;
+    let pOut = pOut0;
+    if (isCreate) {
+        let args = [PrintfArg.Text(pRtree.zDb)];
+        let (rc, iPageSize) = getIntFromStmt(db, rtreeMprintf("PRAGMA %Q.page_size", args));
+        if (rc != SQLITE_OK) {
+            let zErr = errMsg(db);
+            pOut.zErr = Some(zErr);
+            return rc;
+        }
+        let mx = 4 + pRtree.nBytesPerCell * RTREE_MAXCELLS;
+        pRtree.iNodeSize = if (mx < iPageSize - 64) { mx } else { iPageSize - 64 };
+        return SQLITE_OK;
+    }
+    let names = namesOf(pRtree, 1);
+    let zSql = rtreeMprintf("SELECT length(data) FROM '%q'.'%q_node' WHERE nodeno = 1", names);
+    let (rc2, nByte) = getIntFromStmt(db, zSql);
+    pRtree.iNodeSize = nByte;
+    if (rc2 != SQLITE_OK) {
+        let zErr = errMsg(db);
+        pOut.zErr = Some(zErr);
+        return rc2;
+    }
+    if (pRtree.iNodeSize < 512 - 64) {
+        let args2 = [PrintfArg.Text(pRtree.zName)];
+        let zErr = rtreeMprintf("undersize RTree blobs in \"%q_node\"", args2);
+        pOut.zErr = Some(zErr);
+        return SQLITE_CORRUPT_VTAB;
+    }
+    return SQLITE_OK;
+}
+
+# The length and the text of the token that zArg begins with after iStart, as the arguments of %.*s.
+# C: rtreeTokenLength
+func tokenArgs(zArg: list[uint8], iStart: int): list[PrintfArg] {
+    let zRest = zArg[iStart : zArg.len()];
+    let zToken = fromList(zRest);
+    let (nToken, tokenType) = getToken(zToken, 0);
+    return [PrintfArg.Int(nToken), PrintfArg.Text(zRest)];
+}
+
+# C: aErrMsg in rtreeInit
+const A_ERR_MSG: list[string] = [
+    "",                                                   # 0
+    "Wrong number of columns for an rtree table",         # 1
+    "Too few columns for an rtree table",                 # 2
+    "Too many columns for an rtree table",                # 3
+    "Auxiliary rtree columns must be last"                # 4
+];
+
+# The module rtree or rtree_i32.
+# C: rtreeModule
+class RtreeModule implements VtabModule {
+    var eCoordType: int;                  # One of the RTREE_COORD_* constants
+
+    pub new(eCoordType: int) { this.eCoordType = eCoordType; }
+
+    # C: rtreeCreate
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(db, azArg, pOut, true);
+    }
+
+    # C: rtreeConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(db, azArg, pOut, false);
+    }
+
+    # C: rtreeShadowName
+    pub func shadowName(zName: list[uint8]): int { return rtreeShadowName(zName); }
+
+    # This function is the implementation of both the xConnect and xCreate methods of the r-tree virtual table.
+    #
+    #   argv[0]   -> module name
+    #   argv[1]   -> database name
+    #   argv[2]   -> table name
+    #   argv[...] -> column names...
+    # C: rtreeInit
+    safe modifier func initTable(db: Sqlite3, argv: list[list[uint8]], pOut0: VtabOut, isCreate: bool): int {
+        let pOut = pOut0;
+        let argc = argv.len();
+        if (argc < 6 || argc > RTREE_MAX_AUX_COLUMN + 3) {
+            let zErr = textBytes(A_ERR_MSG[if (argc >= 6) { 3 } else { 2 }]);
+            pOut.zErr = Some(zErr);
+            return SQLITE_ERROR;
+        }
+
+        vtabConfig(db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+        vtabConfig(db, SQLITE_VTAB_INNOCUOUS, 0);
+
+        let pRtree = Rtree(db, argv[1], argv[2], this.eCoordType);
+        let rc = this.initTree(db, argv, pRtree, pOut, isCreate);
+        if (rc != SQLITE_OK) {
+            rtreeRelease(pRtree);
+            return rc;
+        }
+        pOut.pVtab = Some(newVtab(RtreeTable(pRtree)));
+        return SQLITE_OK;
+    }
+
+    # C: rtreeInit
+    safe modifier func initTree(db: Sqlite3, argv: list[list[uint8]], pRtree0: Rtree, pOut0: VtabOut,
+                                isCreate: bool): int {
+        let pRtree = pRtree0;
+        let pOut = pOut0;
+
+        # Create/Connect to the underlying relational database schema. If that is successful, call declareVtab() to
+        # configure the r-tree table schema.
+        let pSql = strNew(db.aLimit[SQLITE_LIMIT_LENGTH]);
+        pSql.appendf("CREATE TABLE x(%.*s INT", tokenArgs(argv[3], 0));
+        var bAuxLast = true;
+        for (ii in 4..argv.len()) {
+            let zArg = argv[ii];
+            if (zArg.len() > 0 && zArg[0] == 0x2b) {      # '+'
+                pRtree.nAux += 1;
+                pSql.appendf(",%.*s", tokenArgs(zArg, 1));
+            } else if (pRtree.nAux > 0) {
+                bAuxLast = false;
+                break;
+            } else {
+                pRtree.nDim2 += 1;
+                let zFmt = if (this.eCoordType == RTREE_COORD_INT32) { ",%.*s INT" } else { ",%.*s REAL" };
+                pSql.appendf(zFmt, tokenArgs(zArg, 0));
+            }
+        }
+        pSql.appendf(");", []);
+        var rc = SQLITE_OK;
+        match (pSql.finish()) {
+            Some(zSql) => {
+                if (!bAuxLast) {
+                    let zErr = textBytes(A_ERR_MSG[4]);
+                    pOut.zErr = Some(zErr);
+                    return SQLITE_ERROR;
+                }
+                rc = declareVtab(db, zSql);
+                if (rc != SQLITE_OK) {
+                    let zErr = errMsg(db);
+                    pOut.zErr = Some(zErr);
+                    return rc;
+                }
+            }
+            None => { return SQLITE_NOMEM; }
+        }
+        pRtree.nDim = pRtree.nDim2 / 2;
+        var iErr = 0;
+        if (pRtree.nDim < 1) {
+            iErr = 2;
+        } else if (pRtree.nDim2 > RTREE_MAX_DIMENSIONS * 2) {
+            iErr = 3;
+        } else if (pRtree.nDim2 % 2 != 0) {
+            iErr = 1;
+        }
+        if (iErr != 0) {
+            let zErr = textBytes(A_ERR_MSG[iErr]);
+            pOut.zErr = Some(zErr);
+            return SQLITE_ERROR;
+        }
+        pRtree.nBytesPerCell = 8 + pRtree.nDim2 * 4;
+
+        # Figure out the node size to use.
+        rc = getNodeSize(db, pRtree, isCreate, pOut);
+        if (rc != SQLITE_OK) { return rc; }
+        rc = rtreeSqlInit(pRtree, db, isCreate);
+        if (rc != SQLITE_OK) {
+            let zErr = errMsg(db);
+            pOut.zErr = Some(zErr);
+        }
+        return rc;
+    }
+}
+
+# Return true if zName is the extension on one of the shadow tables used by this module.
+# C: rtreeShadowName
+pub func rtreeShadowName(zName: list[uint8]): int {
+    for (z in ["node", "parent", "rowid"]) {
+        if (strICmp(zName, textBytes(z)) == 0) { return 1; }
+    }
+    return 0;
+}
+
+# The module whose tables pModule makes, with the methods that both rtree and geopoly have.
+# C: rtreeModule, geopolyModule
+pub safe func newRtreeModule(pModule: VtabModule, iVersion: int): Sqlite3Module {
+    let m = newVtabModule(pModule);
+    m.iVersion = iVersion;
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    m.hasUpdate = true;
+    m.hasBegin = true;
+    m.hasSync = true;
+    m.hasCommit = true;
+    m.hasRollback = true;
+    m.hasRename = true;
+    m.hasSavepoint = true;
+    m.hasShadowName = true;
+    m.hasIntegrity = true;
+    return m;
+}
+
+# The module rtree, or rtree_i32 if eCoordType is RTREE_COORD_INT32.
+pub safe func rtreeModule(eCoordType: int): Sqlite3Module {
+    return newRtreeModule(RtreeModule(eCoordType), 4);
+}

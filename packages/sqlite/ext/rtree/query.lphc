@@ -1,0 +1,679 @@
+@mode(host.native)
+
+# Port of the part of rtree.c (SQLite 3.46.0 amalgamation) that searches the tree: the constraints of a query, the
+# callbacks of an application that a query with MATCH asks (sqlite3rtree.h), and the cursor with its priority queue.
+#
+# The struct sqlite3_rtree_geometry of C is here the same class as sqlite3_rtree_query_info, whose first fields it has.
+# A callback is a closure, which holds what C passes as pContext (decision 0014).
+
+from sqlite.consts import (SQLITE_ABORT, SQLITE_CORRUPT_VTAB, SQLITE_DONE, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INTEGER,
+                           SQLITE_NULL, SQLITE_OK, SQLITE_ROW);
+from sqlite.compile.prepare import (PrepareOut, prepareV3);
+from sqlite.db import (DataPtr);
+from sqlite.ext.rtree.rtreeint import (Rtree, RtreeNode, RTREE_COORD_REAL32, RTREE_MAX_DEPTH, dcoord, floatOfBits,
+                                       intOfBits, nodeAcquire, nodeBlobReset, nodeGetCoord, nodeGetRowid, nodeRelease,
+                                       readInt64, rtreeReference, rtreeRelease);
+from sqlite.ext.rtree.tree import (findLeafNode, nodeRowidIndex);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, get4);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnValue, resultDouble, resultInt, resultInt64, resultValue, valueDouble,
+                                 valueInt64, valuePointer);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, intFloatCompare, valueNumericType);
+
+# Allowed values for RtreeQueryInfo.eWithin and .eParentWithin.
+pub const NOT_WITHIN: int = 0;            # Object completely outside of query region
+pub const PARTLY_WITHIN: int = 1;         # Object partially overlaps query region
+pub const FULLY_WITHIN: int = 2;          # Object fully contained within query region
+
+# Number of entries in the cursor RtreeNode cache. The first entry is used to cache the RtreeNode for
+# RtreeCursor.sPoint. The remaining entries cache the RtreeNode for the first elements of the priority queue.
+const RTREE_CACHE_SZ: int = 5;
+
+# Possible values for RtreeConstraint.op
+pub const RTREE_EQ: int = 0x41;           # A
+pub const RTREE_LE: int = 0x42;           # B
+pub const RTREE_LT: int = 0x43;           # C
+pub const RTREE_GE: int = 0x44;           # D
+pub const RTREE_GT: int = 0x45;           # E
+pub const RTREE_MATCH: int = 0x46;        # F: Old-style sqlite3_rtree_geometry_callback()
+pub const RTREE_QUERY: int = 0x47;        # G: New-style sqlite3_rtree_query_callback()
+
+# Special operators available only on cursors. Needs to be consecutive with the normal values above, but must be less
+# than RTREE_MATCH. These are used in the cursor for contraints such as x=NULL (RTREE_FALSE) or x<'xyz' (RTREE_TRUE)
+const RTREE_TRUE: int = 0x3f;             # ?
+const RTREE_FALSE: int = 0x40;            # @
+
+# The number of pending entries in the queue of a search, by level.
+# C: RtreeCursor.anQueue, sqlite3_rtree_query_info.anQueue
+pub class RtreeQueue {
+    pub var a: list[int] = [];
+
+    pub new() { this.clear(); }
+
+    # (The root of a tree as deep as can be is at level RTREE_MAX_DEPTH+1, for which C has no entry.)
+    pub modifier func clear(): void {
+        this.a = [];
+        for (i in 0..RTREE_MAX_DEPTH + 2) { this.a.push(0); }
+    }
+}
+
+# What a geometry or query callback gets.
+# C: struct sqlite3_rtree_query_info, struct sqlite3_rtree_geometry
+pub class RtreeQueryInfo {
+    pub var aParam: list[float] = [];              # value of function parameters (C: also nParam)
+    pub var pUser: Option[DataPtr] = None;         # callback can use this, if desired
+    pub var xDelUser: fn(): void = noDelUser;      # called when the query lets go of pUser, if hasDelUser
+    pub var hasDelUser: bool = false;
+    pub var aCoord: list[float] = [];              # Coordinates of node or entry to check
+    pub var anQueue: RtreeQueue;                   # Number of pending entries in the queue
+    pub var nCoord: int = 0;                       # Number of coordinates
+    pub var iLevel: int = 0;                       # Level of current node or entry
+    pub var mxLevel: int = 0;                      # The largest iLevel value in the tree
+    pub var iRowid: int = 0;                       # Rowid for current entry
+    pub var rParentScore: float = 0.0;             # Score of parent node
+    pub var eParentWithin: int = 0;                # Visibility of parent node
+    pub var eWithin: int = 0;                      # OUT: Visibility
+    pub var rScore: float = 0.0;                   # OUT: Write the score here
+    pub var apSqlParam: list[MemCell] = [];        # Original SQL values of parameters
+
+    pub new(anQueue: RtreeQueue) { this.anQueue = anQueue; }
+}
+
+safe func noDelUser(): void {
+}
+
+safe func noGeom(pInfo: RtreeQueryInfo, nCoord: int, aCoord: list[float], pRes: IntOut): int {
+    return SQLITE_ERROR;
+}
+
+safe func noQueryFunc(pInfo: RtreeQueryInfo): int {
+    return SQLITE_ERROR;
+}
+
+# This object holds the callback of an SQL function that is created by rtreeGeometryCallback() or rtreeQueryCallback()
+# and which appears on the right of MATCH operators in order to constrain a search.
+#
+# xGeom and xQueryFunc are the callback functions. Which of the two is meant depends on whether the SQL function was
+# created using rtreeGeometryCallback() or rtreeQueryCallback().
+# C: struct RtreeGeomCallback
+pub class RtreeGeomCallback {
+    pub var xGeom: fn(RtreeQueryInfo, int, list[float], IntOut): int = noGeom;
+    pub var hasGeom: bool = false;
+    pub var xQueryFunc: fn(RtreeQueryInfo): int = noQueryFunc;
+
+    pub new() {}
+}
+
+# An instance of this structure is returned (as a pointer value) by the SQL functions that rtreeGeometryCallback() and
+# rtreeQueryCallback() create, and is read as the right-hand operand to the MATCH operator of an R-Tree.
+# C: struct RtreeMatchArg
+pub class RtreeMatchArg implements DataPtr {
+    pub var cb: RtreeGeomCallback;                 # Info about the callback functions
+    pub var apSqlParam: list[MemCell] = [];        # Original SQL parameter values
+    pub var aParam: list[float] = [];              # Values for parameters to the SQL function
+
+    pub new(cb: RtreeGeomCallback) { this.cb = cb; }
+}
+
+# A search constraint.
+# C: struct RtreeConstraint
+pub class RtreeConstraint {
+    pub var iCoord: int = 0;                       # Index of constrained coordinate
+    pub var op: int = 0;                           # Constraining operation
+    pub var rValue: float = 0.0;                   # Constraint value.
+    pub var cb: Option[RtreeGeomCallback] = None;  # xGeom or xQueryFunc
+    pub var pInfo: Option[RtreeQueryInfo] = None;  # xGeom and xQueryFunc argument
+
+    pub new(op: int, iCoord: int, rValue: float) {
+        this.op = op;
+        this.iCoord = iCoord;
+        this.rValue = rValue;
+    }
+}
+
+# When doing a search of an r-tree, instances of the following structure record intermediate results from the tree walk.
+#
+# The id is always a node-id. For iLevel>=1 the id is the node-id of the node that the RtreeSearchPoint represents.
+# When iLevel==0, however, the id is of the parent node and the cell that RtreeSearchPoint represents is the iCell-th
+# entry in the parent node.
+# C: struct RtreeSearchPoint
+class RtreeSearchPoint {
+    pub var rScore: float;                # The score for this node. Smallest goes first.
+    pub var id: int = 0;                  # Node ID
+    pub var iLevel: int;                  # 0=entries. 1=leaf node. 2+ for higher
+    pub var eWithin: int = 0;             # PARTLY_WITHIN or FULLY_WITHIN
+    pub var iCell: int = 0;               # Cell index within the node
+
+    pub new(rScore: float, iLevel: int) {
+        this.rScore = rScore;
+        this.iLevel = iLevel;
+    }
+
+    # Compare two search points. True if this one is less than p.
+    #
+    # The rScore is the primary key. Smaller rScore values come first. If the rScore is a tie, then use iLevel as the
+    # tie breaker with smaller iLevel values coming first. In this way, if rScore is the same for all SearchPoints, then
+    # iLevel becomes the deciding factor and the result is a depth-first search, which is the desired default behavior.
+    # C: rtreeSearchPointCompare(this, p)<0
+    pub func less(p: RtreeSearchPoint): bool {
+        if (this.rScore < p.rScore) { return true; }
+        if (this.rScore > p.rScore) { return false; }
+        return this.iLevel < p.iLevel;
+    }
+}
+
+# Check the RTree node or entry at iCellData of a against the MATCH constraint pConstraint. pSearch is the container of
+# this cell. Returns a result code, the score for the cell and the visibility of the cell, given what they were.
+# C: rtreeCallbackConstraint
+safe func rtreeCallbackConstraint(pConstraint: RtreeConstraint, eCoordType: int, a: ByteBuf, iCellData: int,
+                                  pSearch: RtreeSearchPoint, rScore0: float, eWithin0: int): (int, float, int) {
+    let pInfo = pConstraint.pInfo.unwrap();        # Callback info
+    let cb = pConstraint.cb.unwrap();
+    var rScore = rScore0;
+    var eWithin = eWithin0;
+
+    if (pConstraint.op == RTREE_QUERY && pSearch.iLevel == 1) { pInfo.iRowid = readInt64(a, iCellData); }
+    var aCoord: list[float] = [];                  # Decoded coordinates
+    for (i in 0..pInfo.nCoord) { aCoord.push(dcoord(eCoordType, get4(a, iCellData + 8 + 4 * i))); }
+    if (pConstraint.op == RTREE_MATCH) {
+        let pRes = IntOut();
+        let xGeom = cb.xGeom;
+        let rc = xGeom(pInfo, pInfo.nCoord, aCoord, pRes);
+        if (pRes.v == 0) { eWithin = NOT_WITHIN; }
+        return (rc, 0.0, eWithin);
+    }
+    pInfo.aCoord = aCoord;
+    pInfo.iLevel = pSearch.iLevel - 1;
+    pInfo.rScore = pSearch.rScore;
+    pInfo.rParentScore = pSearch.rScore;
+    pInfo.eWithin = pSearch.eWithin;
+    pInfo.eParentWithin = pSearch.eWithin;
+    let xQueryFunc = cb.xQueryFunc;
+    let rc2 = xQueryFunc(pInfo);
+    if (pInfo.eWithin < eWithin) { eWithin = pInfo.eWithin; }
+    if (pInfo.rScore < rScore || rScore < 0.0) { rScore = pInfo.rScore; }
+    return (rc2, rScore, eWithin);
+}
+
+# Check the internal RTree node at iCellData of a against constraint p. False if this constraint cannot be satisfied by
+# any child within the node.
+# C: rtreeNonleafConstraint
+func rtreeNonleafConstraint(p: RtreeConstraint, eCoordType: int, a: ByteBuf, iCellData: int): bool {
+    # p->iCoord might point to either a lower or upper bound coordinate in a coordinate pair. But make iLower point to
+    # the lower bound.
+    let iLower = iCellData + 8 + 4 * (p.iCoord & 0xfe);
+    if (p.op == RTREE_TRUE) { return true; }       # Always satisfied
+    if (p.op == RTREE_FALSE) { return false; }     # Never satisfied
+    if (p.op == RTREE_EQ) {
+        return p.rValue >= dcoord(eCoordType, get4(a, iLower)) && p.rValue <= dcoord(eCoordType, get4(a, iLower + 4));
+    }
+    if (p.op == RTREE_LE || p.op == RTREE_LT) { return p.rValue >= dcoord(eCoordType, get4(a, iLower)); }
+    return p.rValue <= dcoord(eCoordType, get4(a, iLower + 4));
+}
+
+# Check the leaf RTree cell at iCellData of a against constraint p. True if it is satisfied.
+#
+# The constraint is of the form:  xN op $val
+#
+# The op is given by p->op. The xN is p->iCoord-th coordinate of the cell. $val is given by p->rValue.
+# C: rtreeLeafConstraint
+func rtreeLeafConstraint(p: RtreeConstraint, eCoordType: int, a: ByteBuf, iCellData: int): bool {
+    let xN = dcoord(eCoordType, get4(a, iCellData + 8 + p.iCoord * 4));   # Coordinate value converted to a double
+    if (p.op == RTREE_TRUE) { return true; }       # Always satisfied
+    if (p.op == RTREE_FALSE) { return false; }     # Never satisfied
+    if (p.op == RTREE_LE) { return xN <= p.rValue; }
+    if (p.op == RTREE_LT) { return xN < p.rValue; }
+    if (p.op == RTREE_GE) { return xN >= p.rValue; }
+    if (p.op == RTREE_GT) { return xN > p.rValue; }
+    return xN == p.rValue;
+}
+
+# An rtree cursor object. The methods of the cursor of a table are RtreeCursorMethods (sqlite.ext.rtree.rtree).
+# C: struct RtreeCursor
+pub class RtreeCursor {
+    pub var pRtree: Rtree;                         # C: RTREE_OF_CURSOR
+    pub var atEOF: bool = false;                   # True if at end of search
+    var bPoint: bool = false;                      # True if sPoint is valid
+    pub var bAuxValid: bool = false;               # True if pReadAux is valid
+    pub var aConstraint: list[RtreeConstraint] = [];   # Search constraints. (C: also nConstraint)
+    var aPoint: list[RtreeSearchPoint] = [];       # Priority queue for search points (C: also nPoint, nPointAlloc)
+    pub var pReadAux: Option[Vdbe] = None;         # Statement to read aux-data
+    var sPoint: RtreeSearchPoint;                  # Cached next search point
+    var aNode: list[Option[RtreeNode]] = [];       # Rtree node cache
+    pub var anQueue: RtreeQueue;                   # Number of queued entries by iLevel
+
+    pub new(pRtree: Rtree) {
+        this.pRtree = pRtree;
+        this.sPoint = RtreeSearchPoint(0.0, 0);
+        this.anQueue = RtreeQueue();
+        for (ii in 0..RTREE_CACHE_SZ) { this.aNode.push(None); }
+    }
+
+    # Reset a cursor back to its initial state.
+    # C: resetCursor
+    pub safe modifier func resetCursor(): void {
+        for (p in this.aConstraint) {
+            match (p.pInfo) {
+                Some(pInfo0) => {
+                    let pInfo = pInfo0;
+                    let xDelUser = pInfo.xDelUser;
+                    if (pInfo.hasDelUser) { xDelUser(); }
+                    pInfo.pUser = None;
+                }
+                None => {}
+            }
+        }
+        this.aConstraint = [];
+        for (ii in 0..RTREE_CACHE_SZ) {
+            nodeRelease(this.pRtree, this.aNode[ii]);
+            this.aNode[ii] = None;
+        }
+        this.aPoint = [];
+        this.atEOF = false;
+        this.bPoint = false;
+        this.bAuxValid = false;
+        this.anQueue.clear();
+    }
+
+    # C: rtreeClose
+    pub safe modifier func close(): int {
+        let pRtree = this.pRtree;
+        this.resetCursor();
+        finalize(this.pReadAux);
+        this.pReadAux = None;
+        pRtree.nCursor -= 1;
+        if (pRtree.nCursor == 0 && !pRtree.inWrTrans) { nodeBlobReset(pRtree); }
+        return SQLITE_OK;
+    }
+
+    # Interchange two search points in a cursor.
+    # C: rtreeSearchPointSwap
+    safe modifier func searchPointSwap(i0: int, j0: int): void {
+        let t = this.aPoint[i0];
+        this.aPoint[i0] = this.aPoint[j0];
+        this.aPoint[j0] = t;
+        let i = i0 + 1;
+        let j = j0 + 1;
+        if (i < RTREE_CACHE_SZ) {
+            if (j >= RTREE_CACHE_SZ) {
+                nodeRelease(this.pRtree, this.aNode[i]);
+                this.aNode[i] = None;
+            } else {
+                let pTemp = this.aNode[i];
+                this.aNode[i] = this.aNode[j];
+                this.aNode[j] = pTemp;
+            }
+        }
+    }
+
+    # Return the search point with the lowest current score.
+    # C: rtreeSearchPointFirst
+    func searchPointFirst(): Option[RtreeSearchPoint] {
+        if (this.bPoint) { return Some(this.sPoint); }
+        if (this.aPoint.len() > 0) { return Some(this.aPoint[0]); }
+        return None;
+    }
+
+    # Get the RtreeNode for the search point with the lowest score: a result code and the node.
+    # C: rtreeNodeOfFirstSearchPoint
+    safe modifier func nodeOfFirstSearchPoint(): (int, Option[RtreeNode]) {
+        let ii = if (this.bPoint) { 0 } else { 1 };
+        if (this.aNode[ii] != None) { return (SQLITE_OK, this.aNode[ii]); }
+        let id = if (this.bPoint) { this.sPoint.id } else { this.aPoint[0].id };
+        let (rc, pNode) = nodeAcquire(this.pRtree, id, None);
+        this.aNode[ii] = pNode;
+        return (rc, pNode);
+    }
+
+    # Push a new element onto the priority queue
+    # C: rtreeEnqueue
+    safe modifier func enqueue(pNew: RtreeSearchPoint): void {
+        var i = this.aPoint.len();
+        this.aPoint.push(pNew);
+        while (i > 0) {
+            let j = (i - 1) / 2;
+            if (!pNew.less(this.aPoint[j])) { break; }
+            this.searchPointSwap(j, i);
+            i = j;
+        }
+    }
+
+    # Make a new RtreeSearchPoint, with a score and a level, and return it.
+    # C: rtreeSearchPointNew
+    safe modifier func searchPointNew(rScore: float, iLevel: int): RtreeSearchPoint {
+        let pNew = RtreeSearchPoint(rScore, iLevel);
+        this.anQueue.a[iLevel] += 1;
+        match (this.searchPointFirst()) {
+            Some(pFirst) => {
+                if (!(pFirst.rScore > rScore || (pFirst.rScore == rScore && pFirst.iLevel > iLevel))) {
+                    this.enqueue(pNew);
+                    return pNew;
+                }
+            }
+            None => {}
+        }
+        if (this.bPoint) {
+            # sPoint goes to the front of the queue, as nothing in it comes before sPoint
+            this.enqueue(this.sPoint);
+            this.aNode[1] = this.aNode[0];
+            this.aNode[0] = None;
+        }
+        this.sPoint = pNew;
+        this.bPoint = true;
+        return pNew;
+    }
+
+    # Remove the search point with the lowest current score.
+    # C: rtreeSearchPointPop
+    safe modifier func searchPointPop(): void {
+        let ii = if (this.bPoint) { 0 } else { 1 };
+        nodeRelease(this.pRtree, this.aNode[ii]);
+        this.aNode[ii] = None;
+        if (this.bPoint) {
+            this.anQueue.a[this.sPoint.iLevel] -= 1;
+            this.bPoint = false;
+            return;
+        }
+        if (this.aPoint.len() == 0) { return; }
+        this.anQueue.a[this.aPoint[0].iLevel] -= 1;
+        let n = this.aPoint.len() - 1;
+        this.aPoint[0] = this.aPoint[n];
+        this.aPoint.pop();
+        if (n < RTREE_CACHE_SZ - 1) {
+            this.aNode[1] = this.aNode[n + 1];
+            this.aNode[n + 1] = None;
+        }
+        var i = 0;
+        while (i * 2 + 1 < n) {
+            var j = i * 2 + 1;
+            if (j + 1 < n && this.aPoint[j + 1].less(this.aPoint[j])) { j += 1; }
+            if (!this.aPoint[j].less(this.aPoint[i])) { break; }
+            this.searchPointSwap(i, j);
+            i = j;
+        }
+    }
+
+    # Continue the search until the front of the queue contains an entry suitable for returning as a result-set row, or
+    # until the RtreeSearchPoint queue is empty, indicating that the query has completed.
+    # C: rtreeStepToLeaf
+    pub safe modifier func stepToLeaf(): int {
+        let pRtree = this.pRtree;
+        let eCoordType = pRtree.eCoordType;
+        let nByte = pRtree.nBytesPerCell;
+        while (true) {
+            let oFirst = this.searchPointFirst();
+            if (oFirst == None) {
+                this.atEOF = true;
+                return SQLITE_OK;
+            }
+            let p = oFirst.unwrap();
+            if (p.iLevel <= 0) { break; }
+            let (rcN, pNode) = this.nodeOfFirstSearchPoint();
+            if (rcN != SQLITE_OK) { return rcN; }
+            let a = pNode.unwrap().zData;
+            let nCell = pNode.unwrap().nCell();
+            var iCellData = 4 + nByte * p.iCell;
+            var bFound = false;
+            while (p.iCell < nCell && !bFound) {
+                var rScore = -1.0;
+                var eWithin = FULLY_WITHIN;
+                for (pConstraint in this.aConstraint) {
+                    if (pConstraint.op >= RTREE_MATCH) {
+                        let r = rtreeCallbackConstraint(pConstraint, eCoordType, a, iCellData, p, rScore, eWithin);
+                        if (r.0 != SQLITE_OK) { return r.0; }
+                        rScore = r.1;
+                        eWithin = r.2;
+                    } else if (p.iLevel == 1) {
+                        if (!rtreeLeafConstraint(pConstraint, eCoordType, a, iCellData)) { eWithin = NOT_WITHIN; }
+                    } else {
+                        if (!rtreeNonleafConstraint(pConstraint, eCoordType, a, iCellData)) { eWithin = NOT_WITHIN; }
+                    }
+                    if (eWithin == NOT_WITHIN) { break; }
+                }
+                p.iCell += 1;
+                if (eWithin == NOT_WITHIN) {
+                    iCellData += nByte;
+                    continue;
+                }
+                let iLevel = p.iLevel - 1;
+                var id = p.id;
+                var iCell = p.iCell - 1;
+                if (iLevel != 0) {
+                    id = readInt64(a, iCellData);
+                    for (pOther in this.aPoint) {
+                        if (pOther.id == id) { return SQLITE_CORRUPT_VTAB; }
+                    }
+                    iCell = 0;
+                }
+                if (p.iCell >= nCell) { this.searchPointPop(); }
+                if (rScore < 0.0) { rScore = 0.0; }
+                let pNew = this.searchPointNew(rScore, iLevel);
+                pNew.eWithin = eWithin;
+                pNew.id = id;
+                pNew.iCell = iCell;
+                bFound = true;
+            }
+            if (!bFound) { this.searchPointPop(); }
+        }
+        this.atEOF = false;
+        return SQLITE_OK;
+    }
+
+    # Rtree virtual table module xNext method.
+    # C: rtreeNext
+    pub safe modifier func next(): int {
+        # Move to the next entry that matches the configured constraints.
+        if (this.bAuxValid) {
+            this.bAuxValid = false;
+            reset(this.pReadAux);
+        }
+        this.searchPointPop();
+        return this.stepToLeaf();
+    }
+
+    # Rtree virtual table module xRowid method: a result code and the rowid.
+    # C: rtreeRowid
+    pub safe modifier func rowid(): (int, int) {
+        let oPoint = this.searchPointFirst();
+        if (oPoint == None) { return (SQLITE_OK, 0); }
+        let p = oPoint.unwrap();
+        let (rc, oNode) = this.nodeOfFirstSearchPoint();
+        if (rc != SQLITE_OK) { return (rc, 0); }
+        let pNode = oNode.unwrap();
+        if (p.iCell >= pNode.nCell()) { return (SQLITE_ABORT, 0); }
+        return (SQLITE_OK, nodeGetRowid(this.pRtree, pNode, p.iCell));
+    }
+
+    # Column i of the current row's record in the %_rowid table is the result.
+    # C: rtreeColumn, geopolyColumn
+    safe modifier func auxColumn(ctx: Sqlite3Context, iRowid: int, i: int): int {
+        if (!this.bAuxValid) {
+            if (this.pReadAux == None) {
+                let pOut = PrepareOut();
+                let zSql = fromList(this.pRtree.zReadAuxSql);
+                let rcP = prepareV3(this.pRtree.db, zSql, 0, zSql.len(), 0, pOut);
+                this.pReadAux = pOut.pStmt;
+                if (rcP != SQLITE_OK) { return rcP; }
+            }
+            let pStmt = this.pReadAux.unwrap();
+            bindInt64(pStmt, 1, iRowid);
+            let rc = step(pStmt);
+            if (rc != SQLITE_ROW) {
+                reset(this.pReadAux);
+                return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
+            }
+            this.bAuxValid = true;
+        }
+        resultValue(ctx, columnValue(this.pReadAux.unwrap(), i));
+        return SQLITE_OK;
+    }
+
+    # Rtree virtual table module xColumn method.
+    # C: rtreeColumn
+    pub safe modifier func column(ctx: Sqlite3Context, i: int): int {
+        let pRtree = this.pRtree;
+        let oPoint = this.searchPointFirst();
+        if (oPoint == None) { return SQLITE_OK; }
+        let p = oPoint.unwrap();
+        let (rc, oNode) = this.nodeOfFirstSearchPoint();
+        if (rc != SQLITE_OK) { return rc; }
+        let pNode = oNode.unwrap();
+        if (p.iCell >= pNode.nCell()) { return SQLITE_ABORT; }
+        if (i == 0) {
+            resultInt64(ctx, nodeGetRowid(pRtree, pNode, p.iCell));
+        } else if (i <= pRtree.nDim2) {
+            let c = nodeGetCoord(pRtree, pNode, p.iCell, i - 1);
+            if (pRtree.eCoordType == RTREE_COORD_REAL32) {
+                resultDouble(ctx, floatOfBits(c));
+            } else {
+                resultInt(ctx, intOfBits(c));
+            }
+        } else {
+            return this.auxColumn(ctx, nodeGetRowid(pRtree, pNode, p.iCell), i - pRtree.nDim2 + 1);
+        }
+        return SQLITE_OK;
+    }
+
+    # GEOPOLY virtual table module xColumn method. bNochange says that the value of _shape is not needed.
+    # C: geopolyColumn
+    pub safe modifier func geopolyColumn(ctx: Sqlite3Context, i: int, bNochange: bool): int {
+        let pRtree = this.pRtree;
+        let oPoint = this.searchPointFirst();
+        if (oPoint == None) { return SQLITE_OK; }
+        let p = oPoint.unwrap();
+        let (rc, oNode) = this.nodeOfFirstSearchPoint();
+        if (rc != SQLITE_OK) { return rc; }
+        if (i == 0 && bNochange) { return SQLITE_OK; }
+        if (i > pRtree.nAux) { return SQLITE_OK; }
+        return this.auxColumn(ctx, nodeGetRowid(pRtree, oNode.unwrap(), p.iCell), i + 2);
+    }
+
+    # Special case of xFilter - lookup by rowid. If bLookup is false there is no such row.
+    # C: rtreeFilter, geopolyFilter
+    pub safe modifier func filterRowid(iRowid: int, bLookup: bool): int {
+        rtreeReference(this.pRtree);
+        this.resetCursor();
+        var rc = SQLITE_OK;
+        var pLeaf: Option[RtreeNode] = None;       # Leaf on which the required cell resides
+        var iNode = 0;
+        if (bLookup) {
+            let r = findLeafNode(this.pRtree, iRowid);
+            rc = r.0;
+            pLeaf = r.1;
+            iNode = r.2;
+        }
+        match (pLeaf) {
+            Some(pNode) => {
+                let p = this.searchPointNew(0.0, 0);         # Search point for the leaf
+                this.aNode[0] = pLeaf;
+                p.id = iNode;
+                p.eWithin = PARTLY_WITHIN;
+                let (rcI, iCell) = nodeRowidIndex(this.pRtree, pNode, iRowid);
+                rc = rcI;
+                p.iCell = iCell;
+            }
+            None => { this.atEOF = true; }
+        }
+        rtreeRelease(this.pRtree);
+        return rc;
+    }
+
+    # Normal case of xFilter - r-tree scan. xSetup sets up this.aConstraint with the configured constraints.
+    # C: rtreeFilter, geopolyFilter
+    pub safe modifier func filterScan(xSetup: fn(RtreeCursor): int): int {
+        let pRtree = this.pRtree;
+        rtreeReference(pRtree);
+        this.resetCursor();
+        let (rcR, pRoot) = nodeAcquire(pRtree, 1, None);
+        var rc = rcR;
+        if (rc == SQLITE_OK) { rc = xSetup(this); }
+        if (rc == SQLITE_OK) {
+            let pNew = this.searchPointNew(0.0, pRtree.iDepth + 1);
+            pNew.id = 1;
+            pNew.iCell = 0;
+            pNew.eWithin = PARTLY_WITHIN;
+            this.aNode[0] = pRoot;
+            rc = this.stepToLeaf();
+        } else {
+            nodeRelease(pRtree, pRoot);
+        }
+        rtreeRelease(pRtree);
+        return rc;
+    }
+}
+
+# This function is called to configure the RtreeConstraint object passed as the second argument for a MATCH constraint.
+# The value passed as the first argument to this function is the right-hand operand to the MATCH operator.
+# C: deserializeGeometry
+safe func deserializeGeometry(pValue: MemCell, pCons0: RtreeConstraint, pCsr: RtreeCursor): int {
+    let pCons = pCons0;
+    match (valuePointer(pValue, "RtreeMatchArg")) {
+        Some(pPtr) => {
+            let pBlob = pPtr as RtreeMatchArg;
+            let pInfo = RtreeQueryInfo(pCsr.anQueue);        # Callback information
+            pInfo.aParam = pBlob.aParam;
+            pInfo.apSqlParam = pBlob.apSqlParam;
+            if (!pBlob.cb.hasGeom) { pCons.op = RTREE_QUERY; }
+            pInfo.nCoord = pCsr.pRtree.nDim2;
+            pInfo.mxLevel = pCsr.pRtree.iDepth + 1;
+            pCons.cb = Some(pBlob.cb);
+            pCons.pInfo = Some(pInfo);
+            return SQLITE_OK;
+        }
+        None => { return SQLITE_ERROR; }
+    }
+}
+
+# Sets up the constraints of cursor pCsr from what xBestIndex gave.
+# C: rtreeFilter
+safe func setupConstraints(pCsr0: RtreeCursor, idxStr: list[uint8], argc: int, argv: list[MemCell]): int {
+    let pCsr = pCsr0;
+    for (ii in 0..argc) {
+        let pVal = argv[ii];
+        let eType = valueNumericType(edits: pVal);
+        let p = RtreeConstraint(idxStr[ii * 2] as int, idxStr[ii * 2 + 1] as int - 0x30, 0.0);
+        pCsr.aConstraint.push(p);
+        if (p.op >= RTREE_MATCH) {
+            # A MATCH operator. The right-hand-side must be a blob that can be cast into an RtreeMatchArg object. One
+            # created using an sqlite3_rtree_geometry_callback() SQL user function.
+            let rc = deserializeGeometry(pVal, p, pCsr);
+            if (rc != SQLITE_OK) { return rc; }
+        } else if (eType == SQLITE_INTEGER) {
+            let iVal = valueInt64(pVal);
+            p.rValue = iVal as float;
+            if (iVal >= (1 << 48) || iVal <= -(1 << 48)) {
+                if (p.op == RTREE_LT) { p.op = RTREE_LE; }
+                if (p.op == RTREE_GT) { p.op = RTREE_GE; }
+            }
+        } else if (eType == SQLITE_FLOAT) {
+            p.rValue = valueDouble(pVal);
+        } else if (eType == SQLITE_NULL) {
+            p.op = RTREE_FALSE;
+        } else if (p.op == RTREE_LT || p.op == RTREE_LE) {
+            p.op = RTREE_TRUE;
+        } else {
+            p.op = RTREE_FALSE;
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Rtree virtual table module xFilter method.
+# C: rtreeFilter
+pub safe func rtreeFilter(pCsr0: RtreeCursor, idxNum: int, idxStr: list[uint8], argc: int, argv: list[MemCell]): int {
+    let pCsr = pCsr0;
+    if (idxNum == 1) {
+        # Special case - lookup by rowid.
+        let pVal = argv[0];
+        let iRowid = valueInt64(pVal);
+        let eType = valueNumericType(edits: pVal);
+        let bLookup = eType == SQLITE_INTEGER
+                      || (eType == SQLITE_FLOAT && intFloatCompare(iRowid, valueDouble(pVal)) == 0);
+        return pCsr.filterRowid(iRowid, bLookup);
+    }
+    let zIdx = idxStr;
+    let apArg = argv;
+    return pCsr.filterScan(func(p: RtreeCursor): int { return setupConstraints(p, zIdx, argc, apArg); });
+}

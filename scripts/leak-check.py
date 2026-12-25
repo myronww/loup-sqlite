@@ -28,6 +28,10 @@ CREATE TABLE lg(a);
 CREATE TRIGGER tr AFTER UPDATE OF c ON p BEGIN INSERT INTO lg VALUES(new.a); DELETE FROM lg; END;
 CREATE VIRTUAL TABLE f USING fts5(x, y);
 INSERT INTO f VALUES('one two three', 'four'), ('two', 'one');
+CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1, +a);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<130) INSERT INTO r SELECT i, i%11, i%11+1, i%13, i%13+1, i FROM n;
+CREATE VIRTUAL TABLE g USING geopoly(a);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<70) INSERT INTO g(_shape) SELECT geopoly_regular(i%11, i%13, 2, 5) FROM n;
 """
 CASES = {
     "select": "SELECT a, b AS x FROM p WHERE a=3;",
@@ -39,6 +43,7 @@ CASES = {
     "groups": "SELECT count(*), max(c) FROM p GROUP BY a;",
     "window": "SELECT a, sum(b) OVER (ORDER BY a) FROM p LIMIT 2;",
     "cte": "WITH q AS (SELECT a FROM p) SELECT max(a) FROM q WHERE a>1 AND a BETWEEN 2 AND 9;",
+    "cte-recursive": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<6) SELECT max(i) FROM n;",
     "functions": "SELECT upper(c)||'x', length(c), printf('%d', a), json_array(a) FROM p WHERE a<3;",
     "transaction": "BEGIN; INSERT INTO lg VALUES(1); SAVEPOINT s; ROLLBACK TO s; ROLLBACK;",
     "schema": "CREATE TABLE q(a, b); DROP TABLE q;",
@@ -46,6 +51,11 @@ CASES = {
     "error": "SELECT nosuch FROM p;",
     "evict": "PRAGMA cache_size=5; SELECT count(z) FROM big WHERE a>50;",
     "match": "SELECT rowid FROM f('one OR tw*');",
+    "fts-update": "UPDATE f SET y='one' WHERE rowid=2;",
+    "rtree": "SELECT count(*), max(a) FROM r WHERE x0>3 AND y1<9; UPDATE r SET x0=x0-1 WHERE id=5;",
+    "rtree-split": "BEGIN; INSERT INTO r SELECT id+500, x0+9, x1+9, y0, y1, a FROM r WHERE id<60; ROLLBACK;",
+    "rtree-remove": "BEGIN; DELETE FROM r WHERE id%4; ROLLBACK; SELECT rtreecheck('r');",
+    "geopoly": "SELECT count(*) FROM g WHERE geopoly_overlap(_shape, '[[0,0],[5,0],[5,5],[0,0]]'); SELECT geopoly_json('x');",
 }
 
 

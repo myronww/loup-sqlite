@@ -8454,6 +8454,7 @@ static void katAttach(void){
 **   @mem            prints how many bytes are in use
 **   @vtab           gives the connection the modules of testvtab.h
 **   @fts5           gives FTS5 the function and the tokenizer of testfts5.h
+**   @rtree          gives R-Tree the callbacks of testrtree.h
 **   @vfail M N RC   makes the N-th call of the method M of these modules from here on fail with RC
 **   @shm N          the shared memory of the files opened from here on: 0 none, 1 read and write, 2 read only
 **   @shmst FILE     prints the shared memory of a file (kvShmState)     @shmput FILE OFF HEX  changes bytes of it
@@ -8526,6 +8527,7 @@ static void ksValue(sqlite3_value *p){
 }
 #include "testvtab.h"
 #include "testfts5.h"
+#include "testrtree.h"
 static void ksRow(sqlite3_stmt *st){
   int k, nc = sqlite3_column_count(st);
   printf("row");
@@ -8775,6 +8777,7 @@ static void ksCommand(char *zLine){
     kvFailPersist = strchr(a[3], ' ')!=0;
   }else if( strcmp(a[0], "@vtab")==0 ){ tvRegister(db);
   }else if( strcmp(a[0], "@fts5")==0 ){ tfRegister(db);
+  }else if( strcmp(a[0], "@rtree")==0 ){ tgRegister(db);
   }else if( strcmp(a[0], "@vfail")==0 ){
     snprintf(tvFailOp, sizeof(tvFailOp), "%s", a[1]);
     tvFailN = atoi(a[2]);
