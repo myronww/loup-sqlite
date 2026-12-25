@@ -170,9 +170,24 @@ The native build counts references and does not look for circles, so what C free
 | `func() { .. a .. }`, a closure that uses a list parameter of the function itself (ask B22) | `let b = a;` first, and `b` in the closure |
 | `o.m(z)`, where a method `m` of any other class has other parameters (ask B22) | A name of its own; `scripts/check-method-names.py` finds them |
 | `var w: C;` without a value, set in each branch of an `if` (ask B19) | The value first, then `let w = C(v);` |
+| `h.find(k)[0]`, `gTable.elemData(i).unwrap()`: a method of a generic class (`Hash`) whose result is used at once | `let h = gTable; let e = h.elemData(i);` |
+| `let l = f(x).a;`, `x == f(y)`, where `f` returns an object or an `Option` of one | `let o = f(x);` first |
+| `let z = o.unwrap(); g(Some(z));`, with an `Option` that came from a call | `g(o);` |
+| `let z = if (b) { l[1] } else { d };`, or a `match` as a value, then `Some(z)` | `var z = d; if (b) { z = l[1]; }` |
+| `g([E.Text(z), E.Int(f(x))])`: a list of enums that hold something, written in a call that returns a tuple, a list or an object, or with a call that is not its first element | `let args = [..]; g(args);` |
+| `g(a + b)` and `a + b + c` with lists of enums | `let two = a + b; let all = two + c;` |
+| `z[i:j]` or `z + w` straight on a parameter or on the name in an arm of a `match` | `partOf(z, i, j)`, `joined(z, w)` of `sqlite.util.bytes` |
+| `new(z: list[T]) { this.z = z[0 : z.len()]; }`: a constructor that slices its parameter | `this.z = z;`: lists are values |
+| `var d = p; .. d = f();`, where `p` is a parameter of the type `Option` of a list | A function that returns the `Option` |
+| `for (ch in s)` over a string: each character that is not ASCII | `s.byteLength()` and `s.byteAt(i)`; `textBytes` does |
+| A closure in a field, replaced by another one (`pMem.xDel = f`) | An object that holds the closure (`Xdel`) |
+| A tuple from a method of an interface (ask B20) | An object (`Fts5Inst`) |
+| `func() { l.push(C(z)); }`, a closure that makes an object from its list parameter | Call a function that does it |
 
-`scripts/leak-check.py` finds both kinds: it runs each of its statements thousands of times in the native shell. Add a
-statement for a feature it does not reach, and find the place with `valgrind --leak-check=full`.
+Not every use of these forms leaks: it depends on the types and on what stands around it. So measure, and name what
+valgrind points to. `scripts/leak-check.py` finds both kinds: it runs each of its statements hundreds or thousands of
+times in the native shell (about eight minutes for all, or name the ones to run). Add a statement for a feature it does
+not reach, and find the place with `valgrind --leak-check=full`.
 
 ## 6. Errors
 

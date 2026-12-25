@@ -6,7 +6,7 @@ compiler forgets to release (docs/platform/asks.md, B19). sqlite3_memory_used() 
 gives back, not what the runtime frees. So the shell runs each statement a few hundred times and then many more times,
 in a process of its own, and the memory of the two processes is compared.
 
-    python3 scripts/leak-check.py [--shell PATH] [--limit BYTES]
+    python3 scripts/leak-check.py [--shell PATH] [--limit BYTES] [NAME ...]
 
 --shell is the program that `loup build` makes in apps/sqlite3 (default: apps/sqlite3/sqlite3). Exit code 1 if a statement
 loses more than the limit each time it runs. Linux only (/proc).
@@ -68,7 +68,37 @@ UPDATE p SET b=b+1 WHERE a=3; INSERT INTO lg VALUES(1); DELETE FROM p WHERE a=5;
 UPDATE p SET b=b+1 WHERE a=3;
 .session s isempty
 .session s close""",
+    "analyze": "ANALYZE p;",
+    "index": "CREATE UNIQUE INDEX pc ON p(c, b); DROP INDEX pc;",
+    "table-key": "CREATE TABLE q(a, b UNIQUE, PRIMARY KEY(a, b)) WITHOUT ROWID; DROP TABLE q;",
+    "table-as": "CREATE TABLE q AS SELECT * FROM p; DROP TABLE q;",
+    "view": "CREATE VIEW v AS SELECT a, b FROM p; SELECT max(a) FROM v; DROP VIEW v;",
+    "create-trigger": "CREATE TRIGGER t2 BEFORE DELETE ON p WHEN old.a>99 BEGIN SELECT 1; END; DROP TRIGGER t2;",
+    "alter": """CREATE TABLE q(a, b); ALTER TABLE q ADD COLUMN c DEFAULT 1; ALTER TABLE q RENAME COLUMN b TO d;
+ALTER TABLE q DROP COLUMN d; ALTER TABLE q RENAME TO q2; DROP TABLE q2;""",
+    "open": ".connection 1\n.open :memory:\n.connection 0",
+    "attach": "ATTACH ':memory:' AS x; CREATE TABLE x.q(a); DETACH x;",
+    "vacuum": "VACUUM;",
+    "dbstat": "SELECT count(*) FROM dbstat;",
+    "integrity": "PRAGMA integrity_check;",
+    "explain": "EXPLAIN SELECT a FROM p WHERE b=1; EXPLAIN QUERY PLAN SELECT a FROM p WHERE b=1;",
+    "functions-rows": "SELECT sum(length(lower(c)||hex(c)||replace(c,'c','d')||char(a+300))) FROM p;",
+    "regexp": "SELECT count(c REGEXP 'c[1-3]$'), regexp('^a','abc') FROM p;",
+    "not-ascii": "SELECT 'gr\u00fc\u00dfe', upper('\u00e9t\u00e9');",
+    "upsert": "INSERT INTO p VALUES(3, 3, 'c3') ON CONFLICT(a) DO UPDATE SET b=excluded.b RETURNING a, b;",
+    "errors": "SELECT * FROM nosuch; SELECT 1 +; INSERT INTO p VALUES(1, 2, 3); SELECT nosuch(1);",
+    "fts-create": "CREATE VIRTUAL TABLE f2 USING fts5(x, prefix=2); INSERT INTO f2 VALUES('one two'); DROP TABLE f2;",
+    "fts-functions": "SELECT bm25(f), highlight(f, 0, '<', '>'), snippet(f, 0, '<', '>', '.', 2) FROM f('one OR two');",
+    "rtree-create": "CREATE VIRTUAL TABLE r2 USING rtree(id, x0, x1); INSERT INTO r2 VALUES(1, 2, 3); DROP TABLE r2;",
+    "shell-schema": ".schema\n.tables\n.indexes",
+    "shell-dump": ".dump p",
+    "shell-sha3sum": ".sha3sum",
+    "shell-dbinfo": ".dbinfo\n.vfslist\n.show",
+    "shell-box": ".mode box\nSELECT * FROM p LIMIT 3;\n.mode list",
 }
+# Each of these takes longer, and lost thousands of bytes each time.
+COUNT = {"alter": 500, "open": 500, "vacuum": 500, "fts-create": 500, "shell-schema": 500, "shell-sha3sum": 500,
+         "shell-dbinfo": 500, "analyze": 1000, "integrity": 1000, "table-key": 1000, "rtree-create": 1000}
 
 
 def memory(shell: str, sql: str, n: int) -> int:
@@ -83,18 +113,21 @@ def main() -> int:
     ap.add_argument("--shell", default=str(ROOT / "apps/sqlite3/sqlite3"))
     ap.add_argument("--limit", type=int, default=1000)
     ap.add_argument("--count", type=int, default=2000)
+    ap.add_argument("names", nargs="*", help="only these")
     args = ap.parse_args()
-    first = args.count // 5
 
     def lost(name: str) -> float:
-        return (memory(args.shell, CASES[name], first + args.count) - memory(args.shell, CASES[name], first)) * 1024 / args.count
+        n = min(args.count, COUNT.get(name, args.count))
+        first = max(n // 5, 100)
+        return (memory(args.shell, CASES[name], first + n) - memory(args.shell, CASES[name], first)) * 1024 / n
 
+    names = args.names or list(CASES)
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for name, n in zip(CASES, pool.map(lost, CASES)):
-            print(f"{'ok  ' if n <= args.limit else 'LEAK'} {name:12} {n:8.0f} bytes each time")
+        for name, n in zip(names, pool.map(lost, names)):
+            print(f"{'ok  ' if n <= args.limit else 'LEAK'} {name:15} {n:8.0f} bytes each time")
             bad += n > args.limit
-    print(f"leak-check: {len(CASES) - bad} of {len(CASES)} within {args.limit} bytes")
+    print(f"leak-check: {len(names) - bad} of {len(names)} within {args.limit} bytes")
     return 1 if bad else 0
 
 
