@@ -1,0 +1,1470 @@
+@mode(host.native)
+
+# Port of the part of fts3.c (SQLite 3.46.0) that evaluates a full-text query: it goes through the rows that match the
+# expression of a cursor, with the doclists of the tokens in memory or read incrementally. Tokens whose doclist is so
+# large that it is cheaper to look at the text of the few rows that match the rest are "deferred".
+
+from sqlite.compile.prepare import (PrepareOut, prepareV3);
+from sqlite.consts import (SQLITE_OK, SQLITE_PREPARE_PERSISTENT, SQLITE_ROW);
+from sqlite.ext.fts3.doclist import (DoclistIter, TermSelect, columnlistSkip, docidCmp, doclistCountDocids,
+                                     doclistPhraseMerge, poslistNearMerge, poslistPhraseMerge, poslistSkip, ptrTo);
+from sqlite.ext.fts3.expr import (exprFree);
+from sqlite.ext.fts3.fts3int import (FTS3_SEGMENT_COLUMN_FILTER, FTS3_SEGMENT_FIRST, FTS3_SEGMENT_IGNORE_EMPTY,
+                                     FTS3_SEGMENT_PREFIX, FTS3_SEGMENT_REQUIRE_POS, FTSQUERY_AND, FTSQUERY_NEAR,
+                                     FTSQUERY_NOT, FTSQUERY_OR, FTSQUERY_PHRASE, FTS_CORRUPT_VTAB, Fts3Cursor,
+                                     Fts3Doclist, Fts3Expr, Fts3Phrase, Fts3PhraseToken, Fts3SegFilter, Fts3Table, Ptr,
+                                     add64, copyIn, getVarint3, getVarint32f, getVarintBounded, rd, sub64, toInt32,
+                                     wr);
+from sqlite.ext.fts3.multiseg import (MsrEntry, msrIncrNext, msrIncrRestart, msrIncrStart, msrOvfl, segReaderFinish,
+                                      segReaderStart, segReaderStep, termSegReaderCursor);
+from sqlite.ext.fts3.pending import (cacheDeferredDoclists, deferToken, deferredTokenList, freeDeferredDoclists,
+                                     freeDeferredTokens);
+from sqlite.ext.fts3.stmt import (selectDoctotal);
+from sqlite.ext.fts3.tokenizer import (fts3Mprintf);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnBlob);
+
+# Finalize the statement handle at pCsr.pStmt.
+#
+# Or, if that statement handle is one created by cursorSeekStmt(), and the Fts3Table.pSeekStmt slot is currently NULL,
+# save the statement pointer there instead of finalizing it.
+# C: fts3CursorFinalizeStmt
+safe func cursorFinalizeStmt(pCsr0: Fts3Cursor): void {
+    let pCsr = pCsr0;
+    if (pCsr.bSeekStmt) {
+        let p = pCsr.pTab;
+        if (p.pSeekStmt == None) {
+            p.pSeekStmt = pCsr.pStmt;
+            reset(pCsr.pStmt);
+            pCsr.pStmt = None;
+        }
+        pCsr.bSeekStmt = false;
+    }
+    finalize(pCsr.pStmt);
+    pCsr.pStmt = None;
+}
+
+# Free all resources currently held by the cursor passed as the only argument.
+# C: fts3ClearCursor
+pub safe func clearCursor(pCsr0: Fts3Cursor): void {
+    let pCsr = pCsr0;
+    cursorFinalizeStmt(pCsr);
+    freeDeferredTokens(pCsr);
+    exprFree(pCsr.pExpr);
+    pCsr.pExpr = None;
+    pCsr.pMIBuffer = None;
+    pCsr.eSearch = 0;
+    pCsr.isEof = false;
+    pCsr.isRequireSeek = false;
+    pCsr.iLangid = 0;
+    pCsr.nPhrase = 0;
+    pCsr.iPrevId = 0;
+    pCsr.bDesc = false;
+    pCsr.nRowAvg = 0;
+    pCsr.nDoc = 0;
+    pCsr.iMinDocid = 0;
+    pCsr.iMaxDocid = 0;
+    pCsr.isMatchinfoNeeded = false;
+}
+
+# If pCsr.pStmt has not been prepared, then compose and prepare an SQL statement of the form:
+#
+#    "SELECT <columns> FROM %_content WHERE rowid = ?"
+#
+# (or the equivalent for a content=xxx table) and set pCsr.pStmt to it. If an error occurs, return an SQLite error code.
+# C: fts3CursorSeekStmt
+pub safe func cursorSeekStmt(pCsr0: Fts3Cursor): int {
+    let pCsr = pCsr0;
+    if (pCsr.pStmt != None) { return SQLITE_OK; }
+    let p = pCsr.pTab;
+    if (p.pSeekStmt != None) {
+        pCsr.pStmt = p.pSeekStmt;
+        p.pSeekStmt = None;
+    } else {
+        let args = [PrintfArg.Text(p.zReadExprlist)];
+        let rc = cursorPrepare(pCsr, "SELECT %s WHERE rowid = ?", args);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    pCsr.bSeekStmt = true;
+    return SQLITE_OK;
+}
+
+# Prepares a statement for the cursor. The content table may be this very table: bLock makes that an error.
+# C: a part of fts3CursorSeekStmt and of fts3FilterMethod
+pub safe func cursorPrepare(pCsr0: Fts3Cursor, zFmt: string, args: list[PrintfArg]): int {
+    let pCsr = pCsr0;
+    let p = pCsr.pTab;
+    let zSql = fts3Mprintf(zFmt, args);
+    let pOut = PrepareOut();
+    p.bLock += 1;
+    let rc = prepareV3(p.db, fromList(zSql), 0, zSql.len(), SQLITE_PREPARE_PERSISTENT, pOut);
+    p.bLock -= 1;
+    pCsr.pStmt = pOut.pStmt;
+    return rc;
+}
+
+# Position the pCsr.pStmt statement so that it is on the row of the %_content table that contains the last match. Return
+# SQLITE_OK on success.
+#
+# (A function of SQL reports the error by itself.)
+# C: fts3CursorSeek
+pub safe func cursorSeek(pCsr0: Fts3Cursor): int {
+    let pCsr = pCsr0;
+    if (!pCsr.isRequireSeek) { return SQLITE_OK; }
+    var rc = cursorSeekStmt(pCsr);
+    if (rc != SQLITE_OK) { return rc; }
+    let pTab = pCsr.pTab;
+    let pStmt = pCsr.pStmt.unwrap();
+    pTab.bLock += 1;
+    bindInt64(pStmt, 1, pCsr.iPrevId);
+    pCsr.isRequireSeek = false;
+    let bRow = step(pStmt) == SQLITE_ROW;
+    pTab.bLock -= 1;
+    if (bRow) { return SQLITE_OK; }
+    rc = reset(pCsr.pStmt);
+    if (rc == SQLITE_OK && pTab.zContentTbl == None) {
+        # If no row was found and no error has occurred, then the %_content table is missing a row that is present in
+        # the full-text index. The data structures are corrupt.
+        rc = FTS_CORRUPT_VTAB;
+        pCsr.isEof = true;
+    }
+    return rc;
+}
+
+# This function retrieves the doclist for the specified term (or term prefix) from the database. It is in
+# tsc.aaOutput[0], or that is None if there is no such term.
+# C: fts3TermSelect
+safe func fts3TermSelect(p: Fts3Table, pTok0: Fts3PhraseToken, iColumn: int, tsc0: TermSelect): int {
+    let pTok = pTok0;
+    let tsc = tsc0;
+    let pSegcsr = pTok.pSegcsr.unwrap();  # Seg-reader cursor for this term
+    let filter = Fts3SegFilter();
+    filter.flags = FTS3_SEGMENT_IGNORE_EMPTY | FTS3_SEGMENT_REQUIRE_POS
+        | (if (pTok.isPrefix) { FTS3_SEGMENT_PREFIX } else { 0 }) | (if (pTok.bFirst) { FTS3_SEGMENT_FIRST } else { 0 })
+        | (if (iColumn < p.nColumn) { FTS3_SEGMENT_COLUMN_FILTER } else { 0 });
+    filter.iCol = iColumn;
+    filter.zTerm = pTok.z;
+    filter.hasTerm = true;
+    filter.nTerm = pTok.n;
+    var rc = segReaderStart(p, pSegcsr, filter);
+    while (rc == SQLITE_OK) {
+        rc = segReaderStep(p, pSegcsr);
+        if (rc != SQLITE_ROW) { break; }
+        rc = tsc.termSelectMerge(p, pSegcsr.aDoclist, pSegcsr.iDoclist, pSegcsr.nDoclist);
+    }
+    if (rc == SQLITE_OK) { rc = tsc.finishMerge(p); }
+    segReaderFinish(pSegcsr);
+    pTok.pSegcsr = None;
+    return rc;
+}
+
+# Allocate an Fts3MultiSegReader for each token in the expression headed by pExpr. The number of tokens is added to
+# pnToken.
+#
+# An Fts3SegReader object is a cursor that can seek or scan a range of entries within a single segment b-tree. An
+# Fts3MultiSegReader uses multiple Fts3SegReader objects internally to provide an interface to seek or scan within the
+# union of all segments of a b-tree. Hence the name.
+#
+# If the allocated Fts3MultiSegReader just seeks to a single entry in a segment b-tree (if the term is not a prefix or
+# it is a prefix for which there exists prefix b-tree of the right length) then it may be traversed and merged
+# incrementally. Otherwise, it has to be merged into an in-memory doclist and then traversed.
+# C: fts3EvalAllocateReaders
+safe func evalAllocateReaders(pCsr: Fts3Cursor, pOpt: Option[Fts3Expr], pnToken0: IntOut): int {
+    let pnToken = pnToken0;
+    match (pOpt) {
+        Some(pExpr) => {
+            if (pExpr.eType == FTSQUERY_PHRASE) {
+                let pPhrase = pExpr.pPhrase.unwrap();
+                pnToken.v += pPhrase.aToken.len();
+                for (i in 0..pPhrase.aToken.len()) {
+                    let pToken = pPhrase.aToken[i];
+                    let (rc, pReader) = termSegReaderCursor(pCsr, pToken.z, pToken.n, pToken.isPrefix);
+                    pToken.pSegcsr = Some(pReader);
+                    if (rc != SQLITE_OK) { return rc; }
+                }
+                pPhrase.iDoclistToken = -1;
+                return SQLITE_OK;
+            }
+            let rc = evalAllocateReaders(pCsr, pExpr.pLeft, pnToken);
+            if (rc != SQLITE_OK) { return rc; }
+            return evalAllocateReaders(pCsr, pExpr.pRight, pnToken);
+        }
+        None => { return SQLITE_OK; }
+    }
+}
+
+# Argument tsc contains the doclist for token iToken of phrase p. It is merged into the main doclist stored in
+# p.doclist.aAll/nAll.
+# C: fts3EvalPhraseMergeToken
+safe func evalPhraseMergeToken(pTab: Fts3Table, p0: Fts3Phrase, iToken: int, tsc: TermSelect): int {
+    let p = p0;
+    let pDL = p.doclist;
+    var rc = SQLITE_OK;
+    match (tsc.aaOutput[0]) {
+        Some(pList) => {
+            let nList = tsc.anOutput[0];
+            if (p.iDoclistToken < 0) {
+                pDL.setAll(pList, nList);
+            } else if (pDL.hasAll) {
+                let bAfter = p.iDoclistToken < iToken;
+                let nDiff = if (bAfter) { iToken - p.iDoclistToken } else { p.iDoclistToken - iToken };
+                let aLeft = if (bAfter) { pDL.aAll } else { pList };
+                let nLeft = if (bAfter) { pDL.nAll } else { nList };
+                let aRight = if (bAfter) { pList } else { pDL.aAll };
+                let nRight = if (bAfter) { nList } else { pDL.nAll };
+                let (aOut, nOut) = doclistPhraseMerge(pTab.bDescIdx, nDiff, aLeft, nLeft, aRight, nRight);
+                pDL.setAll(aOut, nOut);
+            }
+        }
+        None => { pDL.clearAll(); }
+    }
+    if (iToken > p.iDoclistToken) { p.iDoclistToken = iToken; }
+    return rc;
+}
+
+# Load the doclist for phrase p into p.doclist.aAll/nAll. The loaded doclist does not take deferred tokens into account.
+# C: fts3EvalPhraseLoad
+safe func evalPhraseLoad(pCsr: Fts3Cursor, p: Fts3Phrase): int {
+    let pTab = pCsr.pTab;
+    var rc = SQLITE_OK;
+    for (iToken in 0..p.aToken.len()) {
+        let pToken = p.aToken[iToken];
+        if (rc == SQLITE_OK && pToken.pSegcsr != None) {
+            let tsc = TermSelect();
+            rc = fts3TermSelect(pTab, pToken, p.iColumn, tsc);
+            if (rc == SQLITE_OK) { rc = evalPhraseMergeToken(pTab, p, iToken, tsc); }
+        }
+    }
+    return rc;
+}
+
+# This function is called on each phrase after the position lists for any deferred tokens have been loaded into memory.
+# It updates the phrases current position list to include only those positions that are really instances of the phrase
+# (after considering deferred tokens). If this means that the phrase does not appear in the current row, doclist.pList
+# and doclist.nList are both zeroed.
+# C: fts3EvalDeferredPhrase
+safe func evalDeferredPhrase(pCsr: Fts3Cursor, pPhrase: Fts3Phrase): void {
+    let pDL = pPhrase.doclist;
+    var aPoslist = ByteBuf(0);            # Position list for deferred tokens
+    var nPoslist = 0;                     # Number of bytes in aPoslist
+    var iPrev = -1;                       # Token number of previous deferred token
+    for (iToken in 0..pPhrase.aToken.len()) {
+        match (pPhrase.aToken[iToken].pDeferred) {
+            Some(pDeferred) => {
+                let r = deferredTokenList(pDeferred);
+                if (r.0 == None) {
+                    pDL.pList.clear();
+                    pDL.nList = 0;
+                    return;
+                }
+                let aList = r.0.unwrap();
+                if (iPrev < 0) {
+                    nPoslist = r.1;
+                } else {
+                    let pOut = ptrTo(aList, 0);
+                    let p1 = ptrTo(aPoslist, 0);
+                    let p2 = ptrTo(aList, 0);
+                    poslistPhraseMerge(pOut, iToken - iPrev, false, true, p1, p2);
+                    nPoslist = pOut.i;
+                    if (nPoslist == 0) {
+                        pDL.pList.clear();
+                        pDL.nList = 0;
+                        return;
+                    }
+                }
+                aPoslist = aList;
+                iPrev = iToken;
+            }
+            None => {}
+        }
+    }
+    if (iPrev < 0) { return; }
+
+    let nMaxUndeferred = pPhrase.iDoclistToken;
+    if (nMaxUndeferred < 0) {
+        pDL.pList.point(aPoslist, 0);
+        pDL.nList = nPoslist;
+        pDL.iDocid = pCsr.iPrevId;
+        return;
+    }
+    let pDeferredList = ptrTo(aPoslist, 0);
+    let pOther = ptrTo(pDL.pList.a, pDL.pList.i);
+    let bLater = nMaxUndeferred > iPrev;
+    let nDistance = if (bLater) { nMaxUndeferred - iPrev } else { iPrev - nMaxUndeferred };
+    let aNew = ByteBuf(0);
+    let pOut = ptrTo(aNew, 0);
+    let p1 = if (bLater) { pDeferredList } else { pOther };
+    let p2 = if (bLater) { pOther } else { pDeferredList };
+    if (poslistPhraseMerge(pOut, nDistance, false, true, p1, p2)) {
+        pDL.pList.point(aNew, 0);
+        pDL.nList = pOut.i;
+    } else {
+        pDL.pList.clear();
+        pDL.nList = 0;
+    }
+}
+
+# Maximum number of tokens a phrase may have to be considered for the incremental doclists strategy.
+const MAX_INCR_PHRASE_TOKENS: int = 4;
+
+# This function is called for each Fts3Phrase in a full-text query expression to initialize the mechanism for returning
+# rows. Once this function has been called successfully on an Fts3Phrase, it may be used with evalPhraseNext() to
+# iterate through the matching docids.
+#
+# If parameter bOptOk is true, then the phrase may (or may not) use the incremental loading strategy. Otherwise, the
+# entire doclist is loaded into memory within this call.
+# C: fts3EvalPhraseStart
+safe func evalPhraseStart(pCsr: Fts3Cursor, bOptOk: bool, p0: Fts3Phrase): int {
+    let p = p0;
+    let pTab = pCsr.pTab;
+    let nToken = p.aToken.len();
+
+    # Determine if doclists may be loaded from disk incrementally. This is possible if the bOptOk argument is true, the
+    # FTS doclists will be scanned in forward order, and the phrase consists of MAX_INCR_PHRASE_TOKENS or fewer tokens,
+    # none of which are are "^first" tokens or prefix tokens that cannot use a prefix-index.
+    var bHaveIncr = false;
+    var bIncrOk = bOptOk && pCsr.bDesc == pTab.bDescIdx && nToken <= MAX_INCR_PHRASE_TOKENS && nToken > 0;
+    for (i in 0..nToken) {
+        if (bIncrOk) {
+            let pToken = p.aToken[i];
+            if (pToken.bFirst) { bIncrOk = false; }
+            match (pToken.pSegcsr) {
+                Some(pSegcsr) => {
+                    if (!pSegcsr.bLookup) { bIncrOk = false; }
+                    bHaveIncr = true;
+                }
+                None => {}
+            }
+        }
+    }
+
+    if (!bIncrOk || !bHaveIncr) {
+        # Load the full doclist for the phrase into memory.
+        let rc = evalPhraseLoad(pCsr, p);
+        p.bIncr = false;
+        return rc;
+    }
+
+    # Use the incremental approach.
+    let iCol = if (p.iColumn >= pTab.nColumn) { -1 } else { p.iColumn };
+    var rc = SQLITE_OK;
+    for (i in 0..nToken) {
+        let pToken = p.aToken[i];
+        if (rc == SQLITE_OK && pToken.pSegcsr != None) {
+            rc = msrIncrStart(pTab, pToken.pSegcsr.unwrap(), iCol, pToken.z, pToken.n);
+        }
+    }
+    p.bIncr = true;
+    return rc;
+}
+
+# Advance the iterator pDL to the next entry in pDL.aAll/nAll. Returned is true if EOF is reached.
+# C: fts3EvalDlPhraseNext
+safe func evalDlPhraseNext(pTab: Fts3Table, pDL0: Fts3Doclist): bool {
+    let pDL = pDL0;
+    let bFirst = pDL.iNextDocid < 0;
+    var i = if (bFirst) { 0 } else { pDL.iNextDocid };
+    if (!pDL.hasAll || i >= pDL.nAll) {
+        # We have already reached the end of this doclist. EOF.
+        return true;
+    }
+    let a = pDL.aAll;
+    let r = getVarint3(a, i);
+    i += r.0;
+    pDL.iDocid = if (!pTab.bDescIdx || bFirst) { add64(pDL.iDocid, r.1) } else { sub64(pDL.iDocid, r.1) };
+    pDL.pList.point(a, i);
+    let iList = i;
+    i = poslistSkip(a, i);
+    pDL.nList = i - iList;
+
+    # i now is just past the 0x00 that terminates the position-list for document pDL.iDocid. However, if this
+    # position-list was edited in place by evalNearTrim(), then it may not actually be the start of the next docid
+    # value. The following line deals with this case by advancing i past the zero-padding added by evalNearTrim().
+    while (i < pDL.nAll && rd(a, i) == 0) { i += 1; }
+    pDL.iNextDocid = i;
+    return false;
+}
+
+# Helper type used by evalIncrPhraseNext() and incrPhraseTokenNext().
+# C: struct TokenDoclist
+class TokenDoclist {
+    pub var bIgnore: bool = false;
+    pub var entry: MsrEntry;              # The docid and the position list
+    pub var bEof: bool = false;
+
+    pub new() { this.entry = MsrEntry(); }
+}
+
+# Token pToken is an incrementally loaded token that is part of a multi-token phrase. Advance it to the next matching
+# document in the database and populate output variable p with the details of the new entry. Or, if the iterator has
+# reached EOF, set p.bEof to true.
+# C: incrPhraseTokenNext
+safe func incrPhraseTokenNext(pTab: Fts3Table, pPhrase: Fts3Phrase, iToken: int, p0: TokenDoclist): int {
+    let p = p0;
+    if (pPhrase.iDoclistToken == iToken) {
+        let pDL = pPhrase.doclist;
+        if (evalDlPhraseNext(pTab, pDL)) { p.bEof = true; }
+        if (pDL.pList.ok) {
+            p.entry.pList.point(pDL.pList.a, pDL.pList.i);
+        } else {
+            p.entry.pList.clear();
+        }
+        p.entry.nList = pDL.nList;
+        p.entry.iDocid = pDL.iDocid;
+        return SQLITE_OK;
+    }
+    match (pPhrase.aToken[iToken].pSegcsr) {
+        Some(pSegcsr) => {
+            let rc = msrIncrNext(pTab, pSegcsr, p.entry);
+            if (!p.entry.pList.ok) { p.bEof = true; }
+            return rc;
+        }
+        None => {
+            p.bIgnore = true;
+            return SQLITE_OK;
+        }
+    }
+}
+
+# The phrase iterator passed as the second argument:
+#
+#   * features at least one token that uses an incremental doclist, and
+#
+#   * does not contain any deferred tokens.
+#
+# Advance it to the next matching documnent in the database and populate the Fts3Doclist.pList and nList fields.
+#
+# Returned are SQLITE_OK or an error code, and true if there is no "next" entry.
+# C: fts3EvalIncrPhraseNext
+safe func evalIncrPhraseNext(pCsr: Fts3Cursor, p: Fts3Phrase): (int, bool) {
+    let pDL = p.doclist;
+    let pTab = pCsr.pTab;
+    let nToken = p.aToken.len();
+    var rc = SQLITE_OK;
+
+    # This is only called if it is guaranteed that the phrase has at least one incremental token. In which case the
+    # bIncr flag is set.
+    if (nToken == 1) {
+        let entry = MsrEntry();
+        entry.iDocid = pDL.iDocid;
+        entry.nList = pDL.nList;
+        rc = msrIncrNext(pTab, p.aToken[0].pSegcsr.unwrap(), entry);
+        pDL.iDocid = entry.iDocid;
+        pDL.nList = entry.nList;
+        pDL.pList = entry.pList;
+        return (rc, !entry.pList.ok);
+    }
+
+    let bDesc = pCsr.bDesc;
+    var a: list[TokenDoclist] = [];
+    for (i in 0..nToken) { a.push(TokenDoclist()); }
+    while (true) {
+        var bMaxSet = false;
+        var iMax = 0;                     # Largest docid for all iterators
+        var bEof = false;
+
+        # Advance the iterator for each token in the phrase once.
+        var i = 0;
+        while (rc == SQLITE_OK && i < nToken && !bEof) {
+            let pT = a[i];
+            rc = incrPhraseTokenNext(pTab, p, i, pT);
+            bEof = pT.bEof;
+            if (!pT.bIgnore && (!bMaxSet || docidCmp(bDesc, iMax, pT.entry.iDocid) < 0)) {
+                iMax = pT.entry.iDocid;
+                bMaxSet = true;
+            }
+            i += 1;
+        }
+
+        # Keep advancing iterators until they all point to the same document
+        i = 0;
+        while (i < nToken) {
+            while (rc == SQLITE_OK && !bEof && !a[i].bIgnore && docidCmp(bDesc, a[i].entry.iDocid, iMax) < 0) {
+                let pT = a[i];
+                rc = incrPhraseTokenNext(pTab, p, i, pT);
+                bEof = pT.bEof;
+                if (docidCmp(bDesc, pT.entry.iDocid, iMax) > 0) {
+                    iMax = pT.entry.iDocid;
+                    i = 0;
+                }
+            }
+            i += 1;
+        }
+        if (bEof || rc != SQLITE_OK) { return (rc, bEof); }
+
+        # Check if the current entries really are a phrase match
+        let pLast = a[nToken - 1].entry;
+        let nByte = pLast.nList;
+        let aDoclist = ByteBuf(0);
+        copyIn(edits: aDoclist, 0, pLast.pList.a, pLast.pList.i, nByte + 1);
+        var nList = 0;
+        i = 0;
+        while (i < nToken - 1) {
+            if (!a[i].bIgnore) {
+                let pL = ptrTo(a[i].entry.pList.a, a[i].entry.pList.i);
+                let pR = ptrTo(aDoclist, 0);
+                let pOut = ptrTo(aDoclist, 0);
+                if (!poslistPhraseMerge(pOut, nToken - 1 - i, false, true, pL, pR)) { break; }
+                nList = pOut.i;
+            }
+            i += 1;
+        }
+        if (i == nToken - 1) {
+            pDL.iDocid = iMax;
+            pDL.pList.point(aDoclist, 0);
+            pDL.nList = nList;
+            return (rc, false);
+        }
+    }
+}
+
+# Attempt to move the phrase iterator to point to the next matching docid.
+#
+# Returned are SQLITE_OK or an error code, and true if there is no "next" entry.
+# C: fts3EvalPhraseNext
+safe func evalPhraseNext(pCsr: Fts3Cursor, p: Fts3Phrase): (int, bool) {
+    let pDL = p.doclist;
+    let pTab = pCsr.pTab;
+    if (p.bIncr) { return evalIncrPhraseNext(pCsr, p); }
+    if (pCsr.bDesc != pTab.bDescIdx && pDL.nAll != 0) {
+        let it = DoclistIter(pDL.iNextDocid, pDL.iDocid, pDL.nList);
+        it.doclistPrev(pTab.bDescIdx, pDL.aAll, 0, pDL.nAll);
+        pDL.iNextDocid = it.i;
+        pDL.iDocid = it.iDocid;
+        pDL.nList = it.nList;
+        pDL.pList.point(pDL.aAll, it.i);
+        return (SQLITE_OK, it.bEof);
+    }
+    return (SQLITE_OK, evalDlPhraseNext(pTab, pDL));
+}
+
+# evalPhraseStart() is called on all phrases within the expression. Also the Fts3Expr.bDeferred variable is set to true
+# for any expressions for which all descendent tokens are deferred.
+#
+# One or more tokens within the expression may be loaded incrementally, meaning doclist.aAll/nAll is not available.
+# C: fts3EvalStartReaders
+safe func evalStartReaders(pCsr: Fts3Cursor, pOpt: Option[Fts3Expr]): int {
+    if (pOpt == None) { return SQLITE_OK; }
+    let pExpr = pOpt.unwrap();
+    if (pExpr.eType == FTSQUERY_PHRASE) {
+        let pPhrase = pExpr.pPhrase.unwrap();
+        let nToken = pPhrase.aToken.len();
+        if (nToken != 0) {
+            var i = 0;
+            while (i < nToken && pPhrase.aToken[i].pDeferred != None) { i += 1; }
+            pExpr.bDeferred = i == nToken;
+        }
+        return evalPhraseStart(pCsr, true, pPhrase);
+    }
+    var rc = evalStartReaders(pCsr, pExpr.pLeft);
+    if (rc == SQLITE_OK) { rc = evalStartReaders(pCsr, pExpr.pRight); }
+    pExpr.bDeferred = pExpr.pLeft.unwrap().bDeferred && pExpr.pRight.unwrap().bDeferred;
+    return rc;
+}
+
+# An array of the following structures is assembled as part of the process of selecting tokens to defer before the query
+# starts executing (as part of the xFilter() method). There is one element in the array for each token in the FTS
+# expression.
+#
+# Tokens are divided into AND/NEAR clusters. All tokens in a cluster belong to phrases that are connected only by AND
+# and NEAR operators (not OR or NOT). When determining tokens to defer, each AND/NEAR cluster is considered separately.
+# The root of a tokens AND/NEAR cluster is stored in pRoot.
+# C: struct Fts3TokenAndCost
+class Fts3TokenAndCost {
+    pub var pPhrase: Fts3Phrase;          # The phrase the token belongs to
+    pub var iToken: int = 0;              # Position of token in phrase
+    pub var pRoot: Option[Fts3Expr] = None;    # Root of NEAR/AND cluster, None for the whole expression
+    pub var nOvfl: int = 0;               # Number of overflow pages to load doclist
+    pub var bDone: bool = false;          # True once it is loaded or deferred (C: pToken==0)
+
+    pub new(pPhrase: Fts3Phrase, iToken: int, pRoot: Option[Fts3Expr]) {
+        this.pPhrase = pPhrase;
+        this.iToken = iToken;
+        this.pRoot = pRoot;
+    }
+
+    # True if its cluster is the one with the root p.
+    pub func inCluster(p: Option[Fts3Expr]): bool {
+        match (this.pRoot) {
+            Some(q) => { return p != None && p.unwrap() == q; }
+            None => { return p == None; }
+        }
+    }
+}
+
+# What evalTokenCosts() fills.
+class TokenCosts {
+    pub var aTC: list[Fts3TokenAndCost] = [];  # The tokens
+    pub var apOr: list[Fts3Expr] = [];         # The operands of OR operators
+
+    pub new() {}
+}
+
+# This function is used to populate a TokenCosts object.
+# C: fts3EvalTokenCosts
+safe func evalTokenCosts(pCsr: Fts3Cursor, pRoot: Option[Fts3Expr], pExpr: Fts3Expr, pOut0: TokenCosts): int {
+    let pOut = pOut0;
+    if (pExpr.eType == FTSQUERY_PHRASE) {
+        let pPhrase = pExpr.pPhrase.unwrap();
+        for (i in 0..pPhrase.aToken.len()) {
+            let pTC = Fts3TokenAndCost(pPhrase, i, pRoot);
+            pOut.aTC.push(pTC);
+            let (rc, nOvfl) = msrOvfl(pCsr, pPhrase.aToken[i].pSegcsr.unwrap());
+            pTC.nOvfl = nOvfl;
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        return SQLITE_OK;
+    }
+    if (pExpr.eType == FTSQUERY_NOT) { return SQLITE_OK; }
+    let pLeft = pExpr.pLeft.unwrap();
+    let pRight = pExpr.pRight.unwrap();
+    if (pExpr.eType == FTSQUERY_OR) {
+        pOut.apOr.push(pLeft);
+        let rc = evalTokenCosts(pCsr, pExpr.pLeft, pLeft, pOut);
+        if (rc != SQLITE_OK) { return rc; }
+        pOut.apOr.push(pRight);
+        return evalTokenCosts(pCsr, pExpr.pRight, pRight, pOut);
+    }
+    let rc = evalTokenCosts(pCsr, pRoot, pLeft, pOut);
+    if (rc != SQLITE_OK) { return rc; }
+    return evalTokenCosts(pCsr, pRoot, pRight, pOut);
+}
+
+# Determine the average document (row) size in pages, which is written to pCsr.nRowAvg.
+#
+# The average document size in pages is calculated by first calculating determining the average size in bytes, B. If B
+# is less than the amount of data that will fit on a single leaf page of an intkey table in this database, then the
+# average docsize is 1. Otherwise, it is 1 plus the number of overflow pages consumed by a record B bytes in size.
+# C: fts3EvalAverageDocsize
+safe func evalAverageDocsize(pCsr0: Fts3Cursor): int {
+    let pCsr = pCsr0;
+    if (pCsr.nRowAvg != 0) { return SQLITE_OK; }
+
+    # The average document size, which is required to calculate the cost of each doclist, has not yet been determined.
+    # Read the required data from the %_stat table to calculate it.
+    #
+    # Entry 0 of the %_stat table is a blob containing (nCol+1) FTS3 varints, where nCol is the number of columns in the
+    # FTS3 table. The first varint is the number of documents currently stored in the table. The following nCol varints
+    # contain the total amount of data stored in all rows of each column of the table, from left to right.
+    let p = pCsr.pTab;
+    let (rc, pStmt) = selectDoctotal(p);
+    if (rc != SQLITE_OK) { return rc; }
+    var nDoc = 0;
+    var nByte = 0;
+    match (columnBlob(pStmt.unwrap(), 0)) {
+        Some(z) => {
+            let a = fromList(z);
+            let iEnd = z.len();
+            let r = getVarintBounded(a, 0, iEnd);
+            var i = r.0;
+            nDoc = r.1;
+            while (i < iEnd) {
+                let r2 = getVarintBounded(a, i, iEnd);
+                i += r2.0;
+                nByte = r2.1;
+            }
+        }
+        None => {}
+    }
+    if (nDoc == 0 || nByte == 0) {
+        reset(pStmt);
+        return FTS_CORRUPT_VTAB;
+    }
+    pCsr.nDoc = nDoc;
+    pCsr.nRowAvg = toInt32(add64(nByte / nDoc, p.nPgsz) / p.nPgsz);
+    return reset(pStmt);
+}
+
+# This function is called to select the tokens (if any) that will be deferred. The array aTC[] has already been
+# populated when this is called.
+#
+# This function is called once for each AND/NEAR cluster in the expression. Each invocation determines which tokens to
+# defer within the cluster with root node pRoot. See comments above the definition of class Fts3TokenAndCost for more
+# details.
+#
+# If no error occurs, SQLITE_OK is returned and deferToken() called on each token to defer. Otherwise, an SQLite error
+# code is returned.
+# C: fts3EvalSelectDeferred
+safe func evalSelectDeferred(pCsr: Fts3Cursor, pRoot: Option[Fts3Expr], aTC: list[Fts3TokenAndCost]): int {
+    let pTab = pCsr.pTab;
+    let nTC = aTC.len();
+    var nOvfl = 0;                        # Total overflow pages used by doclists
+    var nToken = 0;                       # Total number of tokens in cluster
+    var nMinEst = 0;                      # The minimum count for any phrase so far.
+    var nLoad4 = 1;                       # (Phrases that will be loaded)^4.
+
+    # Tokens are never deferred for FTS tables created using the content=xxx option. The reason being that it is not
+    # guaranteed that the content table actually contains the same data as the index. To prevent this from causing any
+    # problems, the deferred token optimization is completely disabled for content=xxx tables.
+    if (pTab.zContentTbl != None) { return SQLITE_OK; }
+
+    # Count the tokens in this AND/NEAR cluster. If none of the doclists associated with the tokens spill onto overflow
+    # pages, or if there is only 1 token, exit early. No tokens to defer in this case.
+    for (ii in 0..nTC) {
+        if (aTC[ii].inCluster(pRoot)) {
+            nOvfl += aTC[ii].nOvfl;
+            nToken += 1;
+        }
+    }
+    if (nOvfl == 0 || nToken < 2) { return SQLITE_OK; }
+
+    # Obtain the average docsize (in pages).
+    var rc = evalAverageDocsize(pCsr);
+    let nDocSize = pCsr.nRowAvg;          # Number of pages per doc loaded
+
+    # Iterate through all tokens in this AND/NEAR cluster, in ascending order of the number of overflow pages that will
+    # be loaded by the pager layer to retrieve the entire doclist for the token from the full-text index. Load the
+    # doclists for tokens that are either:
+    #
+    #   a. The cheapest token in the entire query (i.e. the one visited by the first iteration of this loop), or
+    #
+    #   b. Part of a multi-token phrase.
+    #
+    # After each token doclist is loaded, merge it with the others from the same phrase and count the number of
+    # documents that the merged doclist contains. Set variable "nMinEst" to the smallest number of documents in any
+    # phrase doclist for which 1 or more token doclists have been loaded. Let nOther be the number of other phrases for
+    # which it is certain that one or more tokens will not be deferred.
+    #
+    # Then, for each token, defer it if loading the doclist would result in loading N or more overflow pages into
+    # memory, where N is computed as:
+    #
+    #    (nMinEst + 4^nOther - 1) / (4^nOther)
+    var ii = 0;
+    while (ii < nToken && rc == SQLITE_OK) {
+        # Set iBest to the cheapest remaining token.
+        var iBest = -1;
+        for (iTC in 0..nTC) {
+            if (!aTC[iTC].bDone && aTC[iTC].inCluster(pRoot) && (iBest < 0 || aTC[iTC].nOvfl < aTC[iBest].nOvfl)) {
+                iBest = iTC;
+            }
+        }
+        let pTC = aTC[iBest];
+        let pPhrase = pTC.pPhrase;
+        let pToken = pPhrase.aToken[pTC.iToken];
+        let n4 = nLoad4 / 4;
+        if (ii != 0 && pTC.nOvfl >= toInt32((nMinEst + n4 - 1) / n4 * nDocSize)) {
+            # The number of overflow pages to load for this (and therefore all subsequent) tokens is greater than the
+            # estimated number of pages that will be loaded if all subsequent tokens are deferred.
+            deferToken(pCsr, pToken, pPhrase.iColumn);
+            segReaderFinish(pToken.pSegcsr.unwrap());
+            pToken.pSegcsr = None;
+        } else {
+            # Set nLoad4 to the value of (4^nOther) for the next iteration of the for-loop. Except, limit the value to
+            # 2^24 to prevent it from overflowing the 32-bit integer it is stored in.
+            if (ii < 12) { nLoad4 = nLoad4 * 4; }
+            if (ii == 0 || (pPhrase.aToken.len() > 1 && ii != nToken - 1)) {
+                # Either this is the cheapest token in the entire query, or it is part of a multi-token phrase. Either
+                # way, the entire doclist will (eventually) be loaded into memory. It may as well be now.
+                let tsc = TermSelect();
+                rc = fts3TermSelect(pTab, pToken, pPhrase.iColumn, tsc);
+                if (rc == SQLITE_OK) { rc = evalPhraseMergeToken(pTab, pPhrase, pTC.iToken, tsc); }
+                if (rc == SQLITE_OK) {
+                    let nCount = doclistCountDocids(pPhrase.doclist.aAll, pPhrase.doclist.nAll);
+                    if (ii == 0 || nCount < nMinEst) { nMinEst = nCount; }
+                }
+            }
+        }
+        pTC.bDone = true;
+        ii += 1;
+    }
+    return rc;
+}
+
+# This function is called from within the xFilter method. It initializes the full-text query currently stored in
+# pCsr.pExpr. To iterate through the results of a query, the caller does:
+#
+#    evalStart(pCsr);
+#    while (true) {
+#      evalNext(pCsr);
+#      if (pCsr.isEof) { break; }
+#      ... return row pCsr.iPrevId to the caller ...
+#    }
+# C: fts3EvalStart
+pub safe func evalStart(pCsr: Fts3Cursor): int {
+    let nToken = IntOut();
+
+    # Allocate a MultiSegReader for each token in the expression.
+    var rc = evalAllocateReaders(pCsr, pCsr.pExpr, nToken);
+
+    # Determine which, if any, tokens in the expression should be deferred.
+    if (rc == SQLITE_OK && nToken.v > 1 && pCsr.pTab.bFts4) {
+        let pCosts = TokenCosts();
+        rc = evalTokenCosts(pCsr, None, pCsr.pExpr.unwrap(), pCosts);
+        if (rc == SQLITE_OK) { rc = evalSelectDeferred(pCsr, None, pCosts.aTC); }
+        for (ii in 0..pCosts.apOr.len()) {
+            if (rc == SQLITE_OK) {
+                let pRoot = Some(pCosts.apOr[ii]);
+                rc = evalSelectDeferred(pCsr, pRoot, pCosts.aTC);
+            }
+        }
+    }
+    if (rc == SQLITE_OK) { rc = evalStartReaders(pCsr, pCsr.pExpr); }
+    return rc;
+}
+
+# Invalidate the current position list for phrase pPhrase.
+# C: fts3EvalInvalidatePoslist
+safe func evalInvalidatePoslist(pPhrase: Fts3Phrase): void {
+    # (A new object: the old one may be part of an entry of an incremental doclist.)
+    pPhrase.doclist.pList = Ptr();
+    pPhrase.doclist.nList = 0;
+}
+
+# This function is called to edit the position list associated with the phrase object passed as the fifth argument
+# according to a NEAR condition. For example:
+#
+#     abc NEAR/5 "def ghi"
+#
+# Parameter nNear is passed the NEAR distance of the expression (5 in the example above). When this function is called,
+# pPoslist points to the position list, and pnToken.v is the number of phrase tokens in the phrase on the other side of
+# the NEAR operator to pPhrase. For example, if pPhrase refers to the "def ghi" phrase, then pPoslist points to the
+# position list associated with phrase "abc".
+#
+# All positions in the pPhrase position list that are not sufficiently close to a position in the pPoslist position list
+# are removed. If this leaves 0 positions, false is returned. Otherwise, true.
+#
+# Before returning, pPoslist is set to point to the position lsit associated with pPhrase. And pnToken.v is set to the
+# number of tokens in pPhrase.
+# C: fts3EvalNearTrim
+safe func evalNearTrim(nNear: int, aTmp: ByteBuf, pPoslist0: Ptr, pnToken0: IntOut, pPhrase: Fts3Phrase): bool {
+    let pPoslist = pPoslist0;
+    let pnToken = pnToken0;
+    let pDL = pPhrase.doclist;
+    let nParam1 = toInt32(nNear + pPhrase.aToken.len());
+    let nParam2 = toInt32(nNear + pnToken.v);
+    let a = pDL.pList.a;
+    let iList = pDL.pList.i;
+    let pOut = ptrTo(a, iList);
+    let p2 = ptrTo(a, iList);
+    if (!poslistNearMerge(pOut, aTmp, nParam1, nParam2, pPoslist, p2)) { return false; }
+    let nNew = pOut.i - iList - 1;
+    if (nNew >= 0 && nNew <= pDL.nList) {
+        for (i in nNew..pDL.nList) { wr(edits: a, iList + i, 0); }
+        pDL.nList = nNew;
+    }
+    pPoslist.point(a, iList);
+    pnToken.v = pPhrase.aToken.len();
+    return true;
+}
+
+# Goes on with pExpr to the end, and zeroes the position lists it had.
+# C: a part of fts3EvalNextRow
+safe func evalZeroRest(pCsr: Fts3Cursor, pExpr: Fts3Expr): int {
+    var rc = SQLITE_OK;
+    match (pExpr.pPhrase) {
+        Some(pPhrase) => {
+            let pDl = pPhrase.doclist;
+            if (pDl.hasAll) {
+                while (rc == SQLITE_OK && !pExpr.bEof) {
+                    let pList = pDl.pList;
+                    for (i in 0..pDl.nList) { wr(edits: pList.a, pList.i + i, 0); }
+                    rc = evalNextRow(pCsr, pExpr);
+                }
+            }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# This function advances the expression passed as the second argument to point to the next matching row in the database.
+# Expressions iterate through matching rows in docid order. Ascending order if Fts3Cursor.bDesc is false, or descending
+# if it is true.
+#
+# If an error occurs, it is returned. Otherwise, if successful, the following variables in pExpr are set:
+#
+#   Fts3Expr.bEof                (true if EOF - there is no next row)
+#   Fts3Expr.iDocid              (valid if !bEof. The docid of the next row)
+#
+# If the expression is of type FTSQUERY_PHRASE, and the expression is not at EOF, then the following variables are
+# populated with the position list for the phrase for the visited row:
+#
+#   Fts3Expr.pPhrase.doclist.nList        (length of pList in bytes)
+#   Fts3Expr.pPhrase.doclist.pList        (pointer to position list)
+#
+# It says above that this function advances the expression to the next matching row. This is usually true, but there are
+# the following exceptions:
+#
+#   1. Deferred tokens are not taken into account. If a phrase consists entirely of deferred tokens, it is assumed to
+#      match every row in the db. In this case the position-list is not populated at all.
+#
+#      Or, if a phrase contains one or more deferred tokens and one or more non-deferred tokens, then the expression is
+#      advanced to the next possible match, considering only non-deferred tokens. In other words, if the phrase is
+#      "A B C", and "B" is deferred, the expression is advanced to the next row that contains an instance of "A * C",
+#      where "*" may match any single token. The position list in this case is populated as for "A * C" before
+#      returning.
+#
+#   2. NEAR is treated as AND. If the expression is "x NEAR y", it is advanced to point to the next row that matches
+#      "x AND y".
+#
+# See evalTestDeferred() for details on testing if a row is really a match, taking into account deferred tokens and NEAR
+# operators.
+# C: fts3EvalNextRow
+safe func evalNextRow(pCsr: Fts3Cursor, pExpr0: Fts3Expr): int {
+    let pExpr = pExpr0;
+    if (pExpr.bEof) { return SQLITE_OK; }
+    let bDesc = pCsr.bDesc;
+    pExpr.bStart = true;
+    if (pExpr.eType == FTSQUERY_PHRASE) {
+        let pPhrase = pExpr.pPhrase.unwrap();
+        evalInvalidatePoslist(pPhrase);
+        let (rc, bEof) = evalPhraseNext(pCsr, pPhrase);
+        pExpr.bEof = bEof;
+        pExpr.iDocid = pPhrase.doclist.iDocid;
+        return rc;
+    }
+    let pLeft = pExpr.pLeft.unwrap();
+    let pRight = pExpr.pRight.unwrap();
+    var rc = SQLITE_OK;
+    if (pExpr.eType == FTSQUERY_NEAR || pExpr.eType == FTSQUERY_AND) {
+        if (pLeft.bDeferred) {
+            # LHS is entirely deferred. So we assume it matches every row. Advance the RHS iterator to find the next row
+            # visited.
+            rc = evalNextRow(pCsr, pRight);
+            pExpr.iDocid = pRight.iDocid;
+            pExpr.bEof = pRight.bEof;
+        } else if (pRight.bDeferred) {
+            # RHS is entirely deferred. So we assume it matches every row. Advance the LHS iterator to find the next row
+            # visited.
+            rc = evalNextRow(pCsr, pLeft);
+            pExpr.iDocid = pLeft.iDocid;
+            pExpr.bEof = pLeft.bEof;
+        } else {
+            # Neither the RHS or LHS are deferred.
+            rc = evalNextRow(pCsr, pLeft);
+            if (rc == SQLITE_OK) { rc = evalNextRow(pCsr, pRight); }
+            while (!pLeft.bEof && !pRight.bEof && rc == SQLITE_OK) {
+                let iDiff = docidCmp(bDesc, pLeft.iDocid, pRight.iDocid);
+                if (iDiff == 0) { break; }
+                rc = evalNextRow(pCsr, if (iDiff < 0) { pLeft } else { pRight });
+            }
+            pExpr.iDocid = pLeft.iDocid;
+            pExpr.bEof = pLeft.bEof || pRight.bEof;
+            if (pExpr.eType == FTSQUERY_NEAR && pExpr.bEof) {
+                if (rc == SQLITE_OK) { rc = evalZeroRest(pCsr, pRight); }
+                if (rc == SQLITE_OK) { rc = evalZeroRest(pCsr, pLeft); }
+                pRight.bEof = true;
+                pLeft.bEof = true;
+            }
+        }
+        return rc;
+    }
+    if (pExpr.eType == FTSQUERY_OR) {
+        var iCmp = docidCmp(bDesc, pLeft.iDocid, pRight.iDocid);
+        if (pRight.bEof || (!pLeft.bEof && iCmp < 0)) {
+            rc = evalNextRow(pCsr, pLeft);
+        } else if (pLeft.bEof || iCmp > 0) {
+            rc = evalNextRow(pCsr, pRight);
+        } else {
+            rc = evalNextRow(pCsr, pLeft);
+            if (rc == SQLITE_OK) { rc = evalNextRow(pCsr, pRight); }
+        }
+        pExpr.bEof = pLeft.bEof && pRight.bEof;
+        iCmp = docidCmp(bDesc, pLeft.iDocid, pRight.iDocid);
+        pExpr.iDocid = if (pRight.bEof || (!pLeft.bEof && iCmp < 0)) { pLeft.iDocid } else { pRight.iDocid };
+        return rc;
+    }
+
+    # FTSQUERY_NOT
+    if (!pRight.bStart) { rc = evalNextRow(pCsr, pRight); }
+    if (rc == SQLITE_OK) { rc = evalNextRow(pCsr, pLeft); }
+    if (!pLeft.bEof) {
+        while (rc == SQLITE_OK && !pRight.bEof && docidCmp(bDesc, pLeft.iDocid, pRight.iDocid) > 0) {
+            rc = evalNextRow(pCsr, pRight);
+        }
+    }
+    pExpr.iDocid = pLeft.iDocid;
+    pExpr.bEof = pLeft.bEof;
+    return rc;
+}
+
+# True if pExpr is the root node of a NEAR cluster.
+func isNearRoot(pExpr: Fts3Expr): bool {
+    if (pExpr.eType != FTSQUERY_NEAR) { return false; }
+    match (pExpr.pParent) {
+        Some(p) => { return p.eType != FTSQUERY_NEAR; }
+        None => { return true; }
+    }
+}
+
+# The phrase of a child of a NEAR node, or of the right-hand child of that if it is a NEAR node.
+func nearPhrase(p: Fts3Expr): Fts3Phrase {
+    return if (p.eType == FTSQUERY_NEAR) { p.pRight.unwrap().pPhrase.unwrap() } else { p.pPhrase.unwrap() };
+}
+
+# If pExpr is not the root node of a NEAR cluster, then this function returns true immediately.
+#
+# Otherwise, it checks if the current row really does match the NEAR expression, using the data currently stored in the
+# position lists (Fts3Expr.pPhrase.doclist.pList/nList) for each phrase in the expression.
+#
+# If the current row is a match, the position list associated with each phrase in the NEAR expression is edited in place
+# to contain only those phrase instances sufficiently close to their peers to satisfy all NEAR constraints. In this case
+# it returns true. If the NEAR expression does not match the current row, false is returned. The position lists may or
+# may not be edited if false is returned.
+# C: fts3EvalNearTest
+safe func evalNearTest(pExpr: Fts3Expr): bool {
+    # The following block runs if pExpr is the root of a NEAR query. For example, the query:
+    #
+    #         "w" NEAR "x" NEAR "y" NEAR "z"
+    #
+    # which is represented in tree form as:
+    #
+    #                               |
+    #                          +--NEAR--+      <-- root of NEAR query
+    #                          |        |
+    #                     +--NEAR--+   "z"
+    #                     |        |
+    #                +--NEAR--+   "y"
+    #                |        |
+    #               "w"      "x"
+    #
+    # The right-hand child of a NEAR node is always a phrase. The left-hand child may be either a phrase or a NEAR node.
+    # There are no exceptions to this - it's the way the parser in fts3_expr.c works.
+    if (!isNearRoot(pExpr)) { return true; }
+    let aTmp = ByteBuf(0);                # Temp space for poslistNearMerge()
+
+    # The nodes from the root to the phrase on the left.
+    var apNode = [pExpr];
+    while (apNode[apNode.len() - 1].pLeft != None) { apNode.push(apNode[apNode.len() - 1].pLeft.unwrap()); }
+    let nNode = apNode.len();
+    let pFirst = apNode[nNode - 1].pPhrase.unwrap();
+    let pPoslist = ptrTo(pFirst.doclist.pList.a, pFirst.doclist.pList.i);
+    let nToken = IntOut();
+    nToken.v = pFirst.aToken.len();
+    var i = nNode - 2;
+    while (i >= 0) {
+        if (!evalNearTrim(apNode[i].nNear, aTmp, pPoslist, nToken, nearPhrase(apNode[i]))) { return false; }
+        i -= 1;
+    }
+
+    let pLast = nearPhrase(pExpr);
+    pPoslist.point(pLast.doclist.pList.a, pLast.doclist.pList.i);
+    nToken.v = pLast.aToken.len();
+    for (j in 1..nNode) {
+        if (!evalNearTrim(apNode[j - 1].nNear, aTmp, pPoslist, nToken, nearPhrase(apNode[j]))) { return false; }
+    }
+    return true;
+}
+
+# This function is a helper function for evalTestDeferred(). Assuming no error occurs or has occurred, It returns true
+# if the expression passed as the second argument matches the row that pCsr currently points to, or false if it does
+# not.
+# C: fts3EvalTestExpr
+safe func evalTestExpr(pCsr: Fts3Cursor, pExpr0: Fts3Expr): bool {
+    let pExpr = pExpr0;
+    let eType = pExpr.eType;
+    if (eType == FTSQUERY_NEAR || eType == FTSQUERY_AND) {
+        let bHit = evalTestExpr(pCsr, pExpr.pLeft.unwrap()) && evalTestExpr(pCsr, pExpr.pRight.unwrap())
+            && evalNearTest(pExpr);
+
+        # If the NEAR expression does not match any rows, zero the doclist for all phrases involved in the NEAR. This is
+        # because the snippet(), offsets() and matchinfo() functions are not supposed to recognize any instances of
+        # phrases that are part of unmatched NEAR queries. For example if this expression:
+        #
+        #    ... MATCH 'a OR (b NEAR c)'
+        #
+        # is matched against a row containing:
+        #
+        #        'a b d e'
+        #
+        # then any snippet() should ony highlight the "a" term, not the "b" (as "b" is part of a non-matching NEAR
+        # clause).
+        if (!bHit && isNearRoot(pExpr)) {
+            var p = pExpr;
+            while (p.pPhrase == None) {
+                let pR = p.pRight.unwrap();
+                if (pR.iDocid == pCsr.iPrevId) { evalInvalidatePoslist(pR.pPhrase.unwrap()); }
+                p = p.pLeft.unwrap();
+            }
+            if (p.iDocid == pCsr.iPrevId) { evalInvalidatePoslist(p.pPhrase.unwrap()); }
+        }
+        return bHit;
+    }
+    if (eType == FTSQUERY_OR) {
+        let bHit1 = evalTestExpr(pCsr, pExpr.pLeft.unwrap());
+        let bHit2 = evalTestExpr(pCsr, pExpr.pRight.unwrap());
+        return bHit1 || bHit2;
+    }
+    if (eType == FTSQUERY_NOT) {
+        return evalTestExpr(pCsr, pExpr.pLeft.unwrap()) && !evalTestExpr(pCsr, pExpr.pRight.unwrap());
+    }
+    let pPhrase = pExpr.pPhrase.unwrap();
+    let pDL = pPhrase.doclist;
+    if (pCsr.aDeferred.len() > 0 && (pExpr.bDeferred || (pExpr.iDocid == pCsr.iPrevId && pDL.pList.ok))) {
+        if (pExpr.bDeferred) { evalInvalidatePoslist(pPhrase); }
+        evalDeferredPhrase(pCsr, pPhrase);
+        pExpr.iDocid = pCsr.iPrevId;
+        return pDL.pList.ok;
+    }
+    return !pExpr.bEof && pExpr.iDocid == pCsr.iPrevId && pDL.nList > 0;
+}
+
+# This function is called as the second part of each xNext operation when iterating through the results of a full-text
+# query. At this point the cursor points to a row that matches the query expression, with the following caveats:
+#
+#   * Up until this point, "NEAR" operators in the expression have been treated as "AND".
+#
+#   * Deferred tokens have not yet been considered.
+#
+# It tests whether or not after considering NEAR operators and deferred tokens the current row is still a match for the
+# expression: (SQLITE_OK or an error code, true if the row does *not* match the query).
+# C: sqlite3Fts3EvalTestDeferred
+pub safe func evalTestDeferred(pCsr: Fts3Cursor): (int, bool) {
+    # If there are one or more deferred tokens, load the current row into memory and scan it to determine the position
+    # list for each deferred token. Then, see if this row is really a match, considering deferred tokens and NEAR
+    # operators (neither of which were taken into account earlier, by evalNextRow()).
+    var rc = SQLITE_OK;
+    if (pCsr.aDeferred.len() > 0) {
+        rc = cursorSeek(pCsr);
+        if (rc == SQLITE_OK) { rc = cacheDeferredDoclists(pCsr); }
+    }
+    let bMiss = rc == SQLITE_OK && !evalTestExpr(pCsr, pCsr.pExpr.unwrap());
+
+    # Free the position-lists accumulated for each deferred token above.
+    freeDeferredDoclists(pCsr);
+    return (rc, bMiss);
+}
+
+# Advance the cursor to the next row of pExpr, without the test above.
+# C: a part of fts3EvalNext and of fts3EvalGatherStats
+safe func evalCursorNext(pCsr0: Fts3Cursor, pExpr: Fts3Expr): int {
+    let pCsr = pCsr0;
+    if (!pCsr.isRequireSeek) { reset(pCsr.pStmt); }
+    let rc = evalNextRow(pCsr, pExpr);
+    pCsr.isEof = pExpr.bEof;
+    pCsr.isRequireSeek = true;
+    pCsr.isMatchinfoNeeded = true;
+    pCsr.iPrevId = pExpr.iDocid;
+    return rc;
+}
+
+# Advance to the next document that matches the FTS expression in Fts3Cursor.pExpr.
+# C: fts3EvalNext
+pub safe func evalNext(pCsr0: Fts3Cursor): int {
+    let pCsr = pCsr0;
+    var rc = SQLITE_OK;
+    match (pCsr.pExpr) {
+        Some(pExpr) => {
+            while (true) {
+                rc = evalCursorNext(pCsr, pExpr);
+                if (pCsr.isEof || rc != SQLITE_OK) { break; }
+                let r = evalTestDeferred(pCsr);
+                rc = r.0;
+                if (!r.1) { break; }
+            }
+        }
+        None => { pCsr.isEof = true; }
+    }
+
+    # Check if the cursor is past the end of the docid range specified by Fts3Cursor.iMinDocid/iMaxDocid. If so, set the
+    # EOF flag.
+    if (rc == SQLITE_OK
+        && ((!pCsr.bDesc && pCsr.iPrevId > pCsr.iMaxDocid) || (pCsr.bDesc && pCsr.iPrevId < pCsr.iMinDocid))) {
+        pCsr.isEof = true;
+    }
+    return rc;
+}
+
+# Restart interation for expression pExpr so that the next call to evalNext() visits the first row. Do not allow
+# incremental loading or merging of phrase doclists for this iteration.
+# C: fts3EvalRestart
+safe func evalRestart(pCsr: Fts3Cursor, pOpt: Option[Fts3Expr]): int {
+    if (pOpt == None) { return SQLITE_OK; }
+    let pExpr = pOpt.unwrap();
+    var rc = SQLITE_OK;
+    match (pExpr.pPhrase) {
+        Some(pPhrase) => {
+            evalInvalidatePoslist(pPhrase);
+            if (pPhrase.bIncr) {
+                for (i in 0..pPhrase.aToken.len()) {
+                    match (pPhrase.aToken[i].pSegcsr) {
+                        Some(pSegcsr) => { msrIncrRestart(pSegcsr); }
+                        None => {}
+                    }
+                }
+                rc = evalPhraseStart(pCsr, false, pPhrase);
+            }
+            pPhrase.doclist.iNextDocid = -1;
+            pPhrase.doclist.iDocid = 0;
+            pPhrase.iOrPoslist = -1;
+        }
+        None => {}
+    }
+    pExpr.iDocid = 0;
+    pExpr.bEof = false;
+    pExpr.bStart = false;
+    if (rc == SQLITE_OK) { rc = evalRestart(pCsr, pExpr.pLeft); }
+    if (rc == SQLITE_OK) { rc = evalRestart(pCsr, pExpr.pRight); }
+    return rc;
+}
+
+# After allocating the Fts3Expr.aMI[] array for each phrase in the expression rooted at pExpr, the cursor iterates
+# through all rows matched by pExpr, calling this function for each row. This function increments the values in
+# Fts3Expr.aMI[] according to the position-list currently found in Fts3Expr.pPhrase.doclist.pList for each of the phrase
+# expression nodes.
+# C: fts3EvalUpdateCounts
+safe func evalUpdateCounts(pOpt: Option[Fts3Expr], nCol: int): void {
+    if (pOpt == None) { return; }
+    let pExpr = pOpt.unwrap();
+    match (pExpr.pPhrase) {
+        Some(pPhrase) => {
+            if (pPhrase.doclist.pList.ok && pExpr.aMI.len() > 0) {
+                let a = pPhrase.doclist.pList.a;
+                var i = pPhrase.doclist.pList.i;
+                var iCol = 0;
+                while (iCol < nCol) {
+                    var c = 0;
+                    var iCnt = 0;
+                    while (((rd(a, i) | c) & 0xFE) != 0) {
+                        if ((c & 0x80) == 0) { iCnt += 1; }
+                        c = rd(a, i) & 0x80;
+                        i += 1;
+                    }
+
+                    # aMI[iCol*3 + 1] = Number of occurrences
+                    # aMI[iCol*3 + 2] = Number of rows containing at least one instance
+                    pExpr.aMI[iCol * 3 + 1] += iCnt;
+                    if (iCnt > 0) { pExpr.aMI[iCol * 3 + 2] += 1; }
+                    if (rd(a, i) == 0) { break; }
+                    i += 1;
+                    let r = getVarint32f(a, i);
+                    i += r.0;
+                    iCol = r.1;
+                }
+            }
+        }
+        None => {}
+    }
+    evalUpdateCounts(pExpr.pLeft, nCol);
+    evalUpdateCounts(pExpr.pRight, nCol);
+}
+
+# Give each phrase of the expression, but for those on the right of a NOT, an Fts3Expr.aMI[] array of zeros.
+# C: fts3AllocateMSI
+safe func allocateMSI(pExpr0: Fts3Expr, nColumn: int): void {
+    let pExpr = pExpr0;
+    if (pExpr.pLeft != None) {
+        allocateMSI(pExpr.pLeft.unwrap(), nColumn);
+        if (pExpr.eType != FTSQUERY_NOT) { allocateMSI(pExpr.pRight.unwrap(), nColumn); }
+        return;
+    }
+    var aMI: list[int] = [];
+    for (i in 0..(nColumn * 3)) { aMI.push(0); }
+    pExpr.aMI = aMI;
+}
+
+# Expression pExpr must be of type FTSQUERY_PHRASE.
+#
+# If it is not already allocated and populated, this function allocates and populates the Fts3Expr.aMI[] array for
+# expression pExpr. If pExpr is part of a NEAR expression, then it also allocates and populates the same array for all
+# other phrases that are part of the NEAR expression.
+# C: fts3EvalGatherStats
+safe func evalGatherStats(pCsr0: Fts3Cursor, pExpr: Fts3Expr): int {
+    let pCsr = pCsr0;
+    if (pExpr.aMI.len() > 0) { return SQLITE_OK; }
+    let pTab = pCsr.pTab;
+    let iPrevId = pCsr.iPrevId;
+
+    # Find the root of the NEAR expression
+    var pRoot = pExpr;
+    while (pRoot.pParent != None && (pRoot.pParent.unwrap().eType == FTSQUERY_NEAR || pRoot.bDeferred)) {
+        pRoot = pRoot.pParent.unwrap();
+    }
+    let oRoot = Some(pRoot);
+    let iDocid = pRoot.iDocid;
+    let bEof = pRoot.bEof;
+
+    # Allocate space for the aMSI[] array of each FTSQUERY_PHRASE node
+    allocateMSI(pRoot, pTab.nColumn);
+    var rc = evalRestart(pCsr, oRoot);
+    while (!pCsr.isEof && rc == SQLITE_OK) {
+        while (true) {
+            # Ensure the %_content statement is reset, and advance to the next document.
+            rc = evalCursorNext(pCsr, pRoot);
+            if (pCsr.isEof || rc != SQLITE_OK || pRoot.eType != FTSQUERY_NEAR) { break; }
+            let r = evalTestDeferred(pCsr);
+            rc = r.0;
+            if (!r.1) { break; }
+        }
+        if (rc == SQLITE_OK && !pCsr.isEof) { evalUpdateCounts(oRoot, pTab.nColumn); }
+    }
+
+    pCsr.isEof = false;
+    pCsr.iPrevId = iPrevId;
+    if (bEof) {
+        pRoot.bEof = true;
+        return rc;
+    }
+
+    # Caution: pRoot may iterate through docids in ascending or descending order. For this reason, even though it seems
+    # more defensive, the loop can not test for pRoot.iDocid < iDocid.
+    if (rc == SQLITE_OK) { rc = evalRestart(pCsr, oRoot); }
+    while (rc == SQLITE_OK) {
+        rc = evalNextRow(pCsr, pRoot);
+        if (pRoot.bEof) { rc = FTS_CORRUPT_VTAB; }
+        if (pRoot.iDocid == iDocid) { break; }
+    }
+    return rc;
+}
+
+# This function is used by the matchinfo() module to query a phrase expression node for the following information:
+#
+#   1. The total number of occurrences of the phrase in each column of the FTS table (considering all rows), and
+#
+#   2. For each column, the number of rows in the table for which the column contains at least one instance of the
+#      phrase.
+#
+# If no error occurs, SQLITE_OK is returned and the values for each column written into the array aiOut, from iOut on,
+# as follows:
+#
+#   aiOut[iOut + iCol*3 + 1] = Number of occurrences
+#   aiOut[iOut + iCol*3 + 2] = Number of rows containing at least one instance
+#
+# Caveats:
+#
+#   * If a phrase consists entirely of deferred tokens, then all output values are set to the number of documents in the
+#     table. In other words we assume that very common tokens occur exactly once in each column of each row of the
+#     table.
+#
+#   * If a phrase contains some deferred tokens (and some non-deferred tokens), count the potential occurrence
+#     identified by considering the non-deferred tokens instead of actual phrase occurrences.
+#
+#   * If the phrase is part of a NEAR expression, then only phrase instances that meet the NEAR constraint are included
+#     in the counts.
+# C: sqlite3Fts3EvalPhraseStats
+pub safe func evalPhraseStats(pCsr: Fts3Cursor, pExpr: Fts3Expr, edits aiOut: list[int], iOut: int): int {
+    let nColumn = pCsr.pTab.nColumn;
+    if (pExpr.bDeferred && pExpr.pParent.unwrap().eType != FTSQUERY_NEAR) {
+        for (iCol in 0..nColumn) {
+            aiOut[iOut + iCol * 3 + 1] = pCsr.nDoc & 0xFFFFFFFF;
+            aiOut[iOut + iCol * 3 + 2] = pCsr.nDoc & 0xFFFFFFFF;
+        }
+        return SQLITE_OK;
+    }
+    let rc = evalGatherStats(pCsr, pExpr);
+    if (rc == SQLITE_OK) {
+        for (iCol in 0..nColumn) {
+            aiOut[iOut + iCol * 3 + 1] = pExpr.aMI[iCol * 3 + 1];
+            aiOut[iOut + iCol * 3 + 2] = pExpr.aMI[iCol * 3 + 2];
+        }
+    }
+    return rc;
+}
+
+# Moves the entry for an OR expression of the phrase of pTest to the current row. Returned is true if the phrase is in
+# it.
+# C: a part of sqlite3Fts3EvalPhrasePoslist
+safe func orPoslistSeek(pCsr: Fts3Cursor, pPh0: Fts3Phrase): bool {
+    let pPh = pPh0;
+    let pDL = pPh.doclist;
+    let bDescDoclist = pCsr.pTab.bDescIdx;
+    let bForward = pCsr.bDesc == bDescDoclist;
+    let it = DoclistIter(pPh.iOrPoslist, pPh.iOrDocid, 0);
+    it.bEof = pDL.nAll == 0 || (if (bForward) { it.i >= pDL.nAll } else { it.i == 0 });
+    while (!it.bEof) {
+        let iCmp = docidCmp(bDescDoclist, it.iDocid, pCsr.iPrevId);
+        if (it.i >= 0 && (if (bForward) { iCmp >= 0 } else { iCmp <= 0 })) { break; }
+        if (bForward) {
+            it.doclistNext(bDescDoclist, pDL.aAll, 0, pDL.nAll);
+        } else {
+            it.doclistPrev(bDescDoclist, pDL.aAll, 0, pDL.nAll);
+        }
+    }
+    pPh.iOrPoslist = it.i;
+    pPh.iOrDocid = it.iDocid;
+    return !it.bEof && it.iDocid == pCsr.iPrevId;
+}
+
+# The expression pExpr passed as the second argument to this function must be of type FTSQUERY_PHRASE.
+#
+# pOut is either NULL afterwards or a pointer to a buffer containing a position-list indicating the occurrences of the
+# phrase in column iCol of the current row.
+#
+# More specifically, the returned buffer contains 1 varint for each occurrence of the phrase in the column, stored using
+# the normal (delta+2) compression and is terminated by either an 0x01 or 0x00 byte. For example, if the requested
+# column contains "a b X c d X X" and the position-list for 'X' is requested, the buffer returned may contain:
+#
+#     0x04 0x05 0x03 0x01   or   0x04 0x05 0x03 0x00
+#
+# This function works regardless of whether or not the phrase is deferred, incremental, or neither.
+# C: sqlite3Fts3EvalPhrasePoslist
+pub safe func evalPhrasePoslist(pCsr: Fts3Cursor, pExpr: Fts3Expr, iCol: int, pOut0: Ptr): int {
+    let pOut = pOut0;
+    let pPhrase = pExpr.pPhrase.unwrap();
+    let pTab = pCsr.pTab;
+    let pDL = pPhrase.doclist;
+    var rc = SQLITE_OK;
+
+    # If this phrase is applies specifically to some column other than column iCol, return a NULL pointer.
+    pOut.clear();
+    if (pPhrase.iColumn < pTab.nColumn && pPhrase.iColumn != iCol) { return SQLITE_OK; }
+    let iDocid = pExpr.iDocid;
+    var a = pDL.pList.a;
+    var i = if (pDL.pList.ok) { pDL.pList.i } else { -1 };
+    if (iDocid != pCsr.iPrevId || pExpr.bEof) {
+        # Check if this phrase descends from an OR expression node. If not, return NULL. Otherwise, the entry that
+        # corresponds to docid pCsr.iPrevId may lie earlier in the doclist buffer. Or, if the tree that the node is part
+        # of has been marked as EOF, but the node itself is not EOF, then it may point to an earlier entry.
+        var bOr = false;
+        var bTreeEof = false;
+        var pNear = pExpr;                # Most senior NEAR ancestor (or pExpr)
+        var p = pExpr;                    # Used to iterate from pExpr to root
+        while (p.pParent != None) {
+            p = p.pParent.unwrap();
+            if (p.eType == FTSQUERY_OR) { bOr = true; }
+            if (p.eType == FTSQUERY_NEAR) { pNear = p; }
+            if (p.bEof) { bTreeEof = true; }
+        }
+        if (!bOr) { return SQLITE_OK; }
+        var pRun = pNear;                 # Closest non-deferred ancestor of pNear
+        while (pRun.bDeferred) { pRun = pRun.pParent.unwrap(); }
+
+        # This is the descendent of an OR node. In this case we cannot use an incremental phrase. Load the entire
+        # doclist for the phrase into memory in this case.
+        if (pPhrase.bIncr) {
+            let bEofSave = pRun.bEof;
+            let oRun = Some(pRun);
+            rc = evalRestart(pCsr, oRun);
+            while (rc == SQLITE_OK && !pRun.bEof) {
+                rc = evalNextRow(pCsr, pRun);
+                if (!bEofSave && pRun.iDocid == iDocid) { break; }
+            }
+            if (rc == SQLITE_OK && pRun.bEof != bEofSave) { rc = FTS_CORRUPT_VTAB; }
+        }
+        if (bTreeEof) {
+            while (rc == SQLITE_OK && !pRun.bEof) { rc = evalNextRow(pCsr, pRun); }
+        }
+        if (rc != SQLITE_OK) { return rc; }
+
+        var bMatch = orPoslistSeek(pCsr, nearPhrase(pNear));
+        p = pNear;
+        while (p.pLeft != None) {
+            p = p.pLeft.unwrap();
+            if (!orPoslistSeek(pCsr, nearPhrase(p))) { bMatch = false; }
+        }
+        a = pDL.aAll;
+        i = if (bMatch) { pPhrase.iOrPoslist } else { -1 };
+    }
+    if (i < 0) { return SQLITE_OK; }
+
+    var iThis = 0;
+    if (rd(a, i) == 0x01) {
+        i += 1;
+        let r = getVarint32f(a, i);
+        i += r.0;
+        iThis = r.1;
+    }
+    while (iThis < iCol) {
+        i = columnlistSkip(a, i);
+        if (rd(a, i) == 0x00) { return SQLITE_OK; }
+        i += 1;
+        let r = getVarint32f(a, i);
+        i += r.0;
+        iThis = r.1;
+    }
+    if (rd(a, i) != 0x00 && iCol == iThis) { pOut.point(a, i); }
+    return SQLITE_OK;
+}

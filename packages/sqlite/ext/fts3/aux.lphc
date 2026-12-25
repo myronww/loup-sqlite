@@ -1,0 +1,412 @@
+@mode(host.native)
+
+# Port of fts3_aux.c (SQLite 3.46.0): the virtual table module "fts4aux", which shows the terms of an FTS3 or FTS4 index
+# and how often they occur.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.vtab import (createModule, declareVtab);
+from sqlite.consts import (SQLITE_CORRUPT_VTAB, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_GE,
+                           SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LT,
+                           SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts3.fts3int import (FTS3_SEGCURSOR_ALL, FTS3_SEGMENT_IGNORE_EMPTY, FTS3_SEGMENT_REQUIRE_POS,
+                                     FTS3_SEGMENT_SCAN, Fts3Index, Fts3MultiSegReader, Fts3SegFilter, Fts3Table,
+                                     getVarint3, toInt32);
+from sqlite.ext.fts3.multiseg import (segReaderCursor, segReaderFinish, segReaderStart, segReaderStep, termCmp);
+from sqlite.ext.fts3.stmt import (segmentsClose);
+from sqlite.ext.fts3.tokenizer import (Fts3ErrMsg, Fts3TokCursorOut, Fts3Tokenizer, fts3Dequote);
+from sqlite.funcs.args import (resultTextOf, resultTextS);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize);
+from sqlite.vdbe.vdbeapi import (resultInt, resultInt64, valueInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+# Schema of the terms table.
+const FTS3_AUX_SCHEMA: string = "CREATE TABLE x(term, col, documents, occurrences, languageid HIDDEN)";
+
+const FTS4AUX_EQ_CONSTRAINT: int = 1;
+const FTS4AUX_GE_CONSTRAINT: int = 2;
+const FTS4AUX_LE_CONSTRAINT: int = 4;
+
+# The tokenizer of the Fts3Table here, which nothing asks for tokens. (C leaves a NULL pointer.)
+class NoTokenizer implements Fts3Tokenizer {
+    pub new() {}
+    pub func tokOpen(pInput: ByteBuf, iOff: int, nByte: int, pOut: Fts3TokCursorOut): int { return SQLITE_ERROR; }
+    pub func tokDestroy(): void {}
+}
+
+# C: struct Fts3auxTable
+class Fts3auxTable : VtabBase {
+    var pFts3Tab: Fts3Table;              # The index that it reads
+
+    pub new(pFts3Tab: Fts3Table) {
+        super();
+        this.pFts3Tab = pFts3Tab;
+    }
+
+    # This function does the work for both the disconnect and destroy methods. These tables have no persistent
+    # representation of their own, so they are identical operations.
+    # C: fts3auxDisconnectMethod
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        let pFts3 = this.pFts3Tab;
+
+        # Free any prepared statements held
+        for (i in 0..pFts3.aStmt.len()) {
+            finalize(pFts3.aStmt[i]);
+            pFts3.aStmt[i] = None;
+        }
+        return SQLITE_OK;
+    }
+
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int { return this.disconnect(pVtab); }
+
+    # Analyze a WHERE and ORDER BY clause.
+    # C: fts3auxBestIndexMethod
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pI0: IndexInfo): int {
+        let pInfo = pI0;
+        var iEq = -1;
+        var iGe = -1;
+        var iLe = -1;
+        var iLangid = -1;
+        var iNext = 1;                    # Next free argvIndex value
+
+        # This vtab delivers always results in "ORDER BY term ASC" order.
+        if (pInfo.aOrderBy.len() == 1 && pInfo.aOrderBy[0].iColumn == 0 && !pInfo.aOrderBy[0].desc) {
+            pInfo.orderByConsumed = true;
+        }
+
+        # Search for equality and range constraints on the "term" column. And equality constraints on the hidden
+        # "languageid" column.
+        for (i in 0..pInfo.aConstraint.len()) {
+            let pCons = pInfo.aConstraint[i];
+            if (pCons.usable) {
+                let op = pCons.op;
+                if (pCons.iColumn == 0) {
+                    if (op == SQLITE_INDEX_CONSTRAINT_EQ) { iEq = i; }
+                    if (op == SQLITE_INDEX_CONSTRAINT_LT || op == SQLITE_INDEX_CONSTRAINT_LE) { iLe = i; }
+                    if (op == SQLITE_INDEX_CONSTRAINT_GT || op == SQLITE_INDEX_CONSTRAINT_GE) { iGe = i; }
+                }
+                if (pCons.iColumn == 4 && op == SQLITE_INDEX_CONSTRAINT_EQ) { iLangid = i; }
+            }
+        }
+
+        if (iEq >= 0) {
+            let pUse = pInfo.aConstraintUsage[iEq];
+            pInfo.idxNum = FTS4AUX_EQ_CONSTRAINT;
+            pUse.argvIndex = iNext;
+            iNext += 1;
+            pInfo.estimatedCost = 5.0;
+        } else {
+            pInfo.idxNum = 0;
+            pInfo.estimatedCost = 20000.0;
+            if (iGe >= 0) {
+                let pUse = pInfo.aConstraintUsage[iGe];
+                pInfo.idxNum += FTS4AUX_GE_CONSTRAINT;
+                pUse.argvIndex = iNext;
+                iNext += 1;
+                pInfo.estimatedCost = pInfo.estimatedCost / 2.0;
+            }
+            if (iLe >= 0) {
+                let pUse = pInfo.aConstraintUsage[iLe];
+                pInfo.idxNum += FTS4AUX_LE_CONSTRAINT;
+                pUse.argvIndex = iNext;
+                iNext += 1;
+                pInfo.estimatedCost = pInfo.estimatedCost / 2.0;
+            }
+        }
+        if (iLangid >= 0) {
+            let pUse = pInfo.aConstraintUsage[iLangid];
+            pUse.argvIndex = iNext;
+            pInfo.estimatedCost = pInfo.estimatedCost - 1.0;
+        }
+        return SQLITE_OK;
+    }
+
+    # Open a cursor.
+    # C: fts3auxOpenMethod
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pO0: VtabCursorOut): int {
+        let pOut = pO0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, Fts3auxCursor(this.pFts3Tab)));
+        return SQLITE_OK;
+    }
+}
+
+# The most columns that aStat may have: what a sqlite3_realloc64() of C gives.
+const MX_STAT: int = 0x7FFFFF00 / 16;
+
+# C: struct Fts3auxCursor
+class Fts3auxCursor implements VtabCursorMethods {
+    var pFts3: Fts3Table;
+    var csr: Fts3MultiSegReader;
+    var zStop: Option[ByteBuf] = None;    # The last term to give
+    var iLangid: int = 0;                 # Language id to query
+    var isEof: bool = false;              # True if cursor is at EOF
+    var iRowid: int = 0;                  # Current rowid
+    var iCol: int = 0;                    # Current value of 'col' column
+
+    # The values for the current row, and all columns of its term. C: aStat[]
+    var aDoc: list[int] = [];             # 'documents' values
+    var aOcc: list[int] = [];             # 'occurrences' values
+
+    pub new(pFts3: Fts3Table) {
+        this.pFts3 = pFts3;
+        this.csr = Fts3MultiSegReader();
+    }
+
+    # Close a cursor.
+    # C: fts3auxCloseMethod
+    pub safe modifier func close(pCursor: Sqlite3VtabCursor): int {
+        segmentsClose(this.pFts3);
+        segReaderFinish(this.csr);
+        return SQLITE_OK;
+    }
+
+    # Makes room for nSize columns.
+    # C: fts3auxGrowStatArray
+    modifier func growStatArray(nSize: int): void {
+        while (this.aDoc.len() < nSize) {
+            this.aDoc.push(0);
+            this.aOcc.push(0);
+        }
+    }
+
+    # Fills aDoc and aOcc from the doclist of the current term.
+    # C: a part of fts3auxNextMethod
+    safe modifier func countColumns(): int {
+        var rc = SQLITE_OK;
+        let a = this.csr.aDoclist;
+        var i = this.csr.iDoclist;
+        let iEnd = i + this.csr.nDoclist;
+        var iCol = 0;
+        var eState = 0;
+        while (i < iEnd) {
+            let r = getVarint3(a, i);
+            i += r.0;
+            let v = r.1;
+            if (eState == 0) {
+                # State 0. In this state the integer just read was a docid.
+                this.aDoc[0] += 1;
+                eState = 1;
+                iCol = 0;
+            } else if (eState != 3) {
+                # State 1. In this state we are expecting either a 1, indicating that the following integer will be a
+                # column number, or the start of a position list for column 0.
+                #
+                # The only difference between state 1 and state 2 is that if the integer encountered in state 1 is not 0
+                # or 1, then we need to increment the column 0 "nDoc" count for this term.
+                if (eState == 1 && v > 1) { this.aDoc[1] += 1; }
+                eState = 2;
+                if (v == 0) {             # 0x00. Next integer will be a docid.
+                    eState = 0;
+                } else if (v == 1) {      # 0x01. Next integer will be a column number.
+                    eState = 3;
+                } else {                  # 2 or greater. A position.
+                    this.aOcc[iCol + 1] += 1;
+                    this.aOcc[0] += 1;
+                }
+            } else {
+                # State 3. The integer just read is a column number.
+                iCol = toInt32(v);
+                if (iCol < 1) {
+                    rc = SQLITE_CORRUPT_VTAB;
+                } else {
+                    if (iCol + 2 > MX_STAT) { return SQLITE_NOMEM; }
+                    this.growStatArray(iCol + 2);
+                    this.aDoc[iCol + 1] += 1;
+                    eState = 2;
+                }
+            }
+        }
+        return rc;
+    }
+
+    # Advance the cursor to the next row, if any.
+    # C: fts3auxNextMethod
+    safe modifier func nextRow(): int {
+        # Increment our pretend rowid value.
+        this.iRowid += 1;
+
+        this.iCol += 1;
+        while (this.iCol < this.aDoc.len()) {
+            if (this.aDoc[this.iCol] > 0) { return SQLITE_OK; }
+            this.iCol += 1;
+        }
+
+        let rc = segReaderStep(this.pFts3, this.csr);
+        if (rc != SQLITE_ROW) {
+            this.isEof = true;
+            return rc;
+        }
+        match (this.zStop) {
+            Some(zStop) => {
+                if (termCmp(zStop, zStop.d.len(), this.csr.zTerm, this.csr.nTerm) < 0) {
+                    this.isEof = true;
+                    return SQLITE_OK;
+                }
+            }
+            None => {}
+        }
+        for (i in 0..this.aDoc.len()) {
+            this.aDoc[i] = 0;
+            this.aOcc[i] = 0;
+        }
+        this.growStatArray(2);
+        let rc2 = this.countColumns();
+        this.iCol = 0;
+        return rc2;
+    }
+
+    pub safe modifier func next(pCursor: Sqlite3VtabCursor): int { return this.nextRow(); }
+
+    # Initialize a cursor to point at the start of its data.
+    # C: fts3auxFilterMethod
+    pub safe modifier func filter(pCursor: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], nVal: int,
+                                  apVal: list[MemCell]): int {
+        let isScan = idxNum != FTS4AUX_EQ_CONSTRAINT;
+        let bLe = isScan && (idxNum & FTS4AUX_LE_CONSTRAINT) != 0;
+        var iNext = 0;
+
+        # In case this cursor is being reused, close and zero it.
+        segReaderFinish(this.csr);
+        this.csr = Fts3MultiSegReader();
+        this.zStop = None;
+        this.isEof = false;
+        this.iRowid = 0;
+        this.iCol = 0;
+        this.aDoc = [];
+        this.aOcc = [];
+
+        let filter = Fts3SegFilter();
+        filter.flags = FTS3_SEGMENT_REQUIRE_POS | FTS3_SEGMENT_IGNORE_EMPTY
+            | (if (isScan) { FTS3_SEGMENT_SCAN } else { 0 });
+        var zTerm: Option[ByteBuf] = None;
+        if (!isScan || (idxNum & FTS4AUX_GE_CONSTRAINT) != 0) {
+            iNext = 1;
+            match (valueTextBytes(apVal[0])) {
+                Some(z) => {
+                    let zBuf = fromList(z);
+                    filter.zTerm = zBuf;
+                    filter.hasTerm = true;
+                    filter.nTerm = z.len();
+                    zTerm = Some(zBuf);
+                }
+                None => {}
+            }
+        }
+        if (bLe) {
+            # (C formats the text with "%s", which makes a NULL an empty text.)
+            var zLe = ByteBuf(0);
+            match (valueTextBytes(apVal[iNext])) {
+                Some(z) => { zLe = fromList(z); }
+                None => {}
+            }
+            this.zStop = Some(zLe);
+            iNext += 1;
+        }
+
+        # If the user specified a negative value for the languageid, use zero instead. This works, as the "languageid=?"
+        # constraint will also be tested by the VDBE layer. The test will always be false (since this module will not
+        # return a row with a negative languageid), and so the overall query will return zero rows.
+        var iLangVal = 0;                 # Language id to query
+        if (iNext < nVal) {
+            iLangVal = valueInt(apVal[iNext]);
+            if (iLangVal < 0) { iLangVal = 0; }
+        }
+        this.iLangid = iLangVal;
+
+        let (rc0, csr) = segReaderCursor(this.pFts3, iLangVal, 0, FTS3_SEGCURSOR_ALL, zTerm, filter.nTerm, false,
+                                         isScan);
+        this.csr = csr;
+        var rc = rc0;
+        if (rc == SQLITE_OK) { rc = segReaderStart(this.pFts3, csr, filter); }
+        if (rc == SQLITE_OK) { rc = this.nextRow(); }
+        return rc;
+    }
+
+    # Return true if the cursor is at EOF, or false otherwise.
+    # C: fts3auxEofMethod
+    pub safe modifier func eof(pCursor: Sqlite3VtabCursor): int { return if (this.isEof) { 1 } else { 0 }; }
+
+    # Return a column value.
+    # C: fts3auxColumnMethod
+    pub safe modifier func column(pCursor: Sqlite3VtabCursor, pCtx: Sqlite3Context, i: int): int {
+        if (i == 0) {                     # term
+            let zTerm = this.csr.zTerm.d[0 : this.csr.nTerm];
+            resultTextOf(pCtx, zTerm, 0);
+        } else if (i == 1) {              # col
+            if (this.iCol != 0) {
+                resultInt(pCtx, this.iCol - 1);
+            } else {
+                resultTextS(pCtx, "*");
+            }
+        } else if (i == 2) {              # documents
+            resultInt64(pCtx, this.aDoc[this.iCol]);
+        } else if (i == 3) {              # occurrences
+            resultInt64(pCtx, this.aOcc[this.iCol]);
+        } else {                          # languageid
+            resultInt(pCtx, this.iLangid);
+        }
+        return SQLITE_OK;
+    }
+
+    # Return the current rowid for the cursor.
+    # C: fts3auxRowidMethod
+    pub safe modifier func rowid(pCursor: Sqlite3VtabCursor, pR0: IntOut): int {
+        let pRowid = pR0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+}
+
+# The module "fts4aux".
+class Fts3auxModule implements VtabModule {
+    pub new() {}
+
+    # This function does all the work for both the connect and create methods. These tables have no persistent
+    # representation of their own, so they are identical operations.
+    # C: fts3auxConnectMethod
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pO0: VtabOut): int {
+        let pOut = pO0;
+
+        # The user should invoke this in one of two forms:
+        #
+        #     CREATE VIRTUAL TABLE xxx USING fts4aux(fts4-table);
+        #     CREATE VIRTUAL TABLE xxx USING fts4aux(fts4-table-db, fts4-table);
+        let nArg = azArg.len();
+        if ((nArg != 4 && nArg != 5) || (nArg == 5 && strICmp(azArg[1], textBytes("temp")) != 0)) {
+            let pzErr = Fts3ErrMsg();
+            pzErr.set("invalid arguments to fts4aux constructor", []);
+            pOut.zErr = pzErr.z;
+            return SQLITE_ERROR;
+        }
+        let rc = declareVtab(db, textBytes(FTS3_AUX_SCHEMA));
+        if (rc != SQLITE_OK) { return rc; }
+        let p = Fts3Table(db, NoTokenizer());
+        p.zDb = azArg[if (nArg == 5) { 3 } else { 1 }];
+        p.zName = fts3Dequote(azArg[nArg - 1]);
+        p.aIndex.push(Fts3Index(0));
+        pOut.pVtab = Some(newVtab(Fts3auxTable(p)));
+        return SQLITE_OK;
+    }
+
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# Register the fts3aux module with database connection db. Return SQLITE_OK if successful or an error code if
+# createModule() fails.
+# C: sqlite3Fts3InitAux
+pub safe func initAux(db: Sqlite3): int {
+    let m = newVtabModule(Fts3auxModule());
+    m.iVersion = 0;
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    return createModule(db, textBytes("fts4aux"), Some(m), func(): void {}, false);
+}

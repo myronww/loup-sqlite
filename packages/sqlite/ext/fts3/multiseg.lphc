@@ -1,0 +1,909 @@
+@mode(host.native)
+
+# Port of the parts of fts3_write.c and fts3.c (SQLite 3.46.0) that read the full-text index: a segment reader goes
+# through the terms of one segment b-tree, or of the pending terms, and a multi-segment reader through those of several,
+# merging the doclists of the same term.
+
+from sqlite.consts import (SQLITE_DONE, SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.fts3.doclist import (DoclistIter, fts3FirstFilter, poslistSkip);
+from sqlite.ext.fts3.fts3int import (FTS3_SEGCURSOR_ALL, FTS3_SEGCURSOR_PENDING, FTS3_SEGMENT_COLUMN_FILTER,
+                                     FTS3_SEGMENT_FIRST, FTS3_SEGMENT_IGNORE_EMPTY, FTS3_SEGMENT_PREFIX,
+                                     FTS3_SEGMENT_REQUIRE_POS, FTS3_SEGMENT_SCAN, FTS_CORRUPT_VTAB, Fts3Cursor,
+                                     Fts3MultiSegReader, Fts3SegFilter, Fts3SegReader, Fts3Table, PendingElem, Ptr,
+                                     add64, copyIn, getVarint3, getVarint32f, padZero, putVarint3, rd, sameBytes,
+                                     sub64, wr);
+from sqlite.ext.fts3.stmt import (SegBlock, allSegdirs, readBlock);
+from sqlite.util.bytes import (ByteBuf, compare, fromList);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (columnBlob, columnInt64);
+
+# Compares two terms as memcmp() does. If one of them is a prefix of the other, the longer one is the larger.
+# C: fts3TermCmp (and parts of other functions)
+pub func termCmp(zLhs: ByteBuf, nLhs: int, zRhs: ByteBuf, nRhs: int): int {
+    let res = compare(zLhs, 0, zRhs, 0, if (nLhs < nRhs) { nLhs } else { nRhs });
+    return if (res != 0) { res } else { nLhs - nRhs };
+}
+
+# Set an Fts3SegReader cursor to point at EOF.
+# C: fts3SegReaderSetEof
+safe func segReaderSetEof(pSeg0: Fts3SegReader): void {
+    let pSeg = pSeg0;
+    pSeg.aNode = ByteBuf(0);
+    pSeg.hasNode = false;
+}
+
+# Moves a reader of pending terms on to the next one of them.
+# C: a part of fts3SegReaderNext
+safe func segReaderNextPending(pReader0: Fts3SegReader): void {
+    let pReader = pReader0;
+    segReaderSetEof(pReader);
+    if (pReader.iNextElem < pReader.apElem.len()) {
+        let pElem = pReader.apElem[pReader.iNextElem];
+        let pList = pElem.pList;
+        let nCopy = pList.nData + 1;
+        let nTerm = pElem.zKey.d.len();
+        copyIn(edits: pReader.zTerm, 0, pElem.zKey, 0, nTerm);
+        pReader.nTerm = nTerm;
+        copyIn(edits: pReader.aNode, 0, pList.aData, 0, nCopy);
+        pReader.hasNode = true;
+        pReader.iDoclist = 0;
+        pReader.nDoclist = nCopy;
+        pReader.nNode = nCopy;
+        pReader.iNextElem += 1;
+    }
+}
+
+# Move the iterator passed as the first argument to the next term in the segment. If successful, SQLITE_OK is returned,
+# also if there is no next term: then pReader.hasNode is false. Otherwise, an SQLite error code.
+# C: fts3SegReaderNext
+safe func segReaderNext(p: Fts3Table, pReader0: Fts3SegReader): int {
+    let pReader = pReader0;
+    var iNext = if (pReader.iDoclist < 0) { 0 } else { pReader.iDoclist + pReader.nDoclist };
+    if (!pReader.hasNode || iNext >= pReader.nNode) {
+        if (pReader.isPending) {
+            segReaderNextPending(pReader);
+            return SQLITE_OK;
+        }
+        segReaderSetEof(pReader);
+
+        # If iCurrentBlock>=iLeafEndBlock, this is an EOF condition. All leaf blocks have already been traversed.
+        if (pReader.iCurrentBlock >= pReader.iLeafEndBlock) { return SQLITE_OK; }
+        pReader.iCurrentBlock += 1;
+        let pBlock = SegBlock();
+        let rc = readBlock(p, pReader.iCurrentBlock, true, pBlock);
+        if (rc != SQLITE_OK) { return rc; }
+        pReader.aNode = pBlock.a;
+        pReader.hasNode = true;
+        pReader.nNode = pBlock.n;
+        iNext = 0;
+    }
+
+    # Because of the padding, the following is safe (no risk of overread) even if the node data is corrupted.
+    let aNode = pReader.aNode;
+    let (n1, nPrefix) = getVarint32f(aNode, iNext);
+    iNext += n1;
+    let (n2, nSuffix) = getVarint32f(aNode, iNext);
+    iNext += n2;
+    if (nSuffix <= 0 || pReader.nNode - iNext < nSuffix || nPrefix > pReader.nTerm) { return FTS_CORRUPT_VTAB; }
+    copyIn(edits: pReader.zTerm, nPrefix, aNode, iNext, nSuffix);
+    pReader.nTerm = nPrefix + nSuffix;
+    iNext += nSuffix;
+    let (n3, nDoclist) = getVarint32f(aNode, iNext);
+    iNext += n3;
+    pReader.nDoclist = nDoclist;
+    pReader.iDoclist = iNext;
+    pReader.iOffsetList = -1;
+
+    # Check that the doclist does not appear to extend past the end of the b-tree node. And that the final byte of the
+    # doclist is 0x00. If either of these statements is untrue, then the data structure is corrupt.
+    if (nDoclist > pReader.nNode - iNext || rd(aNode, iNext + nDoclist - 1) != 0 || nDoclist == 0) {
+        return FTS_CORRUPT_VTAB;
+    }
+    return SQLITE_OK;
+}
+
+# Set the SegReader to point to the first docid in the doclist associated with the current term.
+# C: fts3SegReaderFirstDocid
+safe func segReaderFirstDocid(pTab: Fts3Table, pReader0: Fts3SegReader): void {
+    let pReader = pReader0;
+    if (pTab.bDescIdx && pReader.isPending) {
+        let it = DoclistIter(-1, 0, 0);
+        it.doclistPrev(false, pReader.aNode, pReader.iDoclist, pReader.nDoclist);
+        pReader.iOffsetList = it.i;
+        pReader.iDocid = it.iDocid;
+        pReader.nOffsetList = it.nList;
+    } else {
+        let (n, iDocid) = getVarint3(pReader.aNode, pReader.iDoclist);
+        pReader.iDocid = iDocid;
+        pReader.iOffsetList = pReader.iDoclist + n;
+    }
+}
+
+# Advance the SegReader to point to the next docid in the doclist associated with the current term.
+#
+# Returned are the start of the offset list of the entry that it pointed to (immediately past the docid varint), and the
+# length of the set of column-offset lists, not including the nul-terminator byte.
+# C: fts3SegReaderNextDocid
+safe func segReaderNextDocid(pTab: Fts3Table, pReader0: Fts3SegReader): (int, int) {
+    let pReader = pReader0;
+    let iList = pReader.iOffsetList;
+    if (pTab.bDescIdx && pReader.isPending) {
+        # A pending-terms seg-reader for an FTS4 table that uses order=desc. Pending-terms doclists are always built up
+        # in ascending order, so we have to iterate through them backwards here.
+        let nList = pReader.nOffsetList - 1;
+        let it = DoclistIter(iList, pReader.iDocid, pReader.nOffsetList);
+        it.doclistPrev(false, pReader.aNode, pReader.iDoclist, pReader.nDoclist);
+        pReader.iDocid = it.iDocid;
+        pReader.nOffsetList = it.nList;
+        pReader.iOffsetList = if (it.bEof) { -1 } else { it.i };
+        return (iList, nList);
+    }
+
+    let aNode = pReader.aNode;
+    let iEnd = pReader.iDoclist + pReader.nDoclist;
+
+    # The byte behind the offset list that pReader points to.
+    var p = poslistSkip(aNode, iList);
+    let nList = p - iList - 1;
+
+    # List may have been edited in place by evalNearTrim()
+    while (p < iEnd && rd(aNode, p) == 0) { p += 1; }
+
+    # If there are no more entries in the doclist, set iOffsetList to NULL. Otherwise, set iDocid to the next docid and
+    # iOffsetList to point to the next offset list before returning.
+    if (p >= iEnd) {
+        pReader.iOffsetList = -1;
+    } else {
+        let (n, iDelta) = getVarint3(aNode, p);
+        pReader.iOffsetList = p + n;
+        pReader.iDocid = if (pTab.bDescIdx) { sub64(pReader.iDocid, iDelta) } else { add64(pReader.iDocid, iDelta) };
+    }
+    return (iList, nList);
+}
+
+# The number of overflow pages of the leaves that pMsr reads: (SQLITE_OK or an error code, that number).
+# C: sqlite3Fts3MsrOvfl
+pub safe func msrOvfl(pCsr: Fts3Cursor, pMsr: Fts3MultiSegReader): (int, int) {
+    let p = pCsr.pTab;
+    var nOvfl = 0;
+    let pgsz = p.nPgsz;
+    let pBlock = SegBlock();
+    for (ii in 0..pMsr.apSegment.len()) {
+        let pReader = pMsr.apSegment[ii];
+        if (!pReader.isPending && !pReader.rootOnly) {
+            for (jj in pReader.iStartBlock..(pReader.iLeafEndBlock + 1)) {
+                let rc = readBlock(p, jj, false, pBlock);
+                if (rc != SQLITE_OK) { return (rc, nOvfl); }
+                if (pBlock.n + 35 > pgsz) { nOvfl += (pBlock.n + 34) / pgsz; }
+            }
+        }
+    }
+    return (SQLITE_OK, nOvfl);
+}
+
+# Allocate a new SegReader object: (SQLITE_OK or an error code, the object). iAge is the segment "age", iStartLeaf and
+# iEndLeaf the first and the final leaf to traverse, iEndBlock the final block of the segment, and zRoot the root node.
+# C: sqlite3Fts3SegReaderNew
+pub safe func segReaderNew(iAge: int, bLookup: bool, iStartLeaf: int, iEndLeaf: int, iEndBlock: int,
+                      zRoot: Option[list[uint8]]): (int, Option[Fts3SegReader]) {
+    if (iStartLeaf == 0 && iEndLeaf != 0) { return (FTS_CORRUPT_VTAB, None); }
+    let pReader = Fts3SegReader();
+    pReader.iIdx = iAge;
+    pReader.bLookup = bLookup;
+    pReader.iStartBlock = iStartLeaf;
+    pReader.iLeafEndBlock = iEndLeaf;
+    pReader.iEndBlock = iEndBlock;
+    if (iStartLeaf == 0) {
+        # The entire segment is stored in the root node.
+        pReader.rootOnly = true;
+        pReader.hasNode = true;
+        match (zRoot) {
+            Some(z) => {
+                pReader.aNode = fromList(z);
+                pReader.nNode = z.len();
+            }
+            None => {}
+        }
+        padZero(edits: pReader.aNode, pReader.nNode);
+    } else {
+        pReader.iCurrentBlock = iStartLeaf - 1;
+    }
+    return (SQLITE_OK, Some(pReader));
+}
+
+# Sorts the pending terms, by merging sorted parts of them.
+# C: qsort() with fts3CompareElemByTerm
+func sortElems(a0: list[PendingElem]): list[PendingElem] {
+    var a = a0;
+    var nPart = 1;
+    while (nPart < a.len()) {
+        var b: list[PendingElem] = [];
+        var i = 0;
+        while (i < a.len()) {
+            let iMid = if (i + nPart < a.len()) { i + nPart } else { a.len() };
+            let iEnd = if (iMid + nPart < a.len()) { iMid + nPart } else { a.len() };
+            var j = i;
+            var k = iMid;
+            while (j < iMid || k < iEnd) {
+                var bLeft = j < iMid;
+                if (bLeft && k < iEnd) {
+                    let z1 = a[j].zKey;
+                    let z2 = a[k].zKey;
+                    bLeft = termCmp(z1, z1.d.len(), z2, z2.d.len()) <= 0;
+                }
+                if (bLeft) {
+                    b.push(a[j]);
+                    j += 1;
+                } else {
+                    b.push(a[k]);
+                    k += 1;
+                }
+            }
+            i = iEnd;
+        }
+        a = b;
+        nPart = nPart * 2;
+    }
+    return a;
+}
+
+# This function is used to allocate an Fts3SegReader that iterates through a subset of the terms stored in the pending
+# terms of index iIndex. None is returned if there are none.
+#
+# If the bPrefix parameter is false, then the returned SegReader looks for the term zTerm only. Or, if bPrefix is true,
+# it iterates through each term that starts with it, in the order of the terms.
+# C: sqlite3Fts3SegReaderPending
+safe func segReaderPending(p: Fts3Table, iIndex: int, zTerm: ByteBuf, nTerm: int,
+                           bPrefix: bool): Option[Fts3SegReader] {
+    let pHash = p.aIndex[iIndex].hPending;
+    var aElem: list[PendingElem] = [];
+    if (bPrefix) {
+        for (i in 0..pHash.count()) {
+            let pE = pHash.aElem[i];
+            if (nTerm == 0 || (pE.zKey.d.len() >= nTerm && sameBytes(pE.zKey, 0, zTerm, 0, nTerm))) {
+                aElem.push(pE);
+            }
+        }
+        let aSorted = sortElems(aElem);
+        aElem = aSorted;
+    } else {
+        # The query is a simple term lookup that matches at most one term in the index. All that is required is a
+        # straight hash-lookup.
+        match (pHash.findElem(zTerm, 0, nTerm)) {
+            Some(pE) => { aElem.push(pE); }
+            None => {}
+        }
+    }
+    if (aElem.len() == 0) { return None; }
+    let pReader = Fts3SegReader();
+    pReader.iIdx = 0x7FFFFFFF;
+    pReader.isPending = true;
+    pReader.apElem = aElem;
+    return Some(pReader);
+}
+
+# The ways to compare two segment readers.
+# C: the function pointer xCmp
+const CMP_TERM: int = 0;
+const CMP_DOCLIST: int = 1;
+const CMP_DOCLIST_REV: int = 2;
+
+# Compare the entries pointed to by two Fts3SegReader structures. With CMP_TERM, comparison is as follows:
+#
+#   1) EOF is greater than not EOF.
+#
+#   2) The current terms (if any) are compared using memcmp(). If one term is a prefix of another, the longer term is
+#      considered the larger.
+#
+#   3) By segment age. An older segment is considered larger.
+#
+# With the others it is assumed that each SegReader points to an entry in a doclist for identical terms:
+#
+#   1) EOF (end of doclist in this case) is greater than not EOF.
+#
+#   2) By current docid.
+#
+#   3) By segment age. An older segment is considered larger.
+# C: fts3SegReaderCmp, fts3SegReaderDoclistCmp, fts3SegReaderDoclistCmpRev
+func segReaderCmp(eCmp: int, pLhs: Fts3SegReader, pRhs: Fts3SegReader): int {
+    var rc = 0;
+    if (eCmp == CMP_TERM) {
+        if (pLhs.hasNode && pRhs.hasNode) {
+            rc = termCmp(pLhs.zTerm, pLhs.nTerm, pRhs.zTerm, pRhs.nTerm);
+        } else {
+            rc = (if (pLhs.hasNode) { 0 } else { 1 }) - (if (pRhs.hasNode) { 0 } else { 1 });
+        }
+    } else {
+        rc = (if (pLhs.iOffsetList >= 0) { 0 } else { 1 }) - (if (pRhs.iOffsetList >= 0) { 0 } else { 1 });
+        if (rc == 0 && pLhs.iDocid != pRhs.iDocid) {
+            rc = if ((pLhs.iDocid > pRhs.iDocid) == (eCmp == CMP_DOCLIST)) { 1 } else { -1 };
+        }
+    }
+    return if (rc == 0) { pRhs.iIdx - pLhs.iIdx } else { rc };
+}
+
+# Compare the term that the Fts3SegReader object passed as the first argument points to with the term specified by
+# arguments zTerm and nTerm.
+#
+# If the pSeg iterator is already at EOF, return 0. Otherwise, return -ve if the pSeg term is less than zTerm/nTerm, 0
+# if the two terms are equal, or +ve if the pSeg term is greater than zTerm/nTerm.
+# C: fts3SegReaderTermCmp
+func segReaderTermCmp(pSeg: Fts3SegReader, zTerm: ByteBuf, nTerm: int): int {
+    return if (pSeg.hasNode) { termCmp(pSeg.zTerm, pSeg.nTerm, zTerm, nTerm) } else { 0 };
+}
+
+# Of the first nSegment readers of pCsr it is known that the final (nSegment-nSuspect) ones are already in sorted order
+# (according to the comparison function provided). This function shuffles the array around until all entries are in
+# sorted order.
+# C: fts3SegReaderSort
+func segReaderSort(pCsr0: Fts3MultiSegReader, nSegment: int, nSuspect: int, eCmp: int): void {
+    let pCsr = pCsr0;
+    var i = (if (nSuspect == nSegment) { nSuspect - 1 } else { nSuspect }) - 1;
+    while (i >= 0) {
+        var j = i;
+        while (j < nSegment - 1) {
+            let p1 = pCsr.apSegment[j];
+            let p2 = pCsr.apSegment[j + 1];
+            if (segReaderCmp(eCmp, p1, p2) < 0) { break; }
+            pCsr.apSegment[j + 1] = p1;
+            pCsr.apSegment[j] = p2;
+            j += 1;
+        }
+        i -= 1;
+    }
+}
+
+# The comparison for the doclists of table p.
+func doclistCmpOf(p: Fts3Table): int { return if (p.bDescIdx) { CMP_DOCLIST_REV } else { CMP_DOCLIST }; }
+
+# A part of a position list.
+# C: the arguments ppList and pnList of fts3ColumnFilter
+class PosPart {
+    pub var a: ByteBuf;
+    pub var iList: int = 0;
+    pub var nList: int = 0;
+
+    pub new(a: ByteBuf, iList: int, nList: int) {
+        this.a = a;
+        this.iList = iList;
+        this.nList = nList;
+    }
+
+    # When this function is called, this is a position list that may (or may not) feature multiple columns. This
+    # function adjusts it so that it is the subset of the position list that corresponds to column iCol.
+    #
+    # If there are no entries in the input position list for column iCol, then nList is set to zero before returning.
+    #
+    # If parameter bZero is true, then any part of the input list following the end of the output list is zeroed before
+    # returning.
+    # C: fts3ColumnFilter
+    pub modifier func columnFilter(iCol: int, bZero: bool): void {
+        let a = this.a;
+        let iEnd = this.iList + this.nList;
+        var iCurrent = 0;
+        var p = this.iList;
+        while (true) {
+            var c = 0;
+            while (p < iEnd && ((c | rd(a, p)) & 0xFE) != 0) {
+                c = rd(a, p) & 0x80;
+                p += 1;
+            }
+            if (iCol == iCurrent) {
+                this.nList = p - this.iList;
+                break;
+            }
+            this.nList -= p - this.iList;
+            this.iList = p;
+            if (this.nList <= 0) { break; }
+            let r = getVarint32f(a, p + 1);
+            p += 1 + r.0;
+            iCurrent = r.1;
+        }
+        if (bZero) {
+            for (i in (this.iList + this.nList)..iEnd) { wr(edits: this.a, i, 0); }
+        }
+    }
+}
+
+# Cache data in the pMsr.aBuffer[] buffer (overwriting any existing data).
+# C: fts3MsrBufferData
+func msrBufferData(pMsr0: Fts3MultiSegReader, a: ByteBuf, iList: int, nList: int): void {
+    let pMsr = pMsr0;
+    copyIn(edits: pMsr.aBuffer, 0, a, iList, nList);
+    padZero(edits: pMsr.aBuffer, nList);
+}
+
+# Where msrIncrNext() leaves what it finds.
+# C: the arguments piDocid, paPoslist and pnPoslist
+pub class MsrEntry {
+    pub var iDocid: int = 0;              # OUT: Docid value
+    pub var pList: Ptr;                   # OUT: Pointer to position list
+    pub var nList: int = 0;               # OUT: Size of position list in bytes
+
+    pub new() { this.pList = Ptr(); }
+}
+
+# The next docid of the term that msrIncrStart() was called for. If there is none, pOut.pList is NULL.
+# C: sqlite3Fts3MsrIncrNext
+pub safe func msrIncrNext(p: Fts3Table, pMsr0: Fts3MultiSegReader, pOut0: MsrEntry): int {
+    let pMsr = pMsr0;
+    let pOut = pOut0;
+    let nMerge = pMsr.nAdvance;
+    let eCmp = doclistCmpOf(p);
+    if (nMerge == 0) {
+        pOut.pList.clear();
+        return SQLITE_OK;
+    }
+    while (true) {
+        let pSeg = pMsr.apSegment[0];
+        if (pSeg.iOffsetList < 0) {
+            pOut.pList.clear();
+            return SQLITE_OK;
+        }
+        let iDocid = pSeg.iDocid;
+        let (iList, nList) = segReaderNextDocid(p, pSeg);
+        let pPart = PosPart(pSeg.aNode, iList, nList);
+        var j = 1;
+        while (j < nMerge && pMsr.apSegment[j].iOffsetList >= 0 && pMsr.apSegment[j].iDocid == iDocid) {
+            segReaderNextDocid(p, pMsr.apSegment[j]);
+            j += 1;
+        }
+        segReaderSort(pMsr, nMerge, j, eCmp);
+
+        # (In C this asks the reader that is now the first one, and so must this.)
+        if (nList > 0 && pMsr.apSegment[0].isPending) {
+            msrBufferData(pMsr, pPart.a, iList, nList + 1);
+            pPart.a = pMsr.aBuffer;
+            pPart.iList = 0;
+        }
+        if (pMsr.iColFilter >= 0) { pPart.columnFilter(pMsr.iColFilter, true); }
+        if (pPart.nList > 0) {
+            pOut.pList.point(pPart.a, pPart.iList);
+            pOut.iDocid = iDocid;
+            pOut.nList = pPart.nList;
+            return SQLITE_OK;
+        }
+    }
+    return SQLITE_OK;
+}
+
+# C: fts3SegReaderStart
+safe func startReaders(p: Fts3Table, pCsr: Fts3MultiSegReader, zTerm: ByteBuf, hasTerm: bool, nTerm: int): int {
+    let nSeg = pCsr.apSegment.len();
+
+    # If the Fts3SegFilter defines a specific term (or term prefix) to search for, then advance each segment iterator
+    # until it points to a term of equal or greater value than the specified term. This prevents many unnecessary
+    # merge/sort operations for the case where single segment b-tree leaf nodes contain more than one term.
+    if (!pCsr.bRestart) {
+        for (i in 0..nSeg) {
+            let pSeg = pCsr.apSegment[i];
+            var res = 0;
+            while (true) {
+                let rc = segReaderNext(p, pSeg);
+                if (rc != SQLITE_OK) { return rc; }
+                if (!hasTerm) { break; }
+                res = segReaderTermCmp(pSeg, zTerm, nTerm);
+                if (res >= 0) { break; }
+            }
+            if (pSeg.bLookup && res != 0) { segReaderSetEof(pSeg); }
+        }
+    }
+    segReaderSort(pCsr, nSeg, nSeg, CMP_TERM);
+    return SQLITE_OK;
+}
+
+# Start to iterate through the terms that pFilter restricts the reader to.
+# C: sqlite3Fts3SegReaderStart
+pub safe func segReaderStart(p: Fts3Table, pCsr0: Fts3MultiSegReader, pFilter: Fts3SegFilter): int {
+    let pCsr = pCsr0;
+    pCsr.pFilter = Some(pFilter);
+    return startReaders(p, pCsr, pFilter.zTerm, pFilter.hasTerm, pFilter.nTerm);
+}
+
+# Start to iterate through the doclist of the term zTerm in column iCol, or in all of them if that is less than zero.
+# C: sqlite3Fts3MsrIncrStart
+pub safe func msrIncrStart(p: Fts3Table, pCsr0: Fts3MultiSegReader, iCol: int, zTerm: ByteBuf, nTerm: int): int {
+    let pCsr = pCsr0;
+
+    # Advance each segment iterator until it points to the term zTerm/nTerm.
+    let rc = startReaders(p, pCsr, zTerm, true, nTerm);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Determine how many of the segments actually point to zTerm/nTerm.
+    var i = 0;
+    while (i < pCsr.apSegment.len()) {
+        let pSeg = pCsr.apSegment[i];
+        if (!pSeg.hasNode || segReaderTermCmp(pSeg, zTerm, nTerm) != 0) { break; }
+        i += 1;
+    }
+    pCsr.nAdvance = i;
+
+    # Advance each of the segments to point to the first docid.
+    for (j in 0..i) { segReaderFirstDocid(p, pCsr.apSegment[j]); }
+    segReaderSort(pCsr, i, i, doclistCmpOf(p));
+    pCsr.iColFilter = iCol;
+    return SQLITE_OK;
+}
+
+# This function is called on a MultiSegReader that has been started using msrIncrStart(). One or more calls to
+# msrIncrNext() may also have been made. Calling this function puts the MultiSegReader in such a state that if the next
+# two calls are:
+#
+#   segReaderStart()
+#   segReaderStep()
+#
+# then the entire doclist for the term is available in pCsr.aDoclist/nDoclist.
+# C: sqlite3Fts3MsrIncrRestart
+pub safe func msrIncrRestart(pCsr0: Fts3MultiSegReader): void {
+    let pCsr = pCsr0;
+    pCsr.nAdvance = 0;
+    pCsr.bRestart = true;
+    for (i in 0..pCsr.apSegment.len()) {
+        let pSeg = pCsr.apSegment[i];
+        pSeg.iOffsetList = -1;
+        pSeg.nOffsetList = 0;
+        pSeg.iDocid = 0;
+    }
+}
+
+# Merges the doclists of the first nMerge readers, which are at the same term, into pCsr.aBuffer: (SQLITE_ROW, SQLITE_OK
+# if there is nothing in it, or an error code).
+# C: a part of sqlite3Fts3SegReaderStep
+safe func mergeDoclists(p: Fts3Table, pCsr0: Fts3MultiSegReader, pFilter: Fts3SegFilter, nMerge: int): int {
+    let pCsr = pCsr0;
+    let isIgnoreEmpty = (pFilter.flags & FTS3_SEGMENT_IGNORE_EMPTY) != 0;
+    let isRequirePos = (pFilter.flags & FTS3_SEGMENT_REQUIRE_POS) != 0;
+    let isColFilter = (pFilter.flags & FTS3_SEGMENT_COLUMN_FILTER) != 0;
+    let isFirst = (pFilter.flags & FTS3_SEGMENT_FIRST) != 0;
+    let eCmp = doclistCmpOf(p);
+    var nDoclist = 0;                     # Size of doclist
+    var iPrev = 0;                        # Previous docid stored in doclist
+
+    # The current term of the first nMerge entries in the array of Fts3SegReader objects is the same. The doclists must
+    # be merged and a single term returned with the merged doclist.
+    for (i in 0..nMerge) { segReaderFirstDocid(p, pCsr.apSegment[i]); }
+    segReaderSort(pCsr, nMerge, nMerge, eCmp);
+    while (pCsr.apSegment[0].iOffsetList >= 0) {
+        let pSeg = pCsr.apSegment[0];
+        let iDocid = pSeg.iDocid;
+        let (iList, nList) = segReaderNextDocid(p, pSeg);
+        let pPart = PosPart(pSeg.aNode, iList, nList);
+        var j = 1;                        # Number of segments that share a docid
+        while (j < nMerge && pCsr.apSegment[j].iOffsetList >= 0 && pCsr.apSegment[j].iDocid == iDocid) {
+            segReaderNextDocid(p, pCsr.apSegment[j]);
+            j += 1;
+        }
+        if (isColFilter) { pPart.columnFilter(pFilter.iCol, false); }
+        if (!isIgnoreEmpty || pPart.nList > 0) {
+            # Calculate the 'docid' delta value to write into the merged doclist.
+            if (nDoclist > 0 && (if (p.bDescIdx) { iPrev <= iDocid } else { iPrev >= iDocid })) {
+                return FTS_CORRUPT_VTAB;
+            }
+            let iDelta = if (p.bDescIdx && nDoclist > 0) { sub64(iPrev, iDocid) } else { sub64(iDocid, iPrev) };
+            if (isFirst) {
+                let nWrite = fts3FirstFilter(iDelta, pPart.a, pPart.iList, pPart.nList, pCsr.aBuffer, nDoclist);
+                if (nWrite != 0) {
+                    iPrev = iDocid;
+                    nDoclist += nWrite;
+                }
+            } else {
+                nDoclist += putVarint3(edits: pCsr.aBuffer, nDoclist, iDelta);
+                iPrev = iDocid;
+                if (isRequirePos) {
+                    copyIn(edits: pCsr.aBuffer, nDoclist, pPart.a, pPart.iList, pPart.nList);
+                    nDoclist += pPart.nList;
+                    wr(edits: pCsr.aBuffer, nDoclist, 0);
+                    nDoclist += 1;
+                }
+            }
+        }
+        segReaderSort(pCsr, nMerge, j, eCmp);
+    }
+    if (nDoclist == 0) { return SQLITE_OK; }
+    padZero(edits: pCsr.aBuffer, nDoclist);
+    pCsr.aDoclist = pCsr.aBuffer;
+    pCsr.iDoclist = 0;
+    pCsr.nDoclist = nDoclist;
+    return SQLITE_ROW;
+}
+
+# Go to the next term: SQLITE_ROW if there is one, SQLITE_OK if there is none, or an error code.
+# C: sqlite3Fts3SegReaderStep
+pub safe func segReaderStep(p: Fts3Table, pCsr0: Fts3MultiSegReader): int {
+    let pCsr = pCsr0;
+    let pFilter = pCsr.pFilter.unwrap();
+    let isIgnoreEmpty = (pFilter.flags & FTS3_SEGMENT_IGNORE_EMPTY) != 0;
+    let isPrefix = (pFilter.flags & FTS3_SEGMENT_PREFIX) != 0;
+    let isScan = (pFilter.flags & FTS3_SEGMENT_SCAN) != 0;
+    let isFirst = (pFilter.flags & FTS3_SEGMENT_FIRST) != 0;
+    let nSegment = pCsr.apSegment.len();
+    if (nSegment == 0) { return SQLITE_OK; }
+
+    var rc = SQLITE_OK;
+    while (rc == SQLITE_OK) {
+        # Advance the first pCsr.nAdvance entries in the apSegment[] array forward. Then sort the list in order of
+        # current term again.
+        for (i in 0..pCsr.nAdvance) {
+            let pSeg = pCsr.apSegment[i];
+            if (pSeg.bLookup) {
+                segReaderSetEof(pSeg);
+            } else {
+                rc = segReaderNext(p, pSeg);
+            }
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        segReaderSort(pCsr, nSegment, pCsr.nAdvance, CMP_TERM);
+        pCsr.nAdvance = 0;
+
+        # If all the seg-readers are at EOF, we're finished. return SQLITE_OK.
+        let pFirst = pCsr.apSegment[0];
+        if (!pFirst.hasNode) { break; }
+
+        pCsr.nTerm = pFirst.nTerm;
+        pCsr.zTerm = pFirst.zTerm;
+
+        # If this is a prefix-search, and if the term that apSegment[0] points to does not share a suffix with
+        # pFilter.zTerm/nTerm, then all required callbacks have been made. In this case exit early.
+        #
+        # Similarly, if this is a search for an exact match, and the first term of segment apSegment[0] is not a match,
+        # exit early.
+        if (pFilter.hasTerm && !isScan) {
+            if (pCsr.nTerm < pFilter.nTerm || (!isPrefix && pCsr.nTerm > pFilter.nTerm)
+                || !sameBytes(pCsr.zTerm, 0, pFilter.zTerm, 0, pFilter.nTerm)) {
+                break;
+            }
+        }
+
+        var nMerge = 1;
+        while (nMerge < nSegment) {
+            let pSeg = pCsr.apSegment[nMerge];
+            if (!pSeg.hasNode || pSeg.nTerm != pCsr.nTerm || !sameBytes(pCsr.zTerm, 0, pSeg.zTerm, 0, pCsr.nTerm)) {
+                break;
+            }
+            nMerge += 1;
+        }
+
+        if (nMerge == 1 && !isIgnoreEmpty && !isFirst && (!p.bDescIdx || !pFirst.isPending)) {
+            pCsr.nDoclist = pFirst.nDoclist;
+            if (pFirst.isPending) {
+                msrBufferData(pCsr, pFirst.aNode, pFirst.iDoclist, pFirst.nDoclist);
+                pCsr.aDoclist = pCsr.aBuffer;
+                pCsr.iDoclist = 0;
+            } else {
+                pCsr.aDoclist = pFirst.aNode;
+                pCsr.iDoclist = pFirst.iDoclist;
+            }
+            rc = SQLITE_ROW;
+        } else {
+            rc = mergeDoclists(p, pCsr, pFilter, nMerge);
+            if (rc != SQLITE_OK && rc != SQLITE_ROW) { return rc; }
+        }
+        pCsr.nAdvance = nMerge;
+    }
+    return rc;
+}
+
+# Drops what a reader holds.
+# C: sqlite3Fts3SegReaderFinish
+pub safe func segReaderFinish(pCsr0: Fts3MultiSegReader): void {
+    let pCsr = pCsr0;
+    pCsr.apSegment = [];
+    pCsr.aBuffer = ByteBuf(0);
+    pCsr.aDoclist = ByteBuf(0);
+}
+
+# The leaves of a segment b-tree that may hold a term.
+# C: the arguments piLeaf and piLeaf2 of fts3SelectLeaf
+class LeafRange {
+    pub var iFirst: int = 0;              # The left-most one that may contain the term, if bFirst
+    pub var iLast: int = 0;               # The right-most one that may contain a term it is a prefix of, if bLast
+
+    pub new() {}
+}
+
+# Buffer zNode contains an interior node of a segment b-tree (one that is not a leaf). This function finds in it the
+# children that lead to the first leaf that may contain the term zTerm (if bFirst), and to the last one that may contain
+# a term that starts with it (if bLast).
+# C: fts3ScanInteriorNode
+safe func scanInteriorNode(zTerm: ByteBuf, nTerm: int, zNode: ByteBuf, nNode: int, bFirst0: bool, bLast0: bool,
+                      pOut0: LeafRange): int {
+    let pOut = pOut0;
+    var bFirst = bFirst0;
+    var bLast = bLast0;
+    let zBuffer = ByteBuf(0);             # Buffer to load terms into
+    var isFirstTerm = true;               # True when processing first term on page
+    var nBuffer = 0;                      # Total term size
+
+    # Skip over the 'height' varint that occurs at the start of every interior node. Then load the blockid of the
+    # left-child of the b-tree node into variable iChild.
+    var i = getVarint3(zNode, 0).0;
+    let r = getVarint3(zNode, i);
+    i += r.0;
+    var iChild = r.1;                     # Block id of child node to descend to
+    if (i > nNode) { return FTS_CORRUPT_VTAB; }
+
+    while (i < nNode && (bFirst || bLast)) {
+        # Load the next term on the node into zBuffer.
+        var nPrefix = 0;
+        if (!isFirstTerm) {
+            let rP = getVarint32f(zNode, i);
+            i += rP.0;
+            nPrefix = rP.1;
+            if (nPrefix > nBuffer) { return FTS_CORRUPT_VTAB; }
+        }
+        isFirstTerm = false;
+        let rS = getVarint32f(zNode, i);
+        i += rS.0;
+        let nSuffix = rS.1;
+        if (nPrefix > i || nSuffix > nNode - i || nSuffix == 0) { return FTS_CORRUPT_VTAB; }
+        copyIn(edits: zBuffer, nPrefix, zNode, i, nSuffix);
+        nBuffer = nPrefix + nSuffix;
+        i += nSuffix;
+
+        # Compare the term we are searching for with the term just loaded from the interior node. If the specified term
+        # is greater than or equal to the term from the interior node, then all terms on the sub-tree headed by node
+        # iChild are smaller than zTerm. No need to search iChild.
+        #
+        # If the interior node term is larger than the specified term, then the tree headed by iChild may contain the
+        # specified term.
+        let cmp = compare(zTerm, 0, zBuffer, 0, if (nBuffer > nTerm) { nTerm } else { nBuffer });
+        if (bFirst && (cmp < 0 || (cmp == 0 && nBuffer > nTerm))) {
+            pOut.iFirst = iChild;
+            bFirst = false;
+        }
+        if (bLast && cmp < 0) {
+            pOut.iLast = iChild;
+            bLast = false;
+        }
+        iChild = add64(iChild, 1);
+    }
+    if (bFirst) { pOut.iFirst = iChild; }
+    if (bLast) { pOut.iLast = iChild; }
+    return SQLITE_OK;
+}
+
+# The buffer zNode contains an interior node of a b-tree segment. The zTerm buffer contains a term. This function
+# searches the sub-tree headed by the zNode node for the range of leaf nodes that may contain the specified term or
+# terms for which the specified term is a prefix.
+#
+# If bFirst, then pOut.iFirst is set to the blockid of the left-most leaf node in the tree that may contain the
+# specified term. If bLast, then pOut.iLast is set to the blockid of the right-most leaf node that may contain a term
+# for which the specified term is a prefix.
+#
+# It is possible that the range of returned leaf nodes does not contain the specified term or any terms for which it is
+# a prefix. However, if the segment does contain any such terms, they are stored within the identified range. Because
+# this function only inspects interior segment nodes (and never loads leaf nodes into memory), it is not possible to be
+# sure.
+#
+# If an error occurs, an error code other than SQLITE_OK is returned.
+# C: fts3SelectLeaf
+safe func selectLeaf(p: Fts3Table, zTerm: ByteBuf, nTerm: int, zNode: ByteBuf, nNode: int, bFirst0: bool, bLast: bool,
+                     pOut: LeafRange): int {
+    var bFirst = bFirst0;
+    let iHeight = getVarint32f(zNode, 0).1;
+    var rc = scanInteriorNode(zTerm, nTerm, zNode, nNode, bFirst, bLast, pOut);
+    if (rc == SQLITE_OK && iHeight > 1) {
+        let pBlock = SegBlock();
+        if (bFirst && bLast && pOut.iFirst != pOut.iLast) {
+            rc = readBlock(p, pOut.iFirst, true, pBlock);
+            if (rc == SQLITE_OK) { rc = selectLeaf(p, zTerm, nTerm, pBlock.a, pBlock.n, true, false, pOut); }
+            bFirst = false;
+        }
+        if (rc == SQLITE_OK) { rc = readBlock(p, if (bFirst) { pOut.iFirst } else { pOut.iLast }, true, pBlock); }
+        if (rc == SQLITE_OK) {
+            if (getVarint32f(pBlock.a, 0).1 >= iHeight) {
+                rc = FTS_CORRUPT_VTAB;
+            } else {
+                rc = selectLeaf(p, zTerm, nTerm, pBlock.a, pBlock.n, bFirst, bLast, pOut);
+            }
+        }
+    }
+    return rc;
+}
+
+# Add seg-reader objects to the Fts3MultiSegReader object passed as the last argument: for the segments of level iLevel
+# (or FTS3_SEGCURSOR_ALL, or FTS3_SEGCURSOR_PENDING) of index iIndex that may contain the term zTerm, or, if isPrefix,
+# a term that starts with it, or, if isScan, one that is not less than it.
+#
+# This function returns SQLITE_OK if successful, or an SQLite error code otherwise.
+# C: fts3SegReaderCursor
+safe func segReaderCursorAdd(p: Fts3Table, iLangid: int, iIndex: int, iLevel: int, zTerm: Option[ByteBuf], nTerm: int,
+                             isPrefix: bool, isScan: bool, pCsr0: Fts3MultiSegReader): int {
+    let pCsr = pCsr0;
+    var zLook = ByteBuf(0);
+    match (zTerm) {
+        Some(z) => { zLook = z; }
+        None => {}
+    }
+
+    # If iLevel is less than 0, include a seg-reader for the pending-terms.
+    if (iLevel < 0 && p.iPrevLangid == iLangid) {
+        match (segReaderPending(p, iIndex, zLook, nTerm, isPrefix || isScan)) {
+            Some(pSeg) => { pCsr.apSegment.push(pSeg); }
+            None => {}
+        }
+    }
+    if (iLevel == FTS3_SEGCURSOR_PENDING) { return SQLITE_OK; }
+
+    let (rc0, pStmt) = allSegdirs(p, iLangid, iIndex, iLevel);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pStmt.unwrap();
+    var rc = SQLITE_OK;
+    while (rc == SQLITE_OK) {
+        rc = step(pS);
+        if (rc != SQLITE_ROW) { break; }
+        rc = SQLITE_OK;
+
+        # Read the values returned by the SELECT into local variables.
+        var iStartBlock = columnInt64(pS, 1);
+        var iLeavesEndBlock = columnInt64(pS, 2);
+        let iEndBlock = columnInt64(pS, 3);
+        let zRoot = columnBlob(pS, 4);
+
+        # If zTerm is not NULL, and this segment is not stored entirely on its root node, the range of leaves scanned
+        # can be reduced. Do this.
+        if (iStartBlock != 0 && zTerm != None && zRoot != None) {
+            let aRoot = fromList(zRoot.unwrap());
+            let pRange = LeafRange();
+            pRange.iFirst = iStartBlock;
+            pRange.iLast = iLeavesEndBlock;
+            rc = selectLeaf(p, zLook, nTerm, aRoot, aRoot.d.len(), true, isPrefix, pRange);
+            if (rc != SQLITE_OK) { break; }
+            iStartBlock = pRange.iFirst;
+            iLeavesEndBlock = pRange.iLast;
+            if (!isPrefix && !isScan) { iLeavesEndBlock = iStartBlock; }
+        }
+
+        let (rcN, pSeg) = segReaderNew(pCsr.apSegment.len() + 1, !isPrefix && !isScan, iStartBlock, iLeavesEndBlock,
+                                       iEndBlock, zRoot);
+        rc = rcN;
+        if (rc == SQLITE_OK) { pCsr.apSegment.push(pSeg.unwrap()); }
+    }
+    let rc2 = reset(pStmt);
+    return if (rc == SQLITE_DONE) { rc2 } else { rc };
+}
+
+# Set up a cursor object for iterating through a full-text index or a single level therein: (SQLITE_OK or an error code,
+# the cursor). See segReaderCursorAdd() for the arguments.
+# C: sqlite3Fts3SegReaderCursor
+pub safe func segReaderCursor(p: Fts3Table, iLangid: int, iIndex: int, iLevel: int, zTerm: Option[ByteBuf], nTerm: int,
+                              isPrefix: bool, isScan: bool): (int, Fts3MultiSegReader) {
+    let pCsr = Fts3MultiSegReader();
+    let rc = segReaderCursorAdd(p, iLangid, iIndex, iLevel, zTerm, nTerm, isPrefix, isScan, pCsr);
+    return (rc, pCsr);
+}
+
+# Open an Fts3MultiSegReader to scan the doclist for term zTerm/nTerm. Or, if isPrefix is true, to scan the doclist for
+# all terms for which zTerm/nTerm is a prefix: (SQLITE_OK or an SQLite error code, the reader).
+# C: fts3TermSegReaderCursor
+pub safe func termSegReaderCursor(pCsr: Fts3Cursor, zTerm: ByteBuf, nTerm: int,
+                                  isPrefix: bool): (int, Fts3MultiSegReader) {
+    let p = pCsr.pTab;
+    let oTerm = Some(zTerm);
+    if (isPrefix) {
+        for (i in 1..p.aIndex.len()) {
+            if (p.aIndex[i].nPrefix == nTerm) {
+                let (rc, pSegcsr) = segReaderCursor(p, pCsr.iLangid, i, FTS3_SEGCURSOR_ALL, oTerm, nTerm, false, false);
+                pSegcsr.bLookup = true;
+                return (rc, pSegcsr);
+            }
+        }
+        for (i in 1..p.aIndex.len()) {
+            if (p.aIndex[i].nPrefix == nTerm + 1) {
+                let (rc0, pSegcsr) = segReaderCursor(p, pCsr.iLangid, i, FTS3_SEGCURSOR_ALL, oTerm, nTerm, true, false);
+                var rc = rc0;
+
+                # Have it also scan the doclist for term zTerm/nTerm itself.
+                # C: fts3SegReaderCursorAddZero
+                if (rc == SQLITE_OK) {
+                    rc = segReaderCursorAdd(p, pCsr.iLangid, 0, FTS3_SEGCURSOR_ALL, oTerm, nTerm, false, false,
+                                            pSegcsr);
+                }
+                return (rc, pSegcsr);
+            }
+        }
+    }
+    let (rc, pSegcsr) = segReaderCursor(p, pCsr.iLangid, 0, FTS3_SEGCURSOR_ALL, oTerm, nTerm, isPrefix, false);
+    pSegcsr.bLookup = !isPrefix;
+    return (rc, pSegcsr);
+}

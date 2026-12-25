@@ -1,0 +1,831 @@
+@mode(host.native)
+
+# Port of the rest of fts3_write.c (SQLite 3.46.0): what INSERT, UPDATE and DELETE do, the special commands, such as
+# INSERT INTO t(t) VALUES('rebuild'), and the integrity check.
+
+from sqlite.api.connection import (lastInsertRowid);
+from sqlite.compile.prepare import (PrepareOut, exec, prepareV2);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_CORRUPT_VTAB, SQLITE_DONE, SQLITE_ERROR, SQLITE_INTEGER,
+                           SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_REPLACE, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts3.fts3int import (FTS3_MERGE_COUNT, FTS3_SEGCURSOR_ALL, FTS3_SEGMENT_IGNORE_EMPTY,
+                                     FTS3_SEGMENT_REQUIRE_POS, FTS3_SEGMENT_SCAN, FTS_CORRUPT_VTAB, Fts3SegFilter,
+                                     Fts3Table, add64, fts3DbExec, getVarint3, putVarint3, rd, sub64);
+from sqlite.ext.fts3.incrmerge import (fts3Incrmerge);
+from sqlite.ext.fts3.merge import (pendingTermsClear, pendingTermsFlush, segmentMerge);
+from sqlite.ext.fts3.multiseg import (segReaderCursor, segReaderFinish, segReaderStart, segReaderStep);
+from sqlite.ext.fts3.pending import (openText, pendingTermsAdd, pendingTermsDocid);
+from sqlite.ext.fts3.stmt import (FTS_STAT_AUTOINCRMERGE, FTS_STAT_DOCTOTAL, SQL_CONTENT_INSERT,
+                                  SQL_DELETE_ALL_CONTENT, SQL_DELETE_ALL_DOCSIZE, SQL_DELETE_ALL_SEGDIR,
+                                  SQL_DELETE_ALL_SEGMENTS, SQL_DELETE_ALL_STAT, SQL_DELETE_CONTENT,
+                                  SQL_DELETE_DOCSIZE, SQL_IS_EMPTY, SQL_REPLACE_DOCSIZE, SQL_REPLACE_STAT,
+                                  SQL_SELECT_ALL_LANGID, SQL_SELECT_CONTENT_BY_ROWID, SQL_SELECT_STAT, runStmt,
+                                  segmentsClose, sqlExec, sqlStmt, sqlStmtBound, writelock);
+from sqlite.ext.fts3.tokenizer import (Fts3TokCursorOut, Fts3Token, fts3Mprintf);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strNICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, bindValue, columnBlob, columnBytes, columnInt,
+                                 columnInt64, columnText, valueBytes, valueInt, valueInt64, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, valueType, xdelStatic);
+from sqlite.vtab.vtab import (vtabOnConflict);
+
+# The low 32 bits of v.
+# C: (u32)v
+func u32(v: int): int { return v & 0xFFFFFFFF; }
+
+# n zeros.
+func zeros(n: int): list[int] {
+    var a: list[int] = [];
+    for (i in 0..n) { a.push(0); }
+    return a;
+}
+
+# Create the %_stat table if it does not already exist.
+# C: sqlite3Fts3CreateStatTable
+pub safe func createStatTable(rc0: int, p0: Fts3Table): int {
+    let p = p0;
+    let args = [PrintfArg.Text(p.zDb), PrintfArg.Text(p.zName)];
+    let rc = fts3DbExec(rc0, p.db,
+                        "CREATE TABLE IF NOT EXISTS %Q.'%q_stat'(id INTEGER PRIMARY KEY, value BLOB);", args);
+    if (rc == SQLITE_OK) { p.bHasStat = 1; }
+    return rc;
+}
+
+# This function is called by the xUpdate() method as part of an INSERT operation. It adds entries for each term in the
+# new record to the pendingTerms hash table.
+#
+# Argument apVal is the same as the similarly named argument passed to insertData(). The sizes of the columns are added
+# to aSz.
+# C: fts3InsertTerms
+safe func insertTerms(p: Fts3Table, iLangid: int, apVal: list[MemCell], edits aSz: list[int]): int {
+    for (iCol in 0..p.nColumn) {
+        if (!p.abNotindexed[iCol]) {
+            let pVal = apVal[iCol + 2];
+            let zText = valueTextBytes(pVal);
+            let (rc, nWord) = pendingTermsAdd(p, iLangid, zText, iCol);
+            aSz[iCol] = if (zText == None) { 0 } else { u32(aSz[iCol] + nWord) };
+            if (rc != SQLITE_OK) { return rc; }
+            aSz[p.nColumn] = u32(aSz[p.nColumn] + valueBytes(edits: pVal));
+        }
+    }
+    return SQLITE_OK;
+}
+
+# This function is called by the xUpdate() method for an INSERT operation. The apVal parameter is passed a copy of the
+# apVal argument passed by SQLite to the xUpdate() method. i.e:
+#
+#   apVal[0]                Not used for INSERT.
+#   apVal[1]                rowid
+#   apVal[2]                Left-most user-defined column
+#   ...
+#   apVal[p.nColumn+1]      Right-most user-defined column
+#   apVal[p.nColumn+2]      Hidden column with same name as table
+#   apVal[p.nColumn+3]      Hidden "docid" column (alias for rowid)
+#   apVal[p.nColumn+4]      Hidden languageid column
+#
+# The docid of the row just inserted goes to pDocid.
+# C: fts3InsertData
+safe func insertData(p: Fts3Table, apVal: list[MemCell], pDocid0: IntOut): int {
+    let pDocid = pDocid0;
+    if (p.zContentTbl != None) {
+        var pRowid = apVal[p.nColumn + 3];
+        if (valueType(pRowid) == SQLITE_NULL) { pRowid = apVal[1]; }
+        if (valueType(pRowid) != SQLITE_INTEGER) { return SQLITE_CONSTRAINT; }
+        pDocid.v = valueInt64(pRowid);
+        return SQLITE_OK;
+    }
+
+    # Locate the statement handle used to insert data into the %_content table. The SQL for this statement is:
+    #
+    #   INSERT INTO %_content VALUES(?, ?, ?, ...)
+    #
+    # The statement features N '?' variables, where N is the number of user defined columns in the FTS3 table, plus one
+    # for the docid field.
+    let (rc0, pStmt) = sqlStmtBound(p, SQL_CONTENT_INSERT, apVal, 1);
+    var rc = rc0;
+    if (rc != SQLITE_OK) { return rc; }
+    let pContentInsert = pStmt.unwrap();
+    if (p.zLanguageid != None) {
+        rc = bindInt64(pContentInsert, p.nColumn + 2, valueInt(apVal[p.nColumn + 4]));
+        if (rc != SQLITE_OK) { return rc; }
+    }
+
+    # There is a quirk here. The users INSERT statement may have specified a value for the "rowid" field, for the
+    # "docid" field, or for both. Which is a problem, since "rowid" and "docid" are aliases for the same value. For
+    # example:
+    #
+    #   INSERT INTO fts3tbl(rowid, docid) VALUES(1, 2);
+    #
+    # In FTS3, this is an error. It is an error to specify non-NULL values for both docid and some other rowid alias.
+    if (valueType(apVal[3 + p.nColumn]) != SQLITE_NULL) {
+        if (valueType(apVal[0]) == SQLITE_NULL && valueType(apVal[1]) != SQLITE_NULL) {
+            # A rowid/docid conflict.
+            return SQLITE_ERROR;
+        }
+        rc = bindValue(pContentInsert, 1, apVal[3 + p.nColumn]);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+
+    # Execute the statement to insert the record. Set pDocid.v to the new docid value.
+    rc = runStmt(pContentInsert);
+    pDocid.v = lastInsertRowid(p.db);
+    return rc;
+}
+
+# Remove all data from the FTS3 table. Clear the hash table containing pending terms.
+# C: fts3DeleteAll
+safe func deleteAll(p: Fts3Table, bContent: bool): int {
+    # Discard the contents of the pending-terms hash table.
+    pendingTermsClear(p);
+
+    # Delete everything from the shadow tables. Except, leave %_content as is if bContent is false.
+    var rc = SQLITE_OK;
+    if (bContent) { rc = sqlExec(rc, p, SQL_DELETE_ALL_CONTENT, []); }
+    rc = sqlExec(rc, p, SQL_DELETE_ALL_SEGMENTS, []);
+    rc = sqlExec(rc, p, SQL_DELETE_ALL_SEGDIR, []);
+    if (p.bHasDocsize) { rc = sqlExec(rc, p, SQL_DELETE_ALL_DOCSIZE, []); }
+    if (p.bHasStat != 0) { rc = sqlExec(rc, p, SQL_DELETE_ALL_STAT, []); }
+    return rc;
+}
+
+# C: langidFromSelect
+safe func langidFromSelect(p: Fts3Table, pSelect: Vdbe): int {
+    return if (p.zLanguageid != None) { columnInt(pSelect, p.nColumn + 1) } else { 0 };
+}
+
+# Argument pRowid is assumed to contain the docid (an integer) of a row about to be deleted. Remove all terms from the
+# full-text index. The sizes of the deleted document are added to aSz.
+#
+# Returned are SQLITE_OK or an error code, and true if the row really does exist.
+# C: fts3DeleteTerms
+safe func deleteTerms(p: Fts3Table, pRowid: MemCell, edits aSz: list[int]): (int, bool) {
+    let apVal = [pRowid];
+    let (rc0, pSelect) = sqlStmtBound(p, SQL_SELECT_CONTENT_BY_ROWID, apVal, 0);
+    var rc = rc0;
+    if (rc != SQLITE_OK) {
+        reset(pSelect);
+        return (rc, false);
+    }
+    let pS = pSelect.unwrap();
+    var bFound = false;
+    if (step(pS) == SQLITE_ROW) {
+        let iLangid = langidFromSelect(p, pS);
+        let iDocid = columnInt64(pS, 0);
+        rc = pendingTermsDocid(p, true, iLangid, iDocid);
+        var iCol = 0;
+        while (rc == SQLITE_OK && iCol < p.nColumn) {
+            if (!p.abNotindexed[iCol]) {
+                let zText = columnText(pS, iCol + 1);
+                let r = pendingTermsAdd(p, iLangid, zText, -1);
+                rc = r.0;
+                aSz[iCol] = if (zText == None) { 0 } else { u32(aSz[iCol] + r.1) };
+                aSz[p.nColumn] = u32(aSz[p.nColumn] + columnBytes(pS, iCol + 1));
+            }
+            iCol += 1;
+        }
+        if (rc != SQLITE_OK) {
+            reset(pSelect);
+            return (rc, false);
+        }
+        bFound = true;
+    }
+    rc = reset(pSelect);
+    return (rc, bFound);
+}
+
+# This function tests if there exist any documents with docid values that are different from the integer in pRowid. i.e.
+# if deleting the document with docid pRowid would mean the FTS3 table were empty: (SQLITE_OK or an error code, true if
+# it would).
+# C: fts3IsEmpty
+safe func isEmptyWithout(p: Fts3Table, pRowid: MemCell): (int, bool) {
+    # If using the content=xxx option, assume the table is never empty
+    if (p.zContentTbl != None) { return (SQLITE_OK, false); }
+    let apVal = [pRowid];
+    let (rc, pStmt) = sqlStmtBound(p, SQL_IS_EMPTY, apVal, 0);
+    if (rc != SQLITE_OK) { return (rc, false); }
+    let pS = pStmt.unwrap();
+    var bEmpty = false;
+    if (step(pS) == SQLITE_ROW) { bEmpty = columnInt(pS, 0) != 0; }
+    let rc2 = reset(pStmt);
+    return (rc2, bEmpty);
+}
+
+# Encode integers as varints into a blob.
+# C: fts3EncodeIntArray
+func encodeIntArray(a: list[int]): ByteBuf {
+    let z = ByteBuf(0);
+    for (i in 0..a.len()) { putVarint3(edits: z, z.d.len(), a[i]); }
+    return z;
+}
+
+# Decode a blob of varints into N integers.
+# C: fts3DecodeIntArray
+func decodeIntArray(N: int, z: Option[list[uint8]]): list[int] {
+    var a: list[int] = [];
+    match (z) {
+        Some(zB) => {
+            let zBuf = fromList(zB);
+            let nBuf = zB.len();
+            if (nBuf > 0 && (rd(zBuf, nBuf - 1) & 0x80) == 0) {
+                var j = 0;
+                while (a.len() < N && j < nBuf) {
+                    let r = getVarint3(zBuf, j);
+                    j += r.0;
+                    a.push(u32(r.1));
+                }
+            }
+        }
+        None => {}
+    }
+    while (a.len() < N) { a.push(0); }
+    return a;
+}
+
+# Insert the sizes (in tokens) for each column of the document with docid equal to p.iPrevDocid.  The sizes are encoded
+# as a blob of varints.
+# C: fts3InsertDocsize
+safe func insertDocsize(rc0: int, p: Fts3Table, aSz: list[int]): int {
+    if (rc0 != SQLITE_OK) { return rc0; }
+    var aCol: list[int] = [];
+    for (i in 0..p.nColumn) { aCol.push(aSz[i]); }
+    let pBlob = encodeIntArray(aCol);
+    let (rc, pStmt) = sqlStmt(p, SQL_REPLACE_DOCSIZE);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, p.iPrevDocid);
+    let oBlob = Some(pBlob);
+    bindBlob64(pS, 2, oBlob, 0, pBlob.d.len(), xdelStatic());
+    return runStmt(pS);
+}
+
+# Record 0 of the %_stat table contains a blob consisting of N varints, where N is the number of user defined columns in
+# the fts3 table plus two. If nCol is the number of user defined columns, then values of the varints are set as follows:
+#
+#   Varint 0:       Total number of rows in the table.
+#
+#   Varint 1..nCol: For each column, the total number of tokens stored in the column for all rows of the table.
+#
+#   Varint 1+nCol:  The total size, in bytes, of all text values in all columns of all rows of the table.
+#
+# aSzIns are the size increases, aSzDel the size decreases, and nChng is the change in the number of documents.
+# C: fts3UpdateDocTotals
+safe func updateDocTotals(rc0: int, p: Fts3Table, aSzIns: list[int], aSzDel: list[int], nChng: int): int {
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let nStat = p.nColumn + 2;
+    let (rc1, pSelect) = sqlStmt(p, SQL_SELECT_STAT);
+    if (rc1 != SQLITE_OK) { return rc1; }
+    let pS = pSelect.unwrap();
+    bindInt64(pS, 1, FTS_STAT_DOCTOTAL);
+    let noText: Option[list[uint8]] = None;
+    var zOld = noText;
+    if (step(pS) == SQLITE_ROW) {
+        let zStat = columnBlob(pS, 0);
+        zOld = zStat;
+    }
+    var a = decodeIntArray(nStat, zOld);
+    let rc2 = reset(pSelect);
+    if (rc2 != SQLITE_OK) { return rc2; }
+    if (nChng < 0 && a[0] < -nChng) {
+        a[0] = 0;
+    } else {
+        a[0] = u32(a[0] + nChng);
+    }
+    for (i in 0..(p.nColumn + 1)) {
+        let x = a[i + 1];
+        a[i + 1] = if (u32(x + aSzIns[i]) < aSzDel[i]) { 0 } else { u32(x + aSzIns[i] - aSzDel[i]) };
+    }
+    let pBlob = encodeIntArray(a);
+    let (rc3, pReplace) = sqlStmt(p, SQL_REPLACE_STAT);
+    if (rc3 != SQLITE_OK) { return rc3; }
+    let pR = pReplace.unwrap();
+    bindInt64(pR, 1, FTS_STAT_DOCTOTAL);
+    let oBlob = Some(pBlob);
+    bindBlob64(pR, 2, oBlob, 0, pBlob.d.len(), xdelStatic());
+    let rc = runStmt(pR);
+    bindNull(pR, 2);
+    return rc;
+}
+
+# The statement that returns all language ids of the index.
+safe func allLangids(p: Fts3Table): (int, Option[Vdbe]) {
+    let (rc, pStmt) = sqlStmt(p, SQL_SELECT_ALL_LANGID);
+    if (rc == SQLITE_OK) {
+        let pS = pStmt.unwrap();
+        bindInt64(pS, 1, p.iPrevLangid);
+        bindInt64(pS, 2, p.aIndex.len());
+    }
+    return (rc, pStmt);
+}
+
+# Merge the entire database so that there is one segment for each iIndex/iLangid combination.
+# C: fts3DoOptimize
+safe func doOptimize(p: Fts3Table, bReturnDone: bool): int {
+    var bSeenDone = false;
+    var rc = pendingTermsFlush(p);
+    if (rc == SQLITE_OK) {
+        let (rcL, pAllLangid) = allLangids(p);
+        rc = rcL;
+        if (rc == SQLITE_OK) {
+            let pS = pAllLangid.unwrap();
+            while (step(pS) == SQLITE_ROW) {
+                let iLangid = columnInt(pS, 0);
+                for (i in 0..p.aIndex.len()) {
+                    if (rc == SQLITE_OK) {
+                        rc = segmentMerge(p, iLangid, i, FTS3_SEGCURSOR_ALL);
+                        if (rc == SQLITE_DONE) {
+                            bSeenDone = true;
+                            rc = SQLITE_OK;
+                        }
+                    }
+                }
+            }
+            let rc2 = reset(pAllLangid);
+            if (rc == SQLITE_OK) { rc = rc2; }
+        }
+    }
+    segmentsClose(p);
+    return if (rc == SQLITE_OK && bReturnDone && bSeenDone) { SQLITE_DONE } else { rc };
+}
+
+# Compose and prepare an SQL statement to loop through the content table.
+safe func prepareScan(p: Fts3Table): (int, Option[Vdbe]) {
+    let args = [PrintfArg.Text(p.zReadExprlist)];
+    let zSql = fts3Mprintf("SELECT %s", args);
+    let pOut = PrepareOut();
+    let rc = prepareV2(p.db, fromList(zSql), 0, zSql.len(), pOut);
+    let pStmt = pOut.pStmt;
+    return (rc, pStmt);
+}
+
+# This function is called when the user executes the following statement:
+#
+#     INSERT INTO <tbl>(<tbl>) VALUES('rebuild');
+#
+# The entire FTS index is discarded and rebuilt. If the table is one created using the content=xxx option, then the new
+# index is based on the current contents of the xxx table. Otherwise, it is rebuilt based on the contents of the
+# %_content table.
+# C: fts3DoRebuild
+safe func doRebuild(p: Fts3Table): int {
+    var rc = deleteAll(p, false);
+    if (rc != SQLITE_OK) { return rc; }
+    var aSzIns = zeros(p.nColumn + 1);
+    let aSzDel = zeros(p.nColumn + 1);
+    var nEntry = 0;
+    let (rcP, pStmt) = prepareScan(p);
+    rc = rcP;
+    if (rc == SQLITE_OK) {
+        let pS = pStmt.unwrap();
+        while (rc == SQLITE_OK && step(pS) == SQLITE_ROW) {
+            let iLangid = langidFromSelect(p, pS);
+            rc = pendingTermsDocid(p, false, iLangid, columnInt64(pS, 0));
+            var aSz = zeros(p.nColumn + 1);
+            var iCol = 0;
+            while (rc == SQLITE_OK && iCol < p.nColumn) {
+                if (!p.abNotindexed[iCol]) {
+                    let z = columnText(pS, iCol + 1);
+                    let r = pendingTermsAdd(p, iLangid, z, iCol);
+                    rc = r.0;
+                    aSz[iCol] = r.1;
+                    aSz[p.nColumn] = u32(aSz[p.nColumn] + columnBytes(pS, iCol + 1));
+                }
+                iCol += 1;
+            }
+            if (p.bHasDocsize) { rc = insertDocsize(rc, p, aSz); }
+            if (rc == SQLITE_OK) {
+                nEntry += 1;
+                for (i in 0..(p.nColumn + 1)) { aSzIns[i] = u32(aSzIns[i] + aSz[i]); }
+            }
+        }
+        if (rc != SQLITE_OK) { finalize(pStmt); }
+    }
+    let bOpen = rc == SQLITE_OK;
+    if (p.bFts4) { rc = updateDocTotals(rc, p, aSzIns, aSzDel, nEntry); }
+    if (bOpen) {
+        let rc2 = finalize(pStmt);
+        if (rc == SQLITE_OK) { rc = rc2; }
+    }
+    return rc;
+}
+
+# Convert the text beginning at z[i] into an integer: (its value, the offset of the first character past the integer).
+#
+# This function used for parameters to merge= and incrmerge= commands.
+# C: fts3Getint
+func getInt(z: list[uint8], i0: int): (int, int) {
+    var i = i0;
+    var v = 0;
+    while (i < z.len() && z[i] >= 0x30 && z[i] <= 0x39 && v < 214748363) {
+        v = 10 * v + (z[i] as int) - 0x30;
+        i += 1;
+    }
+    return (v, i);
+}
+
+# Process statements of the form:
+#
+#    INSERT INTO table(table) VALUES('merge=A,B');
+#
+# A and B are integers that decode to be the number of leaf pages written for the merge, and the minimum number of
+# segments on a level before it will be selected for a merge, respectively.
+# C: fts3DoIncrmerge
+safe func doIncrmerge(p: Fts3Table, zParam: list[uint8]): int {
+    var nMin = FTS3_MERGE_COUNT / 2;
+
+    # Read the first integer value
+    let (nMerge, i1) = getInt(zParam, 0);
+    var i = i1;
+
+    # If the first integer value is followed by a ',',  read the second integer value.
+    if (i + 1 < zParam.len() && zParam[i] == 0x2C) {
+        let r = getInt(zParam, i + 1);
+        nMin = r.0;
+        i = r.1;
+    }
+    if (i != zParam.len() || nMin < 2) { return SQLITE_ERROR; }
+    var rc = SQLITE_OK;
+    if (p.bHasStat == 0) { rc = createStatTable(rc, p); }
+    if (rc == SQLITE_OK) { rc = fts3Incrmerge(p, nMerge, nMin); }
+    segmentsClose(p);
+    return rc;
+}
+
+# Process statements of the form:
+#
+#    INSERT INTO table(table) VALUES('automerge=X');
+#
+# where X is an integer.  X==0 means to turn automerge off.  X!=0 means turn it on.  The setting is persistent.
+# C: fts3DoAutoincrmerge
+safe func doAutoincrmerge(p0: Fts3Table, zParam: list[uint8]): int {
+    let p = p0;
+    p.nAutoincrmerge = getInt(zParam, 0).0;
+    if (p.nAutoincrmerge == 1 || p.nAutoincrmerge > FTS3_MERGE_COUNT) { p.nAutoincrmerge = 8; }
+    if (p.bHasStat == 0) {
+        let rc = createStatTable(SQLITE_OK, p);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    let (rc, pStmt) = sqlStmt(p, SQL_REPLACE_STAT);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, FTS_STAT_AUTOINCRMERGE);
+    bindInt64(pS, 2, p.nAutoincrmerge);
+    return runStmt(pS);
+}
+
+# Return a 64-bit checksum for the FTS index entry specified by the arguments to this function.
+# C: fts3ChecksumEntry
+func checksumEntry(zTerm: ByteBuf, nTerm: int, iLangid: int, iIndex: int, iDocid: int, iCol: int, iPos: int): uint64 {
+    var ret = (iDocid as wrapping int64) as wrapping uint64;
+    ret = ret + (ret << 3) + ((iLangid as wrapping int64) as wrapping uint64);
+    ret = ret + (ret << 3) + ((iIndex as wrapping int64) as wrapping uint64);
+    ret = ret + (ret << 3) + ((iCol as wrapping int64) as wrapping uint64);
+    ret = ret + (ret << 3) + ((iPos as wrapping int64) as wrapping uint64);
+    for (i in 0..nTerm) {
+        # (A char of C is signed.)
+        let c = rd(zTerm, i);
+        let v = if (c >= 0x80) { c - 256 } else { c };
+        ret = ret + (ret << 3) + ((v as wrapping int64) as wrapping uint64);
+    }
+    return ret as uint64;
+}
+
+# The low 32 bits of a 64-bit number as a signed one.
+# C: (int)v
+func intOf(v: int): int {
+    let u = v & 0xFFFFFFFF;
+    return if (u >= 0x80000000) { u - 0x100000000 } else { u };
+}
+
+# A checksum of all entries in the FTS index that correspond to language id iLangid. The checksum is calculated by
+# XORing the checksums of each individual entry (see checksumEntry()) together: (SQLITE_OK or an error code, the
+# checksum).
+# C: fts3ChecksumIndex
+safe func checksumIndex(p: Fts3Table, iLangid: int, iIndex: int): (int, uint64) {
+    var cksum: uint64 = 0;
+    let pFilter = Fts3SegFilter();
+    pFilter.flags = FTS3_SEGMENT_REQUIRE_POS | FTS3_SEGMENT_IGNORE_EMPTY | FTS3_SEGMENT_SCAN;
+    let (rc0, csr) = segReaderCursor(p, iLangid, iIndex, FTS3_SEGCURSOR_ALL, None, 0, false, true);
+    var rc = rc0;
+    if (rc == SQLITE_OK) { rc = segReaderStart(p, csr, pFilter); }
+    if (rc == SQLITE_OK) {
+        while (true) {
+            rc = segReaderStep(p, csr);
+            if (rc != SQLITE_ROW) { break; }
+            let a = csr.aDoclist;
+            var i = csr.iDoclist;
+            let iEnd = i + csr.nDoclist;
+            var iCol = 0;
+            var iPos = 0;
+            let r = getVarint3(a, i);
+            i += r.0;
+            var iDocid = r.1;
+            while (i < iEnd) {
+                let r1 = getVarint3(a, i);
+                i += r1.0;
+                let iVal = r1.1;
+                if (i < iEnd) {
+                    if (iVal == 0 || iVal == 1) {
+                        iCol = 0;
+                        iPos = 0;
+                        let r2 = getVarint3(a, i);
+                        i += r2.0;
+                        if (iVal != 0) {
+                            iCol = r2.1;
+                        } else {
+                            iDocid = if (p.bDescIdx) { sub64(iDocid, r2.1) } else { add64(iDocid, r2.1) };
+                        }
+                    } else {
+                        iPos = add64(iPos, sub64(iVal, 2));
+                        cksum = cksum ^ checksumEntry(csr.zTerm, csr.nTerm, iLangid, iIndex, iDocid, intOf(iCol),
+                                                      intOf(iPos));
+                    }
+                }
+            }
+        }
+    }
+    segReaderFinish(csr);
+    return (rc, cksum);
+}
+
+# The checksum of what the row that pStmt is at should have in the index: (SQLITE_OK or an error code, the checksum).
+# C: a part of sqlite3Fts3IntegrityCheck
+safe func checksumRow(p: Fts3Table, pStmt: Vdbe): (int, uint64) {
+    var cksum: uint64 = 0;
+    let iDocid = columnInt64(pStmt, 0);
+    let iLang = langidFromSelect(p, pStmt);
+    var rc = SQLITE_OK;
+    let pTok = Fts3Token();
+    var iCol = 0;
+    while (rc == SQLITE_OK && iCol < p.nColumn) {
+        if (!p.abNotindexed[iCol]) {
+            let zText = columnText(pStmt, iCol + 1);
+            let pOut = Fts3TokCursorOut();
+            rc = openText(p.pTokenizer, iLang, zText, pOut);
+            match (pOut.pCsr) {
+                Some(pT) => {
+                    while (rc == SQLITE_OK) {
+                        rc = pT.tokNext(pTok);
+                        if (rc == SQLITE_OK) {
+                            cksum = cksum ^ checksumEntry(pTok.z, pTok.n, iLang, 0, iDocid, iCol, pTok.iPos);
+                            for (i in 1..p.aIndex.len()) {
+                                let nPrefix = p.aIndex[i].nPrefix;
+                                if (nPrefix <= pTok.n) {
+                                    cksum = cksum ^ checksumEntry(pTok.z, nPrefix, iLang, i, iDocid, iCol, pTok.iPos);
+                                }
+                            }
+                        }
+                    }
+                    pT.tokClose();
+                }
+                None => {}
+            }
+            if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+        }
+        iCol += 1;
+    }
+    return (rc, cksum);
+}
+
+# Check if the contents of the FTS index match the current contents of the content table: (SQLITE_OK or an error code,
+# true if they do).
+# C: sqlite3Fts3IntegrityCheck
+pub safe func fts3IntegrityCheck(p: Fts3Table): (int, bool) {
+    var cksum1: uint64 = 0;               # Checksum based on FTS index contents
+    var cksum2: uint64 = 0;               # Checksum based on %_content contents
+
+    # This block calculates the checksum according to the FTS index.
+    let (rc0, pAllLangid) = allLangids(p);
+    var rc = rc0;
+    if (rc == SQLITE_OK) {
+        let pS = pAllLangid.unwrap();
+        while (rc == SQLITE_OK && step(pS) == SQLITE_ROW) {
+            let iLangid = columnInt(pS, 0);
+            for (i in 0..p.aIndex.len()) {
+                if (rc == SQLITE_OK) {
+                    let r = checksumIndex(p, iLangid, i);
+                    rc = r.0;
+                    cksum1 = cksum1 ^ r.1;
+                }
+            }
+        }
+        let rc2 = reset(pAllLangid);
+        if (rc == SQLITE_OK) { rc = rc2; }
+    }
+
+    # This block calculates the checksum according to the %_content table
+    if (rc == SQLITE_OK) {
+        let (rcP, pStmt) = prepareScan(p);
+        rc = rcP;
+        if (rc == SQLITE_OK) {
+            let pS = pStmt.unwrap();
+            while (rc == SQLITE_OK && step(pS) == SQLITE_ROW) {
+                let r = checksumRow(p, pS);
+                rc = r.0;
+                cksum2 = cksum2 ^ r.1;
+            }
+        }
+        finalize(pStmt);
+    }
+
+    if (rc == SQLITE_CORRUPT_VTAB) { return (SQLITE_OK, false); }
+    return (rc, rc == SQLITE_OK && cksum1 == cksum2);
+}
+
+# Run the integrity-check. If no error occurs and the current contents of the FTS index are correct, return SQLITE_OK.
+# Or, if the contents of the FTS index are incorrect, return SQLITE_CORRUPT_VTAB.
+#
+# Or, if an error (e.g. an OOM or IO error) occurs, return an SQLite error code.
+#
+# The integrity-check works as follows. For each token and indexed token prefix in the document set, a 64-bit checksum
+# is calculated (by code in checksumEntry()) based on the following:
+#
+#     + The index number (0 for the main index, 1 for the first prefix index etc.),
+#     + The token (or token prefix) text itself,
+#     + The language-id of the row it appears in,
+#     + The docid of the row it appears in,
+#     + The column it appears in, and
+#     + The tokens position within that column.
+#
+# The checksums for all entries in the index are XORed together to create a single checksum for the entire index.
+#
+# The integrity-check code calculates the same checksum in two ways:
+#
+#     1. By scanning the contents of the FTS index, and
+#     2. By scanning and tokenizing the content table.
+#
+# If the two checksums are identical, the integrity-check is deemed to have passed.
+# C: fts3DoIntegrityCheck
+safe func doIntegrityCheck(p: Fts3Table): int {
+    let (rc, bOk) = fts3IntegrityCheck(p);
+    return if (rc == SQLITE_OK && !bOk) { FTS_CORRUPT_VTAB } else { rc };
+}
+
+# True if the text z, a value of nVal bytes, is the command zCmd, whatever the case. Of one that ends with "=" it is the
+# start, with something after it.
+func isCommand(z: list[uint8], nVal: int, zCmd: string): bool {
+    let zC = textBytes(zCmd);
+    let n = zC.len();
+    let bArg = zC[n - 1] == 0x3D;
+    return (if (bArg) { nVal > n } else { nVal == n }) && strNICmp(z, zC, n) == 0;
+}
+
+# Handle a 'special' INSERT of the form:
+#
+#   "INSERT INTO tbl(tbl) VALUES(<expr>)"
+#
+# Argument pVal contains the result of <expr>. Currently the only meaningful value to insert is the text 'optimize'.
+# C: fts3SpecialInsert
+safe func specialInsert(p: Fts3Table, pVal0: MemCell): int {
+    let pVal = pVal0;
+    match (valueTextBytes(pVal)) {
+        Some(zVal) => {
+            let nVal = valueBytes(edits: pVal);
+            if (isCommand(zVal, nVal, "optimize")) { return doOptimize(p, false); }
+            if (isCommand(zVal, nVal, "rebuild")) { return doRebuild(p); }
+            if (isCommand(zVal, nVal, "integrity-check")) { return doIntegrityCheck(p); }
+            if (isCommand(zVal, nVal, "merge=")) { return doIncrmerge(p, partOf(zVal, 6, zVal.len())); }
+            if (isCommand(zVal, nVal, "automerge=")) { return doAutoincrmerge(p, partOf(zVal, 10, zVal.len())); }
+            if (isCommand(zVal, nVal, "flush")) { return pendingTermsFlush(p); }
+            return SQLITE_ERROR;
+        }
+        None => { return SQLITE_NOMEM; }
+    }
+}
+
+# SQLite value pRowid contains the rowid of a row that may or may not be present in the FTS3 table. If it is, delete it
+# and adjust the contents of subsiduary data structures accordingly. pChng.v is decremented if the row is deleted.
+# C: fts3DeleteByRowid
+safe func deleteByRowid(p: Fts3Table, pRowid: MemCell, pChng0: IntOut, edits aSzDel: list[int]): int {
+    let pChng = pChng0;
+    let (rc0, bFound) = deleteTerms(p, pRowid, edits: aSzDel);
+    if (!bFound || rc0 != SQLITE_OK) { return rc0; }
+    let (rc1, bEmpty) = isEmptyWithout(p, pRowid);
+    var rc = rc1;
+    if (rc != SQLITE_OK) { return rc; }
+    if (bEmpty) {
+        # Deleting this row means the whole table is empty. In this case delete the contents of all three tables and
+        # throw away any data in the pendingTerms hash table.
+        rc = deleteAll(p, true);
+        pChng.v = 0;
+        for (i in 0..aSzDel.len()) { aSzDel[i] = 0; }
+    } else {
+        pChng.v -= 1;
+        let apVal = [pRowid];
+        if (p.zContentTbl == None) { rc = sqlExec(rc, p, SQL_DELETE_CONTENT, apVal); }
+        if (p.bHasDocsize) { rc = sqlExec(rc, p, SQL_DELETE_DOCSIZE, apVal); }
+    }
+    return rc;
+}
+
+# This function does the work for the xUpdate method of FTS3 virtual tables. The schema of the virtual table being:
+#
+#     CREATE TABLE <table name>(
+#       <user columns>,
+#       <table name> HIDDEN,
+#       docid HIDDEN,
+#       <langid> HIDDEN
+#     );
+# C: sqlite3Fts3UpdateMethod
+pub safe func fts3UpdateMethod(p: Fts3Table, nArg: int, apVal: list[MemCell], pRowid: IntOut): int {
+    let rc = updateRow(p, nArg, apVal, pRowid);
+    segmentsClose(p);
+    return rc;
+}
+
+safe func updateRow(p: Fts3Table, nArg: int, apVal: list[MemCell], pRowid: IntOut): int {
+    let bOldNull = valueType(apVal[0]) == SQLITE_NULL;
+
+    # Check for a "special" INSERT operation. One of the form:
+    #
+    #   INSERT INTO xyz(xyz) VALUES('command');
+    if (nArg > 1 && bOldNull && valueType(apVal[p.nColumn + 2]) != SQLITE_NULL) {
+        return specialInsert(p, apVal[p.nColumn + 2]);
+    }
+    if (nArg > 1 && valueInt(apVal[2 + p.nColumn + 2]) < 0) { return SQLITE_CONSTRAINT; }
+
+    var aSzDel = zeros(p.nColumn + 1);    # Sizes of deleted documents
+    var aSzIns = zeros(p.nColumn + 1);    # Sizes of inserted documents
+    let pChng = IntOut();                 # Net change in number of documents
+    var bInsertDone = false;
+    var rc = writelock(p);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # If this is an INSERT operation, or an UPDATE that modifies the rowid value, then this operation requires
+    # constraint handling.
+    #
+    # If the on-conflict mode is REPLACE, this means that the existing row should be deleted from the database before
+    # inserting the new row. Or, if the on-conflict mode is other than REPLACE, then this method must detect the
+    # conflict and return SQLITE_CONSTRAINT before beginning to modify the database file.
+    if (nArg > 1 && p.zContentTbl == None) {
+        # Find the value object that holds the new rowid value.
+        var pNewRowid = apVal[3 + p.nColumn];
+        if (valueType(pNewRowid) == SQLITE_NULL) { pNewRowid = apVal[1]; }
+        if (valueType(pNewRowid) != SQLITE_NULL && (bOldNull || valueInt64(apVal[0]) != valueInt64(pNewRowid))) {
+            # The new rowid is not NULL (in this case the rowid will be automatically assigned and there is no chance of
+            # a conflict), and the statement is either an INSERT or an UPDATE that modifies the rowid column. So if the
+            # conflict mode is REPLACE, then delete any existing row with rowid=pNewRowid.
+            #
+            # Or, if the conflict mode is not REPLACE, insert the new record into the %_content table. If we hit the
+            # duplicate rowid constraint (or any other error) while doing so, return immediately.
+            #
+            # This branch may also run if pNewRowid contains a value that cannot be losslessly converted to an integer.
+            # In this case, the eventual call to insertData() (either just below or further on in this function) will
+            # return SQLITE_MISMATCH. If deleteByRowid is invoked, it will delete zero rows (since no row will have
+            # docid=$pNewRowid if $pNewRowid is not an integer value).
+            if (vtabOnConflict(p.db) == SQLITE_REPLACE) {
+                rc = deleteByRowid(p, pNewRowid, pChng, edits: aSzDel);
+            } else {
+                rc = insertData(p, apVal, pRowid);
+                bInsertDone = true;
+            }
+        }
+    }
+    if (rc != SQLITE_OK) { return rc; }
+
+    # If this is a DELETE or UPDATE operation, remove the old record.
+    if (!bOldNull) { rc = deleteByRowid(p, apVal[0], pChng, edits: aSzDel); }
+
+    # If this is an INSERT or UPDATE operation, insert the new record.
+    if (nArg > 1 && rc == SQLITE_OK) {
+        let iLangid = valueInt(apVal[2 + p.nColumn + 2]);
+        if (!bInsertDone) {
+            rc = insertData(p, apVal, pRowid);
+            if (rc == SQLITE_CONSTRAINT && p.zContentTbl == None) { rc = FTS_CORRUPT_VTAB; }
+        }
+        if (rc == SQLITE_OK) { rc = pendingTermsDocid(p, false, iLangid, pRowid.v); }
+        if (rc == SQLITE_OK) { rc = insertTerms(p, iLangid, apVal, edits: aSzIns); }
+        if (p.bHasDocsize) { rc = insertDocsize(rc, p, aSzIns); }
+        pChng.v += 1;
+    }
+    if (p.bFts4) { rc = updateDocTotals(rc, p, aSzIns, aSzDel, pChng.v); }
+    return rc;
+}
+
+func noRow(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }
+
+safe func execText(db: Sqlite3, zSql: string): int {
+    let r = exec(db, textBytes(zSql), noRow, false);
+    return r.0;
+}
+
+# Flush any data in the pending-terms hash table to disk. If successful, merge all segments in the database (including
+# the new segment, if there was any data to flush) into a single segment.
+# C: sqlite3Fts3Optimize
+pub safe func fts3Optimize(p: Fts3Table): int {
+    var rc = execText(p.db, "SAVEPOINT fts3");
+    if (rc == SQLITE_OK) {
+        rc = doOptimize(p, true);
+        if (rc == SQLITE_OK || rc == SQLITE_DONE) {
+            let rc2 = execText(p.db, "RELEASE fts3");
+            if (rc2 != SQLITE_OK) { rc = rc2; }
+        } else {
+            execText(p.db, "ROLLBACK TO fts3");
+            execText(p.db, "RELEASE fts3");
+        }
+    }
+    segmentsClose(p);
+    return rc;
+}

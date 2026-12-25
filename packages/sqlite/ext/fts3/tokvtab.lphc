@@ -1,0 +1,240 @@
+@mode(host.native)
+
+# Port of fts3_tokenize_vtab.c (SQLite 3.46.0): the virtual table module "fts3tokenize", for examining the results of a
+# tokenizer.
+#
+#   CREATE VIRTUAL TABLE <tbl> USING fts3tokenize(<tokenizer-name>, <args>);
+#
+# The table created has the following schema:
+#
+#   CREATE TABLE <tbl>(input, token, start, end, position)
+#
+# When queried, the query must include a WHERE clause of type:
+#
+#   input = <string>
+#
+# The virtual table module tokenizes this <string>, using the FTS3 tokenizer specified by the arguments to the CREATE
+# VIRTUAL TABLE statement and returns one row for each token in the result. With fields set as follows:
+#
+#   input:   Always set to a copy of <string>
+#   token:   A token from the input.
+#   start:   Byte offset of the token within the input <string>.
+#   end:     Byte offset of the byte immediately following the end of the token within the input string.
+#   pos:     Token offset of token within input.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.vtab import (createModule, declareVtab);
+from sqlite.consts import (SQLITE_DONE, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts3.tokenizer import (Fts3ErrMsg, Fts3TokCursor, Fts3TokCursorOut, Fts3Token, Fts3Tokenizer,
+                                       Fts3TokenizerOut, Fts3Tokenizers, fts3Dequote);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strlen30);
+from sqlite.vdbe.vdbeapi import (resultInt, resultText, valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (MemCell, xdelTransient);
+
+# Virtual table structure.
+# C: struct Fts3tokTable
+class Fts3tokTable : VtabBase {
+    pub var pTok: Fts3Tokenizer;
+
+    pub new(pTok: Fts3Tokenizer) {
+        super();
+        this.pTok = pTok;
+    }
+
+    # This function does the work for both the xDisconnect and xDestroy methods. These tables have no persistent
+    # representation of their own, so xDisconnect and xDestroy are identical operations.
+    # C: fts3tokDisconnectMethod
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        this.pTok.tokDestroy();
+        return SQLITE_OK;
+    }
+
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int { return this.disconnect(pVtab); }
+
+    # xBestIndex - Analyze a WHERE and ORDER BY clause.
+    # C: fts3tokBestIndexMethod
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pI0: IndexInfo): int {
+        let pInfo = pI0;
+        for (i in 0..pInfo.aConstraint.len()) {
+            let p = pInfo.aConstraint[i];
+            if (p.usable && p.iColumn == 0 && p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                let pUse = pInfo.aConstraintUsage[i];
+                pInfo.idxNum = 1;
+                pUse.argvIndex = 1;
+                pUse.omit = true;
+                pInfo.estimatedCost = 1.0;
+                return SQLITE_OK;
+            }
+        }
+        pInfo.idxNum = 0;
+        return SQLITE_OK;
+    }
+
+    # xOpen - Open a cursor.
+    # C: fts3tokOpenMethod
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, Fts3tokCursor(this.pTok)));
+        return SQLITE_OK;
+    }
+}
+
+# Virtual table cursor structure.
+# C: struct Fts3tokCursor
+class Fts3tokCursor implements VtabCursorMethods {
+    var pTok: Fts3Tokenizer;
+    var zInput: list[uint8] = [];         # Input string
+    var pCsr: Option[Fts3TokCursor] = None;   # Cursor to iterate through zInput
+    var iRowid: int = 0;                  # Current 'rowid' value
+    var token: Fts3Token;                 # Current token (C: zToken, nToken, iStart, iEnd, iPos)
+
+    pub new(pTok: Fts3Tokenizer) {
+        this.pTok = pTok;
+        this.token = Fts3Token();
+    }
+
+    # Reset the tokenizer cursor passed as the only argument. As if it had just been returned by open().
+    # C: fts3tokResetCursor
+    safe modifier func resetTokens(): void {
+        match (this.pCsr) {
+            Some(pCsr) => { pCsr.tokClose(); }
+            None => {}
+        }
+        this.pCsr = None;
+        this.zInput = [];
+        this.token = Fts3Token();
+        this.iRowid = 0;
+    }
+
+    # xClose - Close a cursor.
+    # C: fts3tokCloseMethod
+    pub safe modifier func close(pCursor: Sqlite3VtabCursor): int {
+        this.resetTokens();
+        return SQLITE_OK;
+    }
+
+    # xNext - Advance the cursor to the next row, if any.
+    # C: fts3tokNextMethod
+    pub safe modifier func next(pCursor: Sqlite3VtabCursor): int {
+        this.iRowid += 1;
+        let pCsr = this.pCsr.unwrap();
+        var rc = pCsr.tokNext(this.token);
+        if (rc != SQLITE_OK) {
+            this.resetTokens();
+            if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+        }
+        return rc;
+    }
+
+    # xFilter - Initialize a cursor to point at the start of its data.
+    # C: fts3tokFilterMethod
+    pub safe modifier func filter(pCursor: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], nVal: int,
+                                  apVal: list[MemCell]): int {
+        this.resetTokens();
+        if (idxNum != 1) { return SQLITE_ERROR; }
+        match (valueTextBytes(apVal[0])) {
+            Some(z) => { this.zInput = z; }
+            None => {}
+        }
+        let pOut = Fts3TokCursorOut();
+        let rc = this.pTok.tokOpen(fromList(this.zInput), 0, this.zInput.len(), pOut);
+        if (rc != SQLITE_OK) { return rc; }
+        this.pCsr = pOut.pCsr;
+        return this.next(pCursor);
+    }
+
+    # xEof - Return true if the cursor is at EOF, or false otherwise.
+    # C: fts3tokEofMethod
+    pub modifier func eof(pCursor: Sqlite3VtabCursor): int { return if (this.token.hasZ) { 0 } else { 1 }; }
+
+    # xColumn - Return a column value.
+    # C: fts3tokColumnMethod
+    pub safe modifier func column(pCursor: Sqlite3VtabCursor, pCtx: Sqlite3Context, iCol: int): int {
+        # CREATE TABLE x(input, token, start, end, position)
+        match (iCol) {
+            0 => { resultText(pCtx, Some(fromList(this.zInput)), 0, strlen30(this.zInput), xdelTransient()); }
+            1 => { resultText(pCtx, Some(this.token.z), 0, this.token.n, xdelTransient()); }
+            2 => { resultInt(pCtx, this.token.iStart); }
+            3 => { resultInt(pCtx, this.token.iEnd); }
+            _ => { resultInt(pCtx, this.token.iPos); }
+        }
+        return SQLITE_OK;
+    }
+
+    # xRowid - Return the current rowid for the cursor.
+    # C: fts3tokRowidMethod
+    pub safe modifier func rowid(pCursor: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+}
+
+# Schema of the tokenizer table.
+# C: FTS3_TOK_SCHEMA
+const FTS3_TOK_SCHEMA: string = "CREATE TABLE x(input, token, start, end, position)";
+
+class Fts3tokModule implements VtabModule {
+    var pHash: Fts3Tokenizers;            # Hash table of tokenizers
+
+    pub new(pHash: Fts3Tokenizers) { this.pHash = pHash; }
+
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub func shadowName(zName: list[uint8]): int { return 0; }
+
+    # This function does all the work for both the xConnect and xCreate methods. These tables have no persistent
+    # representation of their own, so xConnect and xCreate are identical operations.
+    #
+    #   argv[0]: module name
+    #   argv[1]: database name
+    #   argv[2]: table name
+    #   argv[3]: first argument (tokenizer name)
+    # C: fts3tokConnectMethod, fts3tokDequoteArray, fts3tokQueryTokenizer
+    pub safe modifier func connect(db: Sqlite3, argv: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        var rc = declareVtab(db, textBytes(FTS3_TOK_SCHEMA));
+        if (rc != SQLITE_OK) { return rc; }
+
+        var zModule = textBytes("simple");
+        var azArg: list[list[uint8]] = [];
+        for (i in 3..argv.len()) {
+            let z = fts3Dequote(argv[i]);
+            if (i == 3) { zModule = z; } else { azArg.push(z); }
+        }
+        match (this.pHash.findModule(zModule)) {
+            Some(pMod) => {
+                let pTok = Fts3TokenizerOut();
+                rc = pMod.tokCreate(azArg, pTok);
+                if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(Fts3tokTable(pTok.pTok.unwrap()))); }
+            }
+            None => {
+                let pErr = Fts3ErrMsg();
+                let args = [PrintfArg.Text(zModule)];
+                pErr.set("unknown tokenizer: %s", args);
+                pOut.zErr = pErr.z;
+                rc = SQLITE_ERROR;
+            }
+        }
+        return rc;
+    }
+}
+
+# Register the fts3tok module with database connection db. Return SQLITE_OK if successful or an error code if
+# createModule() fails. xDestroy is called when the connection is closed.
+# C: sqlite3Fts3InitTok
+pub safe func initTok(db: Sqlite3, pHash: Fts3Tokenizers): int {
+    let m = newVtabModule(Fts3tokModule(pHash));
+    m.iVersion = 0;
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    return createModule(db, textBytes("fts3tokenize"), Some(m), func(): void {}, false);
+}

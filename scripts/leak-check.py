@@ -28,6 +28,9 @@ CREATE TABLE lg(a);
 CREATE TRIGGER tr AFTER UPDATE OF c ON p BEGIN INSERT INTO lg VALUES(new.a); DELETE FROM lg; END;
 CREATE VIRTUAL TABLE f USING fts5(x, y);
 INSERT INTO f VALUES('one two three', 'four'), ('two', 'one');
+CREATE VIRTUAL TABLE f3 USING fts4(x, y, prefix="1");
+INSERT INTO f3 VALUES('one two three', 'four'), ('two', 'one');
+CREATE VIRTUAL TABLE fx USING fts4aux(f3);
 CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1, +a);
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<130) INSERT INTO r SELECT i, i%11, i%11+1, i%13, i%13+1, i FROM n;
 CREATE VIRTUAL TABLE g USING geopoly(a);
@@ -89,6 +92,14 @@ ALTER TABLE q DROP COLUMN d; ALTER TABLE q RENAME TO q2; DROP TABLE q2;""",
     "errors": "SELECT * FROM nosuch; SELECT 1 +; INSERT INTO p VALUES(1, 2, 3); SELECT nosuch(1);",
     "fts-create": "CREATE VIRTUAL TABLE f2 USING fts5(x, prefix=2); INSERT INTO f2 VALUES('one two'); DROP TABLE f2;",
     "fts-functions": "SELECT bm25(f), highlight(f, 0, '<', '>'), snippet(f, 0, '<', '>', '.', 2) FROM f('one OR two');",
+    "fts3-match": "SELECT docid FROM f3 WHERE f3 MATCH '\"one tw*\" OR (three NEAR/2 one NOT x)' ORDER BY docid DESC;",
+    "fts3-update": "UPDATE f3 SET y='one' WHERE docid=2;",
+    "fts3-create": "CREATE VIRTUAL TABLE f2 USING fts4(x, tokenize=porter); INSERT INTO f2 VALUES('one two'); DROP TABLE f2;",
+    "fts3-functions": "SELECT snippet(f3), offsets(f3), matchinfo(f3, 'pcnalsxyb') FROM f3 WHERE f3 MATCH 'one two';",
+    "fts3-commands": """INSERT INTO f3(f3) VALUES('merge=4,2'); INSERT INTO f3(f3) VALUES('integrity-check');
+INSERT INTO f3(f3) VALUES('optimize'); INSERT INTO f3(f3) VALUES('rebuild'); SELECT count(*) FROM fx;""",
+    "fts3-errors": """SELECT * FROM f3 WHERE f3 MATCH '(a OR'; CREATE VIRTUAL TABLE f2 USING fts4(x, order=up);
+INSERT INTO f3(f3) VALUES('nosuch'); SELECT matchinfo(f3, 'q') FROM f3 WHERE f3 MATCH 'one';""",
     "rtree-create": "CREATE VIRTUAL TABLE r2 USING rtree(id, x0, x1); INSERT INTO r2 VALUES(1, 2, 3); DROP TABLE r2;",
     "shell-schema": ".schema\n.tables\n.indexes",
     "shell-dump": ".dump p",
@@ -97,8 +108,9 @@ ALTER TABLE q DROP COLUMN d; ALTER TABLE q RENAME TO q2; DROP TABLE q2;""",
     "shell-box": ".mode box\nSELECT * FROM p LIMIT 3;\n.mode list",
 }
 # Each of these takes longer, and lost thousands of bytes each time.
-COUNT = {"alter": 500, "open": 500, "vacuum": 500, "fts-create": 500, "shell-schema": 500, "shell-sha3sum": 500,
-         "shell-dbinfo": 500, "analyze": 1000, "integrity": 1000, "table-key": 1000, "rtree-create": 1000}
+COUNT = {"alter": 500, "open": 500, "vacuum": 500, "fts-create": 1500, "fts3-create": 1500,
+         "fts3-commands": 1000, "shell-schema": 500, "shell-sha3sum": 500, "shell-dbinfo": 500, "analyze": 1000, "integrity": 1000,
+         "table-key": 1000, "rtree-create": 1000}
 
 
 def memory(shell: str, sql: str, n: int) -> int:

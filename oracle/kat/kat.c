@@ -2914,7 +2914,7 @@ static void katFunc(void){
     "jsonb_replace", "json_set", "jsonb_set", "json_type", "json_valid", "json_group_array",
     "jsonb_group_array", "json_group_object", "jsonb_group_object",
     /* other spellings, and names that are not built-in functions (not the extensions' functions, such as
-    ** FTS3's match(), which come with their epics) */
+    ** FTS3's match(), which come with the connection) */
     "COUNT", "Max", "SuBsTr", "JSON_EXTRACT", "nosuch", "x", "sum2", "coalesc", "glob2", "abss", "load_extension",
     "fpdecode", "datedebug", "json_parse", "regexp",
   };
@@ -8453,6 +8453,7 @@ static void katAttach(void){
 **   @heap N         no more than N bytes over what is in use now may be allocated; 0 removes the limit
 **   @mem            prints how many bytes are in use
 **   @vtab           gives the connection the modules of testvtab.h
+**   @fts3           gives FTS3 the tokenizer of testfts3.h
 **   @fts5           gives FTS5 the function and the tokenizer of testfts5.h
 **   @rtree          gives R-Tree the callbacks of testrtree.h
 **   @ses, @csb, @csa, @csg, @csr  sessions and changesets: see testsession.h
@@ -8527,6 +8528,7 @@ static void ksValue(sqlite3_value *p){
   }
 }
 #include "testvtab.h"
+#include "testfts3.h"
 #include "testfts5.h"
 #include "testrtree.h"
 #include "testsession.h"
@@ -8778,6 +8780,7 @@ static void ksCommand(char *zLine){
     kvFailRc = atoi(a[3]);
     kvFailPersist = strchr(a[3], ' ')!=0;
   }else if( strcmp(a[0], "@vtab")==0 ){ tvRegister(db);
+  }else if( strcmp(a[0], "@fts3")==0 ){ twRegister(db);
   }else if( strcmp(a[0], "@fts5")==0 ){ tfRegister(db);
   }else if( strcmp(a[0], "@rtree")==0 ){ tgRegister(db);
   }else if( strcmp(a[0], "@vfail")==0 ){

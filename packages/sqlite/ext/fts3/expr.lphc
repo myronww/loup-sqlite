@@ -1,0 +1,739 @@
+@mode(host.native)
+
+# Port of fts3_expr.c (SQLite 3.46.0): a parser for fts3 query strings (the right-hand argument to the MATCH operator).
+# Because the supported syntax is relatively simple, the whole tokenizer/parser system is hand-coded.
+#
+# This is the new syntax (SQLITE_ENABLE_FTS3_PARENTHESIS). The differences between the new and the old syntaxes are:
+#
+#  a) The new syntax supports parenthesis. The old does not.
+#
+#  b) The new syntax supports the AND and NOT operators. The old does not.
+#
+#  c) The old syntax supports the "-" token qualifier. This is not supported by the new syntax (it is replaced by the
+#     NOT operator).
+#
+#  d) When using the old syntax, the OR operator has a greater precedence than an implicit AND. When using the new, both
+#     implicity and explicit AND operators have a higher precedence than OR.
+#
+# The following describes the syntax supported by the fts3 MATCH operator in a similar format to that used by the lemon
+# parser generator. This module does not use actually lemon, it uses a custom parser.
+#
+#   query ::= andexpr (OR andexpr)*.
+#
+#   andexpr ::= notexpr (AND? notexpr)*.
+#
+#   notexpr ::= nearexpr (NOT nearexpr|-TOKEN)*.
+#   notexpr ::= LP query RP.
+#
+#   nearexpr ::= phrase (NEAR distance_opt nearexpr)*.
+#
+#   distance_opt ::= .
+#   distance_opt ::= / INTEGER.
+#
+#   phrase ::= TOKEN.
+#   phrase ::= COLUMN:TOKEN.
+#   phrase ::= "TOKEN TOKEN TOKEN...".
+#
+# A text is z[i, i+n) of the whole query here, and what is behind the end of the query reads as zeros.
+
+from sqlite.consts import (SQLITE_DONE, SQLITE_ERROR, SQLITE_OK, SQLITE_ROW, SQLITE_TOOBIG);
+from sqlite.ext.fts3.fts3int import (Fts3Expr, Fts3Phrase, Fts3PhraseToken, FTSQUERY_AND, FTSQUERY_NEAR, FTSQUERY_NOT,
+                                     FTSQUERY_OR, FTSQUERY_PHRASE, SQLITE_FTS3_MAX_EXPR_DEPTH, fts3ReadInt);
+from sqlite.ext.fts3.tokenizer import (Fts3ErrMsg, Fts3TokCursorOut, Fts3Token, Fts3Tokenizer, openTokenizer);
+from sqlite.util.bytes import (ByteBuf, fromList, partOf);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strNICmpPart);
+
+# Default span for NEAR operators.
+const SQLITE_FTS3_DEFAULT_NEAR_PARAM: int = 10;
+
+# The most brackets that may be open at a time.
+# C: SQLITE_MAX_EXPR_DEPTH
+const MAX_NEST: int = 1000;
+
+# C: struct ParseContext
+class ParseContext {
+    pub var pTokenizer: Fts3Tokenizer;    # Tokenizer module
+    pub var iLangid: int;                 # Language id used with tokenizer
+    pub var azCol: list[list[uint8]];     # Array of column names for fts3 table
+    pub var bFts4: bool;                  # True to allow FTS4-only syntax
+    pub var iDefaultCol: int;             # Default column to query
+    pub var nNest: int = 0;               # Number of nested brackets
+    pub var z: ByteBuf;                   # The whole query
+
+    pub new(pTokenizer: Fts3Tokenizer, iLangid: int, azCol: list[list[uint8]], bFts4: bool, iDefaultCol: int,
+            z: ByteBuf) {
+        this.pTokenizer = pTokenizer;
+        this.iLangid = iLangid;
+        this.azCol = azCol;
+        this.bFts4 = bFts4;
+        this.iDefaultCol = iDefaultCol;
+        this.z = z;
+    }
+
+    # The byte i of the query.
+    pub func ch(i: int): int { return if (i < this.z.d.len()) { this.z.d[i] as int } else { 0 }; }
+}
+
+# What a function of the parser gives back besides its result code.
+pub class Fts3ExprOut {
+    pub var pExpr: Option[Fts3Expr] = None;    # OUT: expression
+    pub var nConsumed: int = 0;           # OUT: Number of bytes consumed
+
+    pub new() {}
+}
+
+# This function is equivalent to the standard isspace() function.
+# C: fts3isspace
+func fts3isspace(c: int): bool { return c == 0x20 || (c >= 0x09 && c <= 0x0D); }
+
+# A copy of the text of a token.
+func tokenText(pTok: Fts3Token): ByteBuf {
+    let z = ByteBuf(0);
+    for (i in 0..pTok.n) { z.d.push(pTok.z.d[i]); }
+    return z;
+}
+
+# Extract the next token from buffer z (from i on, length n) using the tokenizer and other information (column names
+# etc.) in pParse. Create an Fts3Expr structure of type FTSQUERY_PHRASE containing a phrase consisting of this single
+# token and set pOut.pExpr to it. If the end of the buffer is reached before a token is found, set pOut.pExpr to None.
+#
+# Return SQLITE_OK if successful, or the error of the tokenizer.
+# C: getNextToken
+safe func getNextToken(pParse: ParseContext, iCol: int, i: int, n: int, pOut0: Fts3ExprOut): int {
+    let pOut = pOut0;
+    pOut.pExpr = None;
+    # Set variable k to the maximum number of bytes of input to tokenize.
+    var k = 0;
+    while (k < n) {
+        let c = pParse.ch(i + k);
+        if (c == 0x28 || c == 0x29 || c == 0x22) { break; }       # ( ) "
+        k += 1;
+    }
+    pOut.nConsumed = k;
+    let pCsrOut = Fts3TokCursorOut();
+    var rc = openTokenizer(pParse.pTokenizer, pParse.iLangid, pParse.z, i, k, pCsrOut);
+    if (rc == SQLITE_OK) {
+        let pCursor = pCsrOut.pCsr.unwrap();
+        let pTok = Fts3Token();
+        rc = pCursor.tokNext(pTok);
+        if (rc == SQLITE_OK) {
+            let pRet = Fts3Expr(FTSQUERY_PHRASE);
+            let pPhrase = Fts3Phrase(iCol);
+            let pToken = Fts3PhraseToken(tokenText(pTok), pTok.n);
+            pPhrase.aToken.push(pToken);
+            pRet.pPhrase = Some(pPhrase);
+            var iStart = pTok.iStart;
+            var iEnd = pTok.iEnd;
+            if (iEnd < n && pParse.ch(i + iEnd) == 0x2A) {        # *
+                pToken.isPrefix = true;
+                iEnd += 1;
+            }
+            while (pParse.bFts4 && iStart > 0 && pParse.ch(i + iStart - 1) == 0x5E) {     # ^
+                pToken.bFirst = true;
+                iStart -= 1;
+            }
+            pOut.nConsumed = iEnd;
+            pOut.pExpr = Some(pRet);
+        } else if (k > 0 && rc == SQLITE_DONE) {
+            rc = SQLITE_OK;
+        }
+        pCursor.tokClose();
+    }
+    return rc;
+}
+
+# The text z[i, i+n) contains the contents of a quoted string that appeared as part of an fts3 query expression. Neither
+# quote character is included in the buffer. This function attempts to tokenize the entire input buffer and create an
+# Fts3Expr structure of type FTSQUERY_PHRASE containing the results.
+#
+# If successful, SQLITE_OK is returned and pOut.pExpr set to the Fts3Expr structure. Otherwise, the error of the
+# tokenizer is returned and pOut.pExpr set to None.
+# C: getNextString
+safe func getNextString(pParse: ParseContext, i: int, n: int, pOut0: Fts3ExprOut): int {
+    let pOut = pOut0;
+    pOut.pExpr = None;
+    let pPhrase = Fts3Phrase(pParse.iDefaultCol);
+    let pCsrOut = Fts3TokCursorOut();
+    var rc = openTokenizer(pParse.pTokenizer, pParse.iLangid, pParse.z, i, n, pCsrOut);
+    if (rc == SQLITE_OK) {
+        let pCursor = pCsrOut.pCsr.unwrap();
+        let pTok = Fts3Token();
+        while (rc == SQLITE_OK) {
+            rc = pCursor.tokNext(pTok);
+            if (rc == SQLITE_OK) {
+                let pToken = Fts3PhraseToken(tokenText(pTok), pTok.n);
+                pToken.isPrefix = pTok.iEnd < n && pParse.ch(i + pTok.iEnd) == 0x2A;
+                pToken.bFirst = pTok.iStart > 0 && pParse.ch(i + pTok.iStart - 1) == 0x5E;
+                pPhrase.aToken.push(pToken);
+            }
+        }
+        pCursor.tokClose();
+    }
+    if (rc == SQLITE_DONE) {
+        let p = Fts3Expr(FTSQUERY_PHRASE);
+        p.pPhrase = Some(pPhrase);
+        pOut.pExpr = Some(p);
+        rc = SQLITE_OK;
+    }
+    return rc;
+}
+
+const AZ_KEYWORD: list[string] = ["OR", "AND", "NOT", "NEAR"];
+const AE_KEYWORD: list[int] = [FTSQUERY_OR, FTSQUERY_AND, FTSQUERY_NOT, FTSQUERY_NEAR];
+
+# True if z[i, ...) starts with zKey, all of it within n bytes.
+func isKeyword(pParse: ParseContext, i: int, n: int, zKey: string): bool {
+    if (n < zKey.byteLength()) { return false; }
+    for (k in 0..zKey.byteLength()) {
+        if (pParse.ch(i + k) != (zKey.byteAt(k) as int)) { return false; }
+    }
+    return true;
+}
+
+# The output variable pOut.pExpr is populated with an Fts3Expr structure, or set to None if the end of the input buffer
+# is reached.
+#
+# Returns an SQLite error code. SQLITE_OK if everything works, or SQLITE_ERROR if a parse error is encountered. An open
+# bracket is left to the caller, so that the stack holds one small frame for each of them: the result is then
+# SQLITE_ROW, and pOut.nConsumed what is in front of the bracket.
+# C: getNextNode
+safe func getNextNode(pParse0: ParseContext, i: int, n: int, pOut0: Fts3ExprOut): int {
+    let pParse = pParse0;
+    let pOut = pOut0;
+    var zInput = i;
+    var nInput = n;
+
+    # Skip over any whitespace before checking for a keyword, an open or close bracket, or a quoted string.
+    while (nInput > 0 && fts3isspace(pParse.ch(zInput))) {
+        nInput -= 1;
+        zInput += 1;
+    }
+    if (nInput == 0) { return SQLITE_DONE; }
+
+    # See if we are dealing with a keyword.
+    for (ii in 0..AZ_KEYWORD.len()) {
+        if (isKeyword(pParse, zInput, nInput, AZ_KEYWORD[ii])) {
+            var nNear = SQLITE_FTS3_DEFAULT_NEAR_PARAM;
+            var nKey = AZ_KEYWORD[ii].byteLength();
+
+            # If this is a "NEAR" keyword, check for an explicit nearness.
+            if (AE_KEYWORD[ii] == FTSQUERY_NEAR) {
+                let c5 = pParse.ch(zInput + 5);
+                if (pParse.ch(zInput + 4) == 0x2F && c5 >= 0x30 && c5 <= 0x39) {
+                    let r = fts3ReadInt(pParse.z.d, zInput + nKey + 1);
+                    if (r.0 >= 0) { nNear = r.1; }
+                    nKey += 1 + r.0;
+                }
+            }
+
+            # At this point this is probably a keyword. But for that to be true, the next byte must contain either
+            # whitespace, an open or close parenthesis, a quote character, or EOF.
+            let cNext = pParse.ch(zInput + nKey);
+            if (fts3isspace(cNext) || cNext == 0x22 || cNext == 0x28 || cNext == 0x29 || cNext == 0) {
+                let pRet = Fts3Expr(AE_KEYWORD[ii]);
+                pRet.nNear = nNear;
+                pOut.pExpr = Some(pRet);
+                pOut.nConsumed = zInput - i + nKey;
+                return SQLITE_OK;
+            }
+
+            # Turns out that wasn't a keyword after all. This happens if the user has supplied a token such as "ORacle".
+            # Continue.
+        }
+    }
+
+    # See if we are dealing with a quoted phrase. If this is the case, then search for the closing quote and pass the
+    # whole string to getNextString() for processing. This is easy to do, as fts3 has no syntax for escaping a quote
+    # character embedded in a string.
+    let c0 = pParse.ch(zInput);
+    if (c0 == 0x22) {
+        var ii = 1;
+        while (ii < nInput && pParse.ch(zInput + ii) != 0x22) { ii += 1; }
+        pOut.nConsumed = zInput - i + ii + 1;
+        if (ii == nInput) { return SQLITE_ERROR; }
+        return getNextString(pParse, zInput + 1, ii - 1, pOut);
+    }
+
+    if (c0 == 0x28) {
+        pParse.nNest += 1;
+        if (pParse.nNest > MAX_NEST) { return SQLITE_ERROR; }
+        pOut.nConsumed = zInput - i;
+        return SQLITE_ROW;
+    } else if (c0 == 0x29) {
+        pParse.nNest -= 1;
+        pOut.nConsumed = zInput - i + 1;
+        pOut.pExpr = None;
+        return SQLITE_DONE;
+    }
+
+    # If control flows to this point, this must be a regular token, or the end of the input. Read a regular token using
+    # the tokenizer interface. Before doing so, figure out if there is an explicit column specifier for the token.
+    #
+    # TODO: Strangely, it is not possible to associate a column specifier with a quoted phrase, only with a single
+    # token. Not sure if this was an implementation artifact or an intentional decision when fts3 was first implemented.
+    # Whichever it was, this module duplicates the limitation.
+    var iCol = pParse.iDefaultCol;
+    var iColLen = 0;
+    for (ii in 0..pParse.azCol.len()) {
+        let zStr = pParse.azCol[ii];
+        let nStr = zStr.len();
+        if (nInput > nStr && pParse.ch(zInput + nStr) == 0x3A &&
+            strNICmpPart(pParse.z.d, zInput, zInput + nStr, zStr, nStr) == 0) {
+            iCol = ii;
+            iColLen = zInput - i + nStr + 1;
+            break;
+        }
+    }
+    let rc = getNextToken(pParse, iCol, i + iColLen, n - iColLen, pOut);
+    pOut.nConsumed += iColLen;
+    return rc;
+}
+
+# Argument pHead contains the current head of a query expression tree being parsed. pPrev is the expression node most
+# recently inserted into the tree. This function adds pNew, which is always a binary operator node, into the expression
+# tree based on the relative precedence of pNew and the existing nodes of the tree. This may result in the head of the
+# tree changing, in which case pHead.pExpr is set to the new root node.
+#
+# The precedence of an operator is its eType. Lower values have a higher precedence (i.e. group more tightly).
+# C: insertBinaryOperator, opPrecedence
+safe func insertBinaryOperator(pHead0: Fts3ExprOut, pPrev: Fts3Expr, pNew0: Fts3Expr): void {
+    let pHead = pHead0;
+    let pNew = pNew0;
+    var pSplit = pPrev;
+    while (true) {
+        match (pSplit.pParent) {
+            Some(pUp) => {
+                if (pUp.eType > pNew.eType) { break; }
+                pSplit = pUp;
+            }
+            None => { break; }
+        }
+    }
+    match (pSplit.pParent) {
+        Some(p0) => {
+            let pUp = p0;
+            pUp.pRight = Some(pNew);
+            pNew.pParent = Some(pUp);
+        }
+        None => { pHead.pExpr = Some(pNew); }
+    }
+    pNew.pLeft = Some(pSplit);
+    pSplit.pParent = Some(pNew);
+}
+
+# An expression that is being parsed.
+# C: the local variables of fts3ExprParse
+class ExprBuilder {
+    pub var pHead: Fts3ExprOut;           # C: pRet
+    pub var pPrev: Option[Fts3Expr] = None;
+    pub var isRequirePhrase: bool = true;
+
+    pub new() { this.pHead = Fts3ExprOut(); }
+
+    # Adds the node p, which it frees if it cannot be there.
+    # C: a part of fts3ExprParse
+    pub safe modifier func addNode(p0: Fts3Expr): int {
+        let p = p0;
+        let eType = p.eType;
+        let isPhrase = eType == FTSQUERY_PHRASE || p.pLeft != None;
+
+        # The isRequirePhrase variable is set to true if a phrase or an expression contained in parenthesis is required.
+        # If a binary operator (AND, OR, NOT or NEAR) is encounted when isRequirePhrase is set, this is a syntax error.
+        if (!isPhrase && this.isRequirePhrase) {
+            exprFree(Some(p));
+            return SQLITE_ERROR;
+        }
+
+        if (isPhrase && !this.isRequirePhrase) {
+            # Insert an implicit AND operator.
+            let pAnd = Fts3Expr(FTSQUERY_AND);
+            insertBinaryOperator(this.pHead, this.pPrev.unwrap(), pAnd);
+            this.pPrev = Some(pAnd);
+        }
+
+        # This test catches attempts to make either operand of a NEAR operator something other than a phrase. For
+        # example, either of the following:
+        #
+        #    (bracketed expression) NEAR phrase
+        #    phrase NEAR (bracketed expression)
+        #
+        # Return an error in either case.
+        match (this.pPrev) {
+            Some(q0) => {
+                let q = q0;
+                if ((eType == FTSQUERY_NEAR && !isPhrase && q.eType != FTSQUERY_PHRASE) ||
+                    (eType != FTSQUERY_PHRASE && isPhrase && q.eType == FTSQUERY_NEAR)) {
+                    exprFree(Some(p));
+                    return SQLITE_ERROR;
+                }
+                if (!isPhrase) {
+                    insertBinaryOperator(this.pHead, q, p);
+                } else {
+                    q.pRight = Some(p);
+                    p.pParent = Some(q);
+                }
+            }
+            None => { this.pHead.pExpr = Some(p); }
+        }
+        this.isRequirePhrase = !isPhrase;
+        this.pPrev = Some(p);
+        return SQLITE_OK;
+    }
+
+    # The end of the input, or an error: moves the tree to pOut, or frees it.
+    # C: a part of fts3ExprParse
+    pub safe modifier func finishExpr(rc0: int, pOut0: Fts3ExprOut): int {
+        let pOut = pOut0;
+        var rc = rc0;
+        if (rc == SQLITE_DONE && this.pHead.pExpr != None && this.isRequirePhrase) { rc = SQLITE_ERROR; }
+        if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+        if (rc != SQLITE_OK) {
+            exprFree(this.pHead.pExpr);
+            this.pHead.pExpr = None;
+        }
+        pOut.pExpr = this.pHead.pExpr;
+        this.pPrev = None;
+        return rc;
+    }
+}
+
+# Reads one node and adds it to b. Returned are SQLITE_ROW if there is an open bracket instead, and SQLITE_DONE at the
+# end.
+safe func parseNode(pParse: ParseContext, i: int, n: int, b: ExprBuilder, pNode: Fts3ExprOut): int {
+    let rc = getNextNode(pParse, i, n, pNode);
+    return if (rc == SQLITE_OK) { addParsed(b, pNode) } else { rc };
+}
+
+safe func addParsed(b0: ExprBuilder, pNode: Fts3ExprOut): int {
+    let b = b0;
+    match (pNode.pExpr) {
+        Some(p) => { return b.addNode(p); }
+        None => { return SQLITE_OK; }
+    }
+}
+
+# Parse the fts3 query expression found in z[i, i+n). This function returns either when the end of the buffer is reached
+# or an unmatched closing bracket - ')' - is encountered.
+#
+# If successful, SQLITE_OK is returned, pOut.pExpr is set to the parsed form of the expression and pOut.nConsumed is set
+# to the number of bytes read from buffer z. Otherwise, pOut.pExpr is set to None and an error is returned.
+#
+# It calls itself for a bracket, up to MAX_NEST times, so that what needs room on the stack is in functions of its own.
+# C: fts3ExprParse
+safe func fts3ExprParse0(pParse: ParseContext, i: int, n: int, pOut0: Fts3ExprOut): int {
+    let pOut = pOut0;
+    let b = ExprBuilder();
+    let pNode = Fts3ExprOut();
+    var nDone = 0;
+    var rc = SQLITE_OK;
+    while (rc == SQLITE_OK) {
+        pNode.pExpr = None;
+        pNode.nConsumed = 0;
+        rc = parseNode(pParse, i + nDone, n - nDone, b, pNode);
+        nDone += pNode.nConsumed;
+        if (rc == SQLITE_ROW) {
+            nDone += 1;
+            pNode.nConsumed = 0;
+            rc = fts3ExprParse0(pParse, i + nDone, n - nDone, pNode);
+            nDone += pNode.nConsumed;
+            if (rc == SQLITE_OK) { rc = addParsed(b, pNode); }
+        }
+    }
+    pOut.nConsumed = nDone;
+    return b.finishExpr(rc, pOut);
+}
+
+# Return SQLITE_TOOBIG if the maximum depth of the expression tree passed as the only argument is more than nMaxDepth.
+# C: fts3ExprCheckDepth
+safe func exprCheckDepth(pExpr: Option[Fts3Expr], nMaxDepth: int): int {
+    match (pExpr) {
+        Some(p) => {
+            if (nMaxDepth < 0) { return SQLITE_TOOBIG; }
+            let rc = exprCheckDepth(p.pLeft, nMaxDepth - 1);
+            if (rc != SQLITE_OK) { return rc; }
+            return exprCheckDepth(p.pRight, nMaxDepth - 1);
+        }
+        None => { return SQLITE_OK; }
+    }
+}
+
+# The nodes that exprBalance() has taken out of a tree, to use them again.
+# C: the list pFree, linked by pParent
+class FreeNodes {
+    pub var a: list[Fts3Expr] = [];
+
+    pub new() {}
+
+    # Makes one of the nodes the parent of pLeft and pRight.
+    pub safe modifier func joinNodes(pLeft0: Fts3Expr, pRight0: Fts3Expr): Fts3Expr {
+        let pLeft = pLeft0;
+        let pRight = pRight0;
+        let p = this.a[this.a.len() - 1];
+        this.a.remove(this.a.len() - 1);
+        p.pLeft = Some(pLeft);
+        p.pRight = Some(pRight);
+        pLeft.pParent = Some(p);
+        pRight.pParent = Some(p);
+        p.pParent = None;
+        return p;
+    }
+}
+
+# The left-most node below p0 that is not of type eType.
+func leftmostLeaf(p0: Fts3Expr, eType: int): Fts3Expr {
+    var p = p0;
+    while (p.eType == eType) { p = p.pLeft.unwrap(); }
+    return p;
+}
+
+# This function attempts to transform the expression tree at pp.pExpr to an equivalent but more balanced form. The tree
+# is modified in place. If successful, SQLITE_OK is returned and pp.pExpr set to the new root expression node.
+#
+# nMaxDepth is the maximum allowable depth of the balanced sub-tree.
+#
+# Otherwise, if an error occurs, an SQLite error code is returned and expression pp.pExpr freed.
+# C: fts3ExprBalance
+safe func exprBalance(pp0: Fts3ExprOut, nMaxDepth: int): int {
+    let pp = pp0;
+    var rc = SQLITE_OK;                   # Return code
+    let pTop = pp.pExpr.unwrap();         # Initial root node
+    let eType = pTop.eType;               # Type of node in this tree
+    if (nMaxDepth == 0) {
+        rc = SQLITE_ERROR;
+    } else if (eType == FTSQUERY_AND || eType == FTSQUERY_OR) {
+        return exprBalanceChain(pp, nMaxDepth);
+    } else if (eType == FTSQUERY_NOT) {
+        let pLeft = Fts3ExprOut();
+        let pRight = Fts3ExprOut();
+        pLeft.pExpr = pTop.pLeft;
+        pRight.pExpr = pTop.pRight;
+        pTop.pLeft = None;
+        pTop.pRight = None;
+        setParent(pLeft.pExpr, None);
+        setParent(pRight.pExpr, None);
+
+        rc = exprBalance(pLeft, nMaxDepth - 1);
+        if (rc == SQLITE_OK) { rc = exprBalance(pRight, nMaxDepth - 1); }
+
+        if (rc != SQLITE_OK) {
+            exprFree(pRight.pExpr);
+            exprFree(pLeft.pExpr);
+        } else {
+            pTop.pLeft = pLeft.pExpr;
+            setParent(pLeft.pExpr, Some(pTop));
+            pTop.pRight = pRight.pExpr;
+            setParent(pRight.pExpr, Some(pTop));
+        }
+    }
+    if (rc != SQLITE_OK) {
+        exprFree(pp.pExpr);
+        pp.pExpr = None;
+    }
+    return rc;
+}
+
+safe func setParent(pExpr: Option[Fts3Expr], pParent: Option[Fts3Expr]): void {
+    match (pExpr) {
+        Some(p0) => {
+            let p = p0;
+            p.pParent = pParent;
+        }
+        None => {}
+    }
+}
+
+# exprBalance() of a tree whose root is an AND or an OR.
+# C: a part of fts3ExprBalance
+safe func exprBalanceChain(pp0: Fts3ExprOut, nMaxDepth: int): int {
+    let pp = pp0;
+    var rc = SQLITE_OK;
+    var pRoot = pp.pExpr;
+    let eType = pRoot.unwrap().eType;
+    let aFree = FreeNodes();              # List of free nodes.
+    var apLeaf: list[Option[Fts3Expr]] = [];
+    for (i in 0..nMaxDepth) { apLeaf.push(None); }
+
+    # Set p to the left-most leaf in the tree of eType nodes.
+    var p = leftmostLeaf(pRoot.unwrap(), eType);
+
+    # This loop runs once for each leaf in the tree of eType nodes.
+    while (true) {
+        let pUp = p.pParent;              # Current parent of p
+        p.pParent = None;
+        match (pUp) {
+            Some(q0) => {
+                let q = q0;
+                q.pLeft = None;
+            }
+            None => { pRoot = None; }
+        }
+        let pSub = Fts3ExprOut();
+        pSub.pExpr = Some(p);
+        rc = exprBalance(pSub, nMaxDepth - 1);
+        if (rc != SQLITE_OK) { break; }
+
+        var pCarry = pSub.pExpr;
+        var iLvl = 0;
+        while (pCarry != None && iLvl < nMaxDepth) {
+            match (apLeaf[iLvl]) {
+                Some(pHave) => {
+                    let pJoin = aFree.joinNodes(pHave, pCarry.unwrap());
+                    pCarry = Some(pJoin);
+                    apLeaf[iLvl] = None;
+                }
+                None => {
+                    apLeaf[iLvl] = pCarry;
+                    pCarry = None;
+                }
+            }
+            iLvl += 1;
+        }
+        if (pCarry != None) {
+            exprFree(pCarry);
+            rc = SQLITE_TOOBIG;
+            break;
+        }
+
+        # If that was the last leaf node, break out of the loop
+        if (pUp == None) { break; }
+        let pParent = pUp.unwrap();
+
+        # Set p to the next leaf in the tree of eType nodes
+        let pNext = pParent.pRight.unwrap();
+        p = leftmostLeaf(pNext, eType);
+
+        # Remove pParent from the original tree.
+        pNext.pParent = pParent.pParent;
+        match (pParent.pParent) {
+            Some(q0) => {
+                let q = q0;
+                q.pLeft = Some(pNext);
+            }
+            None => { pRoot = Some(pNext); }
+        }
+
+        # Link pParent into the free node list. It will be used as an internal node of the new tree.
+        pParent.pParent = None;
+        pParent.pRight = None;
+        aFree.a.push(pParent);
+    }
+
+    if (rc == SQLITE_OK) {
+        var pNew: Option[Fts3Expr] = None;
+        for (i in 0..nMaxDepth) {
+            match (apLeaf[i]) {
+                Some(pLeaf0) => {
+                    let pLeaf = pLeaf0;
+                    match (pNew) {
+                        Some(pHave) => {
+                            let pJoin = aFree.joinNodes(pLeaf, pHave);
+                            pNew = Some(pJoin);
+                        }
+                        None => {
+                            pLeaf.pParent = None;
+                            pNew = Some(pLeaf);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        pRoot = pNew;
+    } else {
+        # An error occurred. Delete the contents of the apLeaf[] array and the free list, whose nodes have no links.
+        # Everything else is cleaned up by the call to exprFree(pRoot) below.
+        for (i in 0..nMaxDepth) { exprFree(apLeaf[i]); }
+        exprFree(pRoot);
+        pRoot = None;
+    }
+    pp.pExpr = pRoot;
+    return rc;
+}
+
+# Parameter zQuery contains an fts3 query expression. This function attempts to parse the query expression and create a
+# tree of Fts3Expr structures representing the parsed expression. If successful, pOut.pExpr is set to the head of the
+# parsed expression tree and SQLITE_OK is returned. If an error occurs, SQLITE_ERROR (parse error) or the error of a
+# tokenizer is returned and pOut.pExpr is set to None.
+#
+# The first parameter, pTokenizer, is passed the fts3 tokenizer to use to normalize query tokens while parsing the
+# expression. The azCol[] array should contain the names of each column in the target fts3 table, in order from left to
+# right.
+#
+# The iDefaultCol parameter should be passed the index of the table column that appears on the left-hand-side of the
+# MATCH operator (the default column to match against for tokens for which a column name is not explicitly specified as
+# part of the query string), or the number of columns if tokens may by default match any table column.
+# C: sqlite3Fts3ExprParse, fts3ExprParseUnbalanced
+pub safe func exprParse3(pTokenizer: Fts3Tokenizer, iLangid: int, azCol: list[list[uint8]], bFts4: bool,
+                         iDefaultCol: int, zQuery: Option[list[uint8]], pOut0: Fts3ExprOut, pzErr0: Fts3ErrMsg): int {
+    let pOut = pOut0;
+    let pzErr = pzErr0;
+    var rc = SQLITE_OK;
+    var z: list[uint8] = [];
+    match (zQuery) {
+        Some(zAll) => {
+            var n = 0;
+            while (n < zAll.len() && zAll[n] != 0) { n += 1; }
+            z = partOf(zAll, 0, n);
+        }
+        None => {
+            pOut.pExpr = None;
+            return SQLITE_OK;
+        }
+    }
+    let sParse = ParseContext(pTokenizer, iLangid, azCol, bFts4, iDefaultCol, fromList(z));
+    rc = fts3ExprParse0(sParse, 0, z.len(), pOut);
+
+    # Check for mismatched parenthesis
+    if (rc == SQLITE_OK && sParse.nNest != 0) { rc = SQLITE_ERROR; }
+
+    # Rebalance the expression. And check that its depth does not exceed SQLITE_FTS3_MAX_EXPR_DEPTH.
+    if (rc == SQLITE_OK && pOut.pExpr != None) {
+        rc = exprBalance(pOut, SQLITE_FTS3_MAX_EXPR_DEPTH);
+        if (rc == SQLITE_OK) { rc = exprCheckDepth(pOut.pExpr, SQLITE_FTS3_MAX_EXPR_DEPTH); }
+    }
+
+    if (rc != SQLITE_OK) {
+        exprFree(pOut.pExpr);
+        pOut.pExpr = None;
+        if (rc == SQLITE_TOOBIG) {
+            let args = [PrintfArg.Int(SQLITE_FTS3_MAX_EXPR_DEPTH)];
+            pzErr.set("FTS expression tree is too large (maximum depth %d)", args);
+            rc = SQLITE_ERROR;
+        } else if (rc == SQLITE_ERROR) {
+            let args = [PrintfArg.Text(z)];
+            pzErr.set("malformed MATCH expression: [%s]", args);
+        }
+    }
+    return rc;
+}
+
+# Free a parsed fts3 query expression: the links from a node to its parent go, which would keep the tree alive. What the
+# phrases hold is freed by evalPhraseCleanup() before.
+#
+# This function would be simpler if it recursively called itself. But that would mean passing a sufficiently large
+# expression to exprParse3() could cause a stack overflow.
+# C: sqlite3Fts3ExprFree, fts3FreeExprNode
+pub safe func exprFree(pDel: Option[Fts3Expr]): void {
+    var aTodo: list[Fts3Expr] = [];
+    match (pDel) {
+        Some(p) => { aTodo.push(p); }
+        None => {}
+    }
+    var i = 0;
+    while (i < aTodo.len()) {
+        let p = aTodo[i];
+        match (p.pLeft) {
+            Some(q) => { aTodo.push(q); }
+            None => {}
+        }
+        match (p.pRight) {
+            Some(q) => { aTodo.push(q); }
+            None => {}
+        }
+        p.pLeft = None;
+        p.pRight = None;
+        p.pParent = None;
+        i += 1;
+    }
+}

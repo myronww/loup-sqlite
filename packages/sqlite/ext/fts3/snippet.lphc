@@ -1,0 +1,1086 @@
+@mode(host.native)
+
+# Port of fts3_snippet.c (SQLite 3.46.0): the functions snippet(), offsets() and matchinfo().
+
+from sqlite.consts import (SQLITE_CORRUPT_VTAB, SQLITE_DONE, SQLITE_ERROR, SQLITE_OK);
+from sqlite.ext.fts3.eval import (evalPhrasePoslist, evalPhraseStats, evalTestDeferred);
+from sqlite.ext.fts3.fts3int import (FTSQUERY_NOT, FTSQUERY_PHRASE, FTS_CORRUPT_VTAB, Fts3Cursor, Fts3Expr, Fts3Table,
+                                     MatchinfoBuffer, Ptr, getVarint3, getVarint32f, getVarintBounded, rd, toInt32);
+from sqlite.ext.fts3.stmt import (segmentsClose, selectDocsize, selectDoctotal);
+from sqlite.ext.fts3.tokenizer import (Fts3ErrMsg, Fts3TokCursorOut, Fts3Token, fts3Mprintf, openTokenizer);
+from sqlite.funcs.args import (resultBlobOf, resultTextOf, resultTextS);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (reset);
+from sqlite.vdbe.vdbeapi import (columnBlob, columnText, resultError, resultErrorCode, resultNull);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+
+# Characters that may appear in the second argument to matchinfo().
+const FTS3_MATCHINFO_NPHRASE: int = 0x70; # 'p': 1 value
+const FTS3_MATCHINFO_NCOL: int = 0x63;    # 'c': 1 value
+const FTS3_MATCHINFO_NDOC: int = 0x6E;    # 'n': 1 value
+const FTS3_MATCHINFO_AVGLENGTH: int = 0x61;    # 'a': nCol values
+const FTS3_MATCHINFO_LENGTH: int = 0x6C;  # 'l': nCol values
+const FTS3_MATCHINFO_LCS: int = 0x73;     # 's': nCol values
+const FTS3_MATCHINFO_HITS: int = 0x78;    # 'x': 3*nCol*nPhrase values
+const FTS3_MATCHINFO_LHITS: int = 0x79;   # 'y': nCol*nPhrase values
+const FTS3_MATCHINFO_LHITS_BM: int = 0x62;     # 'b': nCol*nPhrase values
+
+# The default value for the second argument to matchinfo().
+const FTS3_MATCHINFO_DEFAULT: string = "pcx";
+
+# All phrase nodes in an FTS3 query, except those that are part of a sub-tree that is the right-hand-side of a NOT
+# operator, are appended to pOut.
+# C: sqlite3Fts3ExprIterate, fts3ExprIterate2
+safe func collectPhrases(pExpr: Fts3Expr, pOut0: ExprPhrases): void {
+    let pOut = pOut0;
+    if (pExpr.eType == FTSQUERY_PHRASE) {
+        pOut.aExpr.push(pExpr);
+        return;
+    }
+    collectPhrases(pExpr.pLeft.unwrap(), pOut);
+    if (pExpr.eType != FTSQUERY_NOT) { collectPhrases(pExpr.pRight.unwrap(), pOut); }
+}
+
+# The matchable phrases of a query. The index of one is its phrase number.
+class ExprPhrases {
+    pub var aExpr: list[Fts3Expr] = [];
+
+    pub new(pRoot: Fts3Expr) { collectPhrases(pRoot, this); }
+}
+
+# This class is used to help iterate through a position-list. A position list is a list of unique integers, sorted from
+# smallest to largest. Each element of the list is represented by an FTS3 varint that takes the value of the difference
+# between the current element and the previous one plus two. For example, to store the position-list:
+#
+#     4 9 113
+#
+# the three varints:
+#
+#     6 7 106
+#
+# are encoded.
+class PosReader {
+    pub var p: Ptr;                       # The varint after the current one
+    pub var iPos: int = 0;                # The current entry in the list
+
+    pub new() { this.p = Ptr(); }
+
+    # Begins with the list at pList, before the first entry.
+    pub safe modifier func start(pList: Ptr): void {
+        if (pList.ok) {
+            this.p.point(pList.a, pList.i);
+        } else {
+            this.p.clear();
+        }
+        this.iPos = 0;
+    }
+
+    # Moves on to the next element of the list.
+    # C: fts3GetDeltaPosition
+    pub safe modifier func getDelta(): void {
+        let r = getVarint32f(this.p.a, this.p.i);
+        this.p.i += r.0;
+        this.iPos += r.1 - 2;
+    }
+
+    # True if there is no other entry.
+    pub func atEnd(): bool { return (rd(this.p.a, this.p.i) & 0xFE) == 0; }
+
+    # Advance the position list iterator so that it points to the first element with a value greater than or equal to
+    # parameter iNext.
+    # C: fts3SnippetAdvance
+    pub safe modifier func advance(iNext: int): void {
+        if (!this.p.ok) { return; }
+        while (this.iPos < iNext) {
+            if (this.atEnd()) {
+                this.iPos = -1;
+                this.p.clear();
+                break;
+            }
+            this.getDelta();
+        }
+    }
+}
+
+# C: struct SnippetPhrase
+class SnippetPhrase {
+    pub var nToken: int = 0;              # Number of tokens in phrase
+    pub var head: PosReader;              # Next value in position list
+    pub var tail: PosReader;              # Next value in trailing position list
+
+    pub new() {
+        this.head = PosReader();
+        this.tail = PosReader();
+    }
+}
+
+# C: struct SnippetFragment
+class SnippetFragment {
+    pub var iCol: int = 0;                # Column snippet is extracted from
+    pub var iPos: int = 0;                # Index of first token in snippet
+    pub var covered: uint64 = 0;          # Mask of query phrases covered
+    pub var hlmask: uint64 = 0;           # Mask of snippet terms to highlight
+    pub var iScore: int = 0;              # C: the argument piScore of fts3BestSnippet
+
+    pub new() {}
+}
+
+const NO_MASK: uint64 = 0;
+const ONE_BIT: uint64 = 1;
+
+# The mask of bit i.
+func bit64(i: int): uint64 { return ONE_BIT << i; }
+
+# The snippets that begin or end with a phrase of the query.
+# C: struct SnippetIter
+class SnippetIter {
+    var nSnippet: int;                    # Requested snippet length (in tokens)
+    pub var aPhrase: list[SnippetPhrase] = [];
+    var iCurrent: int = -1;               # First token of current snippet
+
+    pub new(nSnippet: int) { this.nSnippet = nSnippet; }
+
+    # Advance the snippet iterator to the next candidate snippet. False if there is none.
+    # C: fts3SnippetNextCandidate
+    pub safe modifier func nextCandidate(): bool {
+        if (this.iCurrent < 0) {
+            # The SnippetIter object has just been initialized. The first snippet candidate always starts at offset 0
+            # (even if this candidate has a score of 0.0).
+            this.iCurrent = 0;
+
+            # Advance the 'head' iterator of each phrase to the first offset that is greater than or equal to
+            # (iNext+nSnippet).
+            for (i in 0..this.aPhrase.len()) {
+                let pHead = this.aPhrase[i].head;
+                pHead.advance(this.nSnippet);
+            }
+            return true;
+        }
+        var iEnd = 0x7FFFFFFF;
+        for (i in 0..this.aPhrase.len()) {
+            let pHead = this.aPhrase[i].head;
+            if (pHead.p.ok && pHead.iPos < iEnd) { iEnd = pHead.iPos; }
+        }
+        if (iEnd == 0x7FFFFFFF) { return false; }
+        let iStart = iEnd - this.nSnippet + 1;
+        this.iCurrent = iStart;
+        for (i in 0..this.aPhrase.len()) {
+            let pPhrase = this.aPhrase[i];
+            pPhrase.head.advance(iEnd + 1);
+            pPhrase.tail.advance(iStart);
+        }
+        return true;
+    }
+
+    # Retrieve information about the current candidate snippet, for which mCovered is the bitmask of phrases already
+    # covered.
+    # C: fts3SnippetDetails
+    pub safe func details(mCovered: uint64): SnippetFragment {
+        let iStart = this.iCurrent;       # First token of snippet
+        var iScore = 0;                   # Score of this snippet
+        var mCover = NO_MASK;             # Mask of phrases covered by this snippet
+        var mHighlight = NO_MASK;         # Mask of tokens to highlight in snippet
+        for (i in 0..this.aPhrase.len()) {
+            let pPhrase = this.aPhrase[i];
+            if (pPhrase.tail.p.ok) {
+                let csr = PosReader();
+                csr.start(pPhrase.tail.p);
+                csr.iPos = pPhrase.tail.iPos;
+                while (csr.iPos < iStart + this.nSnippet && csr.iPos >= iStart) {
+                    let mPhrase = bit64(i % 64);
+                    let mPos = bit64(csr.iPos - iStart);
+                    iScore += if (((mCover | mCovered) & mPhrase) != NO_MASK) { 1 } else { 1000 };
+                    mCover = mCover | mPhrase;
+                    var j = 0;
+                    while (j < pPhrase.nToken && j < this.nSnippet) {
+                        mHighlight = mHighlight | (mPos >> j);
+                        j += 1;
+                    }
+                    if (csr.atEnd()) { break; }
+                    csr.getDelta();
+                }
+            }
+        }
+        let pOut = SnippetFragment();
+        pOut.iPos = iStart;
+        pOut.iScore = iScore;
+        pOut.covered = mCover;
+        pOut.hlmask = mHighlight;
+        return pOut;
+    }
+}
+
+# The phrases seen by all calls of bestSnippet().
+# C: the argument pmSeen
+class SeenPhrases {
+    pub var mask: uint64 = 0;
+
+    pub new() {}
+}
+
+# Select the fragment of text consisting of nFragment contiguous tokens from column iCol that represent the "best"
+# snippet. The best snippet is the snippet with the highest score, where scores are calculated by adding:
+#
+#   (a) +1 point for each occurrence of a matchable phrase in the snippet.
+#
+#   (b) +1000 points for the first occurrence of each matchable phrase in the snippet for which the corresponding
+#       mCovered bit is not set.
+#
+# The selected snippet parameters are stored in pFragment before returning.
+# C: fts3BestSnippet, fts3SnippetFindPositions
+safe func bestSnippet(nSnippet: int, pCsr: Fts3Cursor, iCol: int, mCovered: uint64, pSeen0: SeenPhrases,
+                      pFragment0: SnippetFragment): int {
+    let pSeen = pSeen0;
+    let pFragment = pFragment0;
+
+    # Initialize the contents of the SnippetIter object. Then iterate through the set of phrases in the expression to
+    # populate the aPhrase[] array.
+    let phrases = ExprPhrases(pCsr.pExpr.unwrap());
+    let aExpr = phrases.aExpr;
+    let sIter = SnippetIter(nSnippet);
+    for (i in 0..aExpr.len()) {
+        let pPhrase = SnippetPhrase();
+        sIter.aPhrase.push(pPhrase);
+        pPhrase.nToken = aExpr[i].pPhrase.unwrap().aToken.len();
+        let pList = Ptr();
+        let rc = evalPhrasePoslist(pCsr, aExpr[i], iCol, pList);
+        if (rc != SQLITE_OK) { return rc; }
+        if (pList.ok) {
+            pPhrase.head.start(pList);
+            pPhrase.head.getDelta();
+            if (pPhrase.head.iPos < 0) { return FTS_CORRUPT_VTAB; }
+            pPhrase.tail.start(pPhrase.head.p);
+            pPhrase.tail.iPos = pPhrase.head.iPos;
+
+            # Set the output variable for the phrases seen.
+            pSeen.mask = pSeen.mask | bit64(i % 64);
+        }
+    }
+
+    # Loop through all candidate snippets. Store the best snippet in pFragment. Store its associated 'score' in
+    # iBestScore.
+    var iBestScore = -1;
+    pFragment.iCol = iCol;
+    while (sIter.nextCandidate()) {
+        let s = sIter.details(mCovered);
+        if (s.iScore > iBestScore) {
+            pFragment.iPos = s.iPos;
+            pFragment.hlmask = s.hlmask;
+            pFragment.covered = s.covered;
+            iBestScore = s.iScore;
+        }
+    }
+    pFragment.iScore = iBestScore;
+    return SQLITE_OK;
+}
+
+# The snippet() and offsets() functions both return text values. An instance of the following class is used to
+# accumulate those values while the functions are running.
+# C: struct StrBuffer
+class StrBuffer {
+    pub var z: list[uint8] = [];
+    pub var ok: bool = false;             # True once something, even an empty text, was appended (C: z!=0)
+
+    pub new() {}
+
+    # Append a string to the string-buffer: z[i, i+n).
+    # C: fts3StringAppend
+    pub modifier func appendPart(z: list[uint8], i: int, n: int): void {
+        this.ok = true;
+        for (j in i..(i + n)) { this.z.push(if (j < z.len()) { z[j] } else { 0 as uint8 }); }
+    }
+
+    # Appends z from i on, up to the first NUL.
+    # C: fts3StringAppend, with a length of -1
+    pub modifier func appendRest(z: list[uint8], i: int): void {
+        this.ok = true;
+        var j = i;
+        while (j < z.len() && z[j] != 0) {
+            this.z.push(z[j]);
+            j += 1;
+        }
+    }
+}
+
+# The bestSnippet() function often selects snippets that end with a query term. That is, the final term of the snippet
+# is always a term that requires highlighting. For example, if 'X' is a highlighted term and '.' is a non-highlighted
+# term, bestSnippet() may select:
+#
+#     ........X.....X
+#
+# This function "shifts" the beginning of the snippet forward in the document so that there are approximately the same
+# number of non-highlighted terms to the right of the final highlighted term as there are to the left of the first
+# highlighted term. For example, to this:
+#
+#     ....X.....X....
+#
+# This is done as part of extracting the snippet text, not when selecting the snippet. Snippet selection is done based
+# on doclists only, so there is no way for bestSnippet() to know whether or not the document actually contains terms
+# that follow the final highlighted term.
+#
+# Returned are SQLITE_OK or an error code, and the number of tokens to shift by.
+# C: fts3SnippetShift
+safe func snippetShift(pTab: Fts3Table, iLangid: int, nSnippet: int, zDoc: ByteBuf, iDoc: int, nDoc: int,
+                       hlmask: uint64): (int, int) {
+    if (hlmask == NO_MASK) { return (SQLITE_OK, 0); }
+    var nLeft = 0;                        # Tokens to the left of first highlight
+    while ((hlmask & bit64(nLeft)) == NO_MASK) { nLeft += 1; }
+    var nRight = 0;                       # Tokens to the right of last highlight
+    while ((hlmask & bit64(nSnippet - 1 - nRight)) == NO_MASK) { nRight += 1; }
+    let nDesired = (nLeft - nRight) / 2;  # Ideal number of tokens to shift forward
+
+    # Ideally, the start of the snippet should be pushed forward in the document nDesired tokens. This block checks if
+    # there are actually nDesired tokens to the right of the snippet. If so, the snippet is shifted nDesired tokens to
+    # the right. Otherwise, the snippet is shifted by the number of tokens available.
+    if (nDesired <= 0) { return (SQLITE_OK, 0); }
+
+    # Open a cursor on zDoc/nDoc. Check if there are (nSnippet+nDesired) or more tokens in zDoc/nDoc.
+    let pOut = Fts3TokCursorOut();
+    var rc = openTokenizer(pTab.pTokenizer, iLangid, zDoc, iDoc, nDoc, pOut);
+    if (rc != SQLITE_OK) { return (rc, 0); }
+    let pC = pOut.pCsr.unwrap();
+    let pTok = Fts3Token();
+    while (rc == SQLITE_OK && pTok.iPos < nSnippet + nDesired) { rc = pC.tokNext(pTok); }
+    pC.tokClose();
+    if (rc != SQLITE_OK && rc != SQLITE_DONE) { return (rc, 0); }
+    let nShift = (if (rc == SQLITE_DONE) { 1 } else { 0 }) + pTok.iPos - nSnippet;
+    return (SQLITE_OK, if (nShift > 0) { nShift } else { 0 });
+}
+
+# The texts that go into a snippet.
+class SnippetMarks {
+    pub var zOpen: list[uint8];           # String inserted before highlighted term
+    pub var zClose: list[uint8];          # String inserted after highlighted term
+    pub var zEllipsis: list[uint8];       # String inserted between snippets
+
+    pub new(zOpen: list[uint8], zClose: list[uint8], zEllipsis: list[uint8]) {
+        this.zOpen = zOpen;
+        this.zClose = zClose;
+        this.zEllipsis = zEllipsis;
+    }
+}
+
+# Extract the snippet text for fragment pFragment, the iFragment'th, from cursor pCsr and append it to string buffer
+# pOut.
+# C: fts3SnippetText
+safe func snippetText(pCsr: Fts3Cursor, pFragment: SnippetFragment, iFragment: int, isLast: bool, nSnippet: int,
+                      marks: SnippetMarks, pOut0: StrBuffer): int {
+    let pOut = pOut0;
+    let pTab = pCsr.pTab;
+    let oText = columnText(pCsr.pStmt.unwrap(), pFragment.iCol + 1);
+    if (oText == None) { return SQLITE_OK; }
+    let zText = oText.unwrap();           # Document text to extract snippet from
+    let zDoc = fromList(zText);
+    let nDoc = zText.len();
+    var iEnd = 0;                         # Byte offset of end of current token
+    var isShiftDone = false;              # True after snippet is shifted
+    var iPos = pFragment.iPos;            # First token of snippet
+    var hlmask = pFragment.hlmask;        # Highlight-mask for snippet
+
+    # Open a token cursor on the document.
+    let pTokOut = Fts3TokCursorOut();
+    var rc = openTokenizer(pTab.pTokenizer, pCsr.iLangid, zDoc, 0, nDoc, pTokOut);
+    if (rc != SQLITE_OK) { return rc; }
+    let pC = pTokOut.pCsr.unwrap();
+    let pTok = Fts3Token();
+    while (rc == SQLITE_OK) {
+        # (C sets the token's size to -1 before each call, for "a particular application that needs to know whether or
+        # not the tokenizer is being used for snippet generation or for some other purpose".)
+        pTok.n = -1;
+        rc = pC.tokNext(pTok);
+        if (rc != SQLITE_OK) {
+            if (rc == SQLITE_DONE) {
+                # Special case - the last token of the snippet is also the last token of the column. Append any
+                # punctuation that occurred between the end of the previous token and the end of the document to the
+                # output. Then break out of the loop.
+                pOut.appendRest(zText, iEnd);
+                rc = SQLITE_OK;
+            }
+            break;
+        }
+        let iCurrent = pTok.iPos;         # Current token number of document
+        if (iCurrent < iPos) { continue; }
+        if (!isShiftDone) {
+            let r = snippetShift(pTab, pCsr.iLangid, nSnippet, zDoc, pTok.iStart, nDoc - pTok.iStart, hlmask);
+            rc = r.0;
+            isShiftDone = true;
+
+            # Now that the shift has been done, check if the initial "..." are required. They are required if (a) this
+            # is not the first fragment, or (b) this fragment does not begin at position 0 of its column.
+            if (rc == SQLITE_OK) {
+                iPos += r.1;
+                hlmask = hlmask >> r.1;
+                if (iPos > 0 || iFragment > 0) {
+                    pOut.appendRest(marks.zEllipsis, 0);
+                } else if (pTok.iStart != 0) {
+                    pOut.appendPart(zText, 0, pTok.iStart);
+                }
+            }
+            if (rc != SQLITE_OK || iCurrent < iPos) { continue; }
+        }
+
+        if (iCurrent >= iPos + nSnippet) {
+            if (isLast) { pOut.appendRest(marks.zEllipsis, 0); }
+            break;
+        }
+
+        # Set isHighlight to true if this term should be highlighted.
+        let isHighlight = (hlmask & bit64(iCurrent - iPos)) != NO_MASK;
+        if (iCurrent > iPos) { pOut.appendPart(zText, iEnd, pTok.iStart - iEnd); }
+        if (isHighlight) { pOut.appendRest(marks.zOpen, 0); }
+        pOut.appendPart(zText, pTok.iStart, pTok.iEnd - pTok.iStart);
+        if (isHighlight) { pOut.appendRest(marks.zClose, 0); }
+        iEnd = pTok.iEnd;
+    }
+    pC.tokClose();
+    return rc;
+}
+
+# Implementation of snippet() function.
+# C: sqlite3Fts3Snippet
+pub safe func fts3Snippet(pCtx: Sqlite3Context, pCsr: Fts3Cursor, zStart: list[uint8], zEnd: list[uint8],
+                          zEllipsis: list[uint8], iCol: int, nToken0: int): void {
+    if (pCsr.pExpr == None) {
+        resultTextS(pCtx, "");
+        return;
+    }
+    let pRes = StrBuffer();
+    let marks = SnippetMarks(zStart, zEnd, zEllipsis);
+    let rc = snippetOf(pCsr, marks, iCol, nToken0, pRes);
+    segmentsClose(pCsr.pTab);
+    if (rc != SQLITE_OK) {
+        resultErrorCode(pCtx, rc);
+    } else if (!pRes.ok) {
+        resultNull(pCtx);
+    } else {
+        # (The text ends at the first NUL.)
+        let pText = StrBuffer();
+        pText.appendRest(pRes.z, 0);
+        resultTextOf(pCtx, pText.z, 0);
+    }
+}
+
+safe func snippetOf(pCsr: Fts3Cursor, marks: SnippetMarks, iCol: int, nToken0: int, pRes: StrBuffer): int {
+    let pTab = pCsr.pTab;
+
+    # The returned text includes up to four fragments of text extracted from the data in the current row. The first
+    # iteration of the loop below attempts to locate a single fragment of text nToken tokens in size that contains at
+    # least one instance of all phrases in the query expression that appear in the current row. If such a fragment of
+    # text cannot be found, the second iteration of the loop attempts to locate a pair of fragments, and so on.
+    var aSnippet: list[SnippetFragment] = [];
+    var nFToken = -1;                     # Number of tokens in each fragment
+
+    # Limit the snippet length to 64 tokens.
+    let nToken = if (nToken0 < -64) { -64 } else if (nToken0 > 64) { 64 } else { nToken0 };
+    for (nSnippet in 1..5) {
+        var mCovered = NO_MASK;           # Bitmask of phrases covered by snippet
+        let pSeen = SeenPhrases();        # Bitmask of phrases seen by bestSnippet()
+        nFToken = if (nToken >= 0) { (nToken + nSnippet - 1) / nSnippet } else { -nToken };
+        aSnippet = [];
+        for (iSnip in 0..nSnippet) {
+            var iBestScore = -1;          # Best score of columns checked so far
+            var pFragment = SnippetFragment();
+
+            # Loop through all columns of the table being considered for snippets. If the iCol argument to this function
+            # was negative, this means all columns of the FTS3 table. Otherwise, only column iCol is considered.
+            for (iRead in 0..pTab.nColumn) {
+                if (iCol < 0 || iRead == iCol) {
+                    # Find the best snippet of nFToken tokens in column iRead.
+                    let sF = SnippetFragment();
+                    let rc = bestSnippet(nFToken, pCsr, iRead, mCovered, pSeen, sF);
+                    if (rc != SQLITE_OK) { return rc; }
+                    if (sF.iScore > iBestScore) {
+                        pFragment = sF;
+                        iBestScore = sF.iScore;
+                    }
+                }
+            }
+            aSnippet.push(pFragment);
+            mCovered = mCovered | pFragment.covered;
+        }
+
+        # If all query phrases seen by bestSnippet() are present in at least one of the nSnippet snippet fragments,
+        # break out of the loop.
+        if (pSeen.mask == mCovered) { break; }
+    }
+
+    let nSnippet = aSnippet.len();        # Number of fragments in this snippet
+    for (i in 0..nSnippet) {
+        let rc = snippetText(pCsr, aSnippet[i], i, i == nSnippet - 1, nFToken, marks, pRes);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    return SQLITE_OK;
+}
+
+# C: struct TermOffset
+class TermOffset {
+    pub var list: PosReader;              # Position-list, and the position just read from it
+    pub var iOff: int = 0;                # Offset of this term from read positions
+
+    pub new() { this.list = PosReader(); }
+}
+
+# Implementation of offsets() function.
+# C: sqlite3Fts3Offsets
+pub safe func fts3Offsets(pCtx: Sqlite3Context, pCsr: Fts3Cursor): void {
+    if (pCsr.pExpr == None) {
+        resultTextS(pCtx, "");
+        return;
+    }
+    let pRes = StrBuffer();
+    var rc = SQLITE_OK;
+
+    # Loop through the table columns, appending offset information to string-buffer pRes for each column.
+    for (iCol in 0..pCsr.pTab.nColumn) {
+        if (rc == SQLITE_OK) { rc = columnOffsets(pCsr, iCol, pRes); }
+    }
+    segmentsClose(pCsr.pTab);
+    if (rc != SQLITE_OK) {
+        resultErrorCode(pCtx, rc);
+    } else if (!pRes.ok) {
+        resultNull(pCtx);
+    } else {
+        let zAll = pRes.z;
+        let zRes = zAll[0 : zAll.len() - 1];
+        resultTextOf(pCtx, zRes, 0);
+    }
+}
+
+# Appends the offsets of the terms in column iCol to pRes.
+# C: a part of sqlite3Fts3Offsets, and fts3ExprTermOffsetInit
+safe func columnOffsets(pCsr: Fts3Cursor, iCol: int, pRes0: StrBuffer): int {
+    let pRes = pRes0;
+    let pTab = pCsr.pTab;
+
+    # Initialize the contents of aTerm[] for column iCol. This operation may fail if the database contains corrupt
+    # records.
+    var aTerm: list[TermOffset] = [];
+    let phrases = ExprPhrases(pCsr.pExpr.unwrap());
+    let aExpr = phrases.aExpr;
+    for (i in 0..aExpr.len()) {
+        let pList = Ptr();                # Pointer to position list for phrase
+        let rc = evalPhrasePoslist(pCsr, aExpr[i], iCol, pList);
+        if (rc != SQLITE_OK) { return rc; }
+        let first = PosReader();
+        first.start(pList);
+        if (pList.ok) { first.getDelta(); }
+        let nTerm = aExpr[i].pPhrase.unwrap().aToken.len();
+        for (iTerm in 0..nTerm) {
+            let pT = TermOffset();
+            pT.iOff = nTerm - iTerm - 1;
+            pT.list.start(first.p);
+            pT.list.iPos = first.iPos;
+            aTerm.push(pT);
+        }
+    }
+
+    # Retreive the text stored in column iCol. If an SQL NULL is stored in column iCol, there is nothing to do.
+    let zText = columnText(pCsr.pStmt.unwrap(), iCol + 1);
+    if (zText == None) { return SQLITE_OK; }
+    let zDoc = fromList(zText.unwrap());
+
+    # Initialize a tokenizer iterator to iterate through column iCol.
+    let pTokOut = Fts3TokCursorOut();
+    var rc = openTokenizer(pTab.pTokenizer, pCsr.iLangid, zDoc, 0, zDoc.d.len(), pTokOut);
+    if (rc != SQLITE_OK) { return rc; }
+    let pC = pTokOut.pCsr.unwrap();
+    let pTok = Fts3Token();
+    rc = pC.tokNext(pTok);
+    while (rc == SQLITE_OK) {
+        var iMinPos = 0x7FFFFFFF;         # Position of next token
+        var iTerm = -1;                   # The TermOffset associated with next token
+        for (i in 0..aTerm.len()) {
+            let pT = aTerm[i];
+            if (pT.list.p.ok && pT.list.iPos - pT.iOff < iMinPos) {
+                iMinPos = pT.list.iPos - pT.iOff;
+                iTerm = i;
+            }
+        }
+
+        # All offsets for this column have been gathered.
+        if (iTerm < 0) { break; }
+
+        let pList = aTerm[iTerm].list;
+        if (pList.atEnd()) {
+            pList.p.clear();
+        } else {
+            pList.getDelta();
+        }
+        while (rc == SQLITE_OK && pTok.iPos < iMinPos) { rc = pC.tokNext(pTok); }
+        if (rc == SQLITE_OK) {
+            let args = [PrintfArg.Int(iCol), PrintfArg.Int(iTerm), PrintfArg.Int(pTok.iStart),
+                        PrintfArg.Int(pTok.iEnd - pTok.iStart)];
+            let zOne = fts3Mprintf("%d %d %d %d ", args);
+            pRes.appendRest(zOne, 0);
+        } else if (rc == SQLITE_DONE && pTab.zContentTbl == None) {
+            rc = FTS_CORRUPT_VTAB;
+        }
+    }
+    pC.tokClose();
+    return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
+}
+
+# This type is used while accumulating the data returned by the matchinfo() function.
+# C: struct MatchInfo
+class MatchInfo {
+    pub var pCursor: Fts3Cursor;          # FTS3 Cursor
+    pub var nCol: int = 0;                # Number of columns in table
+    pub var nPhrase: int = 0;             # Number of matchable phrases in query
+    pub var flag: int = 0;
+    pub var aMatchinfo: list[int] = [];   # The whole output
+    pub var iBase: int = 0;               # Where that for the current flag begins in it
+
+    # The statement that has the row of the document totals, once it was needed. C: pSelect in fts3MatchinfoValues
+    pub var pSelect: Option[Vdbe] = None;
+
+    pub new(pCursor: Fts3Cursor) {
+        this.pCursor = pCursor;
+        this.nCol = pCursor.pTab.nColumn;
+    }
+
+    # aMatchinfo[i] = v
+    pub modifier func setInfo(i: int, v: int): void {
+        let j = this.iBase + i;
+        if (j < this.aMatchinfo.len()) { this.aMatchinfo[j] = v & 0xFFFFFFFF; }
+    }
+
+    # aMatchinfo[i] |= v
+    pub modifier func orInfo(i: int, v: int): void {
+        let j = this.iBase + i;
+        if (j < this.aMatchinfo.len()) { this.aMatchinfo[j] = this.aMatchinfo[j] | v; }
+    }
+
+    # The number of integers output by cArg.
+    # C: fts3MatchinfoSize
+    pub func matchinfoSize(cArg: int): int {
+        if (cArg == FTS3_MATCHINFO_NDOC || cArg == FTS3_MATCHINFO_NPHRASE || cArg == FTS3_MATCHINFO_NCOL) { return 1; }
+        if (cArg == FTS3_MATCHINFO_AVGLENGTH || cArg == FTS3_MATCHINFO_LENGTH || cArg == FTS3_MATCHINFO_LCS) {
+            return this.nCol;
+        }
+        if (cArg == FTS3_MATCHINFO_LHITS) { return this.nCol * this.nPhrase; }
+        if (cArg == FTS3_MATCHINFO_LHITS_BM) { return this.nPhrase * ((this.nCol + 31) / 32); }
+        return this.nCol * this.nPhrase * 3;
+    }
+}
+
+# This function is used to count the entries in a column-list (a delta-encoded list of term offsets within a single
+# column of a single row). When this function is called, p should point to the beginning of the first varint in the
+# column-list (the varint that contains the position of the first matching term in the column data). Before returning, p
+# is set to point to the first byte after the last varint in the column-list (either the 0x00 signifying the end of the
+# position-list, or the 0x01 that precedes the column number of the next column in the position-list).
+#
+# The number of elements in the column-list is returned.
+# C: fts3ColumnlistCount
+safe func columnlistCount(p0: Ptr): int {
+    let p = p0;
+    var c = 0;
+    var nEntry = 0;
+
+    # A column-list is terminated by either a 0x01 or 0x00.
+    while (((rd(p.a, p.i) | c) & 0xFE) != 0) {
+        c = rd(p.a, p.i) & 0x80;
+        p.i += 1;
+        if (c == 0) { nEntry += 1; }
+    }
+    return nEntry;
+}
+
+# This function gathers 'y' or 'b' data for a single phrase.
+# C: fts3ExprLHits
+safe func exprLHits(pExpr: Fts3Expr, p0: MatchInfo): int {
+    let p = p0;
+    let nColumn = p.pCursor.pTab.nColumn;
+    let pPhrase = pExpr.pPhrase.unwrap();
+    if (!pPhrase.doclist.pList.ok) { return SQLITE_OK; }
+    let pIter = Ptr();
+    pIter.point(pPhrase.doclist.pList.a, pPhrase.doclist.pList.i);
+    let bHits = p.flag == FTS3_MATCHINFO_LHITS;
+    let iStart = pExpr.iPhrase * (if (bHits) { p.nCol } else { (p.nCol + 31) / 32 });
+    var iCol = 0;
+    while (true) {
+        let nHit = columnlistCount(pIter);
+        if (pPhrase.iColumn >= nColumn || pPhrase.iColumn == iCol) {
+            if (bHits) {
+                p.setInfo(iStart + iCol, nHit);
+            } else if (nHit != 0) {
+                p.orInfo(iStart + (iCol + 1) / 32, 1 << (iCol & 0x1F));
+            }
+        }
+        if (rd(pIter.a, pIter.i) != 0x01) { break; }
+        pIter.i += 1;
+        let r = getVarint32f(pIter.a, pIter.i);
+        pIter.i += r.0;
+        iCol = r.1;
+        if (iCol >= p.nCol) { return FTS_CORRUPT_VTAB; }
+    }
+    return SQLITE_OK;
+}
+
+# Gather the results for matchinfo directives 'y' and 'b'.
+# C: fts3ExprLHitGather
+safe func exprLHitGather(pExpr: Fts3Expr, p: MatchInfo): int {
+    if (pExpr.bEof || pExpr.iDocid != p.pCursor.iPrevId) { return SQLITE_OK; }
+    if (pExpr.pLeft == None) { return exprLHits(pExpr, p); }
+    let rc = exprLHitGather(pExpr.pLeft.unwrap(), p);
+    if (rc != SQLITE_OK) { return rc; }
+    return exprLHitGather(pExpr.pRight.unwrap(), p);
+}
+
+# C: fts3MatchinfoCheck
+safe func matchinfoCheck(pTab: Fts3Table, cArg: int, pzErr0: Fts3ErrMsg): int {
+    let pzErr = pzErr0;
+    if (cArg == FTS3_MATCHINFO_NPHRASE || cArg == FTS3_MATCHINFO_NCOL || (cArg == FTS3_MATCHINFO_NDOC && pTab.bFts4)
+        || (cArg == FTS3_MATCHINFO_AVGLENGTH && pTab.bFts4) || (cArg == FTS3_MATCHINFO_LENGTH && pTab.bHasDocsize)
+        || cArg == FTS3_MATCHINFO_LCS || cArg == FTS3_MATCHINFO_HITS || cArg == FTS3_MATCHINFO_LHITS
+        || cArg == FTS3_MATCHINFO_LHITS_BM) {
+        return SQLITE_OK;
+    }
+
+    # (A char of C is signed.)
+    let args = [PrintfArg.Int(if (cArg >= 0x80) { cArg - 256 } else { cArg })];
+    pzErr.set("unrecognized matchinfo request: %c", args);
+    return SQLITE_ERROR;
+}
+
+# Reads the number of documents from the document totals: (SQLITE_OK or an error code, the number, the row, the offset
+# in it of the lengths of the columns).
+# C: fts3MatchinfoSelectDoctotal
+safe func matchinfoSelectDoctotal(pInfo0: MatchInfo): (int, int, ByteBuf, int) {
+    let pInfo = pInfo0;
+    let aNone = ByteBuf(0);
+    if (pInfo.pSelect == None) {
+        let (rc, pStmt) = selectDoctotal(pInfo.pCursor.pTab);
+        pInfo.pSelect = pStmt;
+        if (rc != SQLITE_OK) { return (rc, 0, aNone, 0); }
+    }
+    let zTotal = columnBlob(pInfo.pSelect.unwrap(), 0);
+    if (zTotal == None) { return (FTS_CORRUPT_VTAB, 0, aNone, 0); }
+    let a = fromList(zTotal.unwrap());
+    let r = getVarintBounded(a, 0, a.d.len());
+    if (r.1 <= 0 || r.0 > a.d.len()) { return (FTS_CORRUPT_VTAB, 0, aNone, 0); }
+    return (SQLITE_OK, r.1, a, r.0);
+}
+
+# An instance of the following structure is used to store state while iterating through a multi-column position-list
+# corresponding to the hits for a single phrase on a single row in order to calculate the values for a matchinfo()
+# FTS3_MATCHINFO_LCS request.
+# C: struct LcsIterator
+class LcsIterator {
+    pub var pExpr: Fts3Expr;              # Pointer to phrase expression
+    pub var iPosOffset: int = 0;          # Tokens count up to end of this phrase
+    pub var pRead: Ptr;                   # Cursor used to iterate through aDoclist
+    pub var iPos: int = 0;                # Current position
+
+    pub new(pExpr: Fts3Expr) {
+        this.pExpr = pExpr;
+        this.pRead = Ptr();
+    }
+
+    # Advance the iterator to the next position. Return true if the iterator is at EOF or if it now points to the start
+    # of the position list for the next column.
+    # C: fts3LcsIteratorAdvance
+    pub safe modifier func advance(): bool {
+        let r = getVarint3(this.pRead.a, this.pRead.i);
+        if (r.1 == 0 || r.1 == 1) {
+            this.pRead.clear();
+            return true;
+        }
+        this.iPos = toInt32(this.iPos + toInt32(r.1 - 2));
+        this.pRead.i += r.0;
+        return false;
+    }
+}
+
+# This function implements the FTS3_MATCHINFO_LCS matchinfo() flag.
+#
+# If the call is successful, the longest-common-substring lengths for each column are written into the first nCol
+# elements of the pInfo.aMatchinfo[] array before returning. SQLITE_OK is returned in this case.
+#
+# Otherwise, if an error occurs, an SQLite error code is returned and the data written to the first nCol elements of
+# pInfo.aMatchinfo[] is undefined.
+# C: fts3MatchinfoLcs
+safe func matchinfoLcs(pCsr: Fts3Cursor, pInfo0: MatchInfo): int {
+    let pInfo = pInfo0;
+
+    # Allocate and populate the array of LcsIterator objects. The array contains one element for each matchable phrase
+    # in the query.
+    let phrases = ExprPhrases(pCsr.pExpr.unwrap());
+    let aExpr = phrases.aExpr;
+    var aIter: list[LcsIterator] = [];
+    var nToken = 0;
+    for (i in 0..aExpr.len()) {
+        let pIter = LcsIterator(aExpr[i]);
+        nToken -= aExpr[i].pPhrase.unwrap().aToken.len();
+        pIter.iPosOffset = nToken;
+        aIter.push(pIter);
+    }
+
+    for (iCol in 0..pInfo.nCol) {
+        var nLcs = 0;                     # LCS value for this column
+        var nLive = 0;                    # Number of iterators in aIter not at EOF
+        for (i in 0..aIter.len()) {
+            let pIt = aIter[i];
+            let rc = evalPhrasePoslist(pCsr, pIt.pExpr, iCol, pIt.pRead);
+            if (rc != SQLITE_OK) { return rc; }
+            if (pIt.pRead.ok) {
+                pIt.iPos = pIt.iPosOffset;
+                pIt.advance();
+                if (!pIt.pRead.ok) { return FTS_CORRUPT_VTAB; }
+                nLive += 1;
+            }
+        }
+
+        while (nLive > 0) {
+            var iAdv = -1;                # The iterator to advance by one position
+            var nThisLcs = 0;             # LCS for the current iterator positions
+            for (i in 0..aIter.len()) {
+                let pIter = aIter[i];
+                if (!pIter.pRead.ok) {
+                    # This iterator is already at EOF for this column.
+                    nThisLcs = 0;
+                } else {
+                    if (iAdv < 0 || pIter.iPos < aIter[iAdv].iPos) { iAdv = i; }
+                    if (nThisLcs == 0 || pIter.iPos == aIter[i - 1].iPos) {
+                        nThisLcs += 1;
+                    } else {
+                        nThisLcs = 1;
+                    }
+                    if (nThisLcs > nLcs) { nLcs = nThisLcs; }
+                }
+            }
+            let pAdv = aIter[iAdv];
+            if (pAdv.advance()) { nLive -= 1; }
+        }
+        pInfo.setInfo(iCol, nLcs);
+    }
+    return SQLITE_OK;
+}
+
+# The average number of tokens in the columns.
+# C: a part of fts3MatchinfoValues
+safe func matchinfoAvglength(pInfo0: MatchInfo): int {
+    let pInfo = pInfo0;
+    let (rc, nDoc, a, iFirst) = matchinfoSelectDoctotal(pInfo);
+    if (rc != SQLITE_OK) { return rc; }
+    var i = iFirst;
+    for (iCol in 0..pInfo.nCol) {
+        let r = getVarint3(a, i);
+        i += r.0;
+        if (i > a.d.len()) { return SQLITE_CORRUPT_VTAB; }
+        pInfo.setInfo(iCol, ((r.1 & 0xFFFFFFFF) + nDoc / 2) / nDoc);
+    }
+    return SQLITE_OK;
+}
+
+# The number of tokens in the columns of the current row.
+# C: a part of fts3MatchinfoValues
+safe func matchinfoLength(pInfo0: MatchInfo): int {
+    let pInfo = pInfo0;
+    let (rc0, pStmt) = selectDocsize(pInfo.pCursor.pTab, pInfo.pCursor.iPrevId);
+    var rc = rc0;
+    if (rc == SQLITE_OK) {
+        var a = ByteBuf(0);
+        match (columnBlob(pStmt.unwrap(), 0)) {
+            Some(z) => { a = fromList(z); }
+            None => {}
+        }
+        var i = 0;
+        var iCol = 0;
+        while (rc == SQLITE_OK && iCol < pInfo.nCol) {
+            let r = getVarintBounded(a, i, a.d.len());
+            i += r.0;
+            if (i > a.d.len()) {
+                rc = SQLITE_CORRUPT_VTAB;
+            } else {
+                pInfo.setInfo(iCol, r.1);
+            }
+            iCol += 1;
+        }
+    }
+    reset(pStmt);
+    return rc;
+}
+
+# The hits of all phrases, in the current row, and if bGlobal is true in the whole table.
+#
+# This function populates pInfo.aMatchinfo[] as follows:
+#
+#   for (iCol in 0..nCol) {
+#     aMatchinfo[3*iPhrase*nCol + 3*iCol + 0] = W;
+#     aMatchinfo[3*iPhrase*nCol + 3*iCol + 1] = X;
+#     aMatchinfo[3*iPhrase*nCol + 3*iCol + 2] = Y;
+#   }
+#
+# where W is the number of matches for phrase iPhrase in column iCol of the current row, and X that in all rows of the
+# table. Y is the number of rows for which column iCol contains at least one instance of phrase iPhrase.
+#
+# If the phrase consists entirely of deferred tokens, then all X and Y values are set to nDoc, where nDoc is the number
+# of documents in the file system. This is done because the full-text index doclist is required to calculate these
+# values properly, and the full-text index doclist is not available for deferred tokens.
+# C: a part of fts3MatchinfoValues, fts3ExprGlobalHitsCb, fts3ExprLocalHitsCb
+safe func matchinfoHits(pCsr: Fts3Cursor, bGlobal: bool, pInfo0: MatchInfo): int {
+    let pInfo = pInfo0;
+    let phrases = ExprPhrases(pCsr.pExpr.unwrap());
+    let aExpr = phrases.aExpr;
+    let nCol = pInfo.nCol;
+    if (bGlobal) {
+        if (pCsr.aDeferred.len() > 0) {
+            let r = matchinfoSelectDoctotal(pInfo);
+            if (r.0 != SQLITE_OK) { return r.0; }
+        }
+        for (i in 0..aExpr.len()) {
+            let rc = evalPhraseStats(pCsr, aExpr[i], edits: pInfo.aMatchinfo, pInfo.iBase + 3 * i * nCol);
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        let r = evalTestDeferred(pCsr);
+        if (r.0 != SQLITE_OK) { return r.0; }
+    }
+    for (i in 0..aExpr.len()) {
+        for (iCol in 0..nCol) {
+            let pList = Ptr();
+            let rc = evalPhrasePoslist(pCsr, aExpr[i], iCol, pList);
+            pInfo.setInfo((i * nCol + iCol) * 3, if (pList.ok) { columnlistCount(pList) } else { 0 });
+
+            # (C, too, does not report this one.)
+            if (rc != SQLITE_OK) { return SQLITE_OK; }
+        }
+    }
+    return SQLITE_OK;
+}
+
+# Populate the buffer pInfo.aMatchinfo[] with an array of integers to be returned by the matchinfo() function. Argument
+# zArg contains the format string passed as the second argument to matchinfo (or the default value "pcx" if no second
+# argument was specified). The format string has already been validated and the pInfo.aMatchinfo[] array is guaranteed
+# to be large enough for the output.
+#
+# If bGlobal is true, then populate all fields of the matchinfo() output. If it is false, then assume that those fields
+# that do not change between rows (i.e. FTS3_MATCHINFO_NPHRASE, NCOL, NDOC, AVGLENGTH and part of HITS) have already
+# been populated.
+# C: fts3MatchinfoValues
+safe func matchinfoValues(pCsr: Fts3Cursor, bGlobal: bool, pInfo0: MatchInfo, zArg: list[uint8]): int {
+    let pInfo = pInfo0;
+    var rc = SQLITE_OK;
+    var i = 0;
+    while (rc == SQLITE_OK && i < zArg.len()) {
+        let c = zArg[i] as int;
+        let nVal = pInfo.matchinfoSize(c);
+        pInfo.flag = c;
+        if (c == FTS3_MATCHINFO_NPHRASE) {
+            if (bGlobal) { pInfo.setInfo(0, pInfo.nPhrase); }
+        } else if (c == FTS3_MATCHINFO_NCOL) {
+            if (bGlobal) { pInfo.setInfo(0, pInfo.nCol); }
+        } else if (c == FTS3_MATCHINFO_NDOC) {
+            if (bGlobal) {
+                let r = matchinfoSelectDoctotal(pInfo);
+                rc = r.0;
+                pInfo.setInfo(0, r.1);
+            }
+        } else if (c == FTS3_MATCHINFO_AVGLENGTH) {
+            if (bGlobal) { rc = matchinfoAvglength(pInfo); }
+        } else if (c == FTS3_MATCHINFO_LENGTH) {
+            rc = matchinfoLength(pInfo);
+        } else if (c == FTS3_MATCHINFO_LCS) {
+            rc = matchinfoLcs(pCsr, pInfo);
+        } else if (c == FTS3_MATCHINFO_LHITS || c == FTS3_MATCHINFO_LHITS_BM) {
+            for (j in 0..nVal) { pInfo.setInfo(j, 0); }
+            rc = exprLHitGather(pCsr.pExpr.unwrap(), pInfo);
+        } else {
+            rc = matchinfoHits(pCsr, bGlobal, pInfo);
+        }
+        pInfo.iBase += nVal;
+        i += 1;
+    }
+    reset(pInfo.pSelect);
+    return rc;
+}
+
+# Give data for the current row. The 'matchinfo' data is an array of 32-bit unsigned integers (C type u32).
+# C: fts3GetMatchinfo
+safe func getMatchinfo(pCtx: Sqlite3Context, pCsr0: Fts3Cursor, zArg: list[uint8]): void {
+    let pCsr = pCsr0;
+    let pTab = pCsr.pTab;
+    let sInfo = MatchInfo(pCsr);
+    var bGlobal = false;                  # Collect 'global' stats as well as local
+
+    # If there is cached matchinfo() data, but the format string for the cache does not match the format string for this
+    # request, discard the cached data.
+    match (pCsr.pMIBuffer) {
+        Some(pBuf) => { if (pBuf.zMatchinfo != zArg) { pCsr.pMIBuffer = None; } }
+        None => {}
+    }
+
+    # If Fts3Cursor.pMIBuffer is NULL, then this is the first time the matchinfo function has been called for this
+    # query. In this case allocate the array used to accumulate the matchinfo data and initialize those elements that
+    # are constant for every row.
+    if (pCsr.pMIBuffer == None) {
+        # Determine the number of phrases in the query
+        let phrases = ExprPhrases(pCsr.pExpr.unwrap());
+        let aExpr = phrases.aExpr;
+        for (i in 0..aExpr.len()) {
+            let pExpr = aExpr[i];
+            pExpr.iPhrase = i;
+        }
+        pCsr.nPhrase = aExpr.len();
+        sInfo.nPhrase = pCsr.nPhrase;
+
+        # Determine the number of integers in the buffer returned by this call.
+        var nMatchinfo = 0;
+        for (i in 0..zArg.len()) {
+            let pzErr = Fts3ErrMsg();
+            if (matchinfoCheck(pTab, zArg[i] as int, pzErr) != SQLITE_OK) {
+                let zErr = pzErr.z.unwrap();
+                resultError(pCtx, Some(fromList(zErr)), 0, zErr.len());
+                return;
+            }
+            nMatchinfo += sInfo.matchinfoSize(zArg[i] as int);
+        }
+
+        # Allocate space for the values that stay the same.
+        let pNew = MatchinfoBuffer(nMatchinfo, zArg);
+        pCsr.pMIBuffer = Some(pNew);
+        pCsr.isMatchinfoNeeded = true;
+        bGlobal = true;
+    }
+
+    let pBuffer = pCsr.pMIBuffer.unwrap();
+    var aOut: list[int] = [];
+    for (i in 0..pBuffer.nElem) { aOut.push(if (pBuffer.bGlobal) { pBuffer.aMatchinfo[i] } else { 0 }); }
+    sInfo.aMatchinfo = aOut;
+    sInfo.nPhrase = pCsr.nPhrase;
+    let rc = matchinfoValues(pCsr, bGlobal, sInfo, zArg);
+    if (bGlobal) {
+        pBuffer.bGlobal = true;
+        pBuffer.aMatchinfo = sInfo.aMatchinfo;
+    }
+    if (rc != SQLITE_OK) {
+        resultErrorCode(pCtx, rc);
+        return;
+    }
+    var zOut: list[uint8] = [];
+    for (i in 0..pBuffer.nElem) {
+        let v = sInfo.aMatchinfo[i];
+        zOut.push((v & 0xFF) as uint8);
+        zOut.push(((v >> 8) & 0xFF) as uint8);
+        zOut.push(((v >> 16) & 0xFF) as uint8);
+        zOut.push(((v >> 24) & 0xFF) as uint8);
+    }
+    resultBlobOf(pCtx, zOut, 0);
+}
+
+# Implementation of matchinfo() function.
+# C: sqlite3Fts3Matchinfo
+pub safe func fts3Matchinfo(pContext: Sqlite3Context, pCsr: Fts3Cursor, zArg: Option[list[uint8]]): void {
+    if (pCsr.pExpr == None) {
+        let zEmpty: list[uint8] = [];
+        resultBlobOf(pContext, zEmpty, 0);
+        return;
+    }
+    var zFormat = textBytes(FTS3_MATCHINFO_DEFAULT);
+    match (zArg) {
+        Some(z) => { zFormat = z; }
+        None => {}
+    }
+    getMatchinfo(pContext, pCsr, zFormat);
+    segmentsClose(pCsr.pTab);
+}

@@ -1,0 +1,741 @@
+@mode(host.native)
+
+# Port of the parts of fts3.c (SQLite 3.46.0) that read, write and merge doclists and position lists.
+#
+# A doclist is, for each document of a term, its docid (the difference to the one before, as a varint) and its position
+# list: for each column with a number above zero POS_COLUMN and that number, then the positions of the term in that
+# column (each the difference to the one before plus 2), and POS_END at the end.
+#
+# The "char **" of C, which a function reads from and moves on, are Ptr objects here. A merge may write into the buffer
+# it reads from, as it does in C.
+
+from sqlite.consts import (SQLITE_OK);
+from sqlite.ext.fts3.fts3int import (Fts3Table, FTS_CORRUPT_VTAB, LARGEST_INT64, POS_COLUMN, POS_END, Ptr, add64,
+                                     getVarint32f, getVarint3, putVarint3, rd, sub64, wr);
+from sqlite.util.bytes import (ByteBuf);
+
+# A Ptr to a[i].
+pub safe func ptrTo(a: ByteBuf, i: int): Ptr {
+    let p = Ptr();
+    p.point(a, i);
+    return p;
+}
+
+# Writes the byte v at pp and moves it on.
+safe func putAt(pp0: Ptr, v: int): void {
+    let pp = pp0;
+    wr(edits: pp.a, pp.i, v);
+    pp.i += 1;
+}
+
+# Writes the varint v at pp and moves it on.
+safe func putVarintAt(pp0: Ptr, v: int): void {
+    let pp = pp0;
+    pp.i += putVarint3(edits: pp.a, pp.i, v);
+}
+
+# Read a single varint from the doclist at pp and advance pp to point to the first byte past the end of the varint: the
+# value of the varint plus iVal.
+# C: fts3GetDeltaVarint
+safe func getDeltaVarint(pp0: Ptr, iVal: int): int {
+    let pp = pp0;
+    let r = getVarint3(pp.a, pp.i);
+    pp.i += r.0;
+    return add64(iVal, r.1);
+}
+
+# When this function is called, a[i] is the first byte following a varint that is part of a doclist (or position-list,
+# or any other list of varints): (the start of that varint, its value).
+#
+# Argument iStart is the first byte of the doclist that the varint is part of.
+# C: fts3GetReverseVarint
+func getReverseVarint(a: ByteBuf, i: int, iStart: int): (int, int) {
+    # Offset p now is at the first byte past the varint we are interested in. So, unless the doclist is corrupt, the
+    # 0x80 bit is clear on character p[-1].
+    var p = i - 2;
+    while (p >= iStart && (rd(a, p) & 0x80) != 0) { p -= 1; }
+    p += 1;
+    let r = getVarint3(a, p);
+    return (p, r.1);
+}
+
+# This function is used to create delta-encoded serialized lists of FTS3 varints. Each call to this function appends a
+# single varint to a list, whose last value before is iPrev.
+# C: fts3PutDeltaVarint
+func putDeltaVarint(pp: Ptr, iPrev: int, iVal: int): void { putVarintAt(pp, sub64(iVal, iPrev)); }
+
+# When this function is called, a[i] is assumed to be the start of a position-list. The value returned is the first byte
+# after the position-list.
+#
+# A position list is list of positions (delta encoded) and columns for a single document record of a doclist. So, in
+# other words, this routine returns the next docid in the doclist, or the first byte past the end of the doclist.
+# C: fts3PoslistCopy(0, ..)
+pub func poslistSkip(a: ByteBuf, i: int): int {
+    # The end of a position list is marked by a zero encoded as an FTS3 varint. A single POS_END (0) byte. Except, if
+    # the 0 byte is preceded by a byte with the 0x80 bit set, then it is not a varint 0, but the tail of some other,
+    # multi-byte, value.
+    #
+    # The following while-loop moves iEnd to the first byte that is not immediately preceded by a byte with the 0x80 bit
+    # set. Then increments iEnd once more so that it is the byte immediately following the last byte in the
+    # position-list.
+    var iEnd = i;
+    var c = 0;
+    while ((rd(a, iEnd) | c) != 0) {
+        c = rd(a, iEnd) & 0x80;
+        iEnd += 1;
+    }
+    return iEnd + 1;                      # Advance past the POS_END terminator byte
+}
+
+# Copies the bytes from pIn up to iEnd to pp and moves both on.
+safe func copyUpTo(pp: Ptr, pIn0: Ptr, iEnd: int): void {
+    let pIn = pIn0;
+    for (i in pIn.i..iEnd) { putAt(pp, rd(pIn.a, i)); }
+    pIn.i = iEnd;
+}
+
+# Copies the position list at pIn to pp, and moves both on to the first byte past it.
+# C: fts3PoslistCopy
+func poslistCopy(pp: Ptr, pIn: Ptr): void { copyUpTo(pp, pIn, poslistSkip(pIn.a, pIn.i)); }
+
+# When this function is called, a[i] is assumed to be the start of a column-list. The value returned is the terminator
+# (POS_COLUMN or POS_END) byte of the column-list.
+#
+# A column-list is list of delta-encoded positions for a single column within a single document within a doclist.
+#
+# The column-list is terminated either by a POS_COLUMN varint (1) or a POS_END varint (0).
+# C: fts3ColumnlistCopy(0, ..)
+pub func columnlistSkip(a: ByteBuf, i: int): int {
+    # A column-list is terminated by either a 0x01 or 0x00 byte that is not part of a multi-byte varint.
+    var iEnd = i;
+    var c = 0;
+    while ((0xFE & (rd(a, iEnd) | c)) != 0) {
+        c = rd(a, iEnd) & 0x80;
+        iEnd += 1;
+    }
+    return iEnd;
+}
+
+# Copies the column list at pIn to pp, without its terminator, and moves both on.
+# C: fts3ColumnlistCopy
+func columnlistCopy(pp: Ptr, pIn: Ptr): void { copyUpTo(pp, pIn, columnlistSkip(pIn.a, pIn.i)); }
+
+# Value used to signify the end of an position-list. This must be as large or larger than any value that might appear on
+# the position-list, even a position list that has been corrupted.
+const POSITION_LIST_END: int = LARGEST_INT64;
+
+# This function is used to help parse position-lists. When this function is called, pp may point to the start of the
+# next varint in the position-list being parsed, or it may point to 1 byte past the end of the position-list (in which
+# case there will be a terminator byte POS_END (0) or (1)).
+#
+# If pp points past the end of the current position-list, return POSITION_LIST_END. Otherwise, read the next varint from
+# pp, return the sum of iPos, the value of the previous position, and the value read, and set pp to point to the next
+# value before returning. Because positions are delta-encoded, the value of the previous position is needed in order to
+# compute the value of the next position.
+# C: fts3ReadNextPos
+safe func readNextPos(pp0: Ptr, iPos: int): int {
+    let pp = pp0;
+    if ((rd(pp.a, pp.i) & 0xFE) == 0) { return POSITION_LIST_END; }
+    let r = getVarint32f(pp.a, pp.i);
+    pp.i += r.0;
+    return add64(iPos, r.1 - 2);
+}
+
+# If parameter iCol is not 0, write an POS_COLUMN (1) byte followed by the value of iCol encoded as a varint to pp. This
+# will start a new column list.
+#
+# Set pp to point to the byte just after the last byte written before returning (do not modify it if iCol==0). Return
+# the total number of bytes written (0 if iCol==0).
+# C: fts3PutColNumber
+func putColNumber(pp: Ptr, iCol: int): int {
+    if (iCol == 0) { return 0; }
+    let i0 = pp.i;
+    putAt(pp, POS_COLUMN);
+    putVarintAt(pp, iCol);
+    return pp.i - i0;
+}
+
+# The column of the list at p: that behind POS_COLUMN, 0x7fffffff at the end of the position list, and 0 before the
+# first column number. -1 is an error.
+# C: a part of fts3PoslistMerge
+func columnAt(p: Ptr): int {
+    let c = rd(p.a, p.i);
+    if (c == POS_COLUMN) {
+        let r = getVarint32f(p.a, p.i + 1);
+        return if (r.1 == 0) { -1 } else { r.1 };
+    }
+    return if (c == POS_END) { 0x7FFFFFFF } else { 0 };
+}
+
+# Compute the union of two position lists. The output written into p contains all positions of both p1 and p2 in sorted
+# order and with any duplicates removed. All pointers are updated appropriately.
+# C: fts3PoslistMerge
+safe func poslistMerge(p: Ptr, pIn1: Ptr, pIn2: Ptr): int {
+    let p1 = pIn1;
+    let p2 = pIn2;
+    while (rd(p1.a, p1.i) != 0 || rd(p2.a, p2.i) != 0) {
+        let iCol1 = columnAt(p1);         # The current column index in p1
+        let iCol2 = columnAt(p2);         # The current column index in p2
+        if (iCol1 < 0 || iCol2 < 0) { return FTS_CORRUPT_VTAB; }
+
+        if (iCol1 == iCol2) {
+            var iPrev = 0;
+            let n = putColNumber(p, iCol1);
+            p1.i += n;
+            p2.i += n;
+
+            # At this point, both p1 and p2 point to the start of column-lists for the same column (the column with
+            # index iCol1 and iCol2). A column-list is a list of non-negative delta-encoded varints, each incremented by
+            # 2 before being stored. Each list is terminated by a POS_END (0) or POS_COLUMN (1). The following block
+            # merges the two lists and writes the results to buffer p. p is left pointing to the byte after the list
+            # written. No terminator (POS_END or POS_COLUMN) is written to the output.
+            var i1 = getDeltaVarint(p1, 0);    # Last position from p1
+            var i2 = getDeltaVarint(p2, 0);    # Last position from p2
+            if (i1 < 2 || i2 < 2) { break; }
+            while (true) {
+                let iMin = if (i1 < i2) { i1 } else { i2 };
+                putDeltaVarint(p, iPrev, iMin);
+                iPrev = iMin - 2;
+                if (i1 == i2) {
+                    i1 = readNextPos(p1, i1);
+                    i2 = readNextPos(p2, i2);
+                } else if (i1 < i2) {
+                    i1 = readNextPos(p1, i1);
+                } else {
+                    i2 = readNextPos(p2, i2);
+                }
+                if (i1 == POSITION_LIST_END && i2 == POSITION_LIST_END) { break; }
+            }
+        } else if (iCol1 < iCol2) {
+            p1.i += putColNumber(p, iCol1);
+            columnlistCopy(p, p1);
+        } else {
+            p2.i += putColNumber(p, iCol2);
+            columnlistCopy(p, p2);
+        }
+    }
+
+    putAt(p, POS_END);
+    p1.i += 1;
+    p2.i += 1;
+    return SQLITE_OK;
+}
+
+# The number of the column that starts behind the POS_COLUMN at p, which moves on to its first position.
+safe func nextColumn(p0: Ptr): int {
+    let p = p0;
+    let r = getVarint32f(p.a, p.i + 1);
+    p.i += 1 + r.0;
+    return r.1;
+}
+
+# This function is used to merge two position lists into one. When it is called, p1 and p2 must both point to position
+# lists. A position-list is the part of a doclist that follows each document id. For example, if a row contains:
+#
+#     'a b c'|'x y z'|'a b b a'
+#
+# Then the position list for this row for token 'b' would consist of:
+#
+#     0x02 0x01 0x02 0x03 0x03 0x00
+#
+# When this function returns, both p1 and p2 are left pointing to the byte following the 0x00 terminator of their
+# respective position lists.
+#
+# If isSaveLeft is false, an entry is added to the output position list for each position in p2 for which there exists
+# one or more positions in p1 so that (pos(p2)>pos(p1) && pos(p2)-pos(p1)<=nToken). i.e. when the p1 token appears
+# before the p2 token, but not more than nToken slots before it.
+#
+# If isExact is true, the p1 token must be exactly nToken slots before the p2 token.
+#
+# e.g. nToken==1 searches for adjacent positions.
+# C: fts3PoslistPhraseMerge
+pub safe func poslistPhraseMerge(pp0: Ptr, nToken: int, isSaveLeft: bool, isExact: bool, pIn1: Ptr, pIn2: Ptr): bool {
+    let p = pp0;
+    let p1 = pIn1;
+    let p2 = pIn2;
+    let iFirst = p.i;
+    var iCol1 = 0;
+    var iCol2 = 0;
+    if (rd(p1.a, p1.i) == POS_COLUMN) { iCol1 = nextColumn(p1); }
+    if (rd(p2.a, p2.i) == POS_COLUMN) { iCol2 = nextColumn(p2); }
+
+    while (true) {
+        if (iCol1 == iCol2) {
+            let iSaveP = p.i;
+            var bSaved = true;            # False once something for this column is written (C: pSave==0)
+            var iPrev = 0;
+            if (iCol1 != 0) {
+                putAt(p, POS_COLUMN);
+                putVarintAt(p, iCol1);
+            }
+
+            var iPos1 = sub64(getDeltaVarint(p1, 0), 2);
+            var iPos2 = sub64(getDeltaVarint(p2, 0), 2);
+            if (iPos1 < 0 || iPos2 < 0) { break; }
+
+            while (true) {
+                let iMax = add64(iPos1, nToken);
+                if (iPos2 == iMax || (!isExact && iPos2 > iPos1 && iPos2 <= iMax)) {
+                    let iSave = if (isSaveLeft) { iPos1 } else { iPos2 };
+                    putDeltaVarint(p, iPrev, add64(iSave, 2));
+                    iPrev = iSave;
+                    bSaved = false;
+                }
+                if ((!isSaveLeft && iPos2 <= iMax) || iPos2 <= iPos1) {
+                    if ((rd(p2.a, p2.i) & 0xFE) == 0) { break; }
+                    iPos2 = sub64(getDeltaVarint(p2, iPos2), 2);
+                } else {
+                    if ((rd(p1.a, p1.i) & 0xFE) == 0) { break; }
+                    iPos1 = sub64(getDeltaVarint(p1, iPos1), 2);
+                }
+            }
+
+            if (bSaved) { p.i = iSaveP; }
+            p1.i = columnlistSkip(p1.a, p1.i);
+            p2.i = columnlistSkip(p2.a, p2.i);
+            if (rd(p1.a, p1.i) == 0 || rd(p2.a, p2.i) == 0) { break; }
+            iCol1 = nextColumn(p1);
+            iCol2 = nextColumn(p2);
+        } else if (iCol1 < iCol2) {
+            # Advance pointer p1 or p2 (whichever corresponds to the smaller of iCol1 and iCol2) so that it points to
+            # either the 0x00 that marks the end of the position list, or the 0x01 that precedes the next column-number
+            # in the position list.
+            p1.i = columnlistSkip(p1.a, p1.i);
+            if (rd(p1.a, p1.i) == 0) { break; }
+            iCol1 = nextColumn(p1);
+        } else {
+            p2.i = columnlistSkip(p2.a, p2.i);
+            if (rd(p2.a, p2.i) == 0) { break; }
+            iCol2 = nextColumn(p2);
+        }
+    }
+
+    p2.i = poslistSkip(p2.a, p2.i);
+    p1.i = poslistSkip(p1.a, p1.i);
+    if (p.i == iFirst) { return false; }
+    putAt(p, 0);
+    return true;
+}
+
+# Merge two position-lists as required by the NEAR operator. The argument position lists correspond to the left and
+# right phrases of an expression like:
+#
+#     "phrase 1" NEAR "phrase number 2"
+#
+# Position list p1 corresponds to the left-hand side of the NEAR expression and p2 to the right. As usual, the indexes
+# in the position lists are the offsets of the last token in each phrase (tokens "1" and "2" in the example above).
+#
+# The output position list - written to pp - is a copy of p2 with those entries that are not sufficiently NEAR entries
+# in p1 removed. aTmp is temporary buffer space.
+# C: fts3PoslistNearMerge
+pub safe func poslistNearMerge(pp: Ptr, aTmp: ByteBuf, nRight: int, nLeft: int, pIn1: Ptr, pIn2: Ptr): bool {
+    let p1 = pIn1;
+    let p2 = pIn2;
+    let iP1 = p1.i;
+    let iP2 = p2.i;
+    let pTmp = ptrTo(aTmp, 0);
+    let b1 = poslistPhraseMerge(pTmp, nRight, false, false, p1, p2);
+    let iTmp2 = pTmp.i;
+    p1.i = iP1;
+    p2.i = iP2;
+    let b2 = poslistPhraseMerge(pTmp, nLeft, true, false, p2, p1);
+    if (b1 && b2) {
+        poslistMerge(pp, ptrTo(aTmp, 0), ptrTo(aTmp, iTmp2));
+    } else if (b1) {
+        poslistCopy(pp, ptrTo(aTmp, 0));
+    } else if (b2) {
+        poslistCopy(pp, ptrTo(aTmp, iTmp2));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+# This function is used to read a single varint from a buffer. Parameter iEnd is 1 byte past the end of the buffer. When
+# this function is called, if pp points to iEnd or greater, then the end of the buffer has been reached. In this case
+# pp is set to NULL and the function returns.
+#
+# If pp does not point to or past iEnd, then a single varint is read from pp. pp is then set to point 1 byte past the
+# end of the read varint.
+#
+# If bDescIdx is false, the value read is added to iVal and the sum returned. If it is true, the value read is
+# subtracted from iVal.
+# C: fts3GetDeltaVarint3
+safe func getDeltaVarint3(pp0: Ptr, iEnd: int, bDescIdx: bool, iVal: int): int {
+    let pp = pp0;
+    if (pp.i >= iEnd) {
+        pp.ok = false;
+        return iVal;
+    }
+    let r = getVarint3(pp.a, pp.i);
+    pp.i += r.0;
+    return if (bDescIdx) { sub64(iVal, r.1) } else { add64(iVal, r.1) };
+}
+
+# A doclist that is being written.
+# C: the arguments pp, piPrev and pbFirst of fts3PutDeltaVarint3
+class DocidWriter {
+    pub var p: Ptr;                       # Output pointer
+    pub var iPrev: int = 0;               # Previous value written to list
+    pub var bFirst: bool = false;         # True after first int written
+
+    pub new(a: ByteBuf) { this.p = ptrTo(a, 0); }
+
+    # This function is used to write a single varint to the buffer.
+    #
+    # If bFirst is false when this function is called, the value written to the buffer is that of parameter iVal.
+    #
+    # If bFirst is true when this function is called, then the value written is either (iVal-iPrev) (if bDescIdx is
+    # false) or (iPrev-iVal) (if bDescIdx is true).
+    # C: fts3PutDeltaVarint3
+    pub modifier func putDocid(bDescIdx: bool, iVal: int): void {
+        let iWrite = if (!bDescIdx || !this.bFirst) { sub64(iVal, this.iPrev) } else { sub64(this.iPrev, iVal) };
+        putVarintAt(this.p, iWrite);
+        this.iPrev = iVal;
+        this.bFirst = true;
+    }
+}
+
+# Compares two docids: less than, equal to or greater than zero if i1 comes before i2, is the same or comes after it in
+# a doclist of that order.
+# C: DOCID_CMP
+pub func docidCmp(bDescDoclist: bool, i1: int, i2: int): int {
+    if (i1 == i2) { return 0; }
+    return if ((i1 > i2) != bDescDoclist) { 1 } else { -1 };
+}
+
+# This function does an "OR" merge of two doclists (output contains all positions contained in either argument doclist).
+# If the docids in the input doclists are sorted in ascending order, parameter bDescDoclist should be false. If they are
+# sorted in descending order, it should be true.
+#
+# If no error occurs, the output doclist is appended to the empty buffer aOut and SQLITE_OK is returned. If an error
+# occurs, an SQLite error code is returned.
+# C: fts3DoclistOrMerge
+pub safe func doclistOrMerge(bDescDoclist: bool, a1: ByteBuf, o1: int, n1: int, a2: ByteBuf, o2: int, n2: int,
+                        aOut: ByteBuf): int {
+    let pEnd1 = o1 + n1;
+    let pEnd2 = o2 + n2;
+    let p1 = ptrTo(a1, o1);
+    let p2 = ptrTo(a2, o2);
+    let w = DocidWriter(aOut);
+    var i1 = getDeltaVarint3(p1, pEnd1, false, 0);
+    var i2 = getDeltaVarint3(p2, pEnd2, false, 0);
+    while (p1.ok || p2.ok) {
+        let iDiff = docidCmp(bDescDoclist, i1, i2);
+        if (p2.ok && p1.ok && iDiff == 0) {
+            w.putDocid(bDescDoclist, i1);
+            let rc = poslistMerge(w.p, p1, p2);
+            if (rc != SQLITE_OK) { return rc; }
+            i1 = getDeltaVarint3(p1, pEnd1, bDescDoclist, i1);
+            i2 = getDeltaVarint3(p2, pEnd2, bDescDoclist, i2);
+        } else if (!p2.ok || (p1.ok && iDiff < 0)) {
+            w.putDocid(bDescDoclist, i1);
+            poslistCopy(w.p, p1);
+            i1 = getDeltaVarint3(p1, pEnd1, bDescDoclist, i1);
+        } else {
+            w.putDocid(bDescDoclist, i2);
+            poslistCopy(w.p, p2);
+            i2 = getDeltaVarint3(p2, pEnd2, bDescDoclist, i2);
+        }
+    }
+    return SQLITE_OK;
+}
+
+# This function does a "phrase" merge of two doclists. In a phrase merge, the output contains a copy of each position
+# from the right-hand input doclist for which there is a position in the left-hand input doclist exactly nDist tokens
+# before it.
+#
+# If the docids in the input doclists are sorted in ascending order, parameter bDescDoclist should be false. If they are
+# sorted in descending order, it should be true.
+#
+# The output is written over the right-hand input doclist, or, if bDescDoclist, where it can be longer than that, to a
+# new buffer: (that buffer, the number of bytes in it).
+# C: fts3DoclistPhraseMerge
+pub safe func doclistPhraseMerge(bDescDoclist: bool, nDist: int, aLeft: ByteBuf, nLeft: int, aRight: ByteBuf,
+                            nRight: int): (ByteBuf, int) {
+    let p1 = ptrTo(aLeft, 0);
+    let p2 = ptrTo(aRight, 0);
+    let aOut = if (bDescDoclist) { ByteBuf(0) } else { aRight };
+    let w = DocidWriter(aOut);
+    var i1 = getDeltaVarint3(p1, nLeft, false, 0);
+    var i2 = getDeltaVarint3(p2, nRight, false, 0);
+    while (p1.ok && p2.ok) {
+        let iDiff = docidCmp(bDescDoclist, i1, i2);
+        if (iDiff == 0) {
+            let iSave = w.p.i;
+            let iPrevSave = w.iPrev;
+            let bFirstOutSave = w.bFirst;
+            w.putDocid(bDescDoclist, i1);
+            if (!poslistPhraseMerge(w.p, nDist, false, true, p1, p2)) {
+                w.p.i = iSave;
+                w.iPrev = iPrevSave;
+                w.bFirst = bFirstOutSave;
+            }
+            i1 = getDeltaVarint3(p1, nLeft, bDescDoclist, i1);
+            i2 = getDeltaVarint3(p2, nRight, bDescDoclist, i2);
+        } else if (iDiff < 0) {
+            p1.i = poslistSkip(p1.a, p1.i);
+            i1 = getDeltaVarint3(p1, nLeft, bDescDoclist, i1);
+        } else {
+            p2.i = poslistSkip(p2.a, p2.i);
+            i2 = getDeltaVarint3(p2, nRight, bDescDoclist, i2);
+        }
+    }
+    return (aOut, w.p.i);
+}
+
+# a[iList, iList+nList) is a position list. This function checks to see if the position list contains any entries for a
+# token in position 0 (of any column). If so, it writes argument iDelta to the output buffer pOut, followed by a
+# position list consisting only of the entries from the list at position 0, and terminated by an 0x00 byte. The value
+# returned is the number of bytes written to pOut (if any).
+# C: sqlite3Fts3FirstFilter
+pub func fts3FirstFilter(iDelta: int, a: ByteBuf, iList: int, nList: int, aOut: ByteBuf, iOut: int): int {
+    let pOut = ptrTo(aOut, iOut);
+    var bWritten = false;                 # True once iDelta has been written
+    var p = iList;
+    let iEnd = iList + nList;
+
+    if (rd(a, p) != 0x01) {
+        if (rd(a, p) == 0x02) {
+            putVarintAt(pOut, iDelta);
+            putAt(pOut, 0x02);
+            bWritten = true;
+        }
+        p = columnlistSkip(a, p);
+    }
+
+    while (p < iEnd) {
+        let r = getVarint3(a, p + 1);
+        p += 1 + r.0;
+        if (rd(a, p) == 0x02) {
+            if (!bWritten) {
+                putVarintAt(pOut, iDelta);
+                bWritten = true;
+            }
+            putAt(pOut, 0x01);
+            putVarintAt(pOut, r.1);
+            putAt(pOut, 0x02);
+        }
+        p = columnlistSkip(a, p);
+    }
+    if (bWritten) { putAt(pOut, 0x00); }
+    return pOut.i - iOut;
+}
+
+# An instance of this class is used to merge together the (potentially large number of) doclists for each term that
+# matches a prefix query. See function termSelectMerge() for details.
+# C: struct TermSelect
+pub class TermSelect {
+    pub var aaOutput: list[Option[ByteBuf]] = [];      # output buffers
+    pub var anOutput: list[int] = [];     # Size each output buffer in bytes
+
+    pub new() {
+        for (i in 0..16) {
+            this.aaOutput.push(None);
+            this.anOutput.push(0);
+        }
+    }
+
+    modifier func setOutput(i: int, a: ByteBuf, n: int): void {
+        this.aaOutput[i] = Some(a);
+        this.anOutput[i] = n;
+    }
+
+    # Merge all doclists in the aaOutput[] array into a single doclist stored in aaOutput[0]. If successful, delete all
+    # other doclists (except the aaOutput[0] one) and return SQLITE_OK.
+    # C: fts3TermSelectFinishMerge
+    pub modifier func finishMerge(p: Fts3Table): int {
+        var aOut: Option[ByteBuf] = None;
+        var nOut = 0;
+
+        # Loop through the doclists in the aaOutput[] array. Merge them all into a single doclist.
+        for (i in 0..this.aaOutput.len()) {
+            match (this.aaOutput[i]) {
+                Some(a) => {
+                    match (aOut) {
+                        Some(aHave) => {
+                            let aNew = ByteBuf(0);
+                            let rc = doclistOrMerge(p.bDescIdx, a, 0, this.anOutput[i], aHave, 0, nOut, aNew);
+                            if (rc != SQLITE_OK) { return rc; }
+                            aOut = Some(aNew);
+                            nOut = aNew.d.len();
+                        }
+                        None => {
+                            aOut = Some(a);
+                            nOut = this.anOutput[i];
+                        }
+                    }
+                    this.aaOutput[i] = None;
+                }
+                None => {}
+            }
+        }
+        this.aaOutput[0] = aOut;
+        this.anOutput[0] = nOut;
+        return SQLITE_OK;
+    }
+
+    # Merge the doclist aDoclist[iDoclist, iDoclist+nDoclist) into this object. The merge is an "OR" merge (see function
+    # doclistOrMerge() for details).
+    #
+    # This function is called with the doclist for each term that matches a queried prefix. It merges all these doclists
+    # into one, the doclist for the specified prefix. Since there can be a very large number of doclists to merge, the
+    # merging is done pair-wise using this object.
+    # C: fts3TermSelectMerge
+    pub modifier func termSelectMerge(p: Fts3Table, aDoclist: ByteBuf, iDoclist: int, nDoclist: int): int {
+        if (this.aaOutput[0] == None) {
+            # If this is the first term selected, copy the doclist to the output buffer.
+            let a = ByteBuf(0);
+            for (i in iDoclist..(iDoclist + nDoclist)) { a.d.push(rd(aDoclist, i) as uint8); }
+            this.setOutput(0, a, nDoclist);
+            return SQLITE_OK;
+        }
+        var aMerge = aDoclist;
+        var iMerge = iDoclist;
+        var nMerge = nDoclist;
+        for (iOut in 0..this.aaOutput.len()) {
+            match (this.aaOutput[iOut]) {
+                Some(a) => {
+                    let aNew = ByteBuf(0);
+                    let rc = doclistOrMerge(p.bDescIdx, aMerge, iMerge, nMerge, a, 0, this.anOutput[iOut], aNew);
+                    if (rc != SQLITE_OK) { return rc; }
+                    this.aaOutput[iOut] = None;
+                    aMerge = aNew;
+                    iMerge = 0;
+                    nMerge = aNew.d.len();
+                    if (iOut + 1 == this.aaOutput.len()) { this.setOutput(iOut, aMerge, nMerge); }
+                }
+                None => {
+                    this.setOutput(iOut, aMerge, nMerge);
+                    break;
+                }
+            }
+        }
+        return SQLITE_OK;
+    }
+}
+
+# This function counts the total number of docids in the doclist stored in buffer aList[], size nList bytes. The doclist
+# contains a position-list following each docid.
+# C: fts3DoclistCountDocids
+pub func doclistCountDocids(aList: ByteBuf, nList: int): int {
+    var nDoc = 0;
+    var p = 0;
+    while (p < nList) {
+        nDoc += 1;
+        while ((rd(aList, p) & 0x80) != 0) { p += 1; }     # Skip docid varint
+        p = poslistSkip(aList, p + 1);    # Skip over position list
+    }
+    return nDoc;
+}
+
+# When called, a[i] must be the byte immediately following the end of a position-list, i.e. a[i-1]==POS_END. This
+# function returns the first byte of the same position list.
+# C: fts3ReversePoslist
+func reversePoslist(a: ByteBuf, iStart: int, i: int): int {
+    var p = i - 2;
+    var c = 0;
+
+    # Skip backwards passed any trailing 0x00 bytes added by NearTrim()
+    while (p > iStart) {
+        c = rd(a, p);
+        p -= 1;
+        if (c != 0) { break; }
+    }
+
+    # Search backwards for a varint with value zero (the end of the previous poslist). This is an 0x00 byte preceded by
+    # some byte that does not have the 0x80 bit set.
+    while (p > iStart && ((rd(a, p) & 0x80) | c) != 0) {
+        c = rd(a, p);
+        p -= 1;
+    }
+
+    # At this point p is that preceding byte without the 0x80 bit set. So to find the start of the poslist, skip forward
+    # 2 bytes then over a varint.
+    #
+    # Normally. The other case is that p==iStart and the poslist to return is the first in the doclist. In this case do
+    # not skip forward 2 bytes. The second part of the if condition (c==0 && i>p+2) is required for cases where the
+    # first byte of a doclist and the doclist is empty. For example, if the first docid is 10, a doclist that begins
+    # with:
+    #
+    #   0x0A 0x00 <next docid delta varint>
+    if (p > iStart || (c == 0 && i > p + 2)) { p += 2; }
+    while ((rd(a, p) & 0x80) != 0) { p += 1; }
+    return p + 1;
+}
+
+# A place in a doclist.
+# C: the arguments ppIter, piDocid, pnList and pbEof of sqlite3Fts3DoclistPrev and sqlite3Fts3DoclistNext
+pub class DoclistIter {
+    pub var i: int = -1;                  # IN/OUT: Iterator offset, -1 for NULL
+    pub var iDocid: int = 0;              # IN/OUT: Docid
+    pub var nList: int = 0;               # OUT: List length
+    pub var bEof: bool = false;           # OUT: End-of-file flag
+
+    pub new(i: int, iDocid: int, nList: int) {
+        this.i = i;
+        this.iDocid = iDocid;
+        this.nList = nList;
+    }
+
+    # This function is used to iterate backwards (from the end to start) through doclists. It is used to iterate through
+    # phrase doclists in reverse and to iterate through pending-terms lists when writing to databases with "order=desc".
+    #
+    # The doclist a[o, o+nDoclist) may be sorted in ascending (parameter bDescIdx==false) or descending (parameter
+    # bDescIdx==true) order of docid. Regardless, this function iterates from the end of the doclist to the beginning.
+    # C: sqlite3Fts3DoclistPrev
+    pub modifier func doclistPrev(bDescIdx: bool, a: ByteBuf, o: int, nDoclist: int): void {
+        if (this.i < 0) {
+            var iDocid = 0;
+            var iNext = o;
+            var p = o;
+            let iEnd = o + nDoclist;
+            var bNeg = false;
+            while (p < iEnd) {
+                let r = getVarint3(a, p);
+                p += r.0;
+                iDocid = if (bNeg) { sub64(iDocid, r.1) } else { add64(iDocid, r.1) };
+                iNext = p;
+                p = poslistSkip(a, p);
+                while (p < iEnd && rd(a, p) == 0) { p += 1; }
+                bNeg = bDescIdx;
+            }
+            this.nList = iEnd - iNext;
+            this.i = iNext;
+            this.iDocid = iDocid;
+        } else {
+            let r = getReverseVarint(a, this.i, o);
+            this.iDocid = if (bDescIdx) { add64(this.iDocid, r.1) } else { sub64(this.iDocid, r.1) };
+            this.i = r.0;
+            if (r.0 == o) {
+                this.bEof = true;
+            } else {
+                this.i = reversePoslist(a, o, r.0);
+                this.nList = r.0 - this.i;
+            }
+        }
+    }
+
+    # Iterate forwards through a doclist.
+    # C: sqlite3Fts3DoclistNext
+    pub modifier func doclistNext(bDescIdx: bool, a: ByteBuf, o: int, nDoclist: int): void {
+        var p = this.i;
+        if (p < 0) {
+            let r = getVarint3(a, o);
+            p = o + r.0;
+            this.iDocid = r.1;
+        } else {
+            let iEnd = o + nDoclist;
+            p = poslistSkip(a, p);
+            while (p < iEnd && rd(a, p) == 0) { p += 1; }
+            if (p >= iEnd) {
+                this.bEof = true;
+            } else {
+                let r = getVarint3(a, p);
+                p += r.0;
+                this.iDocid = if (bDescIdx) { sub64(this.iDocid, r.1) } else { add64(this.iDocid, r.1) };
+            }
+        }
+        this.i = p;
+    }
+}

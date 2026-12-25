@@ -1,0 +1,1286 @@
+@mode(host.native)
+
+# Port of the part of fts3.c (SQLite 3.46.0) that makes the virtual table modules "fts3" and "fts4": CREATE VIRTUAL
+# TABLE and its options, the query plans, and the methods of the tables and of their cursors.
+
+from sqlite.api.connection import (ColumnMetadata, lastInsertRowid, setLastInsertRowid, tableColumnMetadata);
+from sqlite.api.main import (errStr);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, errMsg, prepare);
+from sqlite.compile.vtab import (declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_AUTH, SQLITE_CORRUPT, SQLITE_DONE, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ,
+                           SQLITE_INDEX_CONSTRAINT_GE, SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE,
+                           SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_SCAN_UNIQUE,
+                           SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_VTAB_CONSTRAINT_SUPPORT, SQLITE_VTAB_INNOCUOUS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.fts3.eval import (clearCursor, cursorPrepare, cursorSeek, cursorSeekStmt, evalNext, evalStart);
+from sqlite.ext.fts3.expr import (Fts3ExprOut, exprParse3);
+from sqlite.ext.fts3.fts3int import (FTS3_DOCID_SEARCH, FTS3_FULLSCAN_SEARCH, FTS3_FULLTEXT_SEARCH,
+                                     FTS3_HAVE_DOCID_GE, FTS3_HAVE_DOCID_LE, FTS3_HAVE_LANGID, FTS3_MAX_PENDING_DATA,
+                                     Fts3Cursor, Fts3Index, Fts3Table, LARGEST_INT64, SMALLEST_INT64, fts3DbExec,
+                                     fts3ReadInt);
+from sqlite.ext.fts3.incrmerge import (fts3Incrmerge);
+from sqlite.ext.fts3.merge import (pendingTermsClear, pendingTermsFlush);
+from sqlite.ext.fts3.snippet import (fts3Matchinfo, fts3Offsets, fts3Snippet);
+from sqlite.ext.fts3.stmt import (maxLevel, segmentsClose);
+from sqlite.ext.fts3.tokenizer import (Fts3ErrMsg, Fts3Tokenizer, Fts3TokenizerOut, Fts3Tokenizers, fts3Dequote,
+                                       fts3Mprintf, fts3NextToken, initTokenizer, isIdChar);
+from sqlite.ext.fts3.write import (createStatTable, fts3IntegrityCheck, fts3Optimize, fts3UpdateMethod);
+from sqlite.funcs.args import (resultErrorS, resultTextS);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (fromList, joined, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindValue, columnCount, columnInt, columnInt64, columnName, columnValue, dataCount,
+                                 registerStep, resultError, resultErrorCode, resultErrorNomem, resultInt, resultInt64,
+                                 resultPointer, resultValue, valueInt, valueInt64, valuePointer,
+                                 valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabFuncOut, VtabModule, VtabOut, newVtab);
+from sqlite.vdbe.vdbemem import (MemCell, valueNumericType, valueType);
+
+# The text z formatted with zFmt, appended to it.
+# C: fts3Appendf
+safe func appendf(z: list[uint8], zFmt: string, args: list[PrintfArg]): list[uint8] {
+    let zNew = fts3Mprintf(zFmt, args);
+    return joined(z, zNew);
+}
+
+# Create the backing store tables (%_content, %_segments and %_segdir) required by the FTS3 table passed as the only
+# argument. This is done as part of the vtab create() method.
+#
+# If the p.bHasDocsize boolean is true (indicating that this is an FTS4 table, not an FTS3 table) then also create the
+# %_docsize and %_stat tables required by FTS4.
+# C: fts3CreateTables
+safe func createTables(p: Fts3Table): int {
+    var rc = SQLITE_OK;
+    let zDb = PrintfArg.Text(p.zDb);
+    let zName = PrintfArg.Text(p.zName);
+    let args = [zDb, zName];
+    if (p.zContentTbl == None) {
+        # Create a list of user columns for the content table
+        var zCols = textBytes("docid INTEGER PRIMARY KEY");
+        for (i in 0..p.nColumn) {
+            let args1 = [PrintfArg.Int(i), PrintfArg.Text(p.azColumn[i])];
+            let zNew = appendf(zCols, ", 'c%d%q'", args1);
+            zCols = zNew;
+        }
+        if (p.zLanguageid != None) {
+            let zNew = appendf(zCols, ", langid", []);
+            zCols = zNew;
+        }
+
+        # Create the content table
+        let args2 = [zDb, zName, PrintfArg.Text(zCols)];
+        rc = fts3DbExec(rc, p.db, "CREATE TABLE %Q.'%q_content'(%s)", args2);
+    }
+
+    # Create other tables
+    rc = fts3DbExec(rc, p.db, "CREATE TABLE %Q.'%q_segments'(blockid INTEGER PRIMARY KEY, block BLOB);", args);
+    let zSegdir = "CREATE TABLE %Q.'%q_segdir'(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,"
+        + "end_block INTEGER,root BLOB,PRIMARY KEY(level, idx));";
+    rc = fts3DbExec(rc, p.db, zSegdir, args);
+    if (p.bHasDocsize) {
+        rc = fts3DbExec(rc, p.db, "CREATE TABLE %Q.'%q_docsize'(docid INTEGER PRIMARY KEY, size BLOB);", args);
+    }
+    if (p.bHasStat != 0) { rc = createStatTable(rc, p); }
+    return rc;
+}
+
+# Store the current database page-size in bytes in p.nPgsz.
+# C: fts3DatabasePageSize
+safe func databasePageSize(rc0: int, p0: Fts3Table): int {
+    let p = p0;
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let args = [PrintfArg.Text(p.zDb)];
+    let zSql = fts3Mprintf("PRAGMA %Q.page_size", args);
+    let pOut = PrepareOut();
+    let rc = prepare(p.db, fromList(zSql), 0, zSql.len(), pOut);
+    if (rc == SQLITE_OK) {
+        let pStmt = pOut.pStmt.unwrap();
+        step(pStmt);
+        p.nPgsz = columnInt(pStmt, 0);
+        return finalize(pOut.pStmt);
+    }
+    if (rc == SQLITE_AUTH) {
+        p.nPgsz = 1024;
+        return SQLITE_OK;
+    }
+    return rc;
+}
+
+# Invoke declareVtab() to declare the schema for the FTS3 table passed as the first argument. This is done as part of
+# the connect() and create() methods.
+# C: fts3DeclareVtab
+safe func declareFts3(rc0: int, p: Fts3Table): int {
+    if (rc0 != SQLITE_OK) { return rc0; }
+    vtabConfig(p.db, SQLITE_VTAB_CONSTRAINT_SUPPORT, 1);
+    vtabConfig(p.db, SQLITE_VTAB_INNOCUOUS, 0);
+
+    # Create a list of user columns for the virtual table
+    var zCols: list[uint8] = [];
+    for (i in 0..p.nColumn) {
+        let args = [PrintfArg.Text(p.azColumn[i])];
+        let zNew = appendf(zCols, "%Q, ", args);
+        zCols = zNew;
+    }
+
+    # Create the whole "CREATE TABLE" statement to pass to SQLite
+    var zLanguageid = textBytes("__langid");
+    match (p.zLanguageid) {
+        Some(z) => { zLanguageid = z; }
+        None => {}
+    }
+    let args = [PrintfArg.Text(zCols), PrintfArg.Text(p.zName), PrintfArg.Text(zLanguageid)];
+    let zSql = fts3Mprintf("CREATE TABLE x(%s %Q HIDDEN, docid HIDDEN, %Q HIDDEN)", args);
+    return declareVtab(p.db, zSql);
+}
+
+# "Special" FTS4 arguments are column specifications of the following form:
+#
+#   <key> = <value>
+#
+# There may not be whitespace surrounding the "=" character. The <value> term may be quoted, but the <key> may not.
+#
+# Returned is the length of the key, or -1 if z is not one.
+# C: fts3IsSpecialColumn
+func specialColumnKey(z: list[uint8]): int {
+    for (i in 0..z.len()) {
+        if (z[i] == 0x3D) { return i; }
+    }
+    return -1;
+}
+
+# Return a copy of input string zInput enclosed in double-quotes (") and with all double quote characters escaped. For
+# example:
+#
+#     quoteId("un \"zip\"")   ->    "un \"\"zip\"\""
+# C: fts3QuoteId
+func quoteId(zInput: list[uint8]): list[uint8] {
+    var z: list[uint8] = [0x22];
+    for (i in 0..zInput.len()) {
+        if (zInput[i] == 0x22) { z.push(0x22); }
+        z.push(zInput[i]);
+    }
+    z.push(0x22);
+    return z;
+}
+
+# The name of the SQL function that zFunc is, quoted, or nothing.
+func functionName(zFunc: Option[list[uint8]]): list[uint8] {
+    match (zFunc) {
+        Some(z) => { return quoteId(z); }
+        None => {
+            let zNone: list[uint8] = [];
+            return zNone;
+        }
+    }
+}
+
+# Return a list of comma separated SQL expressions and a FROM clause that could be used in a SELECT statement such as
+# the following:
+#
+#     SELECT <list of expressions> FROM %_content AS x ...
+#
+# to return the docid, followed by each column of text data in order from left to write. If parameter zFunc is not NULL,
+# then instead of being returned directly each column of text data is passed to an SQL function named zFunc first. For
+# example, if zFunc is "unzip" and the table has the three user-defined columns "a", "b", and "c", the following string
+# is returned:
+#
+#     "docid, unzip(x.'a'), unzip(x.'b'), unzip(x.'c') FROM %_content AS x"
+# C: fts3ReadExprList
+safe func readExprList(p: Fts3Table, zFunc: Option[list[uint8]]): list[uint8] {
+    match (p.zContentTbl) {
+        Some(zContent) => {
+            var zRet = textBytes("rowid");
+            for (i in 0..p.nColumn) {
+                let args = [PrintfArg.Text(p.azColumn[i])];
+                let zNew = appendf(zRet, ", x.'%q'", args);
+                zRet = zNew;
+            }
+            match (p.zLanguageid) {
+                Some(zLang) => {
+                    let args = [PrintfArg.Text(zLang)];
+                    let zNew = appendf(zRet, ", x.%Q", args);
+                    zRet = zNew;
+                }
+                None => {}
+            }
+            let args = [PrintfArg.Text(p.zDb), PrintfArg.Text(zContent)];
+            return appendf(zRet, " FROM '%q'.'%q' AS x", args);
+        }
+        None => {
+            let zFunction = functionName(zFunc);
+            var zRet = textBytes("docid");
+            for (i in 0..p.nColumn) {
+                let args = [PrintfArg.Text(zFunction), PrintfArg.Int(i), PrintfArg.Text(p.azColumn[i])];
+                let zNew = appendf(zRet, ",%s(x.'c%d%q')", args);
+                zRet = zNew;
+            }
+            if (p.zLanguageid != None) {
+                let zNew = appendf(zRet, ", x.'langid'", []);
+                zRet = zNew;
+            }
+            let args = [PrintfArg.Text(p.zDb), PrintfArg.Text(p.zName)];
+            return appendf(zRet, " FROM '%q'.'%q_content' AS x", args);
+        }
+    }
+}
+
+# Return a list of N comma separated question marks, where N is the number of columns in the %_content table (one for
+# the docid plus one for each user-defined text column).
+#
+# If argument zFunc is not NULL, then all but the first question mark is preceded by zFunc and an open bracket, and
+# followed by a closed bracket. For example, if zFunc is "zip" and the FTS3 table has three user-defined text columns,
+# the following string is returned:
+#
+#     "?, zip(?), zip(?), zip(?)"
+# C: fts3WriteExprList
+safe func writeExprList(p: Fts3Table, zFunc: Option[list[uint8]]): list[uint8] {
+    let zFunction = functionName(zFunc);
+    let args = [PrintfArg.Text(zFunction)];
+    var zRet = textBytes("?");
+    for (i in 0..p.nColumn) {
+        let zNew = appendf(zRet, ",%s(?)", args);
+        zRet = zNew;
+    }
+    if (p.zLanguageid != None) {
+        let zNew = appendf(zRet, ", ?", []);
+        zRet = zNew;
+    }
+    return zRet;
+}
+
+# The largest number in the "prefix=" FTS4 parameter. One above it is taken for 0.
+const MAX_NPREFIX: int = 10000000;
+
+# This function is called to make the list of Fts3Index objects representing the indexes maintained by the current FTS
+# table. FTS tables always maintain the main "terms" index, but may also maintain one or more "prefix" indexes,
+# depending on the value of the "prefix=" parameter (if any) specified as part of the CREATE VIRTUAL TABLE statement.
+#
+# Argument zParam is the value of the "prefix=" option if one was specified, or NULL otherwise. The list goes to
+# p.aIndex. SQLITE_ERROR is returned if zParam is not a list of numbers.
+# C: fts3PrefixParameter, fts3GobbleInt
+safe func prefixParameter(zParam: Option[list[uint8]]): (int, list[Fts3Index]) {
+    var aIndex: list[Fts3Index] = [];
+    aIndex.push(Fts3Index(0));
+    match (zParam) {
+        Some(z) => {
+            var nMore = 0;                # The number of entries that may still come
+            if (z.len() > 0) {
+                nMore = 1;
+                for (i in 0..z.len()) {
+                    if (z[i] == 0x2C) { nMore += 1; }
+                }
+            }
+            var i = 0;
+            while (nMore > 0) {
+                let (nByte, nInt) = fts3ReadInt(z, i);
+                if (nByte == 0) { return (SQLITE_ERROR, aIndex); }
+
+                # (One that is too large for an int makes nByte -1, so that it is read again and again, as in C, until
+                # there are no more entries.)
+                if (nInt > 0 && nInt <= MAX_NPREFIX) { aIndex.push(Fts3Index(nInt)); }
+                nMore -= 1;
+                i += nByte + 1;
+            }
+        }
+        None => {}
+    }
+    return (SQLITE_OK, aIndex);
+}
+
+# This function is called when initializing an FTS4 table that uses the content=xxx option. It determines the names of
+# the columns of the new FTS4 table: (SQLITE_OK or an error code, the names).
+#
+# The argument zTbl is the value passed to the content=xxx option (i.e. "xxx"). This function queries the database for a
+# table of that name. If the table cannot be found, an error code is returned.
+# C: fts3ContentColumns
+safe func contentColumns(db: Sqlite3, zDb: list[uint8], zTbl: list[uint8],
+                         pzErr0: Fts3ErrMsg): (int, list[list[uint8]]) {
+    let pzErr = pzErr0;
+    var azCol: list[list[uint8]] = [];
+    let args = [PrintfArg.Text(zDb), PrintfArg.Text(zTbl)];
+    let zSql = fts3Mprintf("SELECT * FROM %Q.%Q", args);
+    let pOut = PrepareOut();
+    let rc = prepare(db, fromList(zSql), 0, zSql.len(), pOut);
+    if (rc != SQLITE_OK) {
+        let argsE = [PrintfArg.Text(errMsg(db))];
+        pzErr.set("%s", argsE);
+        return (rc, azCol);
+    }
+    let pStmt = pOut.pStmt.unwrap();
+    for (i in 0..columnCount(pOut.pStmt)) {
+        match (columnName(pStmt, i)) {
+            Some(z) => { azCol.push(z); }
+            None => {}
+        }
+    }
+    finalize(pOut.pStmt);
+    return (SQLITE_OK, azCol);
+}
+
+# The options of an FTS4 table, by the index of their name.
+# C: aFts4Opt
+const AZ_FTS4_OPT: list[string] = [
+    "matchinfo", "prefix", "compress", "uncompress", "order", "content", "languageid", "notindexed",
+];
+const OPT_MATCHINFO: int = 0;
+const OPT_PREFIX: int = 1;
+const OPT_COMPRESS: int = 2;
+const OPT_UNCOMPRESS: int = 3;
+const OPT_ORDER: int = 4;
+const OPT_CONTENT: int = 5;
+const OPT_LANGUAGEID: int = 6;
+const OPT_NOTINDEXED: int = 7;
+
+# What the arguments of CREATE VIRTUAL TABLE say.
+# C: the local variables of fts3InitVtab
+class Fts3Args {
+    pub var pTokenizer: Option[Fts3Tokenizer] = None;      # Tokenizer for this table
+    pub var aCol: list[list[uint8]] = []; # Array of column names
+
+    # The results of parsing supported FTS4 key=value options:
+    pub var bNoDocsize: bool = false;     # True to omit %_docsize table
+    pub var bDescIdx: bool = false;       # True to store descending indexes
+    pub var zPrefix: Option[list[uint8]] = None;           # Prefix parameter value (or NULL)
+    pub var zCompress: Option[list[uint8]] = None;         # compress=? parameter (or NULL)
+    pub var zUncompress: Option[list[uint8]] = None;       # uncompress=? parameter (or NULL)
+    pub var zContent: Option[list[uint8]] = None;          # content=? parameter (or NULL)
+    pub var zLanguageid: Option[list[uint8]] = None;       # languageid=? parameter (or NULL)
+    pub var azNotindexed: list[list[uint8]] = [];          # The set of notindexed= columns
+
+    pub new() {}
+
+    # Destroys the tokenizer.
+    pub modifier func dropTokenizer(): void {
+        match (this.pTokenizer) {
+            Some(pTok) => { pTok.tokDestroy(); }
+            None => {}
+        }
+        this.pTokenizer = None;
+    }
+
+    # Makes the tokenizer that zArg describes.
+    pub safe modifier func makeTokenizer(pHash: Fts3Tokenizers, zArg: list[uint8], pzErr: Fts3ErrMsg): int {
+        let pTok = Fts3TokenizerOut();
+        let rc = initTokenizer(pHash, zArg, pTok, pzErr);
+        if (rc == SQLITE_OK) { this.pTokenizer = pTok.pTok; }
+        return rc;
+    }
+
+    # The option z, whose key has nKey bytes.
+    pub safe modifier func fts4Option(z: list[uint8], nKey: int, pzErr0: Fts3ErrMsg): int {
+        let pzErr = pzErr0;
+        let zPart = partOf(z, nKey + 1, z.len());
+        let zVal = fts3Dequote(zPart);
+        var iOpt = 0;
+        while (iOpt < AZ_FTS4_OPT.len()) {
+            let zOpt = textBytes(AZ_FTS4_OPT[iOpt]);
+            if (nKey == zOpt.len() && strNICmp(z, zOpt, nKey) == 0) { break; }
+            iOpt += 1;
+        }
+        if (iOpt == OPT_MATCHINFO) {
+            this.bNoDocsize = true;
+            if (zVal.len() != 4 || strNICmp(zVal, textBytes("fts3"), 4) != 0) {
+                let args = [PrintfArg.Text(zVal)];
+                pzErr.set("unrecognized matchinfo: %s", args);
+                return SQLITE_ERROR;
+            }
+        } else if (iOpt == OPT_PREFIX) {
+            this.zPrefix = Some(zVal);
+        } else if (iOpt == OPT_COMPRESS) {
+            this.zCompress = Some(zVal);
+        } else if (iOpt == OPT_UNCOMPRESS) {
+            this.zUncompress = Some(zVal);
+        } else if (iOpt == OPT_ORDER) {
+            let bAsc = strICmp(zVal, textBytes("asc")) == 0;
+            this.bDescIdx = strICmp(zVal, textBytes("desc")) == 0;
+            if (!bAsc && !this.bDescIdx) {
+                let args = [PrintfArg.Text(zVal)];
+                pzErr.set("unrecognized order: %s", args);
+                return SQLITE_ERROR;
+            }
+        } else if (iOpt == OPT_CONTENT) {
+            this.zContent = Some(zVal);
+        } else if (iOpt == OPT_LANGUAGEID) {
+            this.zLanguageid = Some(zVal);
+        } else if (iOpt == OPT_NOTINDEXED) {
+            this.azNotindexed.push(zVal);
+        } else {
+            let args = [PrintfArg.Text(z)];
+            pzErr.set("unrecognized parameter: %s", args);
+            return SQLITE_ERROR;
+        }
+        return SQLITE_OK;
+    }
+
+    # Loop through all of the arguments passed by the user to the FTS3/4 module (i.e. all the column names and special
+    # arguments). This loop does the following:
+    #
+    #   + Figures out the columns the FTSX table will have.
+    #
+    #   + If there is a tokenizer specification included in the arguments, initializes the tokenizer.
+    pub safe modifier func parseArgs(db: Sqlite3, pHash: Fts3Tokenizers, azArg: list[list[uint8]], isFts4: bool,
+                                     pzErr: Fts3ErrMsg): int {
+        let zTokenize = textBytes("tokenize");
+        for (i in 3..azArg.len()) {
+            let z = azArg[i];
+            var rc = SQLITE_OK;
+            let nKey = if (isFts4) { specialColumnKey(z) } else { -1 };
+            if (this.pTokenizer == None && z.len() > 8 && strNICmp(z, zTokenize, 8) == 0 && !isIdChar(z[8] as int)) {
+                # This is a tokenizer specification
+                let zSpec = partOf(z, 9, z.len());
+                rc = this.makeTokenizer(pHash, zSpec, pzErr);
+            } else if (nKey >= 0) {
+                # It is an FTS4 special argument.
+                rc = this.fts4Option(z, nKey, pzErr);
+            } else {
+                # Otherwise, the argument is a column name.
+                this.aCol.push(z);
+            }
+            if (rc != SQLITE_OK) { return rc; }
+        }
+
+        # If a content=xxx option was specified, the following:
+        #
+        #   1. Ignore any compress= and uncompress= options.
+        #
+        #   2. If no column names were specified as part of the CREATE VIRTUAL TABLE statement, use all columns from the
+        #      content table.
+        if (this.zContent != None) {
+            this.zCompress = None;
+            this.zUncompress = None;
+            if (this.aCol.len() == 0) {
+                let zTbl = this.zContent.unwrap();
+                let (rc, azCol) = contentColumns(db, azArg[1], zTbl, pzErr);
+                if (rc != SQLITE_OK) { return rc; }
+
+                # If a languageid= option was specified, remove the language id column from the aCol[] array.
+                var bRemoved = this.zLanguageid == None;
+                for (i in 0..azCol.len()) {
+                    if (!bRemoved && strICmp(this.zLanguageid.unwrap(), azCol[i]) == 0) {
+                        bRemoved = true;
+                    } else {
+                        this.aCol.push(azCol[i]);
+                    }
+                }
+            }
+        }
+        if (this.aCol.len() == 0) { this.aCol.push(textBytes("content")); }
+        if (this.pTokenizer == None) { return this.makeTokenizer(pHash, textBytes("simple"), pzErr); }
+        return SQLITE_OK;
+    }
+}
+
+# Fills the arrays of column names, and of the columns that are not indexed.
+# C: a part of fts3InitVtab
+safe func setColumns(p0: Fts3Table, a: Fts3Args, pzErr0: Fts3ErrMsg): int {
+    let p = p0;
+    let pzErr = pzErr0;
+    p.nColumn = a.aCol.len();
+    for (iCol in 0..p.nColumn) {
+        let zCol = a.aCol[iCol];
+        let r = fts3NextToken(zCol, 0);
+        let zTok = if (r.0 >= 0) { partOf(zCol, r.0, r.0 + r.1) } else { [] };
+        let zName = fts3Dequote(zTok);
+        p.azColumn.push(zName);
+        p.abNotindexed.push(false);
+    }
+
+    # (A name belongs to the first column that has it, also one that is given twice.)
+    var rc = SQLITE_OK;
+    for (i in 0..a.azNotindexed.len()) {
+        var iCol = 0;
+        while (iCol < p.nColumn && strICmp(p.azColumn[iCol], a.azNotindexed[i]) != 0) { iCol += 1; }
+        if (iCol < p.nColumn) {
+            p.abNotindexed[iCol] = true;
+        } else {
+            let args = [PrintfArg.Text(a.azNotindexed[i])];
+            pzErr.set("no such column: %s", args);
+            rc = SQLITE_ERROR;
+        }
+    }
+    return rc;
+}
+
+# This function is the implementation of both the connect and create methods of the FTS3 virtual table.
+#
+# The azArg[] array contains the following:
+#
+#   azArg[0]   -> module name  ("fts3" or "fts4")
+#   azArg[1]   -> database name
+#   azArg[2]   -> table name
+#   azArg[...] -> "column name" and other module argument fields.
+# C: fts3InitVtab
+safe func initVtab3(bCreate: bool, db: Sqlite3, pHash: Fts3Tokenizers, azArg: list[list[uint8]], pOut0: VtabOut,
+                    pzErr0: Fts3ErrMsg): int {
+    let pOut = pOut0;
+    let pzErr = pzErr0;
+    let isFts4 = azArg[0].len() > 3 && azArg[0][3] == 0x34;    # True for FTS4, false for FTS3
+    let a = Fts3Args();
+    let rcA = a.parseArgs(db, pHash, azArg, isFts4, pzErr);
+    if (rcA != SQLITE_OK) {
+        a.dropTokenizer();
+        return rcA;
+    }
+    let (rcP, aIndex) = prefixParameter(a.zPrefix);
+    if (rcP != SQLITE_OK) {
+        let args = [PrintfArg.Text(a.zPrefix.unwrap())];
+        pzErr.set("error parsing prefix parameter: %s", args);
+        a.dropTokenizer();
+        return rcP;
+    }
+
+    # Allocate and populate the Fts3Table structure.
+    let p = Fts3Table(db, a.pTokenizer.unwrap());
+    p.nMaxPendingData = FTS3_MAX_PENDING_DATA;
+    p.bHasDocsize = isFts4 && !a.bNoDocsize;
+    p.bHasStat = if (isFts4) { 1 } else { 0 };
+    p.bFts4 = isFts4;
+    p.bDescIdx = a.bDescIdx;
+    p.nAutoincrmerge = 0xff;              # 0xff means setting unknown
+    p.zContentTbl = a.zContent;
+    p.zLanguageid = a.zLanguageid;
+    p.aIndex = aIndex;
+    p.zName = azArg[2];
+    p.zDb = azArg[1];
+    var rc = setColumns(p, a, pzErr);
+    if (rc == SQLITE_OK && (a.zCompress == None) != (a.zUncompress == None)) {
+        let zMiss = if (a.zCompress == None) { "compress" } else { "uncompress" };
+        rc = SQLITE_ERROR;
+        let args = [PrintfArg.Text(textBytes(zMiss))];
+        pzErr.set("missing %s parameter in fts4 constructor", args);
+    }
+    if (rc == SQLITE_OK) {
+        p.zReadExprlist = readExprList(p, a.zUncompress);
+        p.zWriteExprlist = writeExprList(p, a.zCompress);
+
+        # If this is a create call, create the underlying tables in the database. TODO: For connect(), it could verify
+        # that said tables exist.
+        if (bCreate) { rc = createTables(p); }
+
+        # Check to see if a legacy fts3 table has been "upgraded" by the addition of a %_stat table so that it can use
+        # incremental merge.
+        if (!isFts4 && !bCreate) { p.bHasStat = 2; }
+
+        # Figure out the page-size for the database. This is required in order to estimate the cost of loading large
+        # doclists from the database.
+        rc = databasePageSize(rc, p);
+        p.nNodeSize = p.nPgsz - 35;
+
+        # Declare the table schema to SQLite.
+        rc = declareFts3(rc, p);
+    }
+    if (rc != SQLITE_OK) {
+        tableFree(p);
+    } else {
+        pOut.pVtab = Some(newVtab(Fts3VtabTable(p)));
+    }
+    return rc;
+}
+
+# Frees what the table holds.
+# C: fts3DisconnectMethod
+safe func tableFree(p0: Fts3Table): void {
+    let p = p0;
+    finalize(p.pSeekStmt);
+    p.pSeekStmt = None;
+    for (i in 0..p.aStmt.len()) {
+        finalize(p.aStmt[i]);
+        p.aStmt[i] = None;
+    }
+    p.zSegmentsTbl = None;
+
+    # Invoke the tokenizer destructor to free the tokenizer.
+    let pTokenizer = p.pTokenizer;
+    pTokenizer.tokDestroy();
+}
+
+# If it is currently unknown whether or not the FTS table has an %_stat table (if p.bHasStat==2), attempt to determine
+# this (set p.bHasStat to 0 or 1).
+# C: fts3SetHasStat
+safe func setHasStat(p0: Fts3Table): void {
+    let p = p0;
+    if (p.bHasStat != 2) { return; }
+    let args = [PrintfArg.Text(p.zName)];
+    let zTbl = fts3Mprintf("%s_stat", args);
+    let zDb = Some(p.zDb);
+    let res = tableColumnMetadata(p.db, zDb, zTbl, None, ColumnMetadata());
+    p.bHasStat = if (res == SQLITE_OK) { 1 } else { 0 };
+}
+
+# A table of the modules fts3 and fts4.
+class Fts3VtabTable : VtabBase {
+    var p: Fts3Table;
+
+    pub new(p: Fts3Table) {
+        super();
+        this.p = p;
+    }
+
+    # Implementation of the bestIndex method for FTS3 tables. There are three possible strategies, in order of
+    # preference:
+    #
+    #   1. Direct lookup by rowid or docid.
+    #   2. Full-text search using a MATCH operator on a non-docid column.
+    #   3. Linear scan of %_content table.
+    # C: fts3BestIndexMethod
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pI0: IndexInfo): int {
+        let pInfo = pI0;
+        let p = this.p;
+        var iCons = -1;                   # Index of constraint to use
+        var iLangidCons = -1;             # Index of langid=x constraint, if present
+        var iDocidGe = -1;                # Index of docid>=x constraint, if present
+        var iDocidLe = -1;                # Index of docid<=x constraint, if present
+        if (p.bLock != 0) { return SQLITE_ERROR; }
+
+        # By default use a full table scan. This is an expensive option, so search through the constraints to see if a
+        # more efficient strategy is possible.
+        pInfo.idxNum = FTS3_FULLSCAN_SEARCH;
+        pInfo.estimatedCost = 5000000.0;
+        for (i in 0..pInfo.aConstraint.len()) {
+            let pCons = pInfo.aConstraint[i];
+            if (!pCons.usable) {
+                if (pCons.op == SQLITE_INDEX_CONSTRAINT_MATCH) {
+                    # There exists an unusable MATCH constraint. This means that if the planner does elect to use the
+                    # results of this call as part of the overall query plan the user will see an "unable to use
+                    # function MATCH in the requested context" error. To discourage this, return a very high cost here.
+                    pInfo.idxNum = FTS3_FULLSCAN_SEARCH;
+                    pInfo.estimatedCost = 1e50;
+                    pInfo.estimatedRows = 1 << 50;
+                    return SQLITE_OK;
+                }
+                continue;
+            }
+            let bDocid = pCons.iColumn < 0 || pCons.iColumn == p.nColumn + 1;     # True if this constraint is on docid
+
+            # A direct lookup on the rowid or docid column. Assign a cost of 1.0.
+            if (iCons < 0 && pCons.op == SQLITE_INDEX_CONSTRAINT_EQ && bDocid) {
+                pInfo.idxNum = FTS3_DOCID_SEARCH;
+                pInfo.estimatedCost = 1.0;
+                iCons = i;
+            }
+
+            # A MATCH constraint. Use a full-text search.
+            #
+            # If there is more than one MATCH constraint available, use the first one encountered. If there is both a
+            # MATCH constraint and a direct rowid/docid lookup, prefer the MATCH strategy. This is done even though the
+            # rowid/docid lookup is faster than a MATCH query, selecting it would lead to an "unable to use function
+            # MATCH in the requested context" error.
+            if (pCons.op == SQLITE_INDEX_CONSTRAINT_MATCH && pCons.iColumn >= 0 && pCons.iColumn <= p.nColumn) {
+                pInfo.idxNum = FTS3_FULLTEXT_SEARCH + pCons.iColumn;
+                pInfo.estimatedCost = 2.0;
+                iCons = i;
+            }
+
+            # Equality constraint on the langid column
+            if (pCons.op == SQLITE_INDEX_CONSTRAINT_EQ && pCons.iColumn == p.nColumn + 2) { iLangidCons = i; }
+
+            if (bDocid) {
+                if (pCons.op == SQLITE_INDEX_CONSTRAINT_GE || pCons.op == SQLITE_INDEX_CONSTRAINT_GT) { iDocidGe = i; }
+                if (pCons.op == SQLITE_INDEX_CONSTRAINT_LE || pCons.op == SQLITE_INDEX_CONSTRAINT_LT) { iDocidLe = i; }
+            }
+        }
+
+        # If using a docid=? or rowid=? strategy, set the UNIQUE flag.
+        if (pInfo.idxNum == FTS3_DOCID_SEARCH) { pInfo.idxFlags = pInfo.idxFlags | SQLITE_INDEX_SCAN_UNIQUE; }
+
+        var iIdx = 1;
+        if (iCons >= 0) {
+            let pUse = pInfo.aConstraintUsage[iCons];
+            pUse.argvIndex = iIdx;
+            pUse.omit = true;
+            iIdx += 1;
+        }
+        if (iLangidCons >= 0) {
+            let pUse = pInfo.aConstraintUsage[iLangidCons];
+            pInfo.idxNum = pInfo.idxNum | FTS3_HAVE_LANGID;
+            pUse.argvIndex = iIdx;
+            iIdx += 1;
+        }
+        if (iDocidGe >= 0) {
+            let pUse = pInfo.aConstraintUsage[iDocidGe];
+            pInfo.idxNum = pInfo.idxNum | FTS3_HAVE_DOCID_GE;
+            pUse.argvIndex = iIdx;
+            iIdx += 1;
+        }
+        if (iDocidLe >= 0) {
+            let pUse = pInfo.aConstraintUsage[iDocidLe];
+            pInfo.idxNum = pInfo.idxNum | FTS3_HAVE_DOCID_LE;
+            pUse.argvIndex = iIdx;
+        }
+
+        # Regardless of the strategy selected, FTS can deliver rows in rowid (or docid) order. Both ascending and
+        # descending are possible.
+        if (pInfo.aOrderBy.len() == 1) {
+            let pOrder = pInfo.aOrderBy[0];
+            if (pOrder.iColumn < 0 || pOrder.iColumn == p.nColumn + 1) {
+                let zOrder = textBytes(if (pOrder.desc) { "DESC" } else { "ASC" });
+                pInfo.idxStr = Some(zOrder);
+                pInfo.orderByConsumed = true;
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        tableFree(this.p);
+        return SQLITE_OK;
+    }
+
+    # C: fts3DestroyMethod
+    pub override safe modifier func destroy(pVtab: Sqlite3Vtab): int {
+        let p = this.p;
+        let zDb = PrintfArg.Text(p.zDb);
+        let zName = PrintfArg.Text(p.zName);
+
+        # Drop the shadow tables
+        let zKeep = PrintfArg.Text(textBytes(if (p.zContentTbl != None) { "--" } else { "" }));
+        let args = [zDb, zName, zDb, zName, zDb, zName, zDb, zName, zKeep, zDb, zName];
+        let zSql = "DROP TABLE IF EXISTS %Q.'%q_segments';DROP TABLE IF EXISTS %Q.'%q_segdir';"
+            + "DROP TABLE IF EXISTS %Q.'%q_docsize';DROP TABLE IF EXISTS %Q.'%q_stat';"
+            + "%s DROP TABLE IF EXISTS %Q.'%q_content';";
+        let rc = fts3DbExec(SQLITE_OK, p.db, zSql, args);
+
+        # If everything has worked, free the memory associated with the Fts3Table structure and return SQLITE_OK.
+        # Otherwise, return an SQLite error code.
+        if (rc == SQLITE_OK) { tableFree(p); }
+        return rc;
+    }
+
+    # C: fts3OpenMethod
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pO0: VtabCursorOut): int {
+        let pOut = pO0;
+        let pCsr = Fts3Cursor(this.p);
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, Fts3CursorMethods(pCsr)));
+        return SQLITE_OK;
+    }
+
+    # This function is the implementation of the update callback used by FTS3 virtual tables. It is invoked by SQLite
+    # each time a row is to be inserted, updated or deleted.
+    # C: fts3UpdateMethod
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nArg: int, argv: list[MemCell], pRowid: IntOut): int {
+        return fts3UpdateMethod(this.p, nArg, argv, pRowid);
+    }
+
+    # Implementation of begin() method.
+    # C: fts3BeginMethod
+    pub override safe modifier func begin(pVtab: Sqlite3Vtab): int {
+        let p = this.p;
+        p.nLeafAdd = 0;
+        setHasStat(p);
+        return SQLITE_OK;
+    }
+
+    # Implementation of sync() method. Flush the contents of the pending-terms hash-table to the database.
+    # C: fts3SyncMethod
+    pub override safe modifier func sync(pVtab: Sqlite3Vtab): int {
+        # Following an incremental-merge operation, assuming that the input segments are not completely consumed (the
+        # usual case), they are updated in place to remove the entries that have already been merged. This involves
+        # updating the leaf block that contains the smallest unmerged entry and each block (if any) between the leaf and
+        # the root node. So if the height of the input segment b-trees is N, and input segments are merged eight at a
+        # time, updating the input segments at the end of an incremental-merge requires writing (8*(1+N)) blocks. N is
+        # usually small - often between 0 and 2. So the overhead of the incremental merge is somewhere between 8 and 24
+        # blocks. To avoid this overhead dwarfing the actual productive work accomplished, the incremental merge is only
+        # attempted if it will write at least 64 leaf blocks. Hence nMinMerge.
+        #
+        # Of course, updating the input segments also involves deleting a bunch of blocks from the segments table. But
+        # this is not considered overhead as it would also be required by a crisis-merge that used the same input
+        # segments.
+        let nMinMerge = 64;               # Minimum amount of incr-merge work to do
+        let p = this.p;
+        let iLastRowid = lastInsertRowid(p.db);
+        var rc = pendingTermsFlush(p);
+        if (rc == SQLITE_OK && p.nLeafAdd > nMinMerge / 16 && p.nAutoincrmerge != 0 && p.nAutoincrmerge != 0xff) {
+            let r = maxLevel(p);          # Maximum relative level value in db
+            rc = r.0;
+            var A = p.nLeafAdd * r.1;     # Incr-merge parameter A
+            A += A / 2;
+            if (A > nMinMerge) { rc = fts3Incrmerge(p, A, p.nAutoincrmerge); }
+        }
+        segmentsClose(p);
+        setLastInsertRowid(p.db, iLastRowid);
+        return rc;
+    }
+
+    # Implementation of commit() method. This is a no-op. The contents of the pending-terms hash-table have already been
+    # flushed into the database by sync().
+    # C: fts3CommitMethod
+    pub override safe modifier func commit(pVtab: Sqlite3Vtab): int { return SQLITE_OK; }
+
+    # Implementation of rollback(). Discard the contents of the pending-terms hash-table. Any changes made to the
+    # database are reverted by SQLite.
+    # C: fts3RollbackMethod
+    pub override safe modifier func rollback(pVtab: Sqlite3Vtab): int {
+        pendingTermsClear(this.p);
+        return SQLITE_OK;
+    }
+
+    # This routine implements the findFunction method for the FTS3 virtual table.
+    # C: fts3FindFunctionMethod
+    pub override safe modifier func findFunction(pVtab: Sqlite3Vtab, nArg: int, zName: list[uint8],
+                                                 pO0: VtabFuncOut): int {
+        let pOut = pO0;
+        for (i in 0..AZ_OVERLOAD.len()) {
+            if (textBytes(AZ_OVERLOAD[i]) == zName) {
+                pOut.xFunc = overloadImpl(AZ_OVERLOAD[i]);
+                return 1;
+            }
+        }
+
+        # No function of the specified name was found. Return 0.
+        return 0;
+    }
+
+    # Implementation of FTS3 rename method. Rename an fts3 table.
+    # C: fts3RenameMethod
+    pub override safe modifier func rename(pVtab: Sqlite3Vtab, zNew: list[uint8]): int {
+        let p = this.p;
+
+        # At this point it must be known if the %_stat table exists or not. So bHasStat may not be 2.
+        setHasStat(p);
+
+        # As it happens, the pending terms table is always empty here. This is because an "ALTER TABLE RENAME TABLE"
+        # statement inside a transaction always opens a savepoint transaction. And the savepoint() method flushes the
+        # pending terms table. But leave the (no-op) call to pendingTermsFlush() in in case that changes.
+        var rc = pendingTermsFlush(p);
+        p.bIgnoreSavepoint = true;
+        let args = [PrintfArg.Text(p.zDb), PrintfArg.Text(p.zName), PrintfArg.Text(zNew)];
+        if (p.zContentTbl == None) {
+            rc = fts3DbExec(rc, p.db, "ALTER TABLE %Q.'%q_content'  RENAME TO '%q_content';", args);
+        }
+        if (p.bHasDocsize) {
+            rc = fts3DbExec(rc, p.db, "ALTER TABLE %Q.'%q_docsize'  RENAME TO '%q_docsize';", args);
+        }
+        if (p.bHasStat != 0) {
+            rc = fts3DbExec(rc, p.db, "ALTER TABLE %Q.'%q_stat'  RENAME TO '%q_stat';", args);
+        }
+        rc = fts3DbExec(rc, p.db, "ALTER TABLE %Q.'%q_segments' RENAME TO '%q_segments';", args);
+        rc = fts3DbExec(rc, p.db, "ALTER TABLE %Q.'%q_segdir'   RENAME TO '%q_segdir';", args);
+        p.bIgnoreSavepoint = false;
+        return rc;
+    }
+
+    # The savepoint() method.
+    #
+    # Flush the contents of the pending-terms table to disk.
+    # C: fts3SavepointMethod
+    pub override safe modifier func savepoint(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        let p = this.p;
+        if (p.bIgnoreSavepoint) { return SQLITE_OK; }
+        if (p.aIndex[0].hPending.count() > 0) {
+            let zName = PrintfArg.Text(p.zName);
+            let args = [PrintfArg.Text(p.zDb), zName, zName];
+            p.bIgnoreSavepoint = true;
+            let rc = fts3DbExec(SQLITE_OK, p.db, "INSERT INTO %Q.%Q(%Q) VALUES('flush')", args);
+            p.bIgnoreSavepoint = false;
+            if (rc != SQLITE_OK) { return rc; }
+        }
+        p.iSavepoint = iSavepoint + 1;
+        return SQLITE_OK;
+    }
+
+    # The release() method.
+    #
+    # This is a no-op.
+    # C: fts3ReleaseMethod
+    pub override safe modifier func release(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        let p = this.p;
+        p.iSavepoint = iSavepoint;
+        return SQLITE_OK;
+    }
+
+    # The rollbackTo() method.
+    #
+    # Discard the contents of the pending terms table.
+    # C: fts3RollbackToMethod
+    pub override safe modifier func rollbackTo(pVtab: Sqlite3Vtab, iSavepoint: int): int {
+        if (iSavepoint + 1 <= this.p.iSavepoint) { pendingTermsClear(this.p); }
+        return SQLITE_OK;
+    }
+
+    # Implementation of the integrity() method on the FTS3/FTS4 virtual table.
+    # C: fts3IntegrityMethod
+    pub override safe modifier func integrity(pVtab: Sqlite3Vtab, zSchema: list[uint8], zTabname: list[uint8],
+                                              isQuick: int, pO0: VtabOut): int {
+        let pOut = pO0;
+        let p = this.p;
+        let nVersion = PrintfArg.Int(if (p.bFts4) { 4 } else { 3 });
+        let r = fts3IntegrityCheck(p);
+        var rc = r.0;
+        if (rc == SQLITE_ERROR || (rc & 0xFF) == SQLITE_CORRUPT) {
+            let args = [nVersion, PrintfArg.Text(zSchema), PrintfArg.Text(zTabname),
+                        PrintfArg.Text(textBytes(errStr(rc)))];
+            let zMsg = fts3Mprintf("unable to validate the inverted index for FTS%d table %s.%s: %s", args);
+            pOut.zErr = Some(zMsg);
+            rc = SQLITE_OK;
+        } else if (rc == SQLITE_OK && !r.1) {
+            let args = [nVersion, PrintfArg.Text(zSchema), PrintfArg.Text(zTabname)];
+            let zMsg = fts3Mprintf("malformed inverted index for FTS%d table %s.%s", args);
+            pOut.zErr = Some(zMsg);
+        }
+        segmentsClose(p);
+        return rc;
+    }
+}
+
+# If the numeric type of argument pVal is "integer", then return it converted to a 64-bit signed integer. Otherwise,
+# return the second parameter, iDefault.
+# C: fts3DocidRange
+safe func docidRange(pVal0: MemCell, iDefault: int): int {
+    let pVal = pVal0;
+    return if (valueNumericType(edits: pVal) == SQLITE_INTEGER) { valueInt64(pVal) } else { iDefault };
+}
+
+# The methods of a cursor.
+class Fts3CursorMethods implements VtabCursorMethods {
+    var pCsr: Fts3Cursor;
+
+    pub new(pCsr: Fts3Cursor) { this.pCsr = pCsr; }
+
+    # Close the cursor.  For additional information see the documentation on the xClose method of the virtual table
+    # interface.
+    # C: fts3CloseMethod
+    pub safe modifier func close(pCursor: Sqlite3VtabCursor): int {
+        clearCursor(this.pCsr);
+        return SQLITE_OK;
+    }
+
+    # This is the filter interface for the virtual table.  See the virtual table xFilter method documentation for
+    # additional information.
+    #
+    # If idxNum==FTS3_FULLSCAN_SEARCH then do a full table scan against the %_content table.
+    #
+    # If idxNum==FTS3_DOCID_SEARCH then do a docid lookup for a single entry in the %_content table.
+    #
+    # If idxNum>=FTS3_FULLTEXT_SEARCH then use the full text index.  The column on the left-hand side of the MATCH
+    # operator is column number idxNum-FTS3_FULLTEXT_SEARCH, 0 indexed.  apVal[0] is the right-hand side of the MATCH
+    # operator.
+    # C: fts3FilterMethod
+    pub safe modifier func filter(pC0: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], nVal: int,
+                                  apVal: list[MemCell]): int {
+        let pCursor = pC0;
+        let pCsr = this.pCsr;
+        let p = pCsr.pTab;
+        if (p.bLock != 0) { return SQLITE_ERROR; }
+        let eSearch = idxNum & 0x0000FFFF;
+
+        # Collect arguments into local variables
+        var iIdx = if (eSearch != FTS3_FULLSCAN_SEARCH) { 1 } else { 0 };
+        var iLangid = -1;                 # The "langid = ?" constraint, if any
+        var iMinDocid = SMALLEST_INT64;   # The "docid >= ?" constraint, if any
+        var iMaxDocid = LARGEST_INT64;    # The "docid <= ?" constraint, if any
+        if ((idxNum & FTS3_HAVE_LANGID) != 0) {
+            iLangid = iIdx;
+            iIdx += 1;
+        }
+        if ((idxNum & FTS3_HAVE_DOCID_GE) != 0) {
+            iMinDocid = docidRange(apVal[iIdx], SMALLEST_INT64);
+            iIdx += 1;
+        }
+        if ((idxNum & FTS3_HAVE_DOCID_LE) != 0) { iMaxDocid = docidRange(apVal[iIdx], LARGEST_INT64); }
+
+        # In case the cursor has been used before, clear it now.
+        clearCursor(pCsr);
+
+        # Set the lower and upper bounds on docids to return
+        pCsr.iMinDocid = iMinDocid;
+        pCsr.iMaxDocid = iMaxDocid;
+        match (idxStr) {
+            Some(z) => { pCsr.bDesc = z.len() > 0 && z[0] == 0x44; }
+            None => { pCsr.bDesc = p.bDescIdx; }
+        }
+        pCsr.eSearch = eSearch;
+        var rc = SQLITE_OK;
+
+        if (eSearch != FTS3_DOCID_SEARCH && eSearch != FTS3_FULLSCAN_SEARCH) {
+            let iCol = eSearch - FTS3_FULLTEXT_SEARCH;
+            let zQuery = valueTextBytes(apVal[0]);
+            if (zQuery == None && valueType(apVal[0]) != SQLITE_NULL) { return SQLITE_NOMEM; }
+            pCsr.iLangid = if (iLangid >= 0) { valueInt(apVal[iLangid]) } else { 0 };
+            let pExprOut = Fts3ExprOut();
+            let pzErr = Fts3ErrMsg();
+            rc = exprParse3(p.pTokenizer, pCsr.iLangid, p.azColumn, p.bFts4, iCol, zQuery, pExprOut, pzErr);
+            pCsr.pExpr = pExprOut.pExpr;
+            if (pzErr.z != None) {
+                let pVtab = pCursor.pVtab;
+                pVtab.zErrMsg = pzErr.z;
+            }
+            if (rc != SQLITE_OK) { return rc; }
+            rc = evalStart(pCsr);
+            segmentsClose(p);
+            if (rc != SQLITE_OK) { return rc; }
+            pCsr.iPrevId = 0;
+        }
+
+        # Compile a SELECT statement for this cursor. For a full-table-scan, the statement loops through all rows of the
+        # %_content table. For a full-text query or docid lookup, the statement retrieves a single row by docid.
+        if (eSearch == FTS3_FULLSCAN_SEARCH) {
+            let zRead = PrintfArg.Text(p.zReadExprlist);
+            let zOrder = PrintfArg.Text(textBytes(if (pCsr.bDesc) { "DESC" } else { "ASC" }));
+            if ((idxNum & (FTS3_HAVE_DOCID_GE | FTS3_HAVE_DOCID_LE)) != 0) {
+                let args = [zRead, PrintfArg.Int(iMinDocid), PrintfArg.Int(iMaxDocid), zOrder];
+                rc = cursorPrepare(pCsr, "SELECT %s WHERE rowid BETWEEN %lld AND %lld ORDER BY rowid %s", args);
+            } else {
+                let args = [zRead, zOrder];
+                rc = cursorPrepare(pCsr, "SELECT %s ORDER BY rowid %s", args);
+            }
+        } else if (eSearch == FTS3_DOCID_SEARCH) {
+            rc = cursorSeekStmt(pCsr);
+            if (rc == SQLITE_OK) { rc = bindValue(pCsr.pStmt.unwrap(), 1, apVal[0]); }
+        }
+        if (rc != SQLITE_OK) { return rc; }
+        return this.nextRow();
+    }
+
+    # Advance the cursor to the next row in the %_content table that matches the search criteria.  For a MATCH search,
+    # this will be the next row that matches. For a full-table scan, this will be simply the next row in the %_content
+    # table. For a docid lookup, this routine simply sets the EOF flag.
+    #
+    # Return SQLITE_OK if nothing goes wrong.  SQLITE_OK is returned even if we reach end-of-file.  The eof() method
+    # will be called subsequently to determine whether or not an EOF was hit.
+    # C: fts3NextMethod
+    safe modifier func nextRow(): int {
+        let pCsr = this.pCsr;
+        if (pCsr.eSearch != FTS3_DOCID_SEARCH && pCsr.eSearch != FTS3_FULLSCAN_SEARCH) { return evalNext(pCsr); }
+        let pTab = pCsr.pTab;
+        let pStmt = pCsr.pStmt.unwrap();
+        var rc = SQLITE_OK;
+        pTab.bLock += 1;
+        if (step(pStmt) != SQLITE_ROW) {
+            pCsr.isEof = true;
+            rc = reset(pCsr.pStmt);
+        } else {
+            pCsr.iPrevId = columnInt64(pStmt, 0);
+        }
+        pTab.bLock -= 1;
+        return rc;
+    }
+
+    pub safe modifier func next(pCursor: Sqlite3VtabCursor): int { return this.nextRow(); }
+
+    # This is the eof method of the virtual table. SQLite calls this routine to find out if it has reached the end of a
+    # result set.
+    # C: fts3EofMethod
+    pub safe modifier func eof(pCursor: Sqlite3VtabCursor): int {
+        let pCsr = this.pCsr;
+        if (!pCsr.isEof) { return 0; }
+        clearCursor(pCsr);
+        pCsr.isEof = true;
+        return 1;
+    }
+
+    # This is the column method, called by SQLite to request a value from the row that the supplied cursor currently
+    # points to.
+    #
+    # If:
+    #
+    #   (iCol <  p.nColumn)   -> The value of the iCol'th user column.
+    #   (iCol == p.nColumn)   -> Magic column with the same name as the table.
+    #   (iCol == p.nColumn+1) -> Docid column
+    #   (iCol == p.nColumn+2) -> Langid column
+    # C: fts3ColumnMethod
+    pub safe modifier func column(pCursor: Sqlite3VtabCursor, pCtx: Sqlite3Context, iCol0: int): int {
+        let pCsr = this.pCsr;
+        let p = pCsr.pTab;
+        var iCol = iCol0;
+        if (iCol == p.nColumn) {
+            # The special 'table-name' column
+            resultPointer(pCtx, pCsr, "fts3cursor", func(): void {});
+            return SQLITE_OK;
+        }
+        if (iCol == p.nColumn + 1) {
+            # The docid column
+            resultInt64(pCtx, pCsr.iPrevId);
+            return SQLITE_OK;
+        }
+        if (iCol == p.nColumn + 2) {
+            if (pCsr.pExpr != None) {
+                resultInt64(pCtx, pCsr.iLangid);
+                return SQLITE_OK;
+            }
+            if (p.zLanguageid == None) {
+                resultInt(pCtx, 0);
+                return SQLITE_OK;
+            }
+            iCol = p.nColumn;
+        }
+
+        # A user column. Or, if this is a full-table scan, possibly the language-id column. Seek the cursor.
+        let rc = cursorSeek(pCsr);
+        if (rc == SQLITE_OK) {
+            let pStmt = pCsr.pStmt.unwrap();
+            if (dataCount(pStmt) - 1 > iCol) { resultValue(pCtx, columnValue(pStmt, iCol + 1)); }
+        }
+        return rc;
+    }
+
+    # This is the rowid method. The SQLite core calls this routine to retrieve the rowid for the current row of the
+    # result set. fts3 exposes %_content.docid as the rowid for the virtual table. The rowid should be written to
+    # pRowid.
+    # C: fts3RowidMethod
+    pub safe modifier func rowid(pCursor: Sqlite3VtabCursor, pR0: IntOut): int {
+        let pRowid = pR0;
+        pRowid.v = this.pCsr.iPrevId;
+        return SQLITE_OK;
+    }
+}
+
+# Helper function used by the implementation of the overloaded snippet(), offsets() and optimize() SQL functions.
+#
+# If the value passed as the third argument is a pointer to an Fts3Cursor, it is returned. Otherwise, an error message
+# is written to context pContext. The string passed via zFunc is used as part of the error message.
+# C: fts3FunctionArg
+safe func functionArg(pContext: Sqlite3Context, zFunc: string, pVal: MemCell): Option[Fts3Cursor] {
+    match (valuePointer(pVal, "fts3cursor")) {
+        Some(p) => { return Some(p as Fts3Cursor); }
+        None => {
+            resultErrorS(pContext, "illegal first argument to " + zFunc);
+            return None;
+        }
+    }
+}
+
+# C: fts3CursorSeek(pContext, pCsr)
+safe func functionSeek(pContext: Sqlite3Context, pCsr: Fts3Cursor): bool {
+    let rc = cursorSeek(pCsr);
+    if (rc != SQLITE_OK) { resultErrorCode(pContext, rc); }
+    return rc == SQLITE_OK;
+}
+
+# Appends the text of argument i, or zDefault if there is no such argument. It appends nothing if the argument is NULL.
+safe func addTextArg(nVal: int, apVal: list[MemCell], i: int, zDefault: string, edits aText: list[list[uint8]]): void {
+    if (nVal <= i) {
+        aText.push(textBytes(zDefault));
+        return;
+    }
+    match (valueTextBytes(apVal[i])) {
+        Some(z) => { aText.push(z); }
+        None => {}
+    }
+}
+
+# Implementation of the snippet() function for FTS3
+# C: fts3SnippetFunc
+safe func snippetFunc(pContext: Sqlite3Context, nVal: int, apVal: list[MemCell]): void {
+    # There must be at least one argument passed to this function (otherwise the non-overloaded version would have been
+    # called instead of this one).
+    if (nVal > 6) {
+        resultErrorS(pContext, "wrong number of arguments to function snippet()");
+        return;
+    }
+    let pArg = functionArg(pContext, "snippet", apVal[0]);
+    if (pArg == None) { return; }
+    let pCsr = pArg.unwrap();
+    let nToken = if (nVal > 5) { valueInt(apVal[5]) } else { 15 };       # Default number of tokens in snippet
+    let iCol = if (nVal > 4) { valueInt(apVal[4]) } else { -1 };
+    var aText: list[list[uint8]] = [];
+    addTextArg(nVal, apVal, 1, "<b>", edits: aText);
+    addTextArg(nVal, apVal, 2, "</b>", edits: aText);
+    addTextArg(nVal, apVal, 3, "<b>...</b>", edits: aText);
+    if (aText.len() < 3) {
+        resultErrorNomem(pContext);
+    } else if (nToken == 0) {
+        resultTextS(pContext, "");
+    } else if (functionSeek(pContext, pCsr)) {
+        fts3Snippet(pContext, pCsr, aText[0], aText[1], aText[2], iCol, nToken);
+    }
+}
+
+# Implementation of the offsets() function for FTS3
+# C: fts3OffsetsFunc
+safe func offsetsFunc(pContext: Sqlite3Context, nVal: int, apVal: list[MemCell]): void {
+    let pArg = functionArg(pContext, "offsets", apVal[0]);
+    if (pArg == None) { return; }
+    let pCsr = pArg.unwrap();
+    if (functionSeek(pContext, pCsr)) { fts3Offsets(pContext, pCsr); }
+}
+
+# Implementation of the special optimize() function for FTS3. This function merges all segments in the database to a
+# single segment. Example usage is:
+#
+#   SELECT optimize(t) FROM t LIMIT 1;
+#
+# where 't' is the name of an FTS3 table.
+# C: fts3OptimizeFunc
+safe func optimizeFunc(pContext: Sqlite3Context, nVal: int, apVal: list[MemCell]): void {
+    let pArg = functionArg(pContext, "optimize", apVal[0]);
+    if (pArg == None) { return; }
+    let pCsr = pArg.unwrap();
+    let rc = fts3Optimize(pCsr.pTab);
+    if (rc == SQLITE_OK) {
+        resultTextS(pContext, "Index optimized");
+    } else if (rc == SQLITE_DONE) {
+        resultTextS(pContext, "Index already optimal");
+    } else {
+        resultErrorCode(pContext, rc);
+    }
+}
+
+# Implementation of the matchinfo() function for FTS3
+# C: fts3MatchinfoFunc
+safe func matchinfoFunc(pContext: Sqlite3Context, nVal: int, apVal: list[MemCell]): void {
+    let pArg = functionArg(pContext, "matchinfo", apVal[0]);
+    if (pArg == None) { return; }
+    let pCsr = pArg.unwrap();
+    let noText: Option[list[uint8]] = None;
+    var zArg = noText;
+    if (nVal > 1) {
+        let zFormat = valueTextBytes(apVal[1]);
+        zArg = zFormat;
+    }
+    fts3Matchinfo(pContext, pCsr, zArg);
+}
+
+# The functions that a table overloads.
+# C: aOverload
+const AZ_OVERLOAD: list[string] = ["snippet", "offsets", "optimize", "matchinfo"];
+
+# The name that registerFts3Overloads() gives the implementation of the function zName.
+func overloadImpl(zName: string): string { return "fts3." + zName; }
+
+# Registers the implementations of the overloaded functions. sqlite3_initialize() calls it.
+pub safe func registerFts3Overloads(): void {
+    registerStep(overloadImpl("snippet"), snippetFunc);
+    registerStep(overloadImpl("offsets"), offsetsFunc);
+    registerStep(overloadImpl("optimize"), optimizeFunc);
+    registerStep(overloadImpl("matchinfo"), matchinfoFunc);
+}
+
+# The modules "fts3" and "fts4".
+pub class Fts3Module implements VtabModule {
+    var pHash: Fts3Tokenizers;            # Hash table containing tokenizers
+
+    pub new(pHash: Fts3Tokenizers) { this.pHash = pHash; }
+
+    # The connect() and create() methods for the virtual table. All the work is done in function initVtab3().
+    safe modifier func initTable(bCreate: bool, db: Sqlite3, azArg: list[list[uint8]], pO0: VtabOut): int {
+        let pOut = pO0;
+        let pzErr = Fts3ErrMsg();
+        let rc = initVtab3(bCreate, db, this.pHash, azArg, pOut, pzErr);
+        pOut.zErr = pzErr.z;
+        return rc;
+    }
+
+    # C: fts3CreateMethod
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(true, db, azArg, pOut);
+    }
+
+    # C: fts3ConnectMethod
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.initTable(false, db, azArg, pOut);
+    }
+
+    # Return true if zName is the extension on one of the shadow tables used by this module.
+    # C: fts3ShadowName
+    pub func shadowName(zName: list[uint8]): int {
+        for (z in ["content", "docsize", "segdir", "segments", "stat"]) {
+            if (strICmp(zName, textBytes(z)) == 0) { return 1; }
+        }
+        return 0;
+    }
+}

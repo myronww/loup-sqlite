@@ -1,0 +1,260 @@
+@mode(host.native)
+
+# Port of the part of fts3_write.c (SQLite 3.46.0) that collects terms: the pending terms of the index, which are
+# written to a segment when the transaction ends or there are too many of them, and the doclists of the deferred tokens
+# of a query, which are made from the text of the current row.
+
+from sqlite.consts import (SQLITE_DONE, SQLITE_ERROR, SQLITE_OK);
+from sqlite.ext.fts3.fts3int import (Fts3Cursor, Fts3DeferredToken, Fts3PhraseToken, Fts3Table, PendingHash,
+                                     PendingList, copyIn, getVarint3, putVarint3, sameBytes, sub64, wr);
+from sqlite.ext.fts3.merge import (pendingTermsFlush);
+from sqlite.ext.fts3.tokenizer import (Fts3TokCursorOut, Fts3Token, Fts3Tokenizer, openTokenizer);
+from sqlite.util.bytes import (ByteBuf, fromList);
+from sqlite.util.util import (strlen30);
+from sqlite.vdbe.vdbeapi import (columnInt64, columnText);
+
+# What a term in the pending terms costs besides its text and its list. C: sizeof(Fts3HashElem)
+const SIZEOF_HASH_ELEM: int = 40;
+
+# Append a single varint to a PendingList buffer.
+# C: fts3PendingListAppendVarint
+safe func pendingListAppendVarint(p0: PendingList, i: int): void {
+    let p = p0;
+    p.nData += putVarint3(edits: p.aData, p.nData, i);
+    wr(edits: p.aData, p.nData, 0);
+}
+
+# Add a docid/column/position entry to a PendingList structure.
+# C: fts3PendingListAppend
+safe func pendingListAppend(p0: PendingList, iDocid: int, iCol: int, iPos: int): void {
+    let p = p0;
+    if (p.nData == 0 || p.iLastDocid != iDocid) {
+        let iDelta = sub64(iDocid, p.iLastDocid);
+        if (p.nData > 0) { p.nData += 1; }
+        pendingListAppendVarint(p, iDelta);
+        p.iLastCol = -1;
+        p.iLastPos = 0;
+        p.iLastDocid = iDocid;
+    }
+    if (iCol > 0 && p.iLastCol != iCol) {
+        pendingListAppendVarint(p, 1);
+        pendingListAppendVarint(p, iCol);
+        p.iLastCol = iCol;
+        p.iLastPos = 0;
+    }
+    if (iCol >= 0) {
+        pendingListAppendVarint(p, 2 + iPos - p.iLastPos);
+        p.iLastPos = iPos;
+    }
+}
+
+# Add an entry to one of the pending-terms hash tables.
+# C: fts3PendingTermsAddOne
+safe func pendingTermsAddOne(p0: Fts3Table, iCol: int, iPos: int, pHash0: PendingHash, zToken: ByteBuf,
+                           nToken: int): void {
+    let p = p0;
+    let pHash = pHash0;
+    match (pHash.findElem(zToken, 0, nToken)) {
+        Some(pElem) => {
+            let pList = pElem.pList;
+            p.nPendingData -= pList.nData + nToken + SIZEOF_HASH_ELEM;
+            pendingListAppend(pList, p.iPrevDocid, iCol, iPos);
+            p.nPendingData += pList.nData + nToken + SIZEOF_HASH_ELEM;
+        }
+        None => {
+            let pList = PendingList();
+            pendingListAppend(pList, p.iPrevDocid, iCol, iPos);
+            pHash.insertList(zToken, 0, nToken, pList);
+            p.nPendingData += pList.nData + nToken + SIZEOF_HASH_ELEM;
+        }
+    }
+}
+
+# Opens a tokenizer cursor over a text of the table, up to a NUL in it. A NULL value has no tokens.
+# C: sqlite3Fts3OpenTokenizer(pTokenizer, iLangid, zText, -1, &pCsr)
+pub safe func openText(pTokenizer: Fts3Tokenizer, iLangid: int, zText: Option[list[uint8]],
+                       pOut: Fts3TokCursorOut): int {
+    var z = ByteBuf(0);
+    var n = 0;
+    match (zText) {
+        Some(zT) => {
+            z = fromList(zT);
+            n = strlen30(zT);
+        }
+        None => {}
+    }
+    return openTokenizer(pTokenizer, iLangid, z, 0, n, pOut);
+}
+
+# Tokenize the text zText and add all tokens to the pending-terms hash-table. The docid used is that currently stored in
+# p.iPrevDocid, and the column is specified by argument iCol.
+#
+# Returned are SQLITE_OK or an SQLite error code, and the number of tokens.
+# C: fts3PendingTermsAdd
+pub safe func pendingTermsAdd(p: Fts3Table, iLangid: int, zText: Option[list[uint8]], iCol: int): (int, int) {
+    # If the user has inserted a NULL value, this function may be called with zText==0. In this case, add zero token
+    # entries to the hash table and return early.
+    if (zText == None) { return (SQLITE_OK, 0); }
+
+    let pOut = Fts3TokCursorOut();
+    var rc = openText(p.pTokenizer, iLangid, zText, pOut);
+    if (rc != SQLITE_OK) { return (rc, 0); }
+    let pCsr = pOut.pCsr.unwrap();
+    let pTok = Fts3Token();
+    var nWord = 0;
+    while (rc == SQLITE_OK) {
+        rc = pCsr.tokNext(pTok);
+        if (rc != SQLITE_OK) { break; }
+        if (pTok.iPos >= nWord) { nWord = pTok.iPos + 1; }
+
+        # Positions cannot be negative; we use -1 as a terminator internally. Tokens must have a non-zero length.
+        if (pTok.iPos < 0 || !pTok.hasZ || pTok.n <= 0) {
+            rc = SQLITE_ERROR;
+            break;
+        }
+
+        # Add the term to the terms index, and to each of the prefix indexes that it is not too short for.
+        for (i in 0..p.aIndex.len()) {
+            let pIndex = p.aIndex[i];
+            if (i == 0) {
+                pendingTermsAddOne(p, iCol, pTok.iPos, pIndex.hPending, pTok.z, pTok.n);
+            } else if (pTok.n >= pIndex.nPrefix) {
+                pendingTermsAddOne(p, iCol, pTok.iPos, pIndex.hPending, pTok.z, pIndex.nPrefix);
+            }
+        }
+    }
+    pCsr.tokClose();
+    return (if (rc == SQLITE_DONE) { SQLITE_OK } else { rc }, nWord);
+}
+
+# Calling this function indicates that subsequent calls to pendingTermsAdd() are to add term/position-list pairs for the
+# contents of the document with docid iDocid.
+# C: fts3PendingTermsDocid
+pub safe func pendingTermsDocid(p0: Fts3Table, bDelete: bool, iLangid: int, iDocid: int): int {
+    let p = p0;
+
+    # TODO(shess) Explore whether partially flushing the buffer on forced-flush would provide better performance.  I
+    # suspect that if we ordered the doclists by size and flushed the largest until the buffer was half empty, that
+    # would let the less frequent terms generate longer doclists.
+    if (iDocid < p.iPrevDocid || (iDocid == p.iPrevDocid && !p.bPrevDelete) || p.iPrevLangid != iLangid
+        || p.nPendingData > p.nMaxPendingData) {
+        let rc = pendingTermsFlush(p);
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    p.iPrevDocid = iDocid;
+    p.iPrevLangid = iLangid;
+    p.bPrevDelete = bDelete;
+    return SQLITE_OK;
+}
+
+# Delete all cached deferred doclists. Deferred doclists are cached (allocated) by the cacheDeferredDoclists() function.
+# C: sqlite3Fts3FreeDeferredDoclists
+pub safe func freeDeferredDoclists(pCsr: Fts3Cursor): void {
+    for (i in 0..pCsr.aDeferred.len()) {
+        let pDef = pCsr.aDeferred[i];
+        pDef.pList = None;
+    }
+}
+
+# Free all entries in the pCsr.aDeferred list. Entries are added to this list using deferToken().
+# C: sqlite3Fts3FreeDeferredTokens
+pub safe func freeDeferredTokens(pCsr0: Fts3Cursor): void {
+    let pCsr = pCsr0;
+    for (i in 0..pCsr.aDeferred.len()) {
+        # (The token points back to it.)
+        let pToken = pCsr.aDeferred[i].pToken;
+        pToken.pDeferred = None;
+    }
+    pCsr.aDeferred = [];
+}
+
+# True if the token pTok of column i is one that pDef waits for.
+# C: a part of sqlite3Fts3CacheDeferredDoclists
+func isDeferredMatch(p: Fts3Table, pDef: Fts3DeferredToken, i: int, pTok: Fts3Token): bool {
+    let pPT = pDef.pToken;
+    return (pDef.iCol >= p.nColumn || pDef.iCol == i) && (!pPT.bFirst || pTok.iPos == 0)
+        && (pPT.n == pTok.n || (pPT.isPrefix && pPT.n < pTok.n)) && sameBytes(pTok.z, 0, pPT.z, 0, pPT.n);
+}
+
+# Generate deferred-doclists for all tokens in the pCsr.aDeferred list based on the row that pCsr currently points to.
+#
+# A deferred-doclist is like any other doclist with position information included, except that it only contains entries
+# for a single row of the table, not for all rows.
+# C: sqlite3Fts3CacheDeferredDoclists
+pub safe func cacheDeferredDoclists(pCsr: Fts3Cursor): int {
+    if (pCsr.aDeferred.len() == 0) { return SQLITE_OK; }
+    let p = pCsr.pTab;
+    let pStmt = pCsr.pStmt.unwrap();
+    let iDocid = columnInt64(pStmt, 0);   # Docid of the row pCsr points to
+    var rc = SQLITE_OK;
+    let pTok = Fts3Token();
+    var i = 0;
+    while (i < p.nColumn && rc == SQLITE_OK) {
+        if (!p.abNotindexed[i]) {
+            let zText = columnText(pStmt, i + 1);
+            let pOut = Fts3TokCursorOut();
+            rc = openText(p.pTokenizer, pCsr.iLangid, zText, pOut);
+            match (pOut.pCsr) {
+                Some(pTC) => {
+                    while (rc == SQLITE_OK) {
+                        rc = pTC.tokNext(pTok);
+                        if (rc == SQLITE_OK) {
+                            for (j in 0..pCsr.aDeferred.len()) {
+                                let pDef = pCsr.aDeferred[j];
+                                if (isDeferredMatch(p, pDef, i, pTok)) {
+                                    if (pDef.pList == None) {
+                                        let pNew = PendingList();
+                                        pDef.pList = Some(pNew);
+                                    }
+                                    pendingListAppend(pDef.pList.unwrap(), iDocid, i, pTok.iPos);
+                                }
+                            }
+                        }
+                    }
+                    pTC.tokClose();
+                }
+                None => {}
+            }
+            if (rc == SQLITE_DONE) { rc = SQLITE_OK; }
+        }
+        i += 1;
+    }
+    if (rc == SQLITE_OK) {
+        for (j in 0..pCsr.aDeferred.len()) {
+            match (pCsr.aDeferred[j].pList) {
+                Some(pList) => { pendingListAppendVarint(pList, 0); }
+                None => {}
+            }
+        }
+    }
+    return rc;
+}
+
+# The position list of a deferred token in the current row, a copy: (the buffer, the size). It is None if the token is
+# not in it.
+# C: sqlite3Fts3DeferredTokenList
+pub func deferredTokenList(p: Fts3DeferredToken): (Option[ByteBuf], int) {
+    match (p.pList) {
+        Some(pList) => {
+            let nSkip = getVarint3(pList.aData, 0).0;
+            let nData = pList.nData - nSkip;
+            let pRet = ByteBuf(0);
+            copyIn(edits: pRet, 0, pList.aData, nSkip, nData);
+            return (Some(pRet), nData);
+        }
+        None => { return (None, 0); }
+    }
+}
+
+# Add an entry for token pToken to the pCsr.aDeferred list. The token must appear in column iCol (or in any if that is
+# the number of columns).
+# C: sqlite3Fts3DeferToken
+pub safe func deferToken(pCsr0: Fts3Cursor, pToken0: Fts3PhraseToken, iCol: int): void {
+    let pCsr = pCsr0;
+    let pToken = pToken0;
+    let pDeferred = Fts3DeferredToken(pToken, iCol);
+    var aNew = [pDeferred];
+    for (i in 0..pCsr.aDeferred.len()) { aNew.push(pCsr.aDeferred[i]); }
+    pCsr.aDeferred = aNew;
+    pToken.pDeferred = Some(pDeferred);
+}

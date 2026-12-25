@@ -47,7 +47,8 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `ext/fts5/` | fts5.c, and its generated tables (`scripts/gen-fts5.py`; decision 0018) | E25 |
 | `ext/rtree/` | rtree.c and geopoly.c (decision 0019) | E27 |
 | `ext/session/` | sqlite3session.c (decision 0020) | E28 |
-| `ext/fts3/`, ... | the other extensions | E26, E29 |
+| `ext/fts3/` | fts3*.c but fts3_icu.c, and a generated table (`scripts/gen-fts3.py`; decision 0021) | E26 |
+| `ext/`... | the other extensions | E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the

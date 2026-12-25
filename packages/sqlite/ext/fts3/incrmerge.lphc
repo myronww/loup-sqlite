@@ -1,0 +1,1001 @@
+@mode(host.native)
+
+# Port of the part of fts3_write.c (SQLite 3.46.0) that merges segments a bit at a time: the commands merge=X,Y and
+# automerge=N of FTS4.
+#
+# Its output is an "appendable" segment. Blocks for more leaves and interior nodes than it needs are set aside when it
+# is begun, so that a later call can go on with it. What is left to do is in the "hint", row 1 of the %_stat table.
+
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.fts3.fts3int import (FTS3_SEGDIR_MAXLEVEL, FTS3_SEGMENT_IGNORE_EMPTY,
+                                     FTS3_SEGMENT_REQUIRE_POS, FTS_CORRUPT_VTAB, Fts3MultiSegReader,
+                                     Fts3SegFilter, Fts3Table, copyIn, getVarint3, getVarint32f, padZero, putVarint3,
+                                     rd, toInt32, varintLen3, wr);
+from sqlite.ext.fts3.merge import (deleteSegment, prefixCompress, promoteSegments, segmentIsMaxLevel);
+from sqlite.ext.fts3.multiseg import (segReaderFinish, segReaderNew, segReaderStart, segReaderStep, termCmp);
+from sqlite.ext.fts3.stmt import (FTS_STAT_INCRMERGEHINT, SQL_CHOMP_SEGDIR, SQL_DELETE_SEGDIR_ENTRY,
+                                  SQL_DELETE_SEGMENTS_RANGE, SQL_FIND_MERGE_LEVEL, SQL_MAX_LEAF_NODE_ESTIMATE,
+                                  SQL_NEXT_SEGMENTS_ID, SQL_NEXT_SEGMENT_INDEX, SQL_REPLACE_STAT,
+                                  SQL_SEGMENT_IS_APPENDABLE, SQL_SELECT_INDEXES, SQL_SELECT_LEVEL, SQL_SELECT_SEGDIR,
+                                  SQL_SELECT_STAT, SQL_SHIFT_SEGDIR_ENTRY, SegBlock, readBlock, readEndBlockField,
+                                  runStmt, sqlStmt, writeSegdir, writeSegment);
+from sqlite.util.bytes import (ByteBuf, fromList);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, columnBlob, columnInt, columnInt64);
+from sqlite.vdbe.vdbemem import (xdelStatic);
+
+# The following value is used by incremental merge operations as the largest number of levels of a segment that can be
+# appended to, and as the number of blocks per leaf that are set aside.
+const FTS_MAX_APPENDABLE_HEIGHT: int = 16;
+
+# This function opens a cursor used to read the input data for an incremental merge operation. Specifically, it opens a
+# cursor to scan the oldest nSeg segments (idx=0 through idx=(nSeg-1)) in absolute level iAbsLevel.
+# C: fts3IncrmergeCsr
+safe func incrmergeCsr(p: Fts3Table, iAbsLevel: int, nSeg: int, pCsr0: Fts3MultiSegReader): int {
+    let pCsr = pCsr0;
+    let (rc0, pStmt) = sqlStmt(p, SQL_SELECT_LEVEL);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, iAbsLevel);
+    var rc = SQLITE_OK;
+    var i = 0;
+    while (rc == SQLITE_OK && step(pS) == SQLITE_ROW && i < nSeg) {
+        let zRoot = columnBlob(pS, 4);
+        let (rcN, pSeg) = segReaderNew(i, false, columnInt64(pS, 1), columnInt64(pS, 2), columnInt64(pS, 3), zRoot);
+        rc = rcN;
+        if (rc == SQLITE_OK) { pCsr.apSegment.push(pSeg.unwrap()); }
+        i += 1;
+    }
+    let rc2 = reset(pStmt);
+    return if (rc == SQLITE_OK) { rc2 } else { rc };
+}
+
+# An instance of the following structure is used as a dynamic buffer to build up nodes or other blobs of data in.
+# C: struct Blob
+class Fts3Blob {
+    pub var a: ByteBuf;
+    pub var n: int = 0;                   # Number of valid bytes of data in a[]
+
+    pub new() { this.a = ByteBuf(0); }
+
+    # Makes it a copy of the first n bytes of z.
+    pub modifier func setBlob(z: ByteBuf, n: int): void {
+        copyIn(edits: this.a, 0, z, 0, n);
+        this.n = n;
+    }
+
+    # Appends v to it.
+    pub modifier func addVarint(v: int): void { this.n += putVarint3(edits: this.a, this.n, v); }
+
+    # Appends z[i, i+n) to it.
+    pub modifier func addPart(z: ByteBuf, i: int, n: int): void {
+        copyIn(edits: this.a, this.n, z, i, n);
+        this.n += n;
+    }
+
+    # Begins a node in it. A leaf has the height 0 and no child.
+    # C: fts3StartNode
+    pub modifier func startNode(iHeight: int, iChild: int): void {
+        wr(edits: this.a, 0, iHeight);
+        this.n = 1;
+        if (iChild != 0) { this.addVarint(iChild); }
+    }
+}
+
+# This structure is used to build up buffers containing segment b-tree nodes (blocks).
+# C: struct NodeWriter
+class Fts3NodeWriter {
+    pub var iBlock: int = 0;              # Current block id
+    pub var key: Fts3Blob;                # Last key written to the current block
+    pub var block: Fts3Blob;              # Current block image
+
+    pub new() {
+        this.key = Fts3Blob();
+        this.block = Fts3Blob();
+    }
+}
+
+# An object of this type contains the state required to create or append to an appendable b-tree segment.
+# C: struct IncrmergeWriter
+class IncrmergeWriter {
+    pub var nLeafEst: int = 0;            # Space allocated for leaf blocks
+    pub var nWork: int = 0;               # Number of leaf pages flushed
+    pub var iAbsLevel: int = 0;           # Absolute level of input segments
+    pub var iIdx: int = 0;                # Index of *output* segment in iAbsLevel+1
+    pub var iStart: int = 0;              # Block number of first allocated block
+    pub var iEnd: int = 0;                # Block number of last allocated block
+    pub var nLeafData: int = 0;           # Bytes of leaf page data so far
+    pub var bNoLeafData: bool = false;    # If true, store 0 for segment size
+    pub var aNodeWriter: list[Fts3NodeWriter] = [];
+
+    pub new() {
+        for (i in 0..FTS_MAX_APPENDABLE_HEIGHT) { this.aNodeWriter.push(Fts3NodeWriter()); }
+    }
+}
+
+# An object of the following type is used to read data from a single FTS segment node.
+# C: struct NodeReader
+class Fts3NodeReader {
+    pub var aNode: ByteBuf;
+    pub var hasNode: bool = false;        # False if aNode is C's NULL pointer
+    var nNode: int = 0;
+    var iOff: int = 0;                    # Current offset within aNode[]
+
+    # Output variables. Containing the current node entry.
+    pub var iChild: int = 0;              # Pointer to child node
+    pub var term: Fts3Blob;               # Current term
+    pub var iDoclist: int = -1;           # Offset of doclist, -1 for NULL
+    pub var nDoclist: int = 0;            # Size of doclist in bytes
+
+    pub new() {
+        this.aNode = ByteBuf(0);
+        this.term = Fts3Blob();
+    }
+
+    # Initialize a node-reader object to read the node in buffer aNode/nNode.
+    #
+    # If successful, SQLITE_OK is returned and the NodeReader object set to point to the first entry on the node (if
+    # any). Otherwise, an SQLite error code is returned.
+    # C: nodeReaderInit
+    pub safe modifier func initNode(aNode: ByteBuf, nNode: int): int {
+        this.aNode = aNode;
+        this.hasNode = true;
+        this.nNode = nNode;
+
+        # Figure out if this is a leaf or an internal node.
+        this.iOff = 1;
+        if (rd(aNode, 0) != 0) {
+            let r = getVarint3(aNode, 1);
+            this.iOff = 1 + r.0;
+            this.iChild = r.1;
+        }
+        return this.nextEntry();
+    }
+
+    # The varint at iOff, which moves on past it.
+    modifier func readVarint(): int {
+        let r = getVarint32f(this.aNode, this.iOff);
+        this.iOff += r.0;
+        return r.1;
+    }
+
+    # Attempt to advance the node-reader object passed as the first argument to the next entry on the node.
+    #
+    # Return an error code if an error occurs. Otherwise return SQLITE_OK. If there is no next entry on the node (e.g.
+    # because the current entry is the last) set hasNode to false to indicate EOF. Otherwise, populate the output
+    # variables for the new entry.
+    # C: nodeReaderNext
+    pub safe modifier func nextEntry(): int {
+        let bFirst = this.term.n == 0;    # True for first term on the node
+        if (this.iChild != 0 && !bFirst) { this.iChild += 1; }
+        if (this.iOff >= this.nNode) {
+            # EOF
+            this.hasNode = false;
+            return SQLITE_OK;
+        }
+        let nPrefix = if (bFirst) { 0 } else { this.readVarint() };    # Bytes to copy from previous term
+        let nSuffix = this.readVarint();  # Bytes to append to the prefix
+        if (nPrefix > this.term.n || nSuffix > this.nNode - this.iOff || nSuffix == 0) { return FTS_CORRUPT_VTAB; }
+        copyIn(edits: this.term.a, nPrefix, this.aNode, this.iOff, nSuffix);
+        this.term.n = nPrefix + nSuffix;
+        this.iOff += nSuffix;
+        if (this.iChild == 0) {
+            this.nDoclist = this.readVarint();
+            if (this.nNode - this.iOff < this.nDoclist) { return FTS_CORRUPT_VTAB; }
+            this.iDoclist = this.iOff;
+            this.iOff += this.nDoclist;
+        }
+        return SQLITE_OK;
+    }
+}
+
+# This function is called while writing an FTS segment each time a leaf o node is finished and written to disk. The key
+# (zTerm/nTerm) is guaranteed to be greater than the largest key on the node just written, but smaller than or equal to
+# the first key that will be written to the next leaf node.
+#
+# The block id of the leaf node just written to disk may be found in (pWriter.aNodeWriter[0].iBlock) when this function
+# is called.
+# C: fts3IncrmergePush
+safe func incrmergePush(p: Fts3Table, pWriter: IncrmergeWriter, zTerm: ByteBuf, nTerm: int): int {
+    var iPtr = pWriter.aNodeWriter[0].iBlock;
+    for (iLayer in 1..FTS_MAX_APPENDABLE_HEIGHT) {
+        let pNode = pWriter.aNodeWriter[iLayer];
+
+        # Figure out how much space the key will consume if it is written to the current node of layer iLayer. Due to
+        # the prefix compression, the space required changes depending on which node the key is to be added to.
+        let nPrefix = prefixCompress(pNode.key.a, pNode.key.n, zTerm, nTerm);
+        let nSuffix = nTerm - nPrefix;
+        if (nSuffix <= 0) { return FTS_CORRUPT_VTAB; }
+        let nSpace = varintLen3(nPrefix) + varintLen3(nSuffix) + nSuffix;
+        let pBlk = pNode.block;
+        if (pNode.key.n == 0 || pBlk.n + nSpace <= p.nNodeSize) {
+            # If the current node of layer iLayer contains zero keys, or if adding the key to it will not cause it to
+            # grow to larger than nNodeSize bytes in size, write the key here.
+            if (pBlk.n == 0) {
+                wr(edits: pBlk.a, 0, iLayer);
+                pBlk.n = 1;
+                pBlk.addVarint(iPtr);
+            }
+            if (pNode.key.n != 0) { pBlk.addVarint(nPrefix); }
+            pBlk.addVarint(nSuffix);
+            pBlk.addPart(zTerm, nPrefix, nSuffix);
+            pNode.key.setBlob(zTerm, nTerm);
+            return SQLITE_OK;
+        }
+
+        # Otherwise, flush the current node of layer iLayer to disk. Then allocate a new, empty sibling node. The key
+        # will be written into the parent of this node.
+        let oBlk = Some(pBlk.a);
+        let rc = writeSegment(p, pNode.iBlock, oBlk, 0, pBlk.n);
+        wr(edits: pBlk.a, 0, iLayer);
+        pBlk.n = 1;
+        pBlk.addVarint(iPtr + 1);
+        let iNextPtr = pNode.iBlock;
+        pNode.iBlock += 1;
+        pNode.key.n = 0;
+        if (rc != SQLITE_OK || iNextPtr == 0) { return rc; }
+        iPtr = iNextPtr;
+    }
+    return SQLITE_OK;
+}
+
+# Append a term and (optionally) doclist to the FTS segment node currently stored in blob pNode. The node need not
+# contain any terms, but the header must be written before this function is called.
+#
+# A node header is a single 0x00 byte for a leaf node, or a height varint followed by the left-hand-child varint for an
+# internal node.
+#
+# The term to be appended is passed via arguments zTerm/nTerm. For a leaf node, the doclist is passed as
+# aDoclist[iDoclist, iDoclist+nDoclist). For an internal node, iDoclist must be -1.
+#
+# If the size of the value in blob pPrev is zero, then this is the first term written to the node. Otherwise, pPrev
+# contains a copy of the previous term. Before this function returns, it is updated to contain a copy of zTerm/nTerm.
+# C: fts3AppendToNode
+safe func appendToNode(pNode0: Fts3Blob, pPrev0: Fts3Blob, zTerm: ByteBuf, nTerm: int, aDoclist: ByteBuf, iDoclist: int,
+                       nDoclist: int): int {
+    let pNode = pNode0;
+    let pPrev = pPrev0;
+    let bFirst = pPrev.n == 0;            # True if this is the first term written
+    let nPrefix = prefixCompress(pPrev.a, pPrev.n, zTerm, nTerm);
+    let nSuffix = nTerm - nPrefix;
+    if (nSuffix <= 0) { return FTS_CORRUPT_VTAB; }
+    pPrev.setBlob(zTerm, nTerm);
+    if (!bFirst) { pNode.addVarint(nPrefix); }
+    pNode.addVarint(nSuffix);
+    pNode.addPart(zTerm, nPrefix, nSuffix);
+    if (iDoclist >= 0) {
+        pNode.addVarint(nDoclist);
+        pNode.addPart(aDoclist, iDoclist, nDoclist);
+    }
+    return SQLITE_OK;
+}
+
+# Append the current term and doclist pointed to by cursor pCsr to the appendable b-tree segment opened for writing by
+# pWriter.
+#
+# Return SQLITE_OK if successful, or an SQLite error code otherwise.
+# C: fts3IncrmergeAppend
+safe func incrmergeAppend(p: Fts3Table, pWriter0: IncrmergeWriter, pCsr: Fts3MultiSegReader): int {
+    let pWriter = pWriter0;
+    let zTerm = pCsr.zTerm;
+    let nTerm = pCsr.nTerm;
+    let nDoclist = pCsr.nDoclist;
+    var rc = SQLITE_OK;
+    let pLeaf = pWriter.aNodeWriter[0];   # Object used to write leaf nodes
+    let nPrefix = prefixCompress(pLeaf.key.a, pLeaf.key.n, zTerm, nTerm);
+    let nSuffix = nTerm - nPrefix;
+    if (nSuffix <= 0) { return FTS_CORRUPT_VTAB; }
+
+    # Total space in bytes required on leaf
+    var nSpace = varintLen3(nPrefix) + varintLen3(nSuffix) + nSuffix + varintLen3(nDoclist) + nDoclist;
+
+    # If the current block is not empty, and if adding this term/doclist to the current block would make it larger than
+    # Fts3Table.nNodeSize bytes, and if there is still room for another leaf page, write this block out to the database.
+    if (pLeaf.block.n > 0 && pLeaf.block.n + nSpace > p.nNodeSize
+        && pLeaf.iBlock < pWriter.iStart + pWriter.nLeafEst) {
+        let oBlk = Some(pLeaf.block.a);
+        rc = writeSegment(p, pLeaf.iBlock, oBlk, 0, pLeaf.block.n);
+        pWriter.nWork += 1;
+
+        # Add the current term to the parent node. The term added to the parent must:
+        #
+        #   a) be greater than the largest term on the leaf node just written to the database (still available in
+        #      pLeaf.key), and
+        #
+        #   b) be less than or equal to the term about to be added to the new leaf node (zTerm/nTerm).
+        #
+        # In other words, it must be the prefix of zTerm 1 byte longer than the common prefix (if any) of zTerm and
+        # pWriter.zTerm.
+        if (rc == SQLITE_OK) { rc = incrmergePush(p, pWriter, zTerm, nPrefix + 1); }
+
+        # Advance to the next output block
+        pLeaf.iBlock += 1;
+        pLeaf.key.n = 0;
+        pLeaf.block.n = 0;
+        nSpace = 1 + varintLen3(nTerm) + nTerm + varintLen3(nDoclist) + nDoclist;
+    }
+
+    pWriter.nLeafData += nSpace;
+    if (rc == SQLITE_OK) {
+        if (pLeaf.block.n == 0) { pLeaf.block.startNode(0, 0); }
+        rc = appendToNode(pLeaf.block, pLeaf.key, zTerm, nTerm, pCsr.aDoclist, pCsr.iDoclist, nDoclist);
+    }
+    return rc;
+}
+
+# This function is called, if no error has occurred, to flush all outstanding node buffers held by pWriter to disk. If
+# rc is not SQLITE_OK, no attempt is made to write any data to disk. rc or the error of a write is returned.
+# C: fts3IncrmergeRelease
+safe func incrmergeRelease(p: Fts3Table, pWriter: IncrmergeWriter, rc0: int): int {
+    var rc = rc0;
+
+    # Set iRoot to the index in pWriter.aNodeWriter[] of the output segment root node. If the segment fits entirely on a
+    # single leaf node, iRoot will be set to 0. If the root node is the parent of the leaves, iRoot will be 1. And so
+    # on.
+    var iRoot = FTS_MAX_APPENDABLE_HEIGHT - 1;
+    while (iRoot >= 0 && pWriter.aNodeWriter[iRoot].block.n <= 0) { iRoot -= 1; }
+
+    # Empty output segment. This is a no-op.
+    if (iRoot < 0) { return rc; }
+
+    # The entire output segment fits on a single node. Normally, this means the node would be stored as a blob in the
+    # "root" column of the %_segdir table. However, this is not permitted in this case. The problem is that space has
+    # already been reserved in the %_segments table, and so the start_block and end_block fields of the %_segdir table
+    # must be populated. And, by design or by accident, released versions of FTS cannot handle segments that fit
+    # entirely on the root node with start_block!=0.
+    #
+    # Instead, create a synthetic root node that contains nothing but a pointer to the single content node. So that the
+    # segment consists of a single leaf and a single interior (root) node.
+    if (iRoot == 0) {
+        let pBlock = pWriter.aNodeWriter[1].block;
+        if (rc == SQLITE_OK) {
+            wr(edits: pBlock.a, 0, 0x01);
+            pBlock.n = 1;
+            pBlock.addVarint(pWriter.aNodeWriter[0].iBlock);
+        }
+        iRoot = 1;
+    }
+    let pRoot = pWriter.aNodeWriter[iRoot];
+
+    # Flush all currently outstanding nodes to disk.
+    for (i in 0..iRoot) {
+        let pNode = pWriter.aNodeWriter[i];
+        if (pNode.block.n > 0 && rc == SQLITE_OK) {
+            let oBlk = Some(pNode.block.a);
+            rc = writeSegment(p, pNode.iBlock, oBlk, 0, pNode.block.n);
+        }
+    }
+
+    # Write the %_segdir record.
+    if (rc == SQLITE_OK) {
+        rc = writeSegdir(p, pWriter.iAbsLevel + 1, pWriter.iIdx, pWriter.iStart, pWriter.aNodeWriter[0].iBlock,
+                         pWriter.iEnd, if (pWriter.bNoLeafData) { 0 } else { pWriter.nLeafData }, pRoot.block.a, 0,
+                         pRoot.block.n);
+    }
+    return rc;
+}
+
+# Query to see if the entry in the %_segments table with blockid iEnd is NULL: (SQLITE_OK or an error code, true if it
+# is).
+#
+# This is used to test if a segment is an "appendable" segment. If it is, then a NULL entry has been inserted into the
+# %_segments table with blockid %_segdir.end_block.
+# C: fts3IsAppendable
+safe func isAppendable(p: Fts3Table, iEnd: int): (int, bool) {
+    let (rc, pCheck) = sqlStmt(p, SQL_SEGMENT_IS_APPENDABLE);
+    if (rc != SQLITE_OK) { return (rc, false); }
+    let pS = pCheck.unwrap();
+    bindInt64(pS, 1, iEnd);
+    let bRes = step(pS) == SQLITE_ROW;
+    let rc2 = reset(pCheck);
+    return (rc2, bRes);
+}
+
+# True, if there is no error, if the first key to write is greater than the last one on the leaf iLeafEnd.
+# C: a part of fts3IncrmergeLoad
+safe func isBehindLeaf(p: Fts3Table, iLeafEnd: int, zKey: ByteBuf, nKey: int): (int, bool) {
+    let pLeaf = SegBlock();
+    var rc = readBlock(p, iLeafEnd, true, pLeaf);
+    if (rc != SQLITE_OK) { return (rc, true); }
+    let reader = Fts3NodeReader();
+    rc = reader.initNode(pLeaf.a, pLeaf.n);
+    while (rc == SQLITE_OK && reader.hasNode) { rc = reader.nextEntry(); }
+    return (rc, termCmp(zKey, nKey, reader.term.a, reader.term.n) > 0);
+}
+
+# Loads the nodes that lead to the last leaf of the segment into pWriter, from the root node aRoot, of height nHeight,
+# on.
+# C: a part of fts3IncrmergeLoad
+safe func loadNodes(p: Fts3Table, pWriter: IncrmergeWriter, aRoot: ByteBuf, nHeight: int): int {
+    let nRoot = aRoot.d.len();
+    let pRoot = pWriter.aNodeWriter[nHeight];
+    pRoot.iBlock = pWriter.iStart + pWriter.nLeafEst * nHeight;
+    pRoot.block.setBlob(aRoot, nRoot);
+    padZero(edits: pRoot.block.a, nRoot);
+
+    var i = nHeight;
+    while (i >= 0) {
+        let pNode = pWriter.aNodeWriter[i];
+        let reader = Fts3NodeReader();
+        var rc = reader.initNode(pNode.block.a, pNode.block.n);
+        while (reader.hasNode && rc == SQLITE_OK) { rc = reader.nextEntry(); }
+        if (rc != SQLITE_OK) { return rc; }
+        pNode.key.setBlob(reader.term.a, reader.term.n);
+        if (i > 0) {
+            let pDown = pWriter.aNodeWriter[i - 1];
+            pDown.iBlock = reader.iChild;
+            let pBlock = SegBlock();
+            rc = readBlock(p, reader.iChild, true, pBlock);
+            if (rc != SQLITE_OK) { return rc; }
+            pDown.block.setBlob(pBlock.a, pBlock.n);
+            padZero(edits: pDown.block.a, pBlock.n);
+        }
+        i -= 1;
+    }
+    return SQLITE_OK;
+}
+
+# This function is called when initializing an incremental-merge operation. It checks if the existing segment with index
+# value iIdx at absolute level (iAbsLevel+1) can be appended to by the incremental merge. If it can, the merge-writer
+# object pWriter is initialized to write to it.
+#
+# An existing segment can be appended to by an incremental merge if:
+#
+#   * It was initially created as an appendable segment (with all required space pre-allocated), and
+#
+#   * The first key read from the input (arguments zKey and nKey) is greater than the largest key currently stored in
+#     the potential output segment.
+# C: fts3IncrmergeLoad
+safe func incrmergeLoad(p: Fts3Table, iAbsLevel: int, iIdx: int, zKey: ByteBuf, nKey: int,
+                        pWriter0: IncrmergeWriter): int {
+    let pWriter = pWriter0;
+    let (rc0, pSelect) = sqlStmt(p, SQL_SELECT_SEGDIR);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pSelect.unwrap();
+
+    # Read the %_segdir entry for index iIdx absolute level (iAbsLevel+1)
+    bindInt64(pS, 1, iAbsLevel + 1);
+    bindInt64(pS, 2, iIdx);
+    if (step(pS) != SQLITE_ROW) { return reset(pSelect); }
+    let iStart = columnInt64(pS, 1);
+    let iLeafEnd = columnInt64(pS, 2);
+    let (iEnd, nLeafData) = readEndBlockField(pS, 3);
+    pWriter.nLeafData = if (nLeafData < 0) { -nLeafData } else { nLeafData };
+    pWriter.bNoLeafData = nLeafData == 0;
+    let zRoot = columnBlob(pS, 4);
+    if (zRoot == None) {
+        reset(pSelect);
+        return FTS_CORRUPT_VTAB;
+    }
+    let aRoot = fromList(zRoot.unwrap());
+
+    # Check for the zero-length marker in the %_segments table
+    let (rc1, bMarker) = isAppendable(p, iEnd);
+    var rc = rc1;
+    var bAppendable = bMarker;
+
+    # Check that zKey/nKey is larger than the largest key the candidate
+    if (rc == SQLITE_OK && bAppendable) {
+        let (rcL, bBehind) = isBehindLeaf(p, iLeafEnd, zKey, nKey);
+        rc = rcL;
+        bAppendable = bBehind;
+    }
+
+    if (rc == SQLITE_OK && bAppendable) {
+        # It is possible to append to this segment. Set up the IncrmergeWriter object to do so.
+        let nHeight = rd(aRoot, 0);
+        if (nHeight < 1 || nHeight >= FTS_MAX_APPENDABLE_HEIGHT) {
+            reset(pSelect);
+            return FTS_CORRUPT_VTAB;
+        }
+        pWriter.nLeafEst = toInt32(iEnd - iStart + 1) / FTS_MAX_APPENDABLE_HEIGHT;
+        pWriter.iStart = iStart;
+        pWriter.iEnd = iEnd;
+        pWriter.iAbsLevel = iAbsLevel;
+        pWriter.iIdx = iIdx;
+        for (i in (nHeight + 1)..FTS_MAX_APPENDABLE_HEIGHT) {
+            let pNode = pWriter.aNodeWriter[i];
+            pNode.iBlock = iStart + i * pWriter.nLeafEst;
+        }
+        rc = loadNodes(p, pWriter, aRoot, nHeight);
+    }
+    let rc2 = reset(pSelect);
+    return if (rc == SQLITE_OK) { rc2 } else { rc };
+}
+
+# Determine the largest segment index value that exists within absolute level iAbsLevel+1, plus one, or zero if there
+# are no segments at all within that level: (SQLITE_OK or an error code, that index).
+# C: fts3IncrmergeOutputIdx
+safe func incrmergeOutputIdx(p: Fts3Table, iAbsLevel: int): (int, int) {
+    let (rc, pOutputIdx) = sqlStmt(p, SQL_NEXT_SEGMENT_INDEX);
+    if (rc != SQLITE_OK) { return (rc, 0); }
+    let pS = pOutputIdx.unwrap();
+    bindInt64(pS, 1, iAbsLevel + 1);
+    step(pS);
+    let iIdx = columnInt(pS, 0);
+    let rc2 = reset(pOutputIdx);
+    return (rc2, iIdx);
+}
+
+# Allocate an appendable output segment on absolute level iAbsLevel+1 with idx value iIdx.
+#
+# In the %_segdir table, a segment is defined by the values in three columns:
+#
+#     start_block
+#     leaves_end_block
+#     end_block
+#
+# When an appendable segment is allocated, it is estimated that the maximum number of leaf blocks that may be required
+# is the sum of the number of leaf blocks consumed by the input segments, plus the number of input segments, multiplied
+# by two. This value is stored in stack variable nLeafEst.
+#
+# A total of 16*nLeafEst blocks are allocated when an appendable segment is created ((1 + end_block -
+# start_block)==16*nLeafEst). The contiguous array of leaf nodes starts at the first block allocated. The array of
+# interior nodes that are parents of the leaf nodes start at block (start_block + (1 + end_block - start_block) / 16).
+# And so on.
+#
+# In the actual code below, the value "16" is replaced with the constant FTS_MAX_APPENDABLE_HEIGHT.
+# C: fts3IncrmergeWriter
+safe func incrmergeWriter(p: Fts3Table, iAbsLevel: int, iIdx: int, pCsr: Fts3MultiSegReader,
+                          pWriter0: IncrmergeWriter): int {
+    let pWriter = pWriter0;
+
+    # Calculate nLeafEst.
+    let (rc0, pLeafEst) = sqlStmt(p, SQL_MAX_LEAF_NODE_ESTIMATE);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pLeafEst.unwrap();
+    bindInt64(pS, 1, iAbsLevel);
+    bindInt64(pS, 2, pCsr.apSegment.len());
+    var nLeafEst = 0;                     # Blocks allocated for leaf nodes
+    if (step(pS) == SQLITE_ROW) { nLeafEst = columnInt(pS, 0); }
+    var rc = reset(pLeafEst);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Calculate the first block to use in the output segment
+    let (rc1, pFirstBlock) = sqlStmt(p, SQL_NEXT_SEGMENTS_ID);
+    if (rc1 != SQLITE_OK) { return rc1; }
+    let pF = pFirstBlock.unwrap();
+    if (step(pF) == SQLITE_ROW) {
+        pWriter.iStart = columnInt64(pF, 0);
+        pWriter.iEnd = pWriter.iStart - 1 + toInt32(nLeafEst * FTS_MAX_APPENDABLE_HEIGHT);
+    }
+    rc = reset(pFirstBlock);
+    if (rc != SQLITE_OK) { return rc; }
+
+    # Insert the marker in the %_segments table to make sure nobody tries to steal the space just allocated. This is
+    # also used to identify appendable segments.
+    rc = writeSegment(p, pWriter.iEnd, None, 0, 0);
+    if (rc != SQLITE_OK) { return rc; }
+
+    pWriter.iAbsLevel = iAbsLevel;
+    pWriter.nLeafEst = nLeafEst;
+    pWriter.iIdx = iIdx;
+
+    # Set up the array of NodeWriter objects
+    for (i in 0..FTS_MAX_APPENDABLE_HEIGHT) {
+        let pNode = pWriter.aNodeWriter[i];
+        pNode.iBlock = pWriter.iStart + i * pWriter.nLeafEst;
+    }
+    return SQLITE_OK;
+}
+
+# Remove an entry from the %_segdir table. This involves running the following statement:
+#
+#   DELETE FROM %_segdir WHERE level = :iAbsLevel AND idx = :iIdx
+#
+# repackSegdirLevel() ensures afterwards that the remaining segments have contiguously allocated idx values.
+# C: fts3RemoveSegdirEntry
+safe func removeSegdirEntry(p: Fts3Table, iAbsLevel: int, iIdx: int): int {
+    let (rc, pDelete) = sqlStmt(p, SQL_DELETE_SEGDIR_ENTRY);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pDelete.unwrap();
+    bindInt64(pS, 1, iAbsLevel);
+    bindInt64(pS, 2, iIdx);
+    return runStmt(pS);
+}
+
+# One or more segments have just been removed from absolute level iAbsLevel. Update the 'idx' values of the remaining
+# segments in the level so that the idx values are a contiguous sequence starting from 0.
+# C: fts3RepackSegdirLevel
+safe func repackSegdirLevel(p0: Fts3Table, iAbsLevel: int): int {
+    let p = p0;
+    let (rc0, pSelect) = sqlStmt(p, SQL_SELECT_INDEXES);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pSelect.unwrap();
+    var aIdx: list[int] = [];             # Array of remaining idx values
+    bindInt64(pS, 1, iAbsLevel);
+    while (step(pS) == SQLITE_ROW) { aIdx.push(columnInt(pS, 0)); }
+    var rc = reset(pSelect);
+    if (rc != SQLITE_OK) { return rc; }
+
+    let (rc1, pUpdate) = sqlStmt(p, SQL_SHIFT_SEGDIR_ENTRY);
+    if (rc1 != SQLITE_OK) { return rc1; }
+    let pU = pUpdate.unwrap();
+    bindInt64(pU, 2, iAbsLevel);
+    p.bIgnoreSavepoint = true;
+    for (i in 0..aIdx.len()) {
+        if (rc == SQLITE_OK && aIdx[i] != i) {
+            bindInt64(pU, 3, aIdx[i]);
+            bindInt64(pU, 1, i);
+            rc = runStmt(pU);
+        }
+    }
+    p.bIgnoreSavepoint = false;
+    return rc;
+}
+
+# The first two arguments are a segment b-tree node and its size. The node may be a leaf or an internal node.
+#
+# This function creates a new node image in blob object pNew by copying all terms that are greater than or equal to
+# zTerm/nTerm (for leaf nodes) or greater than zTerm/nTerm (for internal nodes) from aNode/nNode.
+#
+# Returned are SQLITE_OK or an error code, and the block number in next layer down (iBlock0 if none is found).
+# C: fts3TruncateNode
+safe func truncateNode(aNode: ByteBuf, nNode: int, pNew0: Fts3Blob, zTerm: ByteBuf, nTerm: int,
+                       iBlock0: int): (int, int) {
+    let pNew = pNew0;
+    var iBlock = iBlock0;
+    if (nNode < 1) { return (FTS_CORRUPT_VTAB, iBlock); }
+    let iHeight = rd(aNode, 0);
+    let bLeaf = iHeight == 0;             # True for a leaf node
+    let prev = Fts3Blob();                # Previous term written to new node
+    pNew.n = 0;
+
+    # Populate new node buffer
+    let reader = Fts3NodeReader();
+    var rc = reader.initNode(aNode, nNode);
+    while (rc == SQLITE_OK && reader.hasNode) {
+        var bCopy = true;
+        if (pNew.n == 0) {
+            let res = termCmp(reader.term.a, reader.term.n, zTerm, nTerm);
+            if (res < 0 || (!bLeaf && res == 0)) {
+                bCopy = false;
+            } else {
+                pNew.startNode(iHeight, reader.iChild);
+                iBlock = reader.iChild;
+            }
+        }
+        if (bCopy) {
+            rc = appendToNode(pNew, prev, reader.term.a, reader.term.n, reader.aNode, reader.iDoclist, reader.nDoclist);
+            if (rc != SQLITE_OK) { break; }
+        }
+        rc = reader.nextEntry();
+    }
+    if (pNew.n == 0) {
+        pNew.startNode(iHeight, reader.iChild);
+        iBlock = reader.iChild;
+    }
+    return (rc, iBlock);
+}
+
+# Remove all terms smaller than zTerm/nTerm from segment iIdx in absolute level iAbsLevel. This may involve deleting
+# entries from the %_segments table, and modifying existing entries in both the %_segments and %_segdir tables.
+#
+# SQLITE_OK is returned if the segment is updated successfully. Or an SQLite error code otherwise.
+# C: fts3TruncateSegment
+safe func truncateSegment(p: Fts3Table, iAbsLevel: int, iIdx: int, zTerm: ByteBuf, nTerm: int): int {
+    let root = Fts3Blob();                # New root page image
+    let block = Fts3Blob();               # Buffer used for any other block
+    var iBlock = 0;                       # Block id
+    var iNewStart = 0;                    # New value for iStartBlock
+    var iOldStart = 0;                    # Old value for iStartBlock
+
+    let (rc0, pFetch) = sqlStmt(p, SQL_SELECT_SEGDIR);
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let pS = pFetch.unwrap();
+    var rc = SQLITE_OK;
+    bindInt64(pS, 1, iAbsLevel);
+    bindInt64(pS, 2, iIdx);
+    if (step(pS) == SQLITE_ROW) {
+        iOldStart = columnInt64(pS, 1);
+        let zRoot = columnBlob(pS, 4);
+        rc = FTS_CORRUPT_VTAB;
+        match (zRoot) {
+            Some(z) => {
+                let aRoot = fromList(z);
+                let r = truncateNode(aRoot, z.len(), root, zTerm, nTerm, iBlock);
+                rc = r.0;
+                iBlock = r.1;
+            }
+            None => {}
+        }
+    }
+    let rc2 = reset(pFetch);
+    if (rc == SQLITE_OK) { rc = rc2; }
+
+    while (rc == SQLITE_OK && iBlock != 0) {
+        iNewStart = iBlock;
+        let pBlock = SegBlock();
+        rc = readBlock(p, iBlock, true, pBlock);
+        if (rc == SQLITE_OK) {
+            let r = truncateNode(pBlock.a, pBlock.n, block, zTerm, nTerm, iBlock);
+            rc = r.0;
+            iBlock = r.1;
+        }
+        if (rc == SQLITE_OK) {
+            let oBlk = Some(block.a);
+            rc = writeSegment(p, iNewStart, oBlk, 0, block.n);
+        }
+    }
+
+    # Variable iNewStart now contains the first valid leaf node.
+    if (rc == SQLITE_OK && iNewStart != 0) {
+        let (rcD, pDel) = sqlStmt(p, SQL_DELETE_SEGMENTS_RANGE);
+        rc = rcD;
+        if (rc == SQLITE_OK) {
+            let pD = pDel.unwrap();
+            bindInt64(pD, 1, iOldStart);
+            bindInt64(pD, 2, iNewStart - 1);
+            rc = runStmt(pD);
+        }
+    }
+    if (rc != SQLITE_OK) { return rc; }
+
+    let (rcC, pChomp) = sqlStmt(p, SQL_CHOMP_SEGDIR);
+    if (rcC != SQLITE_OK) { return rcC; }
+    let pC = pChomp.unwrap();
+    bindInt64(pC, 1, iNewStart);
+    let oRoot = if (root.n > 0) { Some(root.a) } else { None };
+    bindBlob64(pC, 2, oRoot, 0, root.n, xdelStatic());
+    bindInt64(pC, 3, iAbsLevel);
+    bindInt64(pC, 4, iIdx);
+    rc = runStmt(pC);
+    bindNull(pC, 2);
+    return rc;
+}
+
+# This function is called after an incrmental-merge operation has run to merge (or partially merge) two or more segments
+# from absolute level iAbsLevel.
+#
+# Each input segment is either removed from the db completely (if all of its data was copied to the output segment by
+# the incrmerge operation) or modified in place so that it no longer contains those entries that have been duplicated in
+# the output segment.
+#
+# Returned are SQLITE_OK or an error code, and the number of segments not deleted.
+# C: fts3IncrmergeChomp
+safe func incrmergeChomp(p: Fts3Table, iAbsLevel: int, pCsr: Fts3MultiSegReader): (int, int) {
+    var nRem = 0;
+    var rc = SQLITE_OK;
+    let nSegment = pCsr.apSegment.len();
+    var i = nSegment - 1;
+    while (i >= 0 && rc == SQLITE_OK) {
+        # Find the Fts3SegReader object with Fts3SegReader.iIdx==i. It is hiding somewhere in the pCsr.apSegment[]
+        # array.
+        var j = 0;
+        while (j < nSegment - 1 && pCsr.apSegment[j].iIdx != i) { j += 1; }
+        let pSeg = pCsr.apSegment[j];
+
+        if (!pSeg.hasNode) {
+            # Seg-reader is at EOF. Remove the entire input segment.
+            rc = deleteSegment(p, pSeg);
+            if (rc == SQLITE_OK) { rc = removeSegdirEntry(p, iAbsLevel, pSeg.iIdx); }
+        } else {
+            # The incremental merge did not copy all the data from this segment to the upper level. The segment is
+            # modified in place so that it contains no keys smaller than zTerm/nTerm.
+            rc = truncateSegment(p, iAbsLevel, pSeg.iIdx, pSeg.zTerm, pSeg.nTerm);
+            nRem += 1;
+        }
+        i -= 1;
+    }
+    if (rc == SQLITE_OK && nRem != nSegment) { rc = repackSegdirLevel(p, iAbsLevel); }
+    return (rc, nRem);
+}
+
+# Store an incr-merge hint in the database.
+# C: fts3IncrmergeHintStore
+safe func hintStore(p: Fts3Table, pHint: Fts3Blob): int {
+    let (rc, pReplace) = sqlStmt(p, SQL_REPLACE_STAT);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pReplace.unwrap();
+    bindInt64(pS, 1, FTS_STAT_INCRMERGEHINT);
+    let oHint = Some(pHint.a);
+    bindBlob64(pS, 2, oHint, 0, pHint.n, xdelStatic());
+    let rc2 = runStmt(pS);
+    bindNull(pS, 2);
+    return rc2;
+}
+
+# Load an incr-merge hint from the database. The incr-merge hint, if one exists, is stored in the rowid==1 row of the
+# %_stat table.
+#
+# If successful, populate blob pHint with the value read from the %_stat table and return SQLITE_OK. Otherwise, if an
+# error occurs, return an SQLite error code.
+# C: fts3IncrmergeHintLoad
+safe func hintLoad(p: Fts3Table, pHint0: Fts3Blob): int {
+    let pHint = pHint0;
+    pHint.n = 0;
+    let (rc, pSelect) = sqlStmt(p, SQL_SELECT_STAT);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pSelect.unwrap();
+    bindInt64(pS, 1, FTS_STAT_INCRMERGEHINT);
+    if (step(pS) == SQLITE_ROW) {
+        match (columnBlob(pS, 0)) {
+            Some(z) => {
+                let aHint = fromList(z);
+                pHint.setBlob(aHint, z.len());
+            }
+            None => {}
+        }
+    }
+    return reset(pSelect);
+}
+
+# The last entry (most recently pushed) of a hint.
+# C: the arguments piAbsLevel and pnInput of fts3IncrmergeHintPop
+class HintEntry {
+    pub var iAbsLevel: int = 0;
+    pub var nInput: int = 0;
+
+    pub new() {}
+}
+
+# Read the last entry (most recently pushed) from the hint blob pHint and then remove the entry. Write the two values
+# read to pOut before returning.
+#
+# If no error occurs, return SQLITE_OK. If the hint blob does not contain at least two valid varints, return
+# SQLITE_CORRUPT_VTAB.
+# C: fts3IncrmergeHintPop
+safe func hintPop(pHint0: Fts3Blob, pOut0: HintEntry): int {
+    let pHint = pHint0;
+    let pOut = pOut0;
+    let nHint = pHint.n;
+    let a = pHint.a;
+    var i = nHint - 1;
+    if ((rd(a, i) & 0x80) != 0) { return FTS_CORRUPT_VTAB; }
+    while (i > 0 && (rd(a, i - 1) & 0x80) != 0) { i -= 1; }
+    if (i == 0) { return FTS_CORRUPT_VTAB; }
+    i -= 1;
+    while (i > 0 && (rd(a, i - 1) & 0x80) != 0) { i -= 1; }
+
+    pHint.n = i;
+    let r = getVarint3(a, i);
+    pOut.iAbsLevel = r.1;
+    i += r.0;
+    let r2 = getVarint32f(a, i);
+    pOut.nInput = r2.1;
+    i += r2.0;
+    return if (i != nHint) { FTS_CORRUPT_VTAB } else { SQLITE_OK };
+}
+
+# Attempt an incremental merge that writes nMerge leaf blocks.
+#
+# Incremental merges happen nMin segments at a time. The segments to be merged are the nMin oldest segments (the ones
+# with the smallest values for the _segdir.idx field) in the highest level that contains at least nMin segments.
+# Multiple merges might occur in an attempt to write the quota of nMerge leaf blocks.
+# C: sqlite3Fts3Incrmerge
+pub safe func fts3Incrmerge(p: Fts3Table, nMerge: int, nMin: int): int {
+    var nRem = nMerge;                    # Number of leaf pages yet to  be written
+    var nSeg = 0;                         # Number of input segments
+    var iAbsLevel = 0;                    # Absolute level number to work on
+    let hint = Fts3Blob();                # Hint read from %_stat table
+    var bDirtyHint = false;               # True if blob 'hint' has been modified
+
+    var rc = hintLoad(p, hint);
+    while (rc == SQLITE_OK && nRem > 0) {
+        let nMod = FTS3_SEGDIR_MAXLEVEL * p.aIndex.len();
+        var bUseHint = false;             # True if attempting to append
+        var iIdx = 0;                     # Largest idx in level (iAbsLevel+1)
+
+        # Search the %_segdir table for the absolute level with the smallest relative level number that contains at
+        # least nMin segments, if any. If one is found, set iAbsLevel to the absolute level number and nSeg to nMin. If
+        # no level with at least nMin segments can be found, set nSeg to -1.
+        let (rcF, pFindLevel) = sqlStmt(p, SQL_FIND_MERGE_LEVEL);
+        if (rcF != SQLITE_OK) { return rcF; }
+        let pFind = pFindLevel.unwrap();
+        bindInt64(pFind, 1, if (nMin > 2) { nMin } else { 2 });
+        if (step(pFind) == SQLITE_ROW) {
+            iAbsLevel = columnInt64(pFind, 0);
+            nSeg = columnInt(pFind, 1);
+        } else {
+            nSeg = -1;
+        }
+        rc = reset(pFindLevel);
+
+        # If the hint read from the %_stat table is not empty, check if the last entry in it specifies a relative level
+        # smaller than or equal to the level identified by the block above (if any). If so, this iteration of the loop
+        # will work on merging at the hinted level.
+        if (rc == SQLITE_OK && hint.n != 0) {
+            let nHint = hint.n;
+            let pEntry = HintEntry();
+            rc = hintPop(hint, pEntry);
+            if (nSeg < 0 || iAbsLevel % nMod >= pEntry.iAbsLevel % nMod) {
+                # Based on the scan in the block above, it is known that there are no levels with a relative level
+                # smaller than that of iAbsLevel with more than nSeg segments, or if nSeg is -1, no levels with more
+                # than nMin segments. Use this to limit the value of nHintSeg to avoid a large memory allocation in case
+                # the merge-hint is corrupt
+                iAbsLevel = pEntry.iAbsLevel;
+                let nMax = if (nMin > nSeg) { nMin } else { nSeg };
+                nSeg = if (nMax < pEntry.nInput) { nMax } else { pEntry.nInput };
+                bUseHint = true;
+                bDirtyHint = true;
+            } else {
+                # This undoes the effect of the HintPop() above - so that no entry is removed from the hint blob.
+                hint.n = nHint;
+            }
+        }
+
+        # If nSeg is less that zero, then there is no level with at least nMin segments and no hint in the %_stat table.
+        # No work to do. Exit early in this case.
+        if (nSeg <= 0) { break; }
+
+        if (iAbsLevel < 0 || iAbsLevel > nMod << 32) {
+            rc = FTS_CORRUPT_VTAB;
+            break;
+        }
+
+        # Open a cursor to iterate through the contents of the oldest nSeg indexes of absolute level iAbsLevel. If this
+        # cursor is opened using the 'hint' parameters, it is possible that there are less than nSeg segments available
+        # in level iAbsLevel. In this case, no work is done on iAbsLevel - fall through to the next iteration of the
+        # loop to start work on some other level.
+        let pWriter = IncrmergeWriter();
+        let pCsr = Fts3MultiSegReader();
+        let pFilter = Fts3SegFilter();
+        pFilter.flags = FTS3_SEGMENT_REQUIRE_POS;
+        if (rc == SQLITE_OK) {
+            let r = incrmergeOutputIdx(p, iAbsLevel);
+            rc = r.0;
+            iIdx = r.1;
+            if (iIdx == 0 || (bUseHint && iIdx == 1)) {
+                let rM = segmentIsMaxLevel(p, iAbsLevel + 1);
+                rc = rM.0;
+                if (rM.1) { pFilter.flags = pFilter.flags | FTS3_SEGMENT_IGNORE_EMPTY; }
+            }
+        }
+
+        if (rc == SQLITE_OK) { rc = incrmergeCsr(p, iAbsLevel, nSeg, pCsr); }
+        if (rc == SQLITE_OK && pCsr.apSegment.len() == nSeg) {
+            rc = segReaderStart(p, pCsr, pFilter);
+            if (rc == SQLITE_OK) {
+                rc = segReaderStep(p, pCsr);
+                let bEmpty = rc == SQLITE_OK;
+                if (rc != SQLITE_OK && rc != SQLITE_ROW) {
+                    segReaderFinish(pCsr);
+                    break;
+                }
+                if (bUseHint && iIdx > 0) {
+                    rc = incrmergeLoad(p, iAbsLevel, iIdx - 1, pCsr.zTerm, pCsr.nTerm, pWriter);
+                } else {
+                    rc = incrmergeWriter(p, iAbsLevel, iIdx, pCsr, pWriter);
+                }
+
+                if (rc == SQLITE_OK && pWriter.nLeafEst != 0) {
+                    if (!bEmpty) {
+                        rc = SQLITE_ROW;
+                        while (rc == SQLITE_ROW) {
+                            rc = incrmergeAppend(p, pWriter, pCsr);
+                            if (rc == SQLITE_OK) { rc = segReaderStep(p, pCsr); }
+                            if (pWriter.nWork >= nRem && rc == SQLITE_ROW) { rc = SQLITE_OK; }
+                        }
+                    }
+
+                    # Update or delete the input segments
+                    if (rc == SQLITE_OK) {
+                        nRem -= 1 + pWriter.nWork;
+                        let r = incrmergeChomp(p, iAbsLevel, pCsr);
+                        rc = r.0;
+                        nSeg = r.1;
+                        if (nSeg != 0) {
+                            # Append an entry to the hint. Each entry consists of two varints, the absolute level number
+                            # of the input segments and the number of input segments.
+                            # C: fts3IncrmergeHintPush
+                            bDirtyHint = true;
+                            if (rc == SQLITE_OK) {
+                                hint.addVarint(iAbsLevel);
+                                hint.addVarint(nSeg);
+                            }
+                        }
+                    }
+                }
+
+                if (nSeg != 0) { pWriter.nLeafData = -pWriter.nLeafData; }
+                rc = incrmergeRelease(p, pWriter, rc);
+                if (nSeg == 0 && !pWriter.bNoLeafData) { promoteSegments(p, iAbsLevel + 1, pWriter.nLeafData); }
+            }
+        }
+        segReaderFinish(pCsr);
+    }
+
+    # Write the hint values into the %_stat table for the next incr-merger
+    if (bDirtyHint && rc == SQLITE_OK) { rc = hintStore(p, hint); }
+    return rc;
+}

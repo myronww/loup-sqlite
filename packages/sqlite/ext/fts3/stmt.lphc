@@ -1,0 +1,440 @@
+@mode(host.native)
+
+# Port of the lower half of fts3_write.c (SQLite 3.46.0): the statements that read and write the shadow tables of an
+# FTS3 or FTS4 table.
+#
+# A table T has these shadow tables: T_content with the rows, unless there is a content= option; T_segments with the
+# nodes of the segment b-trees, except for their roots; T_segdir with a row for each segment; and, for FTS4, T_docsize
+# with the sizes of each row and T_stat with the sizes of the whole table and settings.
+
+from sqlite.api.blob import (blobBytes, blobClose, blobOpen, blobRead, blobReopen);
+from sqlite.compile.prepare import (PrepareOut, prepareV3);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_ERROR, SQLITE_OK, SQLITE_PREPARE_NO_VTAB, SQLITE_PREPARE_PERSISTENT,
+                           SQLITE_ROW);
+from sqlite.ext.fts3.fts3int import (FTS3_NODE_PADDING, FTS3_SEGDIR_MAXLEVEL, FTS_CORRUPT_VTAB,
+                                     Fts3Table);
+from sqlite.ext.fts3.tokenizer import (fts3Mprintf);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.vdbe.vdbe import (reset, step);
+from sqlite.vdbe.vdbeapi import (bindBlob64, bindInt64, bindNull, bindText, bindValue, bindParameterCount, columnInt,
+                                 columnText, columnType);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, xdelStatic);
+
+# Valid values for the second argument to sqlStmt().
+pub const SQL_DELETE_CONTENT: int = 0;
+pub const SQL_IS_EMPTY: int = 1;
+pub const SQL_DELETE_ALL_CONTENT: int = 2;
+pub const SQL_DELETE_ALL_SEGMENTS: int = 3;
+pub const SQL_DELETE_ALL_SEGDIR: int = 4;
+pub const SQL_DELETE_ALL_DOCSIZE: int = 5;
+pub const SQL_DELETE_ALL_STAT: int = 6;
+pub const SQL_SELECT_CONTENT_BY_ROWID: int = 7;
+pub const SQL_NEXT_SEGMENT_INDEX: int = 8;
+pub const SQL_INSERT_SEGMENTS: int = 9;
+pub const SQL_NEXT_SEGMENTS_ID: int = 10;
+pub const SQL_INSERT_SEGDIR: int = 11;
+pub const SQL_SELECT_LEVEL: int = 12;
+pub const SQL_SELECT_LEVEL_RANGE: int = 13;
+pub const SQL_SELECT_SEGDIR_MAX_LEVEL: int = 15;
+pub const SQL_DELETE_SEGDIR_LEVEL: int = 16;
+pub const SQL_DELETE_SEGMENTS_RANGE: int = 17;
+pub const SQL_CONTENT_INSERT: int = 18;
+pub const SQL_DELETE_DOCSIZE: int = 19;
+pub const SQL_REPLACE_DOCSIZE: int = 20;
+pub const SQL_SELECT_DOCSIZE: int = 21;
+pub const SQL_SELECT_STAT: int = 22;
+pub const SQL_REPLACE_STAT: int = 23;
+pub const SQL_DELETE_SEGDIR_RANGE: int = 26;
+pub const SQL_SELECT_ALL_LANGID: int = 27;
+pub const SQL_FIND_MERGE_LEVEL: int = 28;
+pub const SQL_MAX_LEAF_NODE_ESTIMATE: int = 29;
+pub const SQL_DELETE_SEGDIR_ENTRY: int = 30;
+pub const SQL_SHIFT_SEGDIR_ENTRY: int = 31;
+pub const SQL_SELECT_SEGDIR: int = 32;
+pub const SQL_CHOMP_SEGDIR: int = 33;
+pub const SQL_SEGMENT_IS_APPENDABLE: int = 34;
+pub const SQL_SELECT_INDEXES: int = 35;
+pub const SQL_SELECT_MXLEVEL: int = 36;
+pub const SQL_SELECT_LEVEL_RANGE2: int = 37;
+pub const SQL_UPDATE_LEVEL_IDX: int = 38;
+pub const SQL_UPDATE_LEVEL: int = 39;
+
+const AZ_SQL: list[string] = [
+    "DELETE FROM %Q.'%q_content' WHERE rowid = ?",   # 0
+    "SELECT NOT EXISTS(SELECT docid FROM %Q.'%q_content' WHERE rowid!=?)",   # 1
+    "DELETE FROM %Q.'%q_content'",   # 2
+    "DELETE FROM %Q.'%q_segments'",   # 3
+    "DELETE FROM %Q.'%q_segdir'",   # 4
+    "DELETE FROM %Q.'%q_docsize'",   # 5
+    "DELETE FROM %Q.'%q_stat'",   # 6
+    "SELECT %s WHERE rowid=?",   # 7
+    "SELECT (SELECT max(idx) FROM %Q.'%q_segdir' WHERE level = ?) + 1",   # 8
+    "REPLACE INTO %Q.'%q_segments'(blockid, block) VALUES(?, ?)",   # 9
+    "SELECT coalesce((SELECT max(blockid) FROM %Q.'%q_segments') + 1, 1)",   # 10
+    "REPLACE INTO %Q.'%q_segdir' VALUES(?,?,?,?,?,?)",   # 11
+    "SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE " +
+        "level = ? ORDER BY idx ASC",   # 12
+    "SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE " +
+        "level BETWEEN ? AND ?ORDER BY level DESC, idx ASC",   # 13
+    "SELECT count(*) FROM %Q.'%q_segdir' WHERE level = ?",   # 14
+    "SELECT max(level) FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ?",   # 15
+    "DELETE FROM %Q.'%q_segdir' WHERE level = ?",   # 16
+    "DELETE FROM %Q.'%q_segments' WHERE blockid BETWEEN ? AND ?",   # 17
+    "INSERT INTO %Q.'%q_content' VALUES(%s)",   # 18
+    "DELETE FROM %Q.'%q_docsize' WHERE docid = ?",   # 19
+    "REPLACE INTO %Q.'%q_docsize' VALUES(?,?)",   # 20
+    "SELECT size FROM %Q.'%q_docsize' WHERE docid=?",   # 21
+    "SELECT value FROM %Q.'%q_stat' WHERE id=?",   # 22
+    "REPLACE INTO %Q.'%q_stat' VALUES(?,?)",   # 23
+    "",   # 24
+    "",   # 25
+    "DELETE FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ?",   # 26
+    "SELECT ? UNION SELECT level / (1024 * ?) FROM %Q.'%q_segdir'",   # 27
+    "SELECT level, count(*) AS cnt FROM %Q.'%q_segdir'   GROUP BY level HAVING cnt>=?  ORDER " +
+        "BY (level %% 1024) ASC, 2 DESC LIMIT 1",   # 28
+    "SELECT 2 * total(1 + leaves_end_block - start_block)   FROM (SELECT * FROM " +
+        "%Q.'%q_segdir'         WHERE level = ? ORDER BY idx ASC LIMIT ?  )",   # 29
+    "DELETE FROM %Q.'%q_segdir' WHERE level = ? AND idx = ?",   # 30
+    "UPDATE %Q.'%q_segdir' SET idx = ? WHERE level=? AND idx=?",   # 31
+    "SELECT idx, start_block, leaves_end_block, end_block, root FROM %Q.'%q_segdir' WHERE " +
+        "level = ? AND idx = ?",   # 32
+    "UPDATE %Q.'%q_segdir' SET start_block = ?, root = ?WHERE level = ? AND idx = ?",   # 33
+    "SELECT 1 FROM %Q.'%q_segments' WHERE blockid=? AND block IS NULL",   # 34
+    "SELECT idx FROM %Q.'%q_segdir' WHERE level=? ORDER BY 1 ASC",   # 35
+    "SELECT max( level %% 1024 ) FROM %Q.'%q_segdir'",   # 36
+    "SELECT level, idx, end_block FROM %Q.'%q_segdir' WHERE level BETWEEN ? AND ? ORDER BY " +
+        "level DESC, idx ASC",   # 37
+    "UPDATE OR FAIL %Q.'%q_segdir' SET level=-1,idx=? WHERE level=? AND idx=?",   # 38
+    "UPDATE OR FAIL %Q.'%q_segdir' SET level=? WHERE level=-1"   # 39
+];
+
+# Record ids of the %_stat table.
+pub const FTS_STAT_DOCTOTAL: int = 0;
+pub const FTS_STAT_INCRMERGEHINT: int = 1;
+pub const FTS_STAT_AUTOINCRMERGE: int = 2;
+
+# The text of statement eStmt.
+# C: a part of fts3SqlStmt
+safe func sqlText(p: Fts3Table, eStmt: int): list[uint8] {
+    var args = [PrintfArg.Text(p.zDb), PrintfArg.Text(p.zName)];
+    if (eStmt == SQL_CONTENT_INSERT) { args.push(PrintfArg.Text(p.zWriteExprlist)); }
+    if (eStmt == SQL_SELECT_CONTENT_BY_ROWID) { args = [PrintfArg.Text(p.zReadExprlist)]; }
+    return fts3Mprintf(AZ_SQL[eStmt], args);
+}
+
+# This function is used to obtain an SQLite prepared statement handle for the statement identified by the second
+# argument: (SQLITE_OK or an SQLite error code, the statement).
+# C: fts3SqlStmt
+pub safe func sqlStmt(p0: Fts3Table, eStmt: int): (int, Option[Vdbe]) {
+    let p = p0;
+    var rc = SQLITE_OK;
+    if (p.aStmt[eStmt] == None) {
+        var f = SQLITE_PREPARE_PERSISTENT;
+        if (eStmt != SQL_SELECT_CONTENT_BY_ROWID) { f = f | SQLITE_PREPARE_NO_VTAB; }
+        let zSql = sqlText(p, eStmt);
+        let pOut = PrepareOut();
+        rc = prepareV3(p.db, fromList(zSql), 0, zSql.len(), f, pOut);
+        p.aStmt[eStmt] = pOut.pStmt;
+    }
+    let pStmt = p.aStmt[eStmt];
+    return (rc, pStmt);
+}
+
+# Like sqlStmt(). The values apVal[iVal..] are bound to the parameters of the statement before returning. There must be
+# at least as many of them as the statement has parameters.
+# C: fts3SqlStmt
+pub safe func sqlStmtBound(p: Fts3Table, eStmt: int, apVal: list[MemCell], iVal: int): (int, Option[Vdbe]) {
+    let (rc0, pStmt) = sqlStmt(p, eStmt);
+    var rc = rc0;
+    match (pStmt) {
+        Some(pS) => {
+            let nParam = bindParameterCount(pStmt);
+            var i = 0;
+            while (rc == SQLITE_OK && i < nParam) {
+                rc = bindValue(pS, i + 1, apVal[iVal + i]);
+                i += 1;
+            }
+        }
+        None => {}
+    }
+    return (rc, pStmt);
+}
+
+# Runs the statement and resets it.
+pub safe func runStmt(pStmt: Vdbe): int {
+    step(pStmt);
+    return reset(Some(pStmt));
+}
+
+# Similar to sqlStmtBound(). Except, after binding the parameters in array apVal[] to the SQL statement identified by
+# eStmt, the statement is executed.
+#
+# Returns SQLITE_OK if the statement is successfully executed, or an SQLite error code otherwise. If rc is not
+# SQLITE_OK, this is a no-op that returns it.
+# C: fts3SqlExec
+pub safe func sqlExec(rc0: int, p: Fts3Table, eStmt: int, apVal: list[MemCell]): int {
+    if (rc0 != SQLITE_OK) { return rc0; }
+    let (rc, pStmt) = sqlStmtBound(p, eStmt, apVal, 0);
+    if (rc != SQLITE_OK) { return rc; }
+    return runStmt(pStmt.unwrap());
+}
+
+# Steps the statement to the first row. If there is none or its first column is no blob, resets it and returns an error:
+# (the return code, the statement).
+safe func stepToBlob(pStmt: Vdbe): (int, Option[Vdbe]) {
+    if (step(pStmt) != SQLITE_ROW || columnType(pStmt, 0) != SQLITE_BLOB) {
+        var rc = reset(Some(pStmt));
+        if (rc == SQLITE_OK) { rc = FTS_CORRUPT_VTAB; }
+        return (rc, None);
+    }
+    return (SQLITE_OK, Some(pStmt));
+}
+
+# This function selects the size of the row iDocid from the %_docsize table. If successful, the statement is left at the
+# row; the caller must reset it.
+#
+# If the row does not exist or the size is no blob, SQLITE_CORRUPT_VTAB is returned.
+# C: sqlite3Fts3SelectDocsize
+pub safe func selectDocsize(p: Fts3Table, iDocid: int): (int, Option[Vdbe]) {
+    let (rc, pStmt) = sqlStmt(p, SQL_SELECT_DOCSIZE);
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, iDocid);
+    return stepToBlob(pS);
+}
+
+# The same for the row of the %_stat table with the sizes of the whole table.
+# C: sqlite3Fts3SelectDoctotal
+pub safe func selectDoctotal(p: Fts3Table): (int, Option[Vdbe]) {
+    let (rc, pStmt) = sqlStmt(p, SQL_SELECT_STAT);
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, FTS_STAT_DOCTOTAL);
+    return stepToBlob(pS);
+}
+
+# This function ensures that the caller has obtained an exclusive shared-cache table-lock on the %_segdir table. This is
+# required before writing data to the fts3 table. If this lock is not acquired first, then the caller may end up
+# attempting to take this lock as part of committing a transaction, causing SQLite to return SQLITE_LOCKED or
+# LOCKED_SHAREDCACHE to a COMMIT command.
+#
+# It is best to avoid this because if FTS3 returns any error when committing a transaction, the whole transaction will
+# be rolled back. And this is not what users expect when they get SQLITE_LOCKED_SHAREDCACHE. It can still happen if the
+# user locks the underlying tables directly instead of accessing them via FTS.
+# C: fts3Writelock
+pub safe func writelock(p: Fts3Table): int {
+    if (p.nPendingData != 0) { return SQLITE_OK; }
+    let (rc, pStmt) = sqlStmt(p, SQL_DELETE_SEGDIR_LEVEL);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pStmt.unwrap();
+    bindNull(pS, 1);
+    return runStmt(pS);
+}
+
+# FTS maintains a separate indexes for each language-id (a 32-bit integer). Within each language id, a separate index is
+# maintained to store the document terms, and each configured prefix size (configured the FTS "prefix=" option). And
+# each index consists of multiple levels ("relative levels").
+#
+# All three of these values (the language id, the specific index and the level within the index) are encoded in 64-bit
+# integer values stored in the %_segdir table on disk. This function is used to convert three separate component values
+# into the single 64-bit integer value that can be used to query the %_segdir table.
+#
+# Specifically, each language-id/index combination is allocated 1024 64-bit integer level values ("absolute levels").
+# The main terms index for language-id 0 is allocate values 0-1023. The first prefix index (if any) for language-id 0 is
+# allocated values 1024-2047. And so on. Language 1 indexes are allocated immediately following language 0.
+#
+# So, for a system with nPrefix prefix indexes configured, the block of absolute levels that corresponds to language-id
+# iLangid and index iIndex starts at absolute level ((iLangid * (nPrefix+1) + iIndex) * 1024).
+# C: getAbsoluteLevel
+pub func getAbsoluteLevel(p: Fts3Table, iLangid: int, iIndex: int, iLevel: int): int {
+    return (iLangid * p.aIndex.len() + iIndex) * FTS3_SEGDIR_MAXLEVEL + iLevel;
+}
+
+# Binds the first and the last absolute level of the index iIndex to the parameters 1 and 2 of pStmt.
+pub safe func bindLevelRange(pStmt: Vdbe, p: Fts3Table, iLangid: int, iIndex: int): void {
+    bindInt64(pStmt, 1, getAbsoluteLevel(p, iLangid, iIndex, 0));
+    bindInt64(pStmt, 2, getAbsoluteLevel(p, iLangid, iIndex, FTS3_SEGDIR_MAXLEVEL - 1));
+}
+
+# A statement handle that may be used to iterate through all rows in the %_segdir table, from oldest to newest: (the
+# return code, the statement).
+#
+# There is only ever one instance of this SQL statement compiled for each FTS3 table.
+#
+# The statement returns the following columns from the %_segdir table:
+#
+#   0: idx
+#   1: start_block
+#   2: leaves_end_block
+#   3: end_block
+#   4: root
+# C: sqlite3Fts3AllSegdirs
+pub safe func allSegdirs(p: Fts3Table, iLangid: int, iIndex: int, iLevel: int): (int, Option[Vdbe]) {
+    let eStmt = if (iLevel < 0) { SQL_SELECT_LEVEL_RANGE } else { SQL_SELECT_LEVEL };
+    let (rc, pStmt) = sqlStmt(p, eStmt);
+    if (rc == SQLITE_OK) {
+        let pS = pStmt.unwrap();
+        if (iLevel < 0) {
+            bindLevelRange(pS, p, iLangid, iIndex);
+        } else {
+            bindInt64(pS, 1, getAbsoluteLevel(p, iLangid, iIndex, iLevel));
+        }
+    }
+    return (rc, pStmt);
+}
+
+# A node of a segment b-tree, with zeros behind it.
+# C: the arguments paBlob and pnBlob of sqlite3Fts3ReadBlock
+pub class SegBlock {
+    pub var a: ByteBuf;
+    pub var n: int = 0;
+
+    pub new() { this.a = ByteBuf(0); }
+}
+
+# The %_segments table is declared as follows:
+#
+#   CREATE TABLE %_segments(blockid INTEGER PRIMARY KEY, block BLOB)
+#
+# This function reads data from a single row of the %_segments table. The specific row is identified by the iBlockid
+# parameter. If bRead is false, only the size of the blob is read.
+#
+# If an error occurs, or the table does not contain the specified row, an SQLite error code is returned. Otherwise,
+# SQLITE_OK is returned.
+#
+# This function may leave an open blob handle in the Fts3Table.pSegments variable. This handle is reused by subsequent
+# calls to this function. The handle may be closed by calling the segmentsClose() function. Reusing a blob handle is a
+# handy performance improvement, but the blob handle should always be closed before control is returned to the user (to
+# prevent a lock being held on the database file for longer than necessary). Thus, any virtual table method (xFilter
+# etc.) that may directly or indirectly call this function must call segmentsClose() before returning.
+# C: sqlite3Fts3ReadBlock
+pub safe func readBlock(p0: Fts3Table, iBlockid: int, bRead: bool, pOut0: SegBlock): int {
+    let p = p0;
+    let pOut = pOut0;
+    var rc = SQLITE_OK;
+    match (p.pSegments) {
+        Some(pBlob) => { rc = blobReopen(pBlob, iBlockid); }
+        None => {
+            if (p.zSegmentsTbl == None) {
+                let args = [PrintfArg.Text(p.zName)];
+                let z = fts3Mprintf("%s_segments", args);
+                p.zSegmentsTbl = Some(z);
+            }
+            let zDb = p.zDb;
+            let zTbl = p.zSegmentsTbl.unwrap();
+            let oDb = Some(zDb);
+            let zCol = textBytes("block");
+            let (rcO, pBlob) = blobOpen(p.db, oDb, zTbl, zCol, iBlockid, false);
+            rc = rcO;
+            p.pSegments = pBlob;
+        }
+    }
+    if (rc == SQLITE_OK) {
+        let pBlob = p.pSegments.unwrap();
+        let nByte = blobBytes(pBlob);
+        pOut.n = nByte;
+        if (bRead) {
+            pOut.a = ByteBuf(nByte + FTS3_NODE_PADDING);
+            rc = blobRead(pBlob, pOut.a, 0, nByte, 0);
+            if (rc != SQLITE_OK) { pOut.a = ByteBuf(0); }
+        }
+    } else if (rc == SQLITE_ERROR) {
+        rc = FTS_CORRUPT_VTAB;
+    }
+    return rc;
+}
+
+# Close the blob handle at p.pSegments, if it is open. See comments above the readBlock() function for details.
+# C: sqlite3Fts3SegmentsClose
+pub safe func segmentsClose(p0: Fts3Table): void {
+    let p = p0;
+    let pBlob = p.pSegments;
+    p.pSegments = None;
+    blobClose(pBlob);
+}
+
+# Insert a record into the %_segments table: the block z[i, i+n), or NULL if z is.
+# C: fts3WriteSegment
+pub safe func writeSegment(p: Fts3Table, iBlock: int, z: Option[ByteBuf], i: int, n: int): int {
+    let (rc, pStmt) = sqlStmt(p, SQL_INSERT_SEGMENTS);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, iBlock);
+    bindBlob64(pS, 2, z, i, n, xdelStatic());
+    let rc2 = runStmt(pS);
+    bindNull(pS, 2);
+    return rc2;
+}
+
+# Find the largest relative level number in the table: (SQLITE_OK or an error code, that number).
+# C: sqlite3Fts3MaxLevel
+pub safe func maxLevel(p: Fts3Table): (int, int) {
+    let (rc, pStmt) = sqlStmt(p, SQL_SELECT_MXLEVEL);
+    if (rc != SQLITE_OK) { return (rc, 0); }
+    let pS = pStmt.unwrap();
+    var mxLevel = 0;
+    if (step(pS) == SQLITE_ROW) { mxLevel = columnInt(pS, 0); }
+    let rc2 = reset(pStmt);
+    return (rc2, mxLevel);
+}
+
+# Insert a record into the %_segdir table. iLevel is the absolute level, nLeafData the number of bytes of leaf data in
+# the segment, and aRoot[iRoot, iRoot+nRoot) the root node.
+# C: fts3WriteSegdir
+pub safe func writeSegdir(p: Fts3Table, iLevel: int, iIdx: int, iStartBlock: int, iLeafEndBlock: int, iEndBlock: int,
+                          nLeafData: int, aRoot: ByteBuf, iRoot: int, nRoot: int): int {
+    let (rc, pStmt) = sqlStmt(p, SQL_INSERT_SEGDIR);
+    if (rc != SQLITE_OK) { return rc; }
+    let pS = pStmt.unwrap();
+    bindInt64(pS, 1, iLevel);
+    bindInt64(pS, 2, iIdx);
+    bindInt64(pS, 3, iStartBlock);
+    bindInt64(pS, 4, iLeafEndBlock);
+    if (nLeafData == 0) {
+        bindInt64(pS, 5, iEndBlock);
+    } else {
+        let args = [PrintfArg.Int(iEndBlock), PrintfArg.Int(nLeafData)];
+        let zEnd = fts3Mprintf("%lld %lld", args);
+        bindText(pS, 5, zEnd);
+    }
+    let oRoot = Some(aRoot);
+    bindBlob64(pS, 6, oRoot, iRoot, nRoot, xdelStatic());
+    let rc2 = runStmt(pS);
+    bindNull(pS, 6);
+    return rc2;
+}
+
+# Decode the "end_block" field, selected by column iCol of the SELECT statement passed as the first argument.
+#
+# The "end_block" field may contain either an integer, or a text field containing the text representation of two
+# non-negative integers separated by one or more space (0x20) characters. In the first case, return the integer value
+# and zero. In the second, both values.
+# C: fts3ReadEndBlockField
+pub safe func readEndBlockField(pStmt: Vdbe, iCol: int): (int, int) {
+    match (columnText(pStmt, iCol)) {
+        Some(zText) => {
+            var i = 0;
+            var iMul: wrapping int64 = 1;
+            var iVal: wrapping int64 = 0;
+            while (i < zText.len() && zText[i] >= 0x30 && zText[i] <= 0x39) {
+                iVal = iVal * 10 + (((zText[i] as int) - 0x30) as wrapping int64);
+                i += 1;
+            }
+            let iEndBlock = iVal as int;
+            while (i < zText.len() && zText[i] == 0x20) { i += 1; }
+            iVal = 0;
+            if (i < zText.len() && zText[i] == 0x2D) {
+                i += 1;
+                iMul = -1;
+            }
+            while (i < zText.len() && zText[i] >= 0x30 && zText[i] <= 0x39) {
+                iVal = iVal * 10 + (((zText[i] as int) - 0x30) as wrapping int64);
+                i += 1;
+            }
+            return (iEndBlock, (iVal * iMul) as int);
+        }
+        None => { return (0, 0); }
+    }
+}
