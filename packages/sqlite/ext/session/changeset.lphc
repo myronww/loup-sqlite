@@ -15,7 +15,8 @@ from sqlite.ext.session.sessionint import (strmChunkSize);
 from sqlite.util.bytes import (ByteBuf, fromSlice, move);
 from sqlite.vdbe.vdbeapi import (columnValue);
 from sqlite.vdbe.vdbeint import (Vdbe);
-from sqlite.vdbe.vdbemem import (MEM_Null, MemCell, memInit, memSetDouble, memSetInt64, valueSetStr, xdelStatic);
+from sqlite.vdbe.vdbemem import (MEM_Null, MemCell, memInit, memSetDouble, memSetInt64, valueFree, valueSetStr,
+                                 xdelStatic);
 
 const OP_T: int = 0x54;
 const OP_P: int = 0x50;
@@ -194,6 +195,19 @@ pub class SessionInput {
     }
 }
 
+# Releases what the values hold: text gets memory of its own when it is asked for, which is counted.
+safe func freeValues(apVal: list[Option[MemCell]]): void {
+    for (oVal in apVal) {
+        match (oVal) {
+            Some(pVal0) => {
+                let pVal = pVal0;
+                valueFree(edits: pVal);
+            }
+            None => {}
+        }
+    }
+}
+
 # What readRecord returns.
 pub class RecordValues {
     pub var rc: int = SQLITE_OK;
@@ -231,6 +245,8 @@ pub class ChangesetIter {
 
     # Forgets the values.
     pub safe modifier func clearValues(): void {
+        freeValues(this.apOld);
+        freeValues(this.apNew);
         this.apOld = [];
         this.apNew = [];
         for (i in 0..this.nCol) {
@@ -459,7 +475,11 @@ safe func sessionReadChange(p0: ChangesetIter): (int, bool) {
     # this is benign, but can cause spurious SQLITE_RANGE errors when applying the changeset.
     if (!p.bPatchset && p.op == SQLITE_UPDATE) {
         for (i in 0..p.nCol) {
-            if (byteAt(p.abPK, i) == 0 && p.apNew[i] == None) { p.apOld[i] = None; }
+            if (byteAt(p.abPK, i) == 0 && p.apNew[i] == None) {
+                let aOne = [p.apOld[i]];
+                freeValues(aOne);
+                p.apOld[i] = None;
+            }
         }
     }
     return (SQLITE_ROW, bEmpty);
@@ -562,10 +582,31 @@ pub func changesetFkConflicts(pIter: ChangesetIter): (int, int) {
 # C: sqlite3changeset_finalize
 pub safe func changesetFinalize(p0: ChangesetIter): int {
     let p = p0;
+    freeValues(p.apOld);
+    freeValues(p.apNew);
     p.apOld = [];
     p.apNew = [];
     p.in_.xInput = noInput;
     return p.rc;
+}
+
+# Appends the records of the inverse of an UPDATE to pOut.
+safe func sessionInvertUpdate(pOut0: SessionBuffer, tab: InvertTable, rOld: RecordValues, rNew: RecordValues): int {
+    let pOut = pOut0;
+    # Write the new old.* record. Consists of the PK columns from the original old.* record, and the other values
+    # from the original new.* record.
+    for (iCol in 0..tab.nCol) {
+        let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { rOld.apVal[iCol] } else { rNew.apVal[iCol] });
+        if (rc != SQLITE_OK) { return rc; }
+    }
+
+    # Write the new new.* record. Consists of a copy of all values from the original old.* record, except for the PK
+    # columns, which are set to "undefined".
+    for (iCol in 0..tab.nCol) {
+        let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { None } else { rOld.apVal[iCol] });
+        if (rc != SQLITE_OK) { return rc; }
+    }
+    return SQLITE_OK;
 }
 
 # Appends the inverse of the change at the input pointer, or of a table header, to pOut.
@@ -610,23 +651,20 @@ safe func sessionInvertOne(pIn0: SessionInput, pOut0: SessionBuffer, tab0: Inver
         # Read the old.* and new.* records for the update change.
         pIn.iNext += 2;
         let rOld = pIn.readRecord(tab.nCol, false, tab.abPK);
-        if (rOld.rc != SQLITE_OK) { return rOld.rc; }
+        if (rOld.rc != SQLITE_OK) {
+            freeValues(rOld.apVal);
+            return rOld.rc;
+        }
         let rNew = pIn.readRecord(tab.nCol, false, tab.abPK);
-        if (rNew.rc != SQLITE_OK) { return rNew.rc; }
-
-        # Write the new old.* record. Consists of the PK columns from the original old.* record, and the other values
-        # from the original new.* record.
-        for (iCol in 0..tab.nCol) {
-            let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { rOld.apVal[iCol] } else { rNew.apVal[iCol] });
-            if (rc != SQLITE_OK) { return rc; }
+        if (rNew.rc != SQLITE_OK) {
+            freeValues(rOld.apVal);
+            freeValues(rNew.apVal);
+            return rNew.rc;
         }
-
-        # Write the new new.* record. Consists of a copy of all values from the original old.* record, except for the PK
-        # columns, which are set to "undefined".
-        for (iCol in 0..tab.nCol) {
-            let rc = pOut.appendValue(if (byteAt(tab.abPK, iCol) != 0) { None } else { rOld.apVal[iCol] });
-            if (rc != SQLITE_OK) { return rc; }
-        }
+        let rc = sessionInvertUpdate(pOut, tab, rOld, rNew);
+        freeValues(rOld.apVal);
+        freeValues(rNew.apVal);
+        return rc;
     } else {
         return SQLITE_CORRUPT;
     }

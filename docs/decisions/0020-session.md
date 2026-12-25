@@ -21,6 +21,7 @@ callbacks: which tables to record, what to do with a conflict, and where the par
    them. `sessionDelete` takes a session out, and an application must call it before it closes the connection.
 5. **The memory is not counted,** as in decision 0018: nothing here returns SQLITE_NOMEM of its own.
    `sessionMemoryUsed` computes the sizes of C's allocations, and gives C's numbers.
+   The values of an iterator are released where C frees them, as the text of a value is counted.
 6. **A stream keeps the change that is being read.** `changegroupAddStrm`, `changegroupAddChange` on a streamed
    iterator, and `changesetConcatStrm`, which uses the first, go back to the start of the change once it is read. C
    3.46.0 may have moved the buffer by then, and reads other bytes: the result is a wrong changeset or SQLITE_NOMEM.
