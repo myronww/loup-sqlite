@@ -1,0 +1,472 @@
+@mode(host.native)
+
+# Port of the declarations of sqlite3rbu.c (SQLite 3.46.0 amalgamation) and of the small functions that the rest of it
+# is written with. RBU, the resumable bulk update, applies an update to a database in a write-ahead log of its own
+# beside it, in small steps that can be interrupted, while others go on reading the database; sqlite.ext.rbu.rbu has the
+# interface.
+#
+# Not as in C (decision 0022):
+#
+#   * An open file of the RBU VFS is two objects: RbuFile, the fields of C's struct rbu_file, which is here, and the
+#     methods, which sqlite.ext.rbu.vfs has.
+#   * The memory is not counted, and none of these functions runs out of it.
+
+from sqlite.compile.prepare import (PrepareOut, cText, errMsg, exec, prepareV2);
+from sqlite.consts import (SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.os.os import (FcntlPtr, Sqlite3File, Sqlite3Vfs, osRename);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.util.rawmem import (ShmPage);
+from sqlite.vdbe.vdbe import (finalize, reset);
+from sqlite.vdbe.vdbeapi import (dbHandle);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# Maximum number of prepared UPDATE statements held by this module
+pub const SQLITE_RBU_UPDATE_CACHESIZE: int = 16;
+
+# Name of the URI option that causes RBU to take an exclusive lock as part of the incremental checkpoint operation.
+pub const RBU_EXCLUSIVE_CHECKPOINT: string = "rbu_exclusive_checkpoint";
+
+# The rbu_state table is used to save the state of a partially applied update so that it can be resumed later. The table
+# consists of integer keys mapped to values as follows:
+#
+# RBU_STATE_STAGE:
+#   May be set to integer values 1, 2, 4 or 5. As follows:
+#       1: the *-rbu file is currently under construction.
+#       2: the *-rbu file has been constructed, but not yet moved to the *-wal path.
+#       4: the checkpoint is underway.
+#       5: the rbu update has been checkpointed.
+#
+# RBU_STATE_TBL:
+#   Only valid if STAGE==1. The target database name of the table currently being written.
+#
+# RBU_STATE_IDX:
+#   Only valid if STAGE==1. The target database name of the index currently being written, or NULL if the main table is
+#   currently being updated.
+#
+# RBU_STATE_ROW:
+#   Only valid if STAGE==1. Number of rows already processed for the current table/index.
+#
+# RBU_STATE_PROGRESS:
+#   Total number of rbuStep() calls made so far as part of this rbu update.
+#
+# RBU_STATE_CKPT:
+#   Valid if STAGE==4. The 64-bit checksum associated with the wal-index header created by recovering the *-wal file.
+#   This is used to detect cases when another client appends frames to the *-wal file in the middle of an incremental
+#   checkpoint (an incremental checkpoint cannot be continued if this happens).
+#
+# RBU_STATE_COOKIE:
+#   Valid if STAGE==1. The current change-counter cookie value in the target db file.
+#
+# RBU_STATE_OALSZ:
+#   Valid if STAGE==1. The size in bytes of the *-oal file.
+#
+# RBU_STATE_DATATBL:
+#   Only valid if STAGE==1. The RBU database name of the table currently being read.
+pub const RBU_STATE_STAGE: int = 1;
+pub const RBU_STATE_TBL: int = 2;
+pub const RBU_STATE_IDX: int = 3;
+pub const RBU_STATE_ROW: int = 4;
+pub const RBU_STATE_PROGRESS: int = 5;
+pub const RBU_STATE_CKPT: int = 6;
+pub const RBU_STATE_COOKIE: int = 7;
+pub const RBU_STATE_OALSZ: int = 8;
+pub const RBU_STATE_PHASEONESTEP: int = 9;
+pub const RBU_STATE_DATATBL: int = 10;
+
+pub const RBU_STAGE_OAL: int = 1;
+pub const RBU_STAGE_MOVE: int = 2;
+pub const RBU_STAGE_CAPTURE: int = 3;
+pub const RBU_STAGE_CKPT: int = 4;
+pub const RBU_STAGE_DONE: int = 5;
+
+# The file control with which an RBU handle finds the main database file of its RBU database, and counts the RBU VFSes
+# it goes through
+pub const SQLITE_FCNTL_RBUCNT: int = 5149216;
+
+# A structure to store values read from the rbu_state table in memory.
+# C: struct RbuState
+pub class RbuState {
+    pub var eStage: int = 0;
+    pub var zTbl: Option[list[uint8]] = None;
+    pub var zDataTbl: Option[list[uint8]] = None;
+    pub var zIdx: Option[list[uint8]] = None;
+    pub var iWalCksum: int = 0;
+    pub var nRow: int = 0;
+    pub var nProgress: int = 0;
+    pub var iCookie: int = 0;
+    pub var iOalSz: int = 0;
+    pub var nPhaseOneStep: int = 0;
+    pub new() {}
+}
+
+# C: struct RbuUpdateStmt
+pub class RbuUpdateStmt {
+    pub var zMask: list[uint8];                # Copy of update mask used with pUpdate
+    pub var pUpdate: Option[Vdbe] = None;      # Last update statement (or NULL)
+    pub new(zMask: list[uint8]) { this.zMask = zMask; }
+}
+
+# An iterator of this type is used to iterate through all objects in the target database that require updating. For each
+# such table, the iterator visits, in order:
+#
+#     * the table itself,
+#     * each index of the table (zero or more points to visit), and
+#     * a special "cleanup table" state.
+#
+# abIndexed:
+#   If the table has no indexes on it, hasIndexed is false (C: abIndexed is NULL). Otherwise, abIndexed is an array of
+#   flags nTblCol elements in size. The flag is set for each column that is either a part of the PK or a part of an
+#   index. Or clear otherwise.
+#
+#   If there are one or more partial indexes on the table, all fields of this array set set to 1. This is because in
+#   that case, the module has no way to tell which fields will be required to add and remove entries from the partial
+#   indexes.
+# C: struct RbuObjIter
+pub class RbuObjIter {
+    pub var pTblIter: Option[Vdbe] = None;     # Iterate through tables
+    pub var pIdxIter: Option[Vdbe] = None;     # Index iterator
+    pub var hasCols: bool = false;             # The arrays are there (C: azTblCol is not NULL)
+    pub var azTblCol: list[list[uint8]] = [];            # Array of unquoted target column names
+    pub var azTblType: list[Option[list[uint8]]] = [];   # Array of target column types
+    pub var aiSrcOrder: list[int] = [];        # src table col -> target table col
+    pub var abTblPk: list[int] = [];           # Array of flags, set on target PK columns
+    pub var abNotNull: list[bool] = [];        # Array of flags, set on NOT NULL columns
+    pub var hasIndexed: bool = false;
+    pub var abIndexed: list[bool] = [];        # Array of flags, set on indexed & PK cols
+    pub var eType: int = 0;                    # Table type - an RBU_PK_XXX value
+
+    # Output variables. zTbl==0 implies EOF.
+    pub var bCleanup: bool = false;            # True in "cleanup" state
+    pub var zTbl: Option[list[uint8]] = None;       # Name of target db table
+    pub var zDataTbl: Option[list[uint8]] = None;   # Name of rbu db table (or null)
+    pub var zIdx: Option[list[uint8]] = None;       # Name of target db index (or null)
+    pub var iTnum: int = 0;                    # Root page of current object
+    pub var iPkTnum: int = 0;                  # If eType==EXTERNAL, root of PK index
+    pub var bUnique: bool = false;             # Current index is unique
+    pub var nIndex: int = 0;                   # Number of aux. indexes on table zTbl
+
+    # Statements created by rbuObjIterPrepareAll()
+    pub var nCol: int = 0;                     # Number of columns in current object
+    pub var pSelect: Option[Vdbe] = None;      # Source data
+    pub var pInsert: Option[Vdbe] = None;      # Statement for INSERT operations
+    pub var pDelete: Option[Vdbe] = None;      # Statement for DELETE ops
+    pub var pTmpInsert: Option[Vdbe] = None;   # Insert into rbu_tmp_$zDataTbl
+    pub var azIdxCol: list[list[uint8]] = [];  # The text of each column of the index (C: aIdxCol, spans of zIdxSql)
+
+    # The UPDATEs used (for PK b-tree updates only), the last first.
+    pub var aRbuUpdate: list[RbuUpdateStmt] = [];
+
+    pub new() {}
+}
+
+# Values for RbuObjIter.eType
+#
+#     0: Table does not exist (error)
+#     1: Table has an implicit rowid.
+#     2: Table has an explicit IPK column.
+#     3: Table has an external PK index.
+#     4: Table is WITHOUT ROWID.
+#     5: Table is a virtual table.
+pub const RBU_PK_NOTABLE: int = 0;
+pub const RBU_PK_NONE: int = 1;
+pub const RBU_PK_IPK: int = 2;
+pub const RBU_PK_EXTERNAL: int = 3;
+pub const RBU_PK_WITHOUT_ROWID: int = 4;
+pub const RBU_PK_VTAB: int = 5;
+
+# Within the RBU_STAGE_OAL stage, each call to rbuStep() performs one of the following operations.
+pub const RBU_INSERT: int = 1;       # Insert on a main table b-tree
+pub const RBU_DELETE: int = 2;       # Delete a row from a main table b-tree
+pub const RBU_REPLACE: int = 3;      # Delete and then insert a row
+pub const RBU_IDX_DELETE: int = 4;   # Delete a row from an aux. index b-tree
+pub const RBU_IDX_INSERT: int = 5;   # Insert on an aux. index b-tree
+pub const RBU_UPDATE: int = 6;       # Update a row in a main table b-tree
+
+# A single step of an incremental checkpoint - frame iWalFrame of the wal file should be copied to page iDbPage of the
+# database file.
+# C: struct RbuFrame
+pub class RbuFrame {
+    pub var iDbPage: int = 0;
+    pub var iWalFrame: int;
+    pub new(iWalFrame: int) { this.iWalFrame = iWalFrame; }
+}
+
+# RBU handle.
+#
+# nPhaseOneStep:
+#   If the RBU database contains an rbu_count table, this value is set to a running estimate of the number of b-tree
+#   operations required to finish populating the *-oal file. This allows rbuBpProgress() to calculate the permyriadage
+#   progress of populating the *-oal file using the formula:
+#
+#     permyriadage = (10000 * nProgress) / nPhaseOneStep
+#
+#   nPhaseOneStep is initialized to the sum of:
+#
+#     nRow * (nIndex + 1)
+#
+#   for all source tables in the RBU database, where nRow is the number of rows in the source table and nIndex the
+#   number of indexes on the corresponding target database table.
+#
+#   This estimate is accurate if the RBU update consists entirely of INSERT operations. However, it is inaccurate if:
+#
+#     * the RBU update contains any UPDATE operations. If the PK specified for an UPDATE operation does not exist in the
+#       target table, then no b-tree operations are required on index b-trees. Or if the specified PK does exist, then
+#       (nIndex*2) such operations are required (one delete and one insert on each index b-tree).
+#
+#     * the RBU update contains any DELETE operations for which the specified PK does not exist. In this case no
+#       operations are required on index b-trees.
+#
+#     * the RBU update contains REPLACE operations. These are similar to UPDATE operations.
+#
+#   nPhaseOneStep is updated to account for the conditions above during the first pass of each source table. The updated
+#   nPhaseOneStep value is stored in the rbu_state table if the RBU update is suspended.
+# C: struct sqlite3rbu
+pub class Sqlite3Rbu implements FcntlPtr {
+    pub var eStage: int = 0;                        # Value of RBU_STATE_STAGE field
+    pub var dbMain: Option[Sqlite3] = None;         # target database handle
+    pub var dbRbu: Option[Sqlite3] = None;          # rbu database handle
+    pub var zTarget: Option[list[uint8]] = None;    # Path to target db
+    pub var zRbu: list[uint8] = [];                 # Path to rbu db
+    pub var zState: Option[list[uint8]] = None;     # Path to state db (or NULL if zRbu)
+    pub var zStateDb: list[uint8] = [];             # Db name for state ("stat" or "main")
+    pub var rc: int = SQLITE_OK;                    # Value returned by last rbuStep() call
+    pub var zErrmsg: Option[list[uint8]] = None;    # Error message if rc!=SQLITE_OK
+    pub var nStep: int = 0;                         # Rows processed for current object
+    pub var nProgress: int = 0;                     # Rows processed for all objects
+    pub var objiter: RbuObjIter;                    # Iterator for skipping through tbl/idx
+    pub var zVfsName: Option[list[uint8]] = None;   # Name of automatically created rbu vfs
+    pub var pTargetFd: Option[RbuFile] = None;      # File handle open on target db
+    pub var nPagePerSector: int = 0;                # Pages per sector for pTargetFd
+    pub var iOalSz: int = 0;
+    pub var nPhaseOneStep: int = 0;
+    pub var xRename: fn(list[uint8], list[uint8]): int = osRename;
+
+    # The following state variables are used as part of the incremental checkpoint stage (eStage==RBU_STAGE_CKPT). See
+    # comments surrounding function rbuSetupCheckpoint() for details.
+    pub var iMaxFrame: int = 0;                     # Largest iWalFrame value in aFrame[]
+    pub var mLock: int = 0;
+    pub var aFrame: list[RbuFrame] = [];
+    pub var pgsz: int = 0;
+    pub var aBuf: Option[ByteBuf] = None;
+    pub var iWalCksum: int = 0;
+    pub var szTemp: int = 0;                        # Current size of all temp files in use
+    pub var szTempLimit: int = 0;                   # Total size limit for temp files
+
+    # Used in RBU vacuum mode only
+    pub var nRbu: int = 0;                          # Number of RBU VFS in the stack
+    pub var pRbuFd: Option[RbuFile] = None;         # Fd for main db of dbRbu
+
+    pub new() { this.objiter = RbuObjIter(); }
+}
+
+# An rbu VFS is implemented using an instance of this structure.
+#
+# Variable pRbu is only non-NULL for automatically created RBU VFS objects. It is NULL for RBU VFS objects created
+# explicitly using rbuCreateVfs(). It is used to track the total amount of temp space used by the RBU handle.
+# C: struct rbu_vfs
+pub class RbuVfs {
+    pub var zName: list[uint8];                # C: base.zName
+    pub var pRealVfs: Sqlite3Vfs;              # Underlying VFS
+    pub var mutex: int = 0;                    # Mutex to protect pMain
+    pub var pRbu: Option[Sqlite3Rbu] = None;   # Owner RBU object
+    pub var aMain: list[RbuFile] = [];         # List of main db files, the last opened first (C: pMain)
+    pub var aMainRbu: list[RbuFile] = [];      # List of main db files with pRbu!=0 (C: pMainRbu)
+
+    pub new(zName: list[uint8], pRealVfs: Sqlite3Vfs) {
+        this.zName = zName;
+        this.pRealVfs = pRealVfs;
+    }
+}
+
+# Each file opened by an rbu VFS is represented by an instance of the following structure.
+#
+# If this is a temporary file (pRbu!=0 && flags&DELETE_ON_CLOSE), variable "sz" is set to the current size of the
+# database file.
+# C: struct rbu_file
+pub class RbuFile {
+    pub var pReal: Sqlite3File;                # Underlying file handle
+    pub var pRbuVfs: RbuVfs;                   # Pointer to the rbu_vfs object
+    pub var pRbu: Option[Sqlite3Rbu] = None;   # Pointer to rbu object (rbu target only)
+    pub var sz: int = 0;                       # Size of file in bytes (temp only)
+    pub var openFlags: int;                    # Flags this file was opened with
+    pub var iCookie: int = 0;                  # Cookie value for main db files
+    pub var iWriteVer: int = 0;                # "write-version" value for main db files
+    pub var bNolock: bool = false;             # True to fail EXCLUSIVE locks
+    pub var apShm: list[Option[ShmPage]] = []; # The *-shm regions that are in heap memory
+    pub var pWalFd: Option[RbuFile] = None;    # Wal file descriptor for this main db
+
+    # The name of the WAL file of this main db file and the number that the pager hands over with it
+    # (sqlite.ext.rbu.vfs). bOal is set once C has changed the name to that of the *-oal file.
+    # C: zWal
+    pub var zWal: list[uint8] = [];
+    pub var walTag: int = 0;
+    pub var bOal: bool = false;
+
+    pub new(pRbuVfs: RbuVfs, openFlags: int) {
+        this.pReal = Sqlite3File();
+        this.pRbuVfs = pRbuVfs;
+        this.openFlags = openFlags;
+    }
+}
+
+# True for an RBU vacuum handle, or false otherwise.
+pub func rbuIsVacuum(p: Sqlite3Rbu): bool { return p.zTarget == None; }
+
+# ---- Statements, with the errors kept in the RBU handle
+
+# The text z, or zElse if there is none.
+pub func textOr(z: Option[list[uint8]], zElse: string): list[uint8] {
+    match (z) {
+        Some(x) => { return x; }
+        None => { return textBytes(zElse); }
+    }
+}
+
+# C: a text constant as an argument of sqlite3_mprintf
+pub func strArg(z: string): PrintfArg { return PrintfArg.Text(textBytes(z)); }
+
+# Prepare the SQL statement in buffer zSql against database handle db. If successful, return the new statement, and
+# leave SQLITE_OK in the RBU handle. Otherwise, if an error does occur, return None, and leave an error code and an
+# error message in the RBU handle.
+# C: prepareAndCollectError, prepareFreeAndCollectError
+pub safe func rbuPrepare(p0: Sqlite3Rbu, db: Option[Sqlite3], zSql: list[uint8]): Option[Vdbe] {
+    let p = p0;
+    if (zSql.len() == 0) {
+        # C: a NULL, which there is only after another error
+        if (p.rc == SQLITE_OK) { p.rc = SQLITE_NOMEM; }
+        return None;
+    }
+    match (db) {
+        Some(d) => {
+            let pOut = PrepareOut();
+            let zText = cText(zSql);
+            let rc = prepareV2(d, fromList(zText), 0, -1, pOut);
+            p.rc = rc;
+            if (rc != SQLITE_OK) {
+                let zErr = errMsg(d);
+                p.zErrmsg = Some(zErr);
+                return None;
+            }
+            return pOut.pStmt;
+        }
+        None => {
+            p.rc = SQLITE_MISUSE;
+            return None;
+        }
+    }
+}
+
+# The same for a constant.
+pub safe func rbuPrepareS(p: Sqlite3Rbu, db: Option[Sqlite3], zSql: string): Option[Vdbe] {
+    let z = textBytes(zSql);
+    return rbuPrepare(p, db, z);
+}
+
+# Reset the SQL statement passed as the first argument. Return a copy of the value returned by reset().
+#
+# If an error has occurred, then leave an error message in the RBU handle.
+# C: resetAndCollectError
+pub safe func resetAndCollectError(p0: Sqlite3Rbu, pStmt: Option[Vdbe]): int {
+    let p = p0;
+    let rc = reset(pStmt);
+    if (rc != SQLITE_OK) {
+        match (pStmt) {
+            Some(s) => {
+                let zErr = errMsg(dbHandle(s));
+                p.zErrmsg = Some(zErr);
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# Finalize the statement passed as the second argument.
+#
+# If the finalize() call indicates that an error occurs, and the rbu handle error code is not already set, set the error
+# code and error message accordingly.
+# C: rbuFinalize
+pub safe func rbuFinalize(p0: Sqlite3Rbu, pStmt: Option[Vdbe]): void {
+    let p = p0;
+    match (pStmt) {
+        Some(s) => {
+            let db = dbHandle(s);
+            let rc = finalize(pStmt);
+            if (p.rc == SQLITE_OK && rc != SQLITE_OK) {
+                p.rc = rc;
+                let zErr = errMsg(db);
+                p.zErrmsg = Some(zErr);
+            }
+        }
+        None => {}
+    }
+}
+
+# This is a wrapper around mprintf(zFmt, args).
+#
+# If an error has already occurred (p->rc is already set to something other than SQLITE_OK), then this function returns
+# an empty text (C: NULL) without modifying the stored error code.
+# C: rbuMPrintf
+pub safe func rbuText(p0: Sqlite3Rbu, zFmt: string, args: list[PrintfArg]): list[uint8] {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return []; }
+    match (mprintf(zFmt, args)) {
+        Some(z) => { return z; }
+        None => {
+            p.rc = SQLITE_NOMEM;
+            return [];
+        }
+    }
+}
+
+func noRow(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }
+
+# Runs SQL and returns the result code. The message of an error is lost.
+# C: sqlite3_exec(db, zSql, 0, 0, 0)
+pub safe func rbuExecQuiet(db: Option[Sqlite3], zSql: string): int {
+    match (db) {
+        Some(d) => {
+            let r = exec(d, textBytes(zSql), noRow, false);
+            return r.0;
+        }
+        None => { return SQLITE_MISUSE; }
+    }
+}
+
+# Runs SQL and returns the result code. The message of an error is left in the RBU handle.
+# C: sqlite3_exec(db, zSql, 0, 0, &p->zErrmsg)
+pub safe func rbuExec(p0: Sqlite3Rbu, db: Option[Sqlite3], zSql: list[uint8]): int {
+    let p = p0;
+    match (db) {
+        Some(d) => {
+            let r = exec(d, zSql, noRow, false);
+            let zErr = r.1;
+            p.zErrmsg = zErr;
+            return r.0;
+        }
+        None => { return SQLITE_MISUSE; }
+    }
+}
+
+# Argument zFmt is an mprintf() style format string. The trailing arguments are the usual subsitution values. This
+# function performs the printf() style substitutions and executes the result as an SQL statement on the RBU handles
+# database.
+#
+# If an error occurs, an error code and error message is stored in the RBU handle. If an error has already occurred when
+# this function is called, it is a no-op.
+# C: rbuMPrintfExec
+pub safe func rbuMPrintfExec(p0: Sqlite3Rbu, db: Option[Sqlite3], zFmt: string, args: list[PrintfArg]): int {
+    let p = p0;
+    if (p.rc == SQLITE_OK) {
+        match (mprintf(zFmt, args)) {
+            Some(zSql) => {
+                let rc = rbuExec(p, db, zSql);
+                p.rc = rc;
+            }
+            None => {}
+        }
+    }
+    return p.rc;
+}

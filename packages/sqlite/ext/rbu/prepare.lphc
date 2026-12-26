@@ -1,0 +1,419 @@
+@mode(host.native)
+
+# Port of the functions of sqlite3rbu.c (SQLite 3.46.0 amalgamation) that make the imposter tables, through which RBU
+# writes one b-tree of a table at a time, and prepare the statements that read and write the current object.
+
+from sqlite.api.connection import (ColumnMetadata, tableColumnMetadata);
+from sqlite.api.testcontrol import (testImposter);
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.rbu.lists import (rbuObjIterGetBindlist, rbuObjIterGetCollist, rbuObjIterGetIndexCols,
+                                  rbuObjIterGetIndexWhere, rbuObjIterGetOldlist, rbuObjIterGetPkList,
+                                  rbuObjIterGetSetlist, rbuObjIterGetWhere, rbuVacuumIndexStart, rbuVacuumTableStart,
+                                  rbuWithoutRowidPK);
+from sqlite.ext.rbu.objiter import (rbuObjIterCacheTableInfo);
+from sqlite.ext.rbu.rbuint import (RBU_PK_EXTERNAL, RBU_PK_IPK, RBU_PK_NONE, RBU_PK_VTAB, RBU_PK_WITHOUT_ROWID,
+                                   RbuObjIter, RbuUpdateStmt, SQLITE_RBU_UPDATE_CACHESIZE, Sqlite3Rbu, rbuFinalize,
+                                   rbuIsVacuum, rbuMPrintfExec, rbuPrepare, rbuPrepareS, rbuText, strArg,
+                                   textOr);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnInt, columnText);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# C: sqlite3_test_control(SQLITE_TESTCTRL_IMPOSTER, p->dbMain, "main", onOff, tnum)
+safe func imposter(p: Sqlite3Rbu, onOff: int, tnum: int): void {
+    match (p.dbMain) {
+        Some(db) => { testImposter(db, textBytes("main"), onOff, tnum); }
+        None => {}
+    }
+}
+
+# This function creates the second imposter table used when writing to a table b-tree where the table has an external
+# primary key. If the iterator passed as the second argument does not currently point to a table (not index) with an
+# external primary key, this function is a no-op.
+#
+# Assuming the iterator does point to a table with an external PK, this function creates a WITHOUT ROWID imposter table
+# named "rbu_imposter2" used to access that PK index. For example, if the target table is declared as follows:
+#
+#   CREATE TABLE t1(a, b TEXT, c REAL, PRIMARY KEY(b, c));
+#
+# then the imposter table schema is:
+#
+#   CREATE TABLE rbu_imposter2(c1 TEXT, c2 REAL, id INTEGER) WITHOUT ROWID;
+# C: rbuCreateImposterTable2
+safe func rbuCreateImposterTable2(p: Sqlite3Rbu, pIter: RbuObjIter): void {
+    if (p.rc != SQLITE_OK || pIter.eType != RBU_PK_EXTERNAL) { return; }
+    let tnum = pIter.iPkTnum;   # Root page of PK index
+    let noText: Option[list[uint8]] = None;
+    var zIdx = noText;          # Name of PK index
+    var zCols: list[uint8] = [];         # Used to build up list of table cols
+    var zPk: list[uint8] = [];           # Used to build up table PK declaration
+    var pXInfo: Option[Vdbe] = None;   # PRAGMA main.index_xinfo = $zIdx
+    var zComma = "";
+
+    # Figure out the name of the primary key index for the current table. This is needed for the argument to "PRAGMA
+    # index_xinfo". Set zIdx to this name.
+    let pQuery = rbuPrepareS(p, p.dbMain, "SELECT name FROM sqlite_schema WHERE rootpage = ?");
+    match (pQuery) {
+        Some(s) => {
+            bindInt64(s, 1, tnum);
+            if (step(s) == SQLITE_ROW) {
+                let z = columnText(s, 0);
+                zIdx = z;
+            }
+        }
+        None => {}
+    }
+    if (zIdx != None) {
+        let args = [textArg(zIdx)];
+        let zInfo = rbuText(p, "PRAGMA main.index_xinfo = %Q", args);
+        pXInfo = rbuPrepare(p, p.dbMain, zInfo);
+    }
+    rbuFinalize(p, pQuery);
+
+    while (p.rc == SQLITE_OK && pXInfo != None && step(pXInfo.unwrap()) == SQLITE_ROW) {
+        let s = pXInfo.unwrap();
+        if (columnInt(s, 5) == 0) { continue; }
+        let iCid = columnInt(s, 1);
+        let zDesc = if (columnInt(s, 3) != 0) { " DESC" } else { "" };
+        let zCollate = columnText(s, 4);
+        var zType: list[uint8] = [];
+        if (iCid >= 0 && iCid < pIter.azTblType.len()) {
+            let t = textOr(pIter.azTblType[iCid], "");
+            zType = t;
+        }
+        let args1 = [PrintfArg.Text(zCols), strArg(zComma), PrintfArg.Int(iCid), PrintfArg.Text(zType),
+                     textArg(zCollate)];
+        let z1 = rbuText(p, "%z%sc%d %s COLLATE %Q", args1);
+        zCols = z1;
+        let args2 = [PrintfArg.Text(zPk), strArg(zComma), PrintfArg.Int(iCid), strArg(zDesc)];
+        let z2 = rbuText(p, "%z%sc%d%s", args2);
+        zPk = z2;
+        zComma = ", ";
+    }
+    let args3 = [PrintfArg.Text(zCols)];
+    let z3 = rbuText(p, "%z, id INTEGER", args3);
+    zCols = z3;
+    rbuFinalize(p, pXInfo);
+
+    imposter(p, 1, tnum);
+    let args4 = [PrintfArg.Text(zCols), PrintfArg.Text(zPk)];
+    rbuMPrintfExec(p, p.dbMain, "CREATE TABLE rbu_imposter2(%z, PRIMARY KEY(%z)) WITHOUT ROWID", args4);
+    imposter(p, 0, 0);
+}
+
+# If an error has already occurred when this function is called, it immediately returns zero (without doing any work).
+# Or, if an error occurs during the execution of this function, it sets the error code in the sqlite3rbu object
+# indicated by the first argument and returns zero.
+#
+# The iterator passed as the second argument is guaranteed to point to a table (not an index) when this function is
+# called. This function attempts to create any imposter table required to write to the main table b-tree of the table
+# before returning. Non-zero is returned if an imposter table are created, or zero otherwise.
+#
+# An imposter table is required in all cases except RBU_PK_VTAB. Only virtual tables are written to directly. The
+# imposter table has the same schema as the actual target table (less any UNIQUE constraints). More precisely, the "same
+# schema" means the same columns, types, collation sequences. For tables that do not have an external PRIMARY KEY, it
+# also means the same PRIMARY KEY declaration.
+# C: rbuCreateImposterTable
+safe func rbuCreateImposterTable(p0: Sqlite3Rbu, pIter: RbuObjIter): void {
+    let p = p0;
+    if (p.rc != SQLITE_OK || pIter.eType == RBU_PK_VTAB) { return; }
+    let tnum = pIter.iTnum;
+    var zSql: list[uint8] = [];
+    var zComma = "";
+    imposter(p, 0, 1);
+
+    var iCol = 0;
+    while (p.rc == SQLITE_OK && iCol < pIter.azTblCol.len()) {
+        let zCol = pIter.azTblCol[iCol];
+        let pMeta = ColumnMetadata();
+        let zMain = textBytes("main");
+        let oMain = Some(zMain);
+        let oCol = Some(zCol);
+        p.rc = tableColumnMetadata(p.dbMain.unwrap(), oMain, pIter.zTbl.unwrap(), oCol, pMeta);
+        # If the target table column is an "INTEGER PRIMARY KEY", add "PRIMARY KEY" to the imposter table column
+        # declaration.
+        let zPk = if (pIter.eType == RBU_PK_IPK && pIter.abTblPk[iCol] != 0) { "PRIMARY KEY " } else { "" };
+        let zNotNull = if (pIter.abNotNull[iCol]) { " NOT NULL" } else { "" };
+        let args = [PrintfArg.Text(zSql), strArg(zComma), PrintfArg.Text(zCol), textArg(pIter.azTblType[iCol]),
+                    strArg(zPk), textArg(pMeta.zCollSeq), strArg(zNotNull)];
+        let z = rbuText(p, "%z%s\"%w\" %s %sCOLLATE %Q%s", args);
+        zSql = z;
+        zComma = ", ";
+        iCol += 1;
+    }
+
+    if (pIter.eType == RBU_PK_WITHOUT_ROWID) {
+        let zPk = rbuWithoutRowidPK(p, pIter);
+        if (zPk.len() > 0) {
+            let args = [PrintfArg.Text(zSql), PrintfArg.Text(zPk)];
+            let z = rbuText(p, "%z, %z", args);
+            zSql = z;
+        }
+    }
+
+    imposter(p, 1, tnum);
+    let zEnd = if (pIter.eType == RBU_PK_WITHOUT_ROWID) { " WITHOUT ROWID" } else { "" };
+    let args2 = [textArg(pIter.zTbl), PrintfArg.Text(zSql), strArg(zEnd)];
+    rbuMPrintfExec(p, p.dbMain, "CREATE TABLE \"rbu_imp_%w\"(%z)%s", args2);
+    imposter(p, 0, 0);
+}
+
+# Prepare a statement used to insert rows into the "rbu_tmp_xxx" table. Specifically a statement of the form:
+#
+#     INSERT INTO rbu_tmp_xxx VALUES(?, ?, ? ...);
+#
+# The number of bound variables is equal to the number of columns in the target table, plus one (for the rbu_control
+# column), plus one more (for the rbu_rowid column) if the target table is an implicit IPK or virtual table.
+# C: rbuObjIterPrepareTmpInsert
+safe func rbuObjIterPrepareTmpInsert(p: Sqlite3Rbu, pIter0: RbuObjIter, zCollist: list[uint8],
+                                     zRbuRowid: string): void {
+    let pIter = pIter0;
+    let nRowid = if (pIter.eType == RBU_PK_EXTERNAL || pIter.eType == RBU_PK_NONE) { 1 } else { 0 };
+    let zBind = rbuObjIterGetBindlist(p, pIter.azTblCol.len() + 1 + nRowid);
+    if (zBind.len() > 0) {
+        let args = [PrintfArg.Text(p.zStateDb), textArg(pIter.zDataTbl), PrintfArg.Text(zCollist), strArg(zRbuRowid),
+                    PrintfArg.Text(zBind)];
+        let zSql = rbuText(p, "INSERT INTO %s.'rbu_tmp_%q'(rbu_control,%s%s) VALUES(%z)", args);
+        let pTmpInsert = rbuPrepare(p, p.dbRbu, zSql);
+        pIter.pTmpInsert = pTmpInsert;
+    }
+}
+
+# Ensure that the SQLite statement handles required to update the target database object currently indicated by the
+# iterator passed as the second argument are available. nOffset adds "LIMIT -1 OFFSET $nOffset" to the SELECT.
+# C: rbuObjIterPrepareAll
+pub safe func rbuObjIterPrepareAll(p: Sqlite3Rbu, pIter: RbuObjIter, nOffset: int): int {
+    if (pIter.pSelect == None && rbuObjIterCacheTableInfo(p, pIter) == SQLITE_OK) {
+        var zLimit: list[uint8] = [];
+        if (nOffset != 0) {
+            let args = [PrintfArg.Int(nOffset)];
+            let z = rbuText(p, " LIMIT -1 OFFSET %d", args);
+            zLimit = z;
+        }
+        if (pIter.zIdx != None) {
+            prepareIndex(p, pIter, nOffset, zLimit);
+        } else {
+            prepareTable(p, pIter, nOffset, zLimit);
+        }
+    }
+    return p.rc;
+}
+
+# C: rbuObjIterPrepareAll, the block for an index
+safe func prepareIndex(p: Sqlite3Rbu, pIter0: RbuObjIter, nOffset: int, zLimit: list[uint8]): void {
+    let pIter = pIter0;
+    let tnum = pIter.iTnum;
+    let zPart = rbuObjIterGetIndexWhere(p, pIter);
+    let r = rbuObjIterGetIndexCols(p, pIter);
+    let zBind = rbuObjIterGetBindlist(p, r.nBind);
+
+    # Create the imposter table used to write to this index.
+    imposter(p, 0, 1);
+    imposter(p, 1, tnum);
+    let args = [textArg(pIter.zTbl), PrintfArg.Text(r.zImposterCols), PrintfArg.Text(r.zImposterPk)];
+    rbuMPrintfExec(p, p.dbMain, "CREATE TABLE \"rbu_imp_%w\"( %s, PRIMARY KEY( %s ) ) WITHOUT ROWID", args);
+    imposter(p, 0, 0);
+
+    # Create the statement to insert index entries
+    pIter.nCol = r.nBind;
+    if (p.rc == SQLITE_OK) {
+        let args1 = [textArg(pIter.zTbl), PrintfArg.Text(zBind)];
+        let zSql = rbuText(p, "INSERT INTO \"rbu_imp_%w\" VALUES(%s)", args1);
+        let pInsert = rbuPrepare(p, p.dbMain, zSql);
+        pIter.pInsert = pInsert;
+    }
+
+    # And to delete index entries
+    if (!rbuIsVacuum(p) && p.rc == SQLITE_OK) {
+        let args2 = [textArg(pIter.zTbl), PrintfArg.Text(r.zWhere)];
+        let zSql = rbuText(p, "DELETE FROM \"rbu_imp_%w\" WHERE %s", args2);
+        let pDelete = rbuPrepare(p, p.dbMain, zSql);
+        pIter.pDelete = pDelete;
+    }
+
+    # Create the SELECT statement to read keys in sorted order
+    if (p.rc == SQLITE_OK) {
+        let zSql = indexSelect(p, pIter, r.zList, zPart, nOffset, zLimit);
+        if (p.rc == SQLITE_OK) {
+            let pSelect = rbuPrepare(p, p.dbRbu, zSql);
+            pIter.pSelect = pSelect;
+        }
+    }
+}
+
+# The SELECT statement that reads the keys of an index.
+# C: rbuObjIterPrepareAll, its last block for an index
+safe func indexSelect(p: Sqlite3Rbu, pIter: RbuObjIter, zCollist: list[uint8], zPart: list[uint8],
+                      nOffset: int, zLimit: list[uint8]): list[uint8] {
+    if (rbuIsVacuum(p)) {
+        var zStart: list[uint8] = [];
+        if (nOffset != 0) {
+            let z = rbuVacuumIndexStart(p, pIter);
+            zStart = z;
+        }
+        let zAnd = if (zStart.len() == 0) { "" } else if (zPart.len() > 0) { "AND" } else { "WHERE" };
+        let oLimit = if (zStart.len() > 0) { PrintfArg.Null } else { PrintfArg.Text(zLimit) };
+        let args = [PrintfArg.Text(zCollist), textArg(pIter.zDataTbl), PrintfArg.Text(zPart), strArg(zAnd),
+                    PrintfArg.Text(zStart), PrintfArg.Text(zCollist), oLimit];
+        return rbuText(p, "SELECT %s, 0 AS rbu_control FROM '%q' %s %s %s ORDER BY %s%s", args);
+    }
+    if (pIter.eType == RBU_PK_EXTERNAL || pIter.eType == RBU_PK_NONE) {
+        let args = [PrintfArg.Text(zCollist), PrintfArg.Text(p.zStateDb), textArg(pIter.zDataTbl),
+                    PrintfArg.Text(zPart), PrintfArg.Text(zCollist), PrintfArg.Text(zLimit)];
+        return rbuText(p, "SELECT %s, rbu_control FROM %s.'rbu_tmp_%q' %s ORDER BY %s%s", args);
+    }
+    let zAnd = if (zPart.len() > 0) { "AND" } else { "WHERE" };
+    let args = [PrintfArg.Text(zCollist), PrintfArg.Text(p.zStateDb), textArg(pIter.zDataTbl), PrintfArg.Text(zPart),
+                PrintfArg.Text(zCollist), textArg(pIter.zDataTbl), PrintfArg.Text(zPart), strArg(zAnd),
+                PrintfArg.Text(zCollist), PrintfArg.Text(zLimit)];
+    return rbuText(p, "SELECT %s, rbu_control FROM %s.'rbu_tmp_%q' %s "
+        + "UNION ALL "
+        + "SELECT %s, rbu_control FROM '%q' "
+        + "%s %s typeof(rbu_control)='integer' AND rbu_control!=1 "
+        + "ORDER BY %s%s", args);
+}
+
+# C: rbuObjIterPrepareAll, the block for a table
+safe func prepareTable(p: Sqlite3Rbu, pIter0: RbuObjIter, nOffset: int, zLimit: list[uint8]): void {
+    let pIter = pIter0;
+    let bVacuum = rbuIsVacuum(p);
+    let bRbuRowid = pIter.eType == RBU_PK_VTAB || pIter.eType == RBU_PK_NONE
+        || (pIter.eType == RBU_PK_EXTERNAL && bVacuum);
+    let nRowid = if (bRbuRowid) { 1 } else { 0 };
+    let zBindings = rbuObjIterGetBindlist(p, pIter.azTblCol.len() + nRowid);
+    let zWhere = rbuObjIterGetWhere(p, pIter);
+    let zOldlist = rbuObjIterGetOldlist(p, pIter, "old");
+    let zNewlist = rbuObjIterGetOldlist(p, pIter, "new");
+    let zCollist = rbuObjIterGetCollist(p, pIter);
+    pIter.nCol = pIter.azTblCol.len();
+
+    # Create the imposter table or tables (if required).
+    rbuCreateImposterTable(p, pIter);
+    rbuCreateImposterTable2(p, pIter);
+    let zWrite = if (pIter.eType == RBU_PK_VTAB) { "" } else { "rbu_imp_" };   # Imposter table name
+
+    # Create the INSERT statement to write to the target PK b-tree
+    if (p.rc == SQLITE_OK) {
+        let zRowid = if (bRbuRowid) { ", _rowid_" } else { "" };
+        let args = [strArg(zWrite), textArg(pIter.zTbl), PrintfArg.Text(zCollist), strArg(zRowid),
+                    PrintfArg.Text(zBindings)];
+        let zSql = rbuText(p, "INSERT INTO \"%s%w\"(%s%s) VALUES(%s)", args);
+        let pInsert = rbuPrepare(p, p.dbMain, zSql);
+        pIter.pInsert = pInsert;
+    }
+
+    # Create the DELETE statement to write to the target PK b-tree. Because it only performs INSERT operations, this is
+    # not required for an rbu vacuum handle.
+    if (!bVacuum && p.rc == SQLITE_OK) {
+        let args = [strArg(zWrite), textArg(pIter.zTbl), PrintfArg.Text(zWhere)];
+        let zSql = rbuText(p, "DELETE FROM \"%s%w\" WHERE %s", args);
+        let pDelete = rbuPrepare(p, p.dbMain, zSql);
+        pIter.pDelete = pDelete;
+    }
+
+    if (!bVacuum && pIter.hasIndexed) { createTmpTable(p, pIter, zWrite, zCollist, zOldlist, zNewlist); }
+
+    # Create the SELECT statement to read keys from data_xxx
+    if (p.rc == SQLITE_OK) {
+        var zStart: list[uint8] = [];
+        var zOrder: list[uint8] = [];
+        if (bVacuum) {
+            if (nOffset != 0) {
+                let z = rbuVacuumTableStart(p, pIter, bRbuRowid, zWrite);
+                zStart = z;
+            }
+            if (bRbuRowid) {
+                let z = rbuText(p, "_rowid_", []);
+                zOrder = z;
+            } else {
+                let z = rbuObjIterGetPkList(p, pIter, "", ", ", "");
+                zOrder = z;
+            }
+        }
+        if (p.rc == SQLITE_OK) {
+            let zRowid = if (!bRbuRowid) { "" } else if (bVacuum) { ",_rowid_ " } else { ",rbu_rowid" };
+            let oLimit = if (zStart.len() > 0) { PrintfArg.Null } else { PrintfArg.Text(zLimit) };
+            let args = [PrintfArg.Text(zCollist), strArg(if (bVacuum) { "0 AS " } else { "" }), strArg(zRowid),
+                        textArg(pIter.zDataTbl), PrintfArg.Text(zStart),
+                        strArg(if (zOrder.len() > 0) { "ORDER BY" } else { "" }), PrintfArg.Text(zOrder), oLimit];
+            let zSql = rbuText(p, "SELECT %s,%s rbu_control%s FROM '%q'%s %s %s %s", args);
+            let pSelect = rbuPrepare(p, p.dbRbu, zSql);
+            pIter.pSelect = pSelect;
+        }
+    }
+}
+
+# Create the rbu_tmp_xxx table and the triggers to populate it.
+# C: rbuObjIterPrepareAll, the block for a table with indexes
+safe func createTmpTable(p: Sqlite3Rbu, pIter: RbuObjIter, zWrite: string, zCollist: list[uint8],
+                         zOldlist: list[uint8], zNewlist: list[uint8]): void {
+    let bRowid = pIter.eType == RBU_PK_EXTERNAL || pIter.eType == RBU_PK_NONE;
+    let zZero = if (pIter.eType == RBU_PK_EXTERNAL) { ", 0 AS rbu_rowid" } else { "" };
+    let args = [PrintfArg.Text(p.zStateDb), textArg(pIter.zDataTbl), strArg(zZero), textArg(pIter.zDataTbl)];
+    rbuMPrintfExec(p, p.dbRbu, "CREATE TABLE IF NOT EXISTS %s.'rbu_tmp_%q' AS "
+        + "SELECT *%s FROM '%q' WHERE 0;", args);
+
+    let zTbl = pIter.zTbl;
+    let args2 = [strArg(zWrite), textArg(zTbl), PrintfArg.Text(zOldlist), strArg(zWrite), textArg(zTbl),
+                 PrintfArg.Text(zOldlist), strArg(zWrite), textArg(zTbl), PrintfArg.Text(zNewlist)];
+    rbuMPrintfExec(p, p.dbMain, "CREATE TEMP TRIGGER rbu_delete_tr BEFORE DELETE ON \"%s%w\" "
+        + "BEGIN "
+        + "  SELECT rbu_tmp_insert(3, %s);"
+        + "END;"
+        + "CREATE TEMP TRIGGER rbu_update1_tr BEFORE UPDATE ON \"%s%w\" "
+        + "BEGIN "
+        + "  SELECT rbu_tmp_insert(3, %s);"
+        + "END;"
+        + "CREATE TEMP TRIGGER rbu_update2_tr AFTER UPDATE ON \"%s%w\" "
+        + "BEGIN "
+        + "  SELECT rbu_tmp_insert(4, %s);"
+        + "END;", args2);
+
+    if (bRowid) {
+        let args3 = [strArg(zWrite), textArg(zTbl), PrintfArg.Text(zNewlist)];
+        rbuMPrintfExec(p, p.dbMain, "CREATE TEMP TRIGGER rbu_insert_tr AFTER INSERT ON \"%s%w\" "
+            + "BEGIN "
+            + "  SELECT rbu_tmp_insert(0, %s);"
+            + "END;", args3);
+    }
+    rbuObjIterPrepareTmpInsert(p, pIter, zCollist, if (bRowid) { ", rbu_rowid" } else { "" });
+}
+
+# Return an UPDATE statement that may be used to update the imposter table for the main table b-tree of the table object
+# that pIter currently points to, assuming that the rbu_control column of the data_xyz table contains zMask.
+#
+# If the zMask string does not specify any columns to update, then this is not an error. None is returned in this case.
+# C: rbuGetUpdateStmt
+pub safe func rbuGetUpdateStmt(p: Sqlite3Rbu, pIter0: RbuObjIter, zMask: list[uint8]): Option[Vdbe] {
+    let pIter = pIter0;
+    # Search for an existing statement. If one is found, shift it to the front of the LRU queue and return immediately.
+    for (i in 0..pIter.aRbuUpdate.len()) {
+        let pUp = pIter.aRbuUpdate[i];
+        if (pUp.zMask == zMask) {
+            pIter.aRbuUpdate.remove(i);
+            pIter.aRbuUpdate = [pUp] + pIter.aRbuUpdate;
+            return pUp.pUpdate;
+        }
+    }
+    if (pIter.aRbuUpdate.len() >= SQLITE_RBU_UPDATE_CACHESIZE) {
+        let pLast = pIter.aRbuUpdate[pIter.aRbuUpdate.len() - 1];
+        pIter.aRbuUpdate.remove(pIter.aRbuUpdate.len() - 1);
+        finalize(pLast.pUpdate);
+        pLast.pUpdate = None;
+    }
+
+    let pUp = RbuUpdateStmt(zMask);
+    let zWhere = rbuObjIterGetWhere(p, pIter);
+    let zSet = rbuObjIterGetSetlist(p, pIter, zMask);
+    pIter.aRbuUpdate = [pUp] + pIter.aRbuUpdate;
+    if (zSet.len() > 0) {
+        let zPrefix = if (pIter.eType != RBU_PK_VTAB) { "rbu_imp_" } else { "" };
+        let args = [strArg(zPrefix), textArg(pIter.zTbl), PrintfArg.Text(zSet), PrintfArg.Text(zWhere)];
+        let zUpdate = rbuText(p, "UPDATE \"%s%w\" SET %s WHERE %s", args);
+        let pUpdate = rbuPrepare(p, p.dbMain, zUpdate);
+        pUp.pUpdate = pUpdate;
+    }
+    return pUp.pUpdate;
+}

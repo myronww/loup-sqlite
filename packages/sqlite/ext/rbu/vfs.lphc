@@ -1,0 +1,876 @@
+@mode(host.native)
+
+# Port of the RBU VFS shim of sqlite3rbu.c (SQLite 3.46.0 amalgamation). The VFS shim modifies the behaviour of a
+# standard VFS in the following ways:
+#
+# 1. Whenever the first page of a main database file is read or written, the value of the change-counter cookie is
+# stored
+#    in RbuFile.iCookie. Similarly, the value of the "write-version" database header field is stored in
+#    RbuFile.iWriteVer. This ensures that the values are always trustworthy within an open transaction.
+#
+# 2. Whenever an SQLITE_OPEN_WAL file is opened, the (RbuFile.pWalFd) member variable of the associated database file
+#    descriptor is set to point to the new file. A mutex protected list of all main db fds opened using a particular RBU
+#    VFS is maintained at RbuVfs.aMain to facilitate this.
+#
+# 3. Using a new file-control "SQLITE_FCNTL_RBU", a main db RbuFile object can be marked as the target database of an
+# RBU
+#    update. This turns on the following extra special behaviour:
+#
+# 3a. If xAccess() is called to check if there exists a *-wal file associated with an RBU target database currently in
+#     RBU_STAGE_OAL stage (preparing the *-oal file), the following special handling applies:
+#
+#      * if the *-wal file does exist, return SQLITE_CANTOPEN. An RBU target database may not be in wal mode already.
+#
+#      * if the *-wal file does not exist, set the output parameter to non-zero (to tell SQLite that it does exist)
+#        anyway.
+#
+#     Then, when xOpen() is called to open the *-wal file associated with the RBU target in RBU_STAGE_OAL stage, instead
+#     of opening the *-wal file, the rbu vfs opens the corresponding *-oal file instead.
+#
+# 3b. The *-shm pages returned by xShmMap() for a target db file in RBU_STAGE_OAL mode are actually stored in heap
+# memory.
+#     This is to avoid creating a *-shm file on disk. Additionally, xShmLock() calls are no-ops on target database files
+#     in RBU_STAGE_OAL mode. This is because assert() statements in some VFS implementations fail if xShmLock() is
+#     called before xShmMap().
+#
+# 3c. If an EXCLUSIVE lock is attempted on a target database file in any mode except RBU_STAGE_DONE (all work completed
+# and
+#     checkpointed), it fails with an SQLITE_BUSY error. This is to stop RBU connections from automatically
+#     checkpointing a *-wal (or *-oal) file from within close().
+#
+# 3d. In RBU_STAGE_CAPTURE mode, all xRead() calls on the wal file, and all xWrite() calls on the target database file
+#     perform no IO. Instead the frame and page numbers that would be read and written are recorded. Additionally,
+#     successful attempts to obtain exclusive xShmLock() WRITER, CHECKPOINTER and READ0 locks on the target database
+#     file are recorded. xShmLock() calls to unlock the same locks are no-ops (so that once obtained, these locks are
+#     never relinquished). Finally, calls to xSync() on the target database file fail with SQLITE_NOTICE errors.
+#
+# Not as in C (decision 0022): C knows the main database file that the name of a WAL file belongs to by the address of
+# the name, which SQLite keeps with the file. A list has no address, so every main database file has a number here,
+# which the pager puts after the name of the WAL file, behind a zero byte (Sqlite3File.walTag). A name without a number,
+# as a VFS between the pager and this one would hand over, is compared as a text.
+
+from sqlite.api.connection import (dbFilename);
+from sqlite.api.open import (apiMutexAlloc, initialize);
+from sqlite.compile.prepare import (cText);
+from sqlite.consts import (SQLITE_ACCESS_EXISTS, SQLITE_BUSY, SQLITE_CANTOPEN, SQLITE_ERROR, SQLITE_FCNTL_RBU,
+                           SQLITE_FCNTL_VFSNAME, SQLITE_FCNTL_ZIPVFS, SQLITE_FULL, SQLITE_IOERR_SHORT_READ,
+                           SQLITE_LOCK_EXCLUSIVE, SQLITE_MUTEX_RECURSIVE, SQLITE_MUTEX_STATIC_MAIN, SQLITE_NOMEM,
+                           SQLITE_NOTFOUND, SQLITE_NOTICE_RBU, SQLITE_OK, SQLITE_OPEN_CREATE,
+                           SQLITE_OPEN_DELETEONCLOSE, SQLITE_OPEN_EXCLUSIVE, SQLITE_OPEN_MAIN_DB,
+                           SQLITE_OPEN_READWRITE, SQLITE_OPEN_TEMP_DB, SQLITE_OPEN_WAL, SQLITE_SHM_EXCLUSIVE,
+                           SQLITE_SHM_NLOCK, SQLITE_SHM_UNLOCK);
+from sqlite.ext.rbu.rbuint import (RBU_STAGE_CAPTURE, RBU_STAGE_DONE, RBU_STAGE_MOVE, RBU_STAGE_OAL, RbuFile, RbuFrame,
+                                   RbuVfs, SQLITE_FCNTL_RBUCNT, Sqlite3Rbu, rbuIsVacuum);
+from sqlite.mutex.alloc import (mutexFree);
+from sqlite.mutex.mutex import (mutexEnter, mutexLeave, staticMutex);
+from sqlite.os.os import (BufOut, FcntlArg, FloatOut, IntOut, OsFile, ShmOut, Sqlite3File, Sqlite3Vfs, TextOut,
+                          VfsMethods, osAccess, osDelete, osOpen, vfsFind, vfsRegister, vfsUnregister);
+from sqlite.util.bytes import (ByteBuf, fill, get4, getByte, put2, put4, putByte, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.util.rawmem import (ShmPage);
+from sqlite.util.uri import (filenameWal, uriBoolean);
+from sqlite.util.util import (strlen30);
+
+# These values must match the values defined in wal.c for the equivalent locks. These are not magic numbers as they are
+# part of the SQLite file format.
+pub const WAL_LOCK_WRITE: int = 0;
+pub const WAL_LOCK_CKPT: int = 1;
+pub const WAL_LOCK_READ0: int = 3;
+
+# C: sizeof(rbu_file) on the oracle build
+const SIZEOF_RBU_FILE: int = 112;
+
+# ---- The names of the WAL files
+
+# The number of the last main database file. The main mutex protects it.
+var gWalTag: int = 0;
+
+safe func newWalTag(): int {
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    gWalTag += 1;
+    let n = gWalTag;
+    mutexLeave(mutex);
+    return n;
+}
+
+# The number behind the zero byte that ends the name zWal, 0 if there is none.
+func tagOf(zWal: list[uint8]): int {
+    var n = 0;
+    var i = strlen30(zWal) + 1;
+    while (i < zWal.len()) {
+        n = n * 10 + (zWal[i] as int) - 48;
+        i += 1;
+    }
+    return n;
+}
+
+# The name of the *-oal file for that of a *-wal file, with its number.
+# C: ((char*)zOpen)[nOpen-3] = 'o'
+func oalName(zWal: list[uint8]): list[uint8] {
+    var z = zWal;
+    let n = strlen30(zWal);
+    if (n >= 3) { z[n - 3] = 111 as uint8; }
+    return z;
+}
+
+# Given the name of a WAL file passed to either the xOpen() or xAccess() VFS method, search the main-db list for a
+# file-handle opened by the same database connection on the corresponding database file.
+#
+# If parameter bRbu is true, only search for file-descriptors with RbuFile.pRbu!=0.
+# C: rbuFindMaindb
+safe func rbuFindMaindb(pRbuVfs: RbuVfs, zWal: list[uint8], bRbu: bool): Option[RbuFile] {
+    let tag = tagOf(zWal);
+    let zText = cText(zWal);
+    mutexEnter(pRbuVfs.mutex);
+    defer mutexLeave(pRbuVfs.mutex);
+    var aList = pRbuVfs.aMain;
+    if (bRbu) { aList = pRbuVfs.aMainRbu; }
+    for (pDb in aList) {
+        if (tag != 0) {
+            if (pDb.walTag == tag) { return Some(pDb); }
+        } else if (pDb.zWal.len() > 0 && pDb.zWal == zText) {
+            return Some(pDb);
+        }
+    }
+    return None;
+}
+
+# The name of the WAL file of a database, empty if it has no name.
+func walName(zName: Option[list[uint8]]): list[uint8] {
+    match (filenameWal(zName)) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+# The name of a WAL file as C has it: that of the *-oal file once C has changed it.
+safe func currentName(pRbuVfs: RbuVfs, zPath: list[uint8]): list[uint8] {
+    if (tagOf(zPath) == 0) { return zPath; }
+    match (rbuFindMaindb(pRbuVfs, zPath, false)) {
+        Some(pDb) => { if (pDb.bOal) { return oalName(zPath); } }
+        None => {}
+    }
+    return zPath;
+}
+
+# ---- The lists of main database files
+
+# Add an item to the main-db lists, if it is not already present.
+#
+# There are two main-db lists. One for all file descriptors, and one for all file descriptors with RbuFile.pRbu!=0. If
+# the argument has RbuFile.pRbu!=0, then it is assumed to already be present on the main list and is only added to the
+# pRbu!=0 list.
+# C: rbuMainlistAdd
+safe func rbuMainlistAdd(p: RbuFile): void {
+    let pRbuVfs = p.pRbuVfs;
+    mutexEnter(pRbuVfs.mutex);
+    if (p.pRbu == None) {
+        pRbuVfs.aMain = [p] + pRbuVfs.aMain;
+    } else {
+        var bFound = false;
+        for (pIter in pRbuVfs.aMainRbu) { if (pIter == p) { bFound = true; } }
+        if (!bFound) { pRbuVfs.aMainRbu = [p] + pRbuVfs.aMainRbu; }
+    }
+    mutexLeave(pRbuVfs.mutex);
+}
+
+# Remove an item from the main-db lists.
+# C: rbuMainlistRemove
+safe func rbuMainlistRemove(p: RbuFile): void {
+    let pRbuVfs = p.pRbuVfs;
+    mutexEnter(pRbuVfs.mutex);
+    pRbuVfs.aMain = without(pRbuVfs.aMain, p);
+    pRbuVfs.aMainRbu = without(pRbuVfs.aMainRbu, p);
+    mutexLeave(pRbuVfs.mutex);
+}
+
+func without(a: list[RbuFile], p: RbuFile): list[RbuFile] {
+    var r: list[RbuFile] = [];
+    for (x in a) { if (x != p) { r.push(x); } }
+    return r;
+}
+
+# ---- What an RBU handle makes of the calls
+
+# C: rbuUpdateTempSize
+safe func rbuUpdateTempSize(pFd0: RbuFile, pRbu0: Sqlite3Rbu, nNew: int): int {
+    let pFd = pFd0;
+    let pRbu = pRbu0;
+    let nDiff = nNew - pFd.sz;
+    pRbu.szTemp += nDiff;
+    pFd.sz = nNew;
+    return if (pRbu.szTempLimit != 0 && pRbu.szTemp > pRbu.szTempLimit) { SQLITE_FULL } else { SQLITE_OK };
+}
+
+# Called when iAmt bytes are read from offset iOff of the wal file while the rbu object is in capture mode. Record the
+# frame number of the frame being read in the aFrame[] array.
+# C: rbuCaptureWalRead
+safe func rbuCaptureWalRead(pRbu0: Sqlite3Rbu, iOff: int, iAmt: int): int {
+    let pRbu = pRbu0;
+    let mReq = (1 << WAL_LOCK_WRITE) | (1 << WAL_LOCK_CKPT) | (1 << WAL_LOCK_READ0);
+    if (pRbu.mLock != mReq) {
+        pRbu.rc = SQLITE_BUSY;
+        return SQLITE_NOTICE_RBU;
+    }
+    pRbu.pgsz = iAmt;
+    let iFrame = if (iOff > 32) { (((iOff - 32) // (iAmt + 24)) & 0xFFFFFFFF) + 1 } else { 1 };
+    if (pRbu.iMaxFrame < iFrame) { pRbu.iMaxFrame = iFrame; }
+    pRbu.aFrame.push(RbuFrame(iFrame));
+    return SQLITE_OK;
+}
+
+# Called when a page of data is written to offset iOff of the database file while the rbu handle is in capture mode.
+# Record the page number of the page being written in the aFrame[] array.
+# C: rbuCaptureDbWrite
+safe func rbuCaptureDbWrite(pRbu: Sqlite3Rbu, iOff: int): int {
+    if (pRbu.aFrame.len() > 0) {
+        let pFrame = pRbu.aFrame[pRbu.aFrame.len() - 1];
+        pFrame.iDbPage = ((iOff // pRbu.pgsz) & 0xFFFFFFFF) + 1;
+    }
+    return SQLITE_OK;
+}
+
+# C: p->pRbu ? p->pRbu->eStage : 0
+func stageOf(p: RbuFile): int {
+    match (p.pRbu) {
+        Some(pRbu) => { return pRbu.eStage; }
+        None => { return 0; }
+    }
+}
+
+# ---- The methods of a file
+
+# The methods of an open file of the RBU VFS, and those of the file below.
+# C: rbuvfs_io_methods, rbuvfs_io_methods1
+class RbuIo implements OsFile {
+    pub var p: RbuFile;
+    pub var real: OsFile;
+    pub var bShm: bool;   # rbuvfs_io_methods, not rbuvfs_io_methods1
+
+    pub new(p: RbuFile, real: OsFile) {
+        this.p = p;
+        this.real = real;
+        this.bShm = real.version() >= 2 && real.hasShmLock();
+    }
+
+    pub func version(): int { return if (this.bShm) { 2 } else { 1 }; }
+
+    # C: rbuUnlockShm
+    modifier func unlockShm(): void {
+        match (this.p.pRbu) {
+            Some(pRbu0) => {
+                let pRbu = pRbu0;
+                for (i in 0..SQLITE_SHM_NLOCK) {
+                    if (((1 << i) & pRbu.mLock) != 0) {
+                        this.real.shmLock(i, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE);
+                    }
+                }
+                safe { pRbu.mLock = 0; }
+            }
+            None => {}
+        }
+    }
+
+    # Close an rbu file.
+    # C: rbuVfsClose
+    pub modifier func close(): int {
+        let p = this.p;
+        safe { p.apShm = []; }
+        if ((p.openFlags & SQLITE_OPEN_MAIN_DB) != 0) {
+            safe { rbuMainlistRemove(p); }
+            this.unlockShm();
+            if (this.real.version() > 1 && this.real.hasShmLock()) { this.real.shmUnmap(0); }
+        } else if ((p.openFlags & SQLITE_OPEN_DELETEONCLOSE) != 0) {
+            match (p.pRbu) {
+                Some(pRbu) => { safe { rbuUpdateTempSize(p, pRbu, 0); } }
+                None => {}
+            }
+        }
+
+        # Close the underlying file handle
+        let rc = this.real.close();
+        safe {
+            # Not in C: the objects refer to each other
+            p.pReal.pMethods = None;
+            p.pRbu = None;
+            if ((p.openFlags & SQLITE_OPEN_MAIN_DB) != 0) { p.pWalFd = None; }
+        }
+        return rc;
+    }
+
+    # Read data from an rbuVfs-file.
+    # C: rbuVfsRead
+    pub modifier func read(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        let p = this.p;
+        var rc = SQLITE_OK;
+        let eStage = stageOf(p);
+        if (eStage == RBU_STAGE_CAPTURE) {
+            safe { return rbuCaptureWalRead(p.pRbu.unwrap(), iOfst, iAmt); }
+        }
+        if (eStage == RBU_STAGE_OAL && (p.openFlags & SQLITE_OPEN_WAL) != 0 && iOfst >= p.pRbu.unwrap().iOalSz) {
+            let b = buf;
+            safe { fill(edits: b, off, iAmt, 0); }
+        } else {
+            rc = this.real.read(buf, off, iAmt, iOfst);
+            # If this is being called to read the first page of the target database as part of an rbu vacuum operation,
+            # synthesize the contents of the first page if it does not yet exist. Otherwise, SQLite will not check for a
+            # *-wal file.
+            if (rc == SQLITE_IOERR_SHORT_READ && iOfst == 0 && (p.openFlags & SQLITE_OPEN_MAIN_DB) != 0) {
+                match (p.pRbu) {
+                    Some(pRbu) => {
+                        if (rbuIsVacuum(pRbu) && pRbu.rc == SQLITE_OK) {
+                            safe { rc = synthesizePageOne(pRbu, buf, off, iAmt); }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if (rc == SQLITE_OK) { safe { noteHeader(p, buf, off, iAmt, iOfst); } }
+        return rc;
+    }
+
+    # Write data to an rbuVfs-file.
+    # C: rbuVfsWrite
+    pub modifier func write(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        let p = this.p;
+        match (p.pRbu) {
+            Some(pRbu0) => {
+                let pRbu = pRbu0;
+                if (pRbu.eStage == RBU_STAGE_CAPTURE) { safe { return rbuCaptureDbWrite(pRbu, iOfst); } }
+                if (pRbu.eStage == RBU_STAGE_OAL && (p.openFlags & SQLITE_OPEN_WAL) != 0 && iOfst >= pRbu.iOalSz) {
+                    safe { pRbu.iOalSz = iAmt + iOfst; }
+                } else if ((p.openFlags & SQLITE_OPEN_DELETEONCLOSE) != 0) {
+                    let szNew = iAmt + iOfst;
+                    if (szNew > p.sz) {
+                        safe {
+                            let rc = rbuUpdateTempSize(p, pRbu, szNew);
+                            if (rc != SQLITE_OK) { return rc; }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        let rc = this.real.write(buf, off, iAmt, iOfst);
+        if (rc == SQLITE_OK) { safe { noteHeader(p, buf, off, iAmt, iOfst); } }
+        return rc;
+    }
+
+    # Truncate an rbuVfs-file.
+    # C: rbuVfsTruncate
+    pub modifier func truncate(size: int): int {
+        let p = this.p;
+        if ((p.openFlags & SQLITE_OPEN_DELETEONCLOSE) != 0) {
+            match (p.pRbu) {
+                Some(pRbu) => {
+                    safe {
+                        let rc = rbuUpdateTempSize(p, pRbu, size);
+                        if (rc != SQLITE_OK) { return rc; }
+                    }
+                }
+                None => {}
+            }
+        }
+        return this.real.truncate(size);
+    }
+
+    # Sync an rbuVfs-file.
+    # C: rbuVfsSync
+    pub modifier func sync(flags: int): int {
+        if (stageOf(this.p) == RBU_STAGE_CAPTURE) {
+            return if ((this.p.openFlags & SQLITE_OPEN_MAIN_DB) != 0) { SQLITE_NOTICE_RBU } else { SQLITE_OK };
+        }
+        return this.real.sync(flags);
+    }
+
+    # Return the current file-size of an rbuVfs-file.
+    # C: rbuVfsFileSize
+    pub modifier func fileSize(pSize: IntOut): int {
+        let rc = this.real.fileSize(pSize);
+        # If this is an RBU vacuum operation and this is the target database, pretend that it has at least one page.
+        # Otherwise, SQLite will not check for the existance of a *-wal file. read() contains similar logic.
+        if (rc == SQLITE_OK && pSize.v == 0 && (this.p.openFlags & SQLITE_OPEN_MAIN_DB) != 0) {
+            match (this.p.pRbu) {
+                Some(pRbu) => {
+                    if (rbuIsVacuum(pRbu)) {
+                        let pOut = pSize;
+                        safe { pOut.v = 1024; }
+                    }
+                }
+                None => {}
+            }
+        }
+        return rc;
+    }
+
+    # Lock an rbuVfs-file.
+    # C: rbuVfsLock
+    pub modifier func lock(eLock: int): int {
+        let p = this.p;
+        # Do not allow EXCLUSIVE locks. Preventing SQLite from taking this prevents it from checkpointing the database
+        # from close().
+        if (eLock == SQLITE_LOCK_EXCLUSIVE && (p.bNolock || (p.pRbu != None && stageOf(p) != RBU_STAGE_DONE))) {
+            return SQLITE_BUSY;
+        }
+        return this.real.lock(eLock);
+    }
+
+    # C: rbuVfsUnlock
+    pub modifier func unlock(eLock: int): int { return this.real.unlock(eLock); }
+
+    # C: rbuVfsCheckReservedLock
+    pub modifier func checkReservedLock(pResOut: IntOut): int { return this.real.checkReservedLock(pResOut); }
+
+    # File control method. For custom operations on an rbuVfs-file.
+    # C: rbuVfsFileControl
+    pub modifier func fileControl(op: int, pArg: FcntlArg): int {
+        if (op == SQLITE_FCNTL_RBU && pArg.p != None) { return this.controlRbu(op, pArg); }
+        let p = this.p;
+        if (op == SQLITE_FCNTL_RBUCNT && pArg.p != None) {
+            let pRbu = pArg.p.unwrap() as Sqlite3Rbu;
+            safe {
+                pRbu.nRbu += 1;
+                pRbu.pRbuFd = Some(p);
+                p.bNolock = true;
+            }
+        }
+        let rc = this.real.fileControl(op, pArg);
+        if (rc == SQLITE_OK && op == SQLITE_FCNTL_VFSNAME) {
+            let arg = pArg;
+            let args = [PrintfArg.Text(p.pRbuVfs.zName), textArg(arg.z)];
+            safe {
+                let zOut = mprintf("rbu(%s)/%z", args);
+                arg.z = zOut;
+            }
+        }
+        return rc;
+    }
+
+    # C: rbuVfsFileControl, the block for SQLITE_FCNTL_RBU
+    modifier func controlRbu(op: int, pArg: FcntlArg): int {
+        let p = this.p;
+        let pRbu = pArg.p.unwrap() as Sqlite3Rbu;
+        # First try to find another RBU vfs lower down in the vfs stack. If one is found, this vfs will operate in
+        # pass-through mode. The lower level vfs will do the special RBU handling.
+        var rc = this.real.fileControl(op, pArg);
+        if (rc == SQLITE_NOTFOUND) {
+            # Now search for a zipvfs instance lower down in the VFS stack. If one is found, this is an error.
+            rc = this.real.fileControl(SQLITE_FCNTL_ZIPVFS, FcntlArg());
+            if (rc == SQLITE_OK) {
+                rc = SQLITE_ERROR;
+                let zErr = textBytes("rbu/zipvfs setup error");
+                safe { pRbu.zErrmsg = Some(zErr); }
+            } else if (rc == SQLITE_NOTFOUND) {
+                safe {
+                    pRbu.pTargetFd = Some(p);
+                    p.pRbu = Some(pRbu);
+                    rbuMainlistAdd(p);
+                    match (p.pWalFd) {
+                        Some(pWalFd) => { pWalFd.pRbu = Some(pRbu); }
+                        None => {}
+                    }
+                }
+                rc = SQLITE_OK;
+            }
+        }
+        return rc;
+    }
+
+    # C: rbuVfsSectorSize
+    pub func sectorSize(): int { return this.real.sectorSize(); }
+
+    # C: rbuVfsDeviceCharacteristics
+    pub func deviceCharacteristics(): int { return this.real.deviceCharacteristics(); }
+
+    pub func hasShm(): bool { return this.bShm; }
+    pub func hasShmLock(): bool { return this.bShm; }
+
+    # Take or release a shared-memory lock.
+    # C: rbuVfsShmLock
+    pub modifier func shmLock(offset: int, n: int, flags: int): int {
+        let eStage = stageOf(this.p);
+        if (eStage == RBU_STAGE_OAL || eStage == RBU_STAGE_MOVE || eStage == RBU_STAGE_DONE) {
+            # Prevent SQLite from taking a shm-lock on the target file when it is supplying heap memory to the upper
+            # layer in place of *-shm segments.
+            return if (offset == WAL_LOCK_CKPT && n == 1) { SQLITE_BUSY } else { SQLITE_OK };
+        }
+        let bCapture = eStage == RBU_STAGE_CAPTURE;
+        var rc = SQLITE_OK;
+        if (!bCapture || (flags & SQLITE_SHM_UNLOCK) == 0) {
+            rc = this.real.shmLock(offset, n, flags);
+            if (bCapture && rc == SQLITE_OK) {
+                let pRbu = this.p.pRbu.unwrap();
+                safe { pRbu.mLock = pRbu.mLock | (((1 << n) - 1) << offset); }
+            }
+        }
+        return rc;
+    }
+
+    # Obtain a pointer to a mapping of a single 32KiB page of the *-shm file.
+    # C: rbuVfsShmMap
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: ShmOut): int {
+        let p = this.p;
+        # If not in RBU_STAGE_OAL, allow this call to pass through. Or, if this rbu is in the RBU_STAGE_OAL state, use
+        # heap memory for *-shm space instead of a file on disk.
+        if (stageOf(p) == RBU_STAGE_OAL) {
+            # This is an RBU connection that uses its own heap memory for the pages of the *-shm file. Since no other
+            # process can have run recovery, the connection must request *-shm pages in order from start to finish.
+            let out = pp;
+            safe {
+                while (p.apShm.len() <= iPg) { p.apShm.push(None); }
+                let page = ShmPage(ByteBuf(pgsz));
+                p.apShm[iPg] = Some(page);
+                out.page = p.apShm[iPg];
+            }
+            return SQLITE_OK;
+        }
+        return this.real.shmMap(iPg, pgsz, bExtend, pp);
+    }
+
+    # Memory barrier.
+    # C: rbuVfsShmBarrier
+    pub modifier func shmBarrier(): void { this.real.shmBarrier(); }
+
+    # C: rbuVfsShmUnmap
+    pub modifier func shmUnmap(deleteFlag: int): int {
+        let eStage = stageOf(this.p);
+        if (eStage == RBU_STAGE_OAL || eStage == RBU_STAGE_MOVE) { return SQLITE_OK; }
+        # Release the checkpointer and writer locks
+        this.unlockShm();
+        return this.real.shmUnmap(deleteFlag);
+    }
+
+    # C: xFetch and xUnfetch are NULL
+    pub modifier func fetch(iOfst: int, iAmt: int, pp: BufOut): int {
+        let out = pp;
+        safe { out.buf = None; }
+        return SQLITE_OK;
+    }
+
+    pub modifier func unfetch(iOfst: int, p: Option[ByteBuf]): int { return SQLITE_OK; }
+
+    pub func isMemJournal(): bool { return false; }
+}
+
+# These look like magic numbers. But they are stable, as they are part of the definition of the SQLite file format,
+# which may not change.
+# C: the end of rbuVfsRead and of rbuVfsWrite
+safe func noteHeader(p0: RbuFile, buf: ByteBuf, off: int, iAmt: int, iOfst: int): void {
+    let p = p0;
+    if (iOfst == 0 && (p.openFlags & SQLITE_OPEN_MAIN_DB) != 0 && iAmt >= 28) {
+        p.iCookie = get4(buf, off + 24);
+        p.iWriteVer = getByte(buf, off + 19);
+    }
+}
+
+# Makes the first page of a database that is not there yet from that of the database that is vacuumed.
+# C: a block of rbuVfsRead
+safe func synthesizePageOne(pRbu: Sqlite3Rbu, buf: ByteBuf, off: int, iAmt: int): int {
+    let pFd = pRbu.pRbuFd.unwrap();
+    let b = buf;
+    let io = RbuIo(pFd, pFd.pReal.pMethods.unwrap());
+    let rc = io.read(buf, off, iAmt, 0);
+    if (rc == SQLITE_OK) {
+        let iRoot = if (get4(b, off + 52) != 0) { 1 } else { 0 };
+        put4(edits: b, off + 52, iRoot);             # largest root page number
+        put4(edits: b, off + 36, 0);                 # number of free pages
+        put4(edits: b, off + 32, 0);                 # first page on free list trunk
+        put4(edits: b, off + 28, 1);                 # size of db file in pages
+        put4(edits: b, off + 24, (pFd.iCookie + 1) & 0xFFFFFFFF);   # Change counter
+        if (iAmt > 100) {
+            fill(edits: b, off + 100, iAmt - 100, 0);
+            put2(edits: b, off + 105, iAmt & 0xFFFF);
+            putByte(edits: b, off + 100, 0x0D);
+        }
+    }
+    return rc;
+}
+
+# ---- The methods of the VFS
+
+# C: vfs_template
+class RbuVfsMethods implements VfsMethods {
+    pub var v: RbuVfs;
+    pub new(v: RbuVfs) { this.v = v; }
+
+    # Open an rbu file handle.
+    # C: rbuVfsOpen
+    pub modifier func open(pVfs: Sqlite3Vfs, zName: Option[list[uint8]], pFile: Sqlite3File, flags: int,
+                           pOutFlags: IntOut): int {
+        safe { return rbuVfsOpen(this.v, zName, pFile, flags, pOutFlags); }
+    }
+
+    # Delete the file located at zPath.
+    # C: rbuVfsDelete
+    pub modifier func delete(pVfs: Sqlite3Vfs, zName: list[uint8], syncDir: int): int {
+        let pReal = this.v.pRealVfs;
+        safe {
+            let zGiven = zName;
+            let zPath = currentName(this.v, zGiven);
+            return osDelete(pReal, zPath, syncDir);
+        }
+    }
+
+    # C: rbuVfsAccess
+    pub modifier func access(pVfs: Sqlite3Vfs, zName: list[uint8], flags: int, pResOut: IntOut): int {
+        safe {
+            let zPath = zName;
+            return rbuVfsAccess(this.v, zPath, flags, pResOut);
+        }
+    }
+
+    # C: rbuVfsFullPathname
+    pub modifier func fullPathname(pVfs: Sqlite3Vfs, zName: list[uint8], nOut: int, zOut: TextOut): int {
+        let pReal = this.v.pRealVfs;
+        let zPath = zName;
+        return pReal.methods.fullPathname(pReal, zPath, nOut, zOut);
+    }
+
+    # C: rbuVfsRandomness
+    pub modifier func randomness(pVfs: Sqlite3Vfs, nByte: int, zOut: ByteBuf): int {
+        let pReal = this.v.pRealVfs;
+        return pReal.methods.randomness(pReal, nByte, zOut);
+    }
+
+    # C: rbuVfsSleep
+    pub modifier func sleep(pVfs: Sqlite3Vfs, microseconds: int): int {
+        let pReal = this.v.pRealVfs;
+        return pReal.methods.sleep(pReal, microseconds);
+    }
+
+    # C: rbuVfsCurrentTime
+    pub modifier func currentTime(pVfs: Sqlite3Vfs, pOut: FloatOut): int {
+        let pReal = this.v.pRealVfs;
+        return pReal.methods.currentTime(pReal, pOut);
+    }
+
+    # No-op.
+    # C: rbuVfsGetLastError
+    pub modifier func getLastError(pVfs: Sqlite3Vfs): int { return 0; }
+
+    # C: xCurrentTimeInt64 is NULL
+    pub modifier func currentTimeInt64(pVfs: Sqlite3Vfs, pOut: IntOut): int { return SQLITE_ERROR; }
+}
+
+# C: rbuVfsOpen
+safe func rbuVfsOpen(pRbuVfs: RbuVfs, zName: Option[list[uint8]], pFile0: Sqlite3File, flags: int,
+                     pOutFlags: IntOut): int {
+    let pFile = pFile0;
+    let pRealVfs = pRbuVfs.pRealVfs;
+    let pFd = RbuFile(pRbuVfs, flags);
+    var zOpen: list[uint8] = [];
+    var oflags = flags;
+    var bMemory = false;
+    pFile.pMethods = None;
+    pFile.walTag = 0;
+    pFile.zOpened = [];
+    match (zName) {
+        Some(z) => {
+            zOpen = z;
+            if ((flags & SQLITE_OPEN_MAIN_DB) != 0) {
+                # A main database has just been opened. The following block sets (pFd->zWal) to the name of the *-wal
+                # file this db connection will use.
+                let zWal = walName(zName);
+                pFd.zWal = zWal;
+                bMemory = uriBoolean(zName, textBytes("rbu_memory"), false);
+            } else if ((flags & SQLITE_OPEN_WAL) != 0) {
+                let zNow = currentName(pRbuVfs, z);
+                zOpen = zNow;
+                match (rbuFindMaindb(pRbuVfs, z, false)) {
+                    Some(pDb) => {
+                        if (stageOf(pDb) == RBU_STAGE_OAL) {
+                            # This call is to open a *-wal file. Intead, open the *-oal.
+                            let zOal = openOal(pRbuVfs, pDb, z);
+                            zOpen = zOal;
+                            let pRbu = pDb.pRbu;
+                            pFd.pRbu = pRbu;
+                        }
+                        if (pDb.bOal) {
+                            let zText = cText(zOpen);
+                            pFile.zOpened = zText;
+                        }
+                        pDb.pWalFd = Some(pFd);
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {
+            let pRbu = pRbuVfs.pRbu;
+            pFd.pRbu = pRbu;
+        }
+    }
+
+    if (bMemory) {
+        oflags = SQLITE_OPEN_TEMP_DB | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXCLUSIVE
+            | SQLITE_OPEN_DELETEONCLOSE;
+    }
+
+    var rc = SQLITE_OK;
+    if (bMemory || zName == None) {
+        rc = osOpen(pRealVfs, None, pFd.pReal, oflags, pOutFlags);
+    } else {
+        let oOpen = Some(zOpen);
+        rc = osOpen(pRealVfs, oOpen, pFd.pReal, oflags, pOutFlags);
+    }
+    # An RBU VFS below this one may have opened the *-oal file
+    if (pFd.pReal.zOpened.len() > 0) {
+        let zOpened = pFd.pReal.zOpened;
+        pFile.zOpened = zOpened;
+    }
+    match (pFd.pReal.pMethods) {
+        Some(real) => {
+            # The xOpen() operation has succeeded. Set the Sqlite3File.pMethods pointer and, if the file is a main
+            # database file, link it into the mutex protected linked list of all such files.
+            let io = RbuIo(pFd, real);
+            pFile.pMethods = Some(io);
+            if ((flags & SQLITE_OPEN_MAIN_DB) != 0) {
+                pFd.walTag = if (pFd.pReal.walTag != 0) { pFd.pReal.walTag } else { newWalTag() };
+                pFile.walTag = pFd.walTag;
+                rbuMainlistAdd(pFd);
+            }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# The *-oal file to open in place of the *-wal file zWal of database file pDb. C puts the name of the *-oal file in the
+# place of the other, which is that of the database that is vacuumed if there is one.
+# C: a block of rbuVfsOpen
+safe func openOal(pRbuVfs: RbuVfs, pDb0: RbuFile, zWal: list[uint8]): list[uint8] {
+    let pDb = pDb0;
+    let pRbu = pDb.pRbu.unwrap();
+    if (!rbuIsVacuum(pRbu)) {
+        pDb.bOal = true;
+        return oalName(zWal);
+    }
+    let zMain = textBytes("main");
+    let oMain = Some(zMain);
+    let zFile = dbFilename(pRbu.dbRbu.unwrap(), oMain);
+    let zWalName = walName(zFile);
+    var z = cText(zWalName);
+    match (pRbu.pRbuFd) {
+        Some(pRbuFd0) => {
+            let pRbuFd = pRbuFd0;
+            pRbuFd.bOal = true;
+            z.push(0 as uint8);
+            for (b in textBytes(str(pRbuFd.walTag))) { z.push(b); }
+        }
+        None => {}
+    }
+    return oalName(z);
+}
+
+# Test for access permissions. Return true if the requested permission is available, or false otherwise.
+# C: rbuVfsAccess
+safe func rbuVfsAccess(pRbuVfs: RbuVfs, zPath: list[uint8], flags: int, pResOut0: IntOut): int {
+    let pResOut = pResOut0;
+    let pRealVfs = pRbuVfs.pRealVfs;
+    let zReal = currentName(pRbuVfs, zPath);
+    var rc = osAccess(pRealVfs, zReal, flags, pResOut);
+
+    # If this call is to check if a *-wal file associated with an RBU target database connection exists, and the RBU
+    # update is in RBU_STAGE_OAL, the following special handling is activated:
+    #
+    #   a) if the *-wal file does exist, return SQLITE_CANTOPEN. This ensures that the RBU extension never tries to
+    #      update a database in wal mode, even if the first page of the database file has been damaged.
+    #
+    #   b) if the *-wal file does not exist, claim that it does anyway, causing SQLite to call xOpen() to open it. This
+    #      call will also be intercepted (see the rbuVfsOpen() function) and the *-oal file opened instead.
+    if (rc == SQLITE_OK && flags == SQLITE_ACCESS_EXISTS) {
+        match (rbuFindMaindb(pRbuVfs, zPath, true)) {
+            Some(pDb) => {
+                if (stageOf(pDb) == RBU_STAGE_OAL) {
+                    if (pResOut.v != 0) { return SQLITE_CANTOPEN; }
+                    let sz = IntOut();
+                    let io = RbuIo(pDb, pDb.pReal.pMethods.unwrap());
+                    rc = io.fileSize(sz);
+                    pResOut.v = if (sz.v > 0) { 1 } else { 0 };
+                }
+            }
+            None => {}
+        }
+    }
+    return rc;
+}
+
+# ---- Making and removing an RBU VFS
+
+# The RBU VFSes there are. The main mutex protects the list.
+var gRbuVfs: list[Sqlite3Vfs] = [];
+
+# The RBU VFS that is pVfs, or None if that is another kind of VFS.
+# C: (rbu_vfs*)pVfs, if pVfs->xOpen==rbuVfsOpen
+pub safe func rbuVfsOf(pVfs: Sqlite3Vfs): Option[RbuVfs] {
+    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+    mutexEnter(mutex);
+    defer mutexLeave(mutex);
+    for (x in gRbuVfs) {
+        if (x == pVfs) {
+            let m = x.methods as RbuVfsMethods;
+            return Some(m.v);
+        }
+    }
+    return None;
+}
+
+# Deregister and destroy an RBU vfs created by an earlier call to rbuCreateVfs().
+# C: sqlite3rbu_destroy_vfs
+pub safe func rbuDestroyVfs(zName: list[uint8]): void {
+    let oName = Some(zName);
+    match (vfsFind(oName)) {
+        Some(pVfs) => {
+            match (rbuVfsOf(pVfs)) {
+                Some(v0) => {
+                    let v = v0;
+                    mutexFree(v.mutex);
+                    v.mutex = 0;
+                    v.pRbu = None;
+                    vfsUnregister(pVfs);
+                    let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+                    mutexEnter(mutex);
+                    for (i in 0..gRbuVfs.len()) {
+                        if (gRbuVfs[i] == pVfs) {
+                            gRbuVfs.remove(i);
+                            break;
+                        }
+                    }
+                    mutexLeave(mutex);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+# Create an RBU VFS named zName that accesses the underlying file-system via existing VFS zParent (None for the
+# default). The new object is registered as a non-default VFS with SQLite before returning.
+# C: sqlite3rbu_create_vfs
+pub safe func rbuCreateVfs(zName: list[uint8], zParent: Option[list[uint8]]): int {
+    let rcInit = initialize();
+    if (rcInit != SQLITE_OK) { return rcInit; }
+    match (vfsFind(zParent)) {
+        Some(pParent) => {
+            let v = RbuVfs(zName, pParent);
+            # Allocate the mutex and register the new VFS (not as the default)
+            v.mutex = apiMutexAlloc(SQLITE_MUTEX_RECURSIVE);
+            if (v.mutex == 0) { return SQLITE_NOMEM; }
+            let pNew = Sqlite3Vfs(RbuVfsMethods(v));
+            pNew.iVersion = 1;
+            pNew.mxPathname = pParent.mxPathname;
+            pNew.szOsFile = SIZEOF_RBU_FILE + pParent.szOsFile;
+            pNew.zName = zName;
+            let rc = vfsRegister(pNew, false);
+            let mutex = staticMutex(SQLITE_MUTEX_STATIC_MAIN);
+            mutexEnter(mutex);
+            gRbuVfs.push(pNew);
+            mutexLeave(mutex);
+            return rc;
+        }
+        None => { return SQLITE_NOTFOUND; }
+    }
+}

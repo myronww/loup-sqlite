@@ -1,0 +1,500 @@
+@mode(host.native)
+
+# Port of the object iterator of sqlite3rbu.c (SQLite 3.46.0 amalgamation): it goes through the tables and the indexes
+# that an RBU update writes, and finds out what kind of table each is and which columns it has.
+
+from sqlite.compile.prepare import (cText);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.rbu.rbuint import (RBU_PK_EXTERNAL, RBU_PK_IPK, RBU_PK_NONE, RBU_PK_NOTABLE, RBU_PK_VTAB,
+                                   RBU_PK_WITHOUT_ROWID, RbuObjIter, Sqlite3Rbu, rbuExec, rbuFinalize, rbuIsVacuum,
+                                   rbuPrepare, rbuPrepareS, rbuText, resetAndCollectError);
+from sqlite.util.bytes import (fromList, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.util.util import (strICmp, strNICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindText, columnCount, columnInt, columnName, columnText, resultText, valueInt,
+                                 valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, xdelTransient);
+
+# Free the columns found by an earlier call to rbuObjIterCacheTableInfo().
+# C: rbuObjIterFreeCols
+safe func rbuObjIterFreeCols(pIter0: RbuObjIter): void {
+    let pIter = pIter0;
+    pIter.hasCols = false;
+    pIter.azTblCol = [];
+    pIter.azTblType = [];
+    pIter.aiSrcOrder = [];
+    pIter.abTblPk = [];
+    pIter.abNotNull = [];
+    pIter.eType = 0;   # Invalid value
+}
+
+# Finalize all statements and free all allocations that are specific to the current object (table/index pair).
+# C: rbuObjIterClearStatements
+safe func rbuObjIterClearStatements(pIter0: RbuObjIter): void {
+    let pIter = pIter0;
+    finalize(pIter.pSelect);
+    finalize(pIter.pInsert);
+    finalize(pIter.pDelete);
+    finalize(pIter.pTmpInsert);
+    for (pUp in pIter.aRbuUpdate) { finalize(pUp.pUpdate); }
+    pIter.pSelect = None;
+    pIter.pInsert = None;
+    pIter.pDelete = None;
+    pIter.aRbuUpdate = [];
+    pIter.pTmpInsert = None;
+    pIter.nCol = 0;
+    pIter.azIdxCol = [];
+}
+
+# Clean up any resources allocated as part of the iterator object passed as the only argument.
+# C: rbuObjIterFinalize
+pub safe func rbuObjIterFinalize(pIter0: RbuObjIter): void {
+    let pIter = pIter0;
+    rbuObjIterClearStatements(pIter);
+    finalize(pIter.pTblIter);
+    finalize(pIter.pIdxIter);
+    rbuObjIterFreeCols(pIter);
+    pIter.pTblIter = None;
+    pIter.pIdxIter = None;
+    pIter.hasIndexed = false;
+    pIter.abIndexed = [];
+    pIter.bCleanup = false;
+    pIter.zTbl = None;
+    pIter.zDataTbl = None;
+    pIter.zIdx = None;
+    pIter.iTnum = 0;
+    pIter.iPkTnum = 0;
+    pIter.bUnique = false;
+    pIter.nIndex = 0;
+}
+
+# Advance the iterator to the next position.
+#
+# If no error occurs, SQLITE_OK is returned and the iterator is left pointing to the next entry. Otherwise, an error
+# code and message is left in the RBU handle passed as the first argument. A copy of the error code is returned.
+# C: rbuObjIterNext
+pub safe func rbuObjIterNext(p0: Sqlite3Rbu, pIter0: RbuObjIter): int {
+    let p = p0;
+    let pIter = pIter0;
+    var rc = p.rc;
+    if (rc == SQLITE_OK) {
+        # Free any SQLite statements used while processing the previous object
+        rbuObjIterClearStatements(pIter);
+        if (pIter.zIdx == None) {
+            rc = rbuExec(p, p.dbMain, textBytes("DROP TRIGGER IF EXISTS temp.rbu_insert_tr;"
+                    + "DROP TRIGGER IF EXISTS temp.rbu_update1_tr;"
+                    + "DROP TRIGGER IF EXISTS temp.rbu_update2_tr;"
+                    + "DROP TRIGGER IF EXISTS temp.rbu_delete_tr;"));
+        }
+        if (rc == SQLITE_OK) {
+            rc = if (pIter.bCleanup) { nextTable(p, pIter) } else { nextIndex(p, pIter) };
+        }
+    }
+    if (rc != SQLITE_OK) {
+        rbuObjIterFinalize(pIter);
+        p.rc = rc;
+    }
+    return rc;
+}
+
+# Goes to the next table, or to the end.
+# C: the block of rbuObjIterNext for bCleanup
+safe func nextTable(p: Sqlite3Rbu, pIter0: RbuObjIter): int {
+    let pIter = pIter0;
+    rbuObjIterFreeCols(pIter);
+    pIter.bCleanup = false;
+    let pTblIter = pIter.pTblIter.unwrap();
+    if (step(pTblIter) != SQLITE_ROW) {
+        let rc = resetAndCollectError(p, pIter.pTblIter);
+        pIter.zTbl = None;
+        pIter.zDataTbl = None;
+        return rc;
+    }
+    let zTbl = columnText(pTblIter, 0);
+    let zDataTbl = columnText(pTblIter, 1);
+    pIter.zTbl = zTbl;
+    pIter.zDataTbl = zDataTbl;
+    return SQLITE_OK;
+}
+
+# Goes to the next index of the table, or if there is no other to the state for cleaning up.
+# C: the other block of rbuObjIterNext
+safe func nextIndex(p: Sqlite3Rbu, pIter0: RbuObjIter): int {
+    let pIter = pIter0;
+    let pIdxIter = pIter.pIdxIter.unwrap();
+    if (pIter.zIdx == None) {
+        match (pIter.zTbl) {
+            Some(zTbl) => {
+                let rc = bindText(pIdxIter, 1, cText(zTbl));
+                if (rc != SQLITE_OK) { return rc; }
+            }
+            None => {}
+        }
+    }
+    if (step(pIdxIter) != SQLITE_ROW) {
+        let rc = resetAndCollectError(p, pIter.pIdxIter);
+        pIter.bCleanup = true;
+        pIter.zIdx = None;
+        return rc;
+    }
+    let zIdx = columnText(pIdxIter, 0);
+    pIter.zIdx = zIdx;
+    pIter.iTnum = columnInt(pIdxIter, 1);
+    pIter.bUnique = columnInt(pIdxIter, 2) != 0;
+    return SQLITE_OK;
+}
+
+# The implementation of the rbu_target_name() SQL function. This function accepts one or two arguments. The first
+# argument is the name of a table - the name of a table in the RBU database.  The second, if it is present, is 1 for a
+# view or 0 for a table.
+#
+# For a non-vacuum RBU handle, if the table name matches the pattern:
+#
+#     data[0-9]_<name>
+#
+# where <name> is any sequence of 1 or more characters, <name> is returned. Otherwise, if the only argument does not
+# match the above pattern, an SQL NULL is returned.
+#
+#     "data_t1"     -> "t1"
+#     "data0123_t2" -> "t2"
+#     "dataAB_t3"   -> NULL
+#
+# For an rbu vacuum handle, a copy of the first argument is returned if the second argument is either missing or 0 (not
+# a view).
+# C: rbuTargetNameFunc
+pub safe func rbuTargetNameFunc(p: Sqlite3Rbu, pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    if (argc == 0) { return; }
+    match (valueTextBytes(argv[0])) {
+        Some(z) => {
+            let zIn = cText(z);
+            if (rbuIsVacuum(p)) {
+                if (argc == 1 || valueInt(argv[1]) == 0) {
+                    resultText(pCtx, Some(fromList(zIn)), 0, zIn.len(), xdelTransient());
+                }
+            } else {
+                let i = targetNameAt(zIn);
+                if (i > 0) { resultText(pCtx, Some(fromList(zIn)), i, zIn.len() - i, xdelTransient()); }
+            }
+        }
+        None => {}
+    }
+}
+
+# Where the name of the target starts in the name of a data_xxx table, 0 if it is not one.
+func targetNameAt(zIn: list[uint8]): int {
+    if (zIn.len() <= 4 || partOf(zIn, 0, 4) != textBytes("data")) { return 0; }
+    var i = 4;
+    while (i < zIn.len() && (zIn[i] as int) >= 48 && (zIn[i] as int) <= 57) { i += 1; }
+    return if (i + 1 < zIn.len() && (zIn[i] as int) == 95) { i + 1 } else { 0 };
+}
+
+# Initialize the iterator structure passed as the second argument.
+#
+# If no error occurs, SQLITE_OK is returned and the iterator is left pointing to the first entry. Otherwise, an error
+# code and message is left in the RBU handle passed as the first argument. A copy of the error code is returned.
+# C: rbuObjIterFirst
+pub safe func rbuObjIterFirst(p0: Sqlite3Rbu, pIter0: RbuObjIter): int {
+    let p = p0;
+    let pIter = pIter0;
+    let zReal = if (rbuIsVacuum(p)) { "AND rootpage!=0 AND rootpage IS NOT NULL" } else { "" };
+    let pTblIter = rbuPrepareS(p, p.dbRbu, "SELECT rbu_target_name(name, type='view') AS target, name "
+        + "FROM sqlite_schema "
+        + "WHERE type IN ('table', 'view') AND target IS NOT NULL "
+        + " " + zReal + " "
+        + "ORDER BY name");
+    pIter.pTblIter = pTblIter;
+    if (p.rc == SQLITE_OK) {
+        let pIdxIter = rbuPrepareS(p, p.dbMain, "SELECT name, rootpage, sql IS NULL OR substr(8, 6)=='UNIQUE' "
+            + "  FROM main.sqlite_schema "
+            + "  WHERE type='index' AND tbl_name = ?");
+        pIter.pIdxIter = pIdxIter;
+    }
+    pIter.bCleanup = true;
+    return rbuObjIterNext(p, pIter);
+}
+
+# What rbuTableType finds.
+# C: its output parameters
+class TableType {
+    pub var eType: int = RBU_PK_NOTABLE;
+    pub var iTnum: int = 0;
+    pub var iPk: int = 0;
+    pub new() {}
+}
+
+# Determine the type of a table.
+#
+#   eType is set as follows, depending on the type of the table zTab.
+#
+#     RBU_PK_NOTABLE:       No such table.
+#     RBU_PK_NONE:          Table has an implicit rowid.
+#     RBU_PK_IPK:           Table has an explicit IPK column.
+#     RBU_PK_EXTERNAL:      Table has an external PK index.
+#     RBU_PK_WITHOUT_ROWID: Table is WITHOUT ROWID.
+#     RBU_PK_VTAB:          Table is a virtual table.
+#
+#   Unless the table has an external primary key index (i.e. unless eType is set to 3), then iPk is set to zero. Or, if
+#   the table does have an external primary key index, then iPk is set to the root page number of the primary key index
+#   before returning.
+#
+# ALGORITHM:
+#
+#   if( no entry exists in sqlite_schema ){
+#     return RBU_PK_NOTABLE
+#   }else if( sql for the entry starts with "CREATE VIRTUAL" ){
+#     return RBU_PK_VTAB
+#   }else if( "PRAGMA index_list()" for the table contains a "pk" index ){
+#     if( the index that is the pk exists in sqlite_schema ){
+#       *piPK = rootpage of that index.
+#       return RBU_PK_EXTERNAL
+#     }else{
+#       return RBU_PK_WITHOUT_ROWID
+#     }
+#   }else if( "PRAGMA table_info()" lists one or more "pk" columns ){
+#     return RBU_PK_IPK
+#   }else{
+#     return RBU_PK_NONE
+#   }
+# C: rbuTableType
+safe func rbuTableType(p: Sqlite3Rbu, zTab: list[uint8]): TableType {
+    let res = TableType();
+    # 0) SELECT count(*) FROM sqlite_schema where name=%Q AND IsVirtual(%Q)
+    # 1) PRAGMA index_list = ?
+    # 2) SELECT count(*) FROM sqlite_schema where name=%Q
+    # 3) PRAGMA table_info = ?
+    let aStmt: list[Vdbe] = tableTypeInto(p, zTab, res);
+    for (s in aStmt) {
+        let oStmt = Some(s);
+        rbuFinalize(p, oStmt);
+    }
+    return res;
+}
+
+# Does the work of rbuTableType, and returns the statements it has used.
+safe func tableTypeInto(p0: Sqlite3Rbu, zTab: list[uint8], res0: TableType): list[Vdbe] {
+    let p = p0;
+    let res = res0;
+    var aStmt: list[Vdbe] = [];
+    let args = [PrintfArg.Text(zTab)];
+    let zSql = rbuText(p, "SELECT "
+        + " (sql COLLATE nocase BETWEEN 'CREATE VIRTUAL' AND 'CREATE VIRTUAM'),"
+        + " rootpage"
+        + "  FROM sqlite_schema"
+        + " WHERE name=%Q", args);
+    match (rbuPrepare(p, p.dbMain, zSql)) {
+        Some(s) => {
+            aStmt.push(s);
+            # Either an error, or no such table.
+            if (step(s) != SQLITE_ROW) { return aStmt; }
+            if (columnInt(s, 0) != 0) {
+                res.eType = RBU_PK_VTAB;   # virtual table
+                return aStmt;
+            }
+            res.iTnum = columnInt(s, 1);
+        }
+        None => { return aStmt; }
+    }
+
+    let zList = rbuText(p, "PRAGMA index_list=%Q", args);
+    match (rbuPrepare(p, p.dbMain, zList)) {
+        Some(s) => {
+            aStmt.push(s);
+            while (step(s) == SQLITE_ROW) {
+                let zOrig = columnText(s, 3);
+                let zIdx = columnText(s, 1);
+                if (zOrig == None || zIdx == None) { continue; }
+                let zO = zOrig.unwrap();
+                if (zO.len() > 0 && (zO[0] as int) == 112) {   # 'p'
+                    let args2 = [textArg(zIdx)];
+                    let zRoot = rbuText(p, "SELECT rootpage FROM sqlite_schema WHERE name = %Q", args2);
+                    match (rbuPrepare(p, p.dbMain, zRoot)) {
+                        Some(s2) => {
+                            aStmt.push(s2);
+                            if (step(s2) == SQLITE_ROW) {
+                                res.iPk = columnInt(s2, 0);
+                                res.eType = RBU_PK_EXTERNAL;
+                            } else {
+                                res.eType = RBU_PK_WITHOUT_ROWID;
+                            }
+                        }
+                        None => {}
+                    }
+                    return aStmt;
+                }
+            }
+        }
+        None => { return aStmt; }
+    }
+
+    let zInfo = rbuText(p, "PRAGMA table_info=%Q", args);
+    match (rbuPrepare(p, p.dbMain, zInfo)) {
+        Some(s) => {
+            aStmt.push(s);
+            while (step(s) == SQLITE_ROW) {
+                if (columnInt(s, 5) > 0) {
+                    res.eType = RBU_PK_IPK;   # explicit IPK column
+                    return aStmt;
+                }
+            }
+            res.eType = RBU_PK_NONE;
+        }
+        None => {}
+    }
+    return aStmt;
+}
+
+# This is a helper function for rbuObjIterCacheTableInfo(). It populates the pIter->abIndexed[] array.
+# C: rbuObjIterCacheIndexedCols
+safe func rbuObjIterCacheIndexedCols(p: Sqlite3Rbu, pIter0: RbuObjIter): void {
+    let pIter = pIter0;
+    var pList: Option[Vdbe] = None;
+    var bIndex = false;
+    var ab: list[bool] = [];
+    if (p.rc == SQLITE_OK) {
+        for (iPk in pIter.abTblPk) { ab.push(iPk != 0); }
+        let args = [textArg(pIter.zTbl)];
+        let zSql = rbuText(p, "PRAGMA main.index_list = %Q", args);
+        pList = rbuPrepare(p, p.dbMain, zSql);
+    }
+
+    pIter.nIndex = 0;
+    while (p.rc == SQLITE_OK && step(pList.unwrap()) == SQLITE_ROW) {
+        let s = pList.unwrap();
+        let zIdx = columnText(s, 1);
+        let bPartial = columnInt(s, 4) != 0;
+        if (zIdx == None) { break; }
+        if (bPartial) { for (i in 0..ab.len()) { ab[i] = true; } }
+        let args = [textArg(zIdx)];
+        let zSql = rbuText(p, "PRAGMA main.index_xinfo = %Q", args);
+        let pXInfo = rbuPrepare(p, p.dbMain, zSql);
+        while (p.rc == SQLITE_OK && step(pXInfo.unwrap()) == SQLITE_ROW) {
+            let iCid = columnInt(pXInfo.unwrap(), 1);
+            if (iCid >= 0 && iCid < ab.len()) { ab[iCid] = true; }
+            if (iCid == -2) { for (i in 0..ab.len()) { ab[i] = true; } }
+        }
+        rbuFinalize(p, pXInfo);
+        bIndex = true;
+        pIter.nIndex += 1;
+    }
+
+    # "PRAGMA index_list" includes the main PK b-tree
+    if (pIter.eType == RBU_PK_WITHOUT_ROWID) { pIter.nIndex -= 1; }
+
+    rbuFinalize(p, pList);
+    pIter.hasIndexed = bIndex;
+    pIter.abIndexed = ab;
+}
+
+# If they are not already populated, populate the pIter->azTblCol[], pIter->abTblPk[] and the other variables about
+# columns according to the table (not index) that the iterator currently points to.
+#
+# Return SQLITE_OK if successful, or an SQLite error code otherwise. If an error does occur, an error code and error
+# message are also left in the RBU handle.
+# C: rbuObjIterCacheTableInfo
+pub safe func rbuObjIterCacheTableInfo(p0: Sqlite3Rbu, pIter0: RbuObjIter): int {
+    let p = p0;
+    let pIter = pIter0;
+    if (pIter.hasCols) { return p.rc; }
+
+    # Figure out the type of table this step will deal with.
+    let zTbl = pIter.zTbl.unwrap();
+    let t = rbuTableType(p, zTbl);
+    pIter.eType = t.eType;
+    pIter.iPkTnum = t.iPk;
+    if (p.rc == SQLITE_OK && pIter.eType == RBU_PK_NOTABLE) {
+        let args = [PrintfArg.Text(zTbl)];
+        let zMsg = mprintf("no such table: %s", args);
+        setError(p, zMsg);
+    }
+    if (p.rc != SQLITE_OK) { return p.rc; }
+    if (pIter.zIdx == None) { pIter.iTnum = t.iTnum; }
+
+    # Populate the azTblCol[] and nTblCol variables based on the columns of the input table. Ignore any input table
+    # columns that begin with "rbu_".
+    var bRbuRowid = false;   # If input table has column "rbu_rowid"
+    let argsData = [textArg(pIter.zDataTbl)];
+    let zSelect = rbuText(p, "SELECT * FROM '%q'", argsData);
+    let pStmt = rbuPrepare(p, p.dbRbu, zSelect);
+    if (p.rc == SQLITE_OK) {
+        pIter.hasCols = true;
+        for (i in 0..columnCount(pStmt)) {
+            let zName = columnName(pStmt.unwrap(), i).unwrap();
+            if (strNICmp(textBytes("rbu_"), zName, 4) != 0) {
+                let iSrc = pIter.azTblCol.len();
+                pIter.aiSrcOrder.push(iSrc);
+                pIter.azTblCol.push(zName);
+                pIter.azTblType.push(None);
+                pIter.abTblPk.push(0);
+                pIter.abNotNull.push(false);
+            } else if (strICmp(textBytes("rbu_rowid"), zName) == 0) {
+                bRbuRowid = true;
+            }
+        }
+    }
+    finalize(pStmt);
+
+    if (p.rc == SQLITE_OK && !rbuIsVacuum(p)
+            && bRbuRowid != (pIter.eType == RBU_PK_VTAB || pIter.eType == RBU_PK_NONE)) {
+        let zNeed = textBytes(if (bRbuRowid) { "may not have" } else { "requires" });
+        let args = [textArg(pIter.zDataTbl), PrintfArg.Text(zNeed)];
+        let zMsg = mprintf("table %q %s rbu_rowid column", args);
+        setError(p, zMsg);
+    }
+
+    # Check that all non-HIDDEN columns in the destination table are also present in the input table. Populate the
+    # abTblPk[], azTblType[] and aiTblOrder[] arrays at the same time.
+    var pInfo: Option[Vdbe] = None;
+    if (p.rc == SQLITE_OK) {
+        let args = [PrintfArg.Text(zTbl)];
+        let zInfo = rbuText(p, "PRAGMA table_info(%Q)", args);
+        pInfo = rbuPrepare(p, p.dbMain, zInfo);
+    }
+    var iOrder = 0;
+    while (p.rc == SQLITE_OK && step(pInfo.unwrap()) == SQLITE_ROW) {
+        if (!placeColumn(p, pIter, pInfo.unwrap(), iOrder)) { break; }
+        iOrder += 1;
+    }
+
+    rbuFinalize(p, pInfo);
+    rbuObjIterCacheIndexedCols(p, pIter);
+    return p.rc;
+}
+
+# Puts the column that a row of PRAGMA table_info describes at iOrder. False if the data_xxx table does not have it.
+# C: the body of the last loop of rbuObjIterCacheTableInfo
+safe func placeColumn(p: Sqlite3Rbu, pIter0: RbuObjIter, pStmt: Vdbe, iOrder: int): bool {
+    let pIter = pIter0;
+    let zName = columnText(pStmt, 1).unwrap();
+    var i = iOrder;
+    while (i < pIter.azTblCol.len() && pIter.azTblCol[i] != zName) { i += 1; }
+    if (i >= pIter.azTblCol.len()) {
+        let args = [textArg(pIter.zDataTbl), PrintfArg.Text(zName)];
+        let zMsg = mprintf("column missing from %q: %s", args);
+        setError(p, zMsg);
+        return false;
+    }
+    let iPk = columnInt(pStmt, 5);
+    let bNotNull = columnInt(pStmt, 3) != 0;
+    let zType = columnText(pStmt, 2);
+    if (i != iOrder) {
+        let iSrc = pIter.aiSrcOrder[i];
+        pIter.aiSrcOrder[i] = pIter.aiSrcOrder[iOrder];
+        pIter.aiSrcOrder[iOrder] = iSrc;
+        let zThere = pIter.azTblCol[iOrder];
+        pIter.azTblCol[i] = zThere;
+        pIter.azTblCol[iOrder] = zName;
+    }
+    pIter.azTblType[iOrder] = zType;
+    pIter.abTblPk[iOrder] = iPk & 0xFF;
+    pIter.abNotNull[iOrder] = bNotNull || iPk != 0;
+    return true;
+}
+
+# Leaves SQLITE_ERROR and a message in the RBU handle.
+pub safe func setError(p0: Sqlite3Rbu, zMsg: Option[list[uint8]]): void {
+    let p = p0;
+    p.rc = SQLITE_ERROR;
+    p.zErrmsg = zMsg;
+}

@@ -1,0 +1,131 @@
+@mode(host.native)
+
+# Port of the part of sqlite3rbu.c (SQLite 3.46.0 amalgamation) that applies a delta: the SQL function
+# rbu_fossil_delta(). rbuDeltaGetInt() and rbuDeltaApply() are lifted from the fossil source code
+# (http://fossil-scm.org).
+#
+# Left out: the checksum at the end of a delta, which C only verifies with RBU_ENABLE_DELTA_CKSUM.
+#
+# Not as in C: what is read behind the end of the delta is zero (C counts on a zero byte there, which a blob need not
+# have), and a delta that asks for bytes in front of the source is malformed (decision 0022).
+
+from sqlite.funcs.args import (resultErrorS);
+from sqlite.util.bytes import (fromList);
+from sqlite.util.util import (toInt32);
+from sqlite.vdbe.vdbeapi import (resultBlob, valueBlob, valueBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (MemCell, xdelTransient);
+
+# Where a delta is read, and how much of it is left.
+# C: the variables zDelta and lenDelta
+class DeltaReader {
+    pub var a: list[uint8];
+    pub var i: int = 0;
+
+    pub new(a: list[uint8]) { this.a = a; }
+
+    pub func left(): int { return this.a.len() - this.i; }
+    pub func peek(): int { return if (this.i < this.a.len()) { this.a[this.i] as int } else { 0 }; }
+}
+
+# The value of a digit, -1 if it is none.
+# C: zValue[]
+func digitValue(c0: int): int {
+    let c = c0 & 0x7f;
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 65 && c <= 90) { return c - 55; }
+    if (c == 95) { return 36; }
+    if (c >= 97 && c <= 122) { return c - 60; }
+    if (c == 126) { return 63; }
+    return -1;
+}
+
+# Read bytes from the delta and convert them into a positive integer.  When finished, leave the reader pointing to the
+# first character past the end of the integer.
+# C: rbuDeltaGetInt
+safe func rbuDeltaGetInt(z0: DeltaReader): int {
+    let z = z0;
+    var v = 0;
+    while (true) {
+        let c = digitValue(z.peek());
+        if (c < 0) { return v; }
+        v = ((v << 6) + c) & 0xFFFFFFFF;
+        z.i += 1;
+    }
+    return v;
+}
+
+# Apply a delta.
+#
+# This function returns the output file.  Except, if the delta string is malformed or intended for use with a source
+# file other than zSrc, then this routine returns None.
+#
+# Refer to the delta_create() documentation of fossil for a description of the delta file format.
+# C: rbuDeltaApply, rbuDeltaOutputSize
+pub safe func rbuDeltaApply(zSrc: list[uint8], zDelta: list[uint8]): Option[list[uint8]] {
+    var out: list[uint8] = [];
+    let z = DeltaReader(zDelta);
+    var total = 0;
+    let limit = rbuDeltaGetInt(z);
+    # ERROR: size integer not terminated by "\n"
+    if (z.peek() != 10) { return None; }
+    if (toInt32(limit) < 0) { return None; }
+    z.i += 1;
+    while (z.peek() != 0 && z.left() > 0) {
+        let cnt = rbuDeltaGetInt(z);
+        let op = z.peek();
+        z.i += 1;
+        if (op == 64) {   # '@'
+            let ofst = rbuDeltaGetInt(z);
+            # ERROR: copy command not terminated by ','
+            if (z.left() > 0 && z.peek() != 44) { return None; }
+            z.i += 1;
+            total = (total + cnt) & 0xFFFFFFFF;
+            # ERROR: copy exceeds output file size
+            if (total > limit) { return None; }
+            # ERROR: copy extends past end of input
+            if (toInt32((ofst + cnt) & 0xFFFFFFFF) > zSrc.len() || ofst + cnt > zSrc.len()) { return None; }
+            for (k in 0..cnt) { out.push(zSrc[ofst + k]); }
+        } else if (op == 58) {   # ':'
+            total = (total + cnt) & 0xFFFFFFFF;
+            # ERROR:  insert command gives an output larger than predicted
+            if (total > limit) { return None; }
+            # ERROR: insert count exceeds size of delta
+            if (cnt > z.left()) { return None; }
+            for (k in 0..cnt) { out.push(zDelta[z.i + k]); }
+            z.i += cnt;
+        } else if (op == 59) {   # ';'
+            # ERROR: generated size does not match predicted size
+            if (total != limit) { return None; }
+            return Some(out);
+        } else {
+            # ERROR: unknown delta operator
+            return None;
+        }
+    }
+    # ERROR: unterminated delta
+    return None;
+}
+
+# The bytes of a value.
+# C: sqlite3_value_bytes, and then sqlite3_value_blob
+safe func blobOf(pVal0: MemCell): list[uint8] {
+    let pVal = pVal0;
+    let n = valueBytes(edits: pVal);
+    if (!valueBlob(edits: pVal)) { return []; }
+    return pVal.z.d[pVal.zOff : pVal.zOff + n];
+}
+
+# Implementation of SQL scalar function rbu_fossil_delta().
+#
+# This function applies a fossil delta patch to a blob. Exactly two arguments must be passed to this function. The first
+# is the blob to patch and the second the patch to apply. If no error occurs, this function returns the patched blob.
+# C: rbuFossilDeltaFunc
+pub safe func rbuFossilDeltaFunc(context: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let aOrig = blobOf(argv[0]);
+    let aDelta = blobOf(argv[1]);
+    match (rbuDeltaApply(aOrig, aDelta)) {
+        Some(aOut) => { resultBlob(context, Some(fromList(aOut)), 0, aOut.len(), xdelTransient()); }
+        None => { resultErrorS(context, "corrupt fossil delta"); }
+    }
+}

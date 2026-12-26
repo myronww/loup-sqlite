@@ -201,10 +201,11 @@ from sqlite.db import (Sqlite3);
 from sqlite.mem.fault import (beginBenignMalloc, endBenignMalloc);
 from sqlite.mem.malloc import (memCharge, memRecharge, memRelease);
 from sqlite.util.bytes import (ByteBuf, get4, put4, get4le, put4le, get2le, put2le, getByte, putByte, putList, copy,
-                               fill, compare);
+                               fill, compare, partOf);
 from sqlite.util.log import (sqliteLog);
 from sqlite.util.printf import (PrintfArg);
 from sqlite.util.random import (randomness);
+from sqlite.util.util import (strlen30);
 from sqlite.util.rawmem import (ShmPage, shmGet2, shmPut2, shmGet4, shmPut4, shmClear, shmRead, shmWrite, shmEquals);
 from sqlite.os.os import (Sqlite3File, Sqlite3Vfs, IntOut, ShmOut, FcntlArg, osOpen, osClose, osDelete, osRead,
                           osWrite, osTruncate, osSync, osFileSize, osLock, osSleep, osFileControl, osFileControlHint,
@@ -468,6 +469,12 @@ pub class Wal {
     pub func nPage(): int {
         return get4le(this.hdr, HDR_NPAGE);
     }
+}
+
+# The name of the WAL file for the log, without what RBU's VFS keeps behind it (sqlite.os.os, Sqlite3File). Not in C.
+func logName(pWal: Wal): list[uint8] {
+    if (pWal.pWalFd.zOpened.len() > 0) { return pWal.pWalFd.zOpened; }
+    return partOf(pWal.zWalName, 0, strlen30(pWal.zWalName));
 }
 
 # C: Wal **
@@ -1096,7 +1103,7 @@ safe func walRecoverFinish(pWal: Wal, aFrameCksum: WalSavepointData): int {
     # file.
     if (pWal.nPage() != 0) {
         sqliteLog(SQLITE_NOTICE_RECOVER_WAL, "recovered %d frames from WAL file %s",
-                  [PrintfArg.Int(mxFrame), PrintfArg.Text(pWal.zWalName)]);
+                  [PrintfArg.Int(mxFrame), PrintfArg.Text(logName(pWal))]);
     }
     return rc;
 }
@@ -1379,18 +1386,18 @@ safe func walIteratorInit(pWal: Wal, nBackfill: int): (int, Option[WalIterator])
     return (rc, Some(p));
 }
 
-# Attempt to obtain the exclusive WAL lock defined by parameters lockIdx and n. If the attempt fails and parameter xBusy
-# is not NULL, then it is a busy-handler function. Invoke it and retry the lock until either the lock is successfully
-# obtained or the busy-handler returns 0.
+func noBusy(): int { return 0; }
+
+# Attempt to obtain the exclusive WAL lock defined by parameters lockIdx and n. If the attempt fails and bBusy
+# is set, then xBusy is a busy-handler function. Invoke it and retry the lock until either the lock is successfully
+# obtained or the busy-handler returns 0. (In C xBusy is NULL if there is no handler. An Option of a function in a
+# variable would lose the function, see the porting guide.)
 # C: walBusyLock
-safe func walBusyLock(pWal: Wal, xBusy: Option[fn(): int], lockIdx: int, n: int): int {
+safe func walBusyLock(pWal: Wal, bBusy: bool, xBusy: fn(): int, lockIdx: int, n: int): int {
     while (true) {
         let rc = walLockExclusive(pWal, lockIdx, n);
         if (rc != SQLITE_BUSY) { return rc; }
-        match (xBusy) {
-            Some(x) => { if (x() == 0) { return rc; } }
-            None => { return rc; }
-        }
+        if (!bBusy || xBusy() == 0) { return rc; }
     }
     return SQLITE_OK;
 }
@@ -1458,10 +1465,10 @@ safe func walRestartHdr(pWal0: Wal, salt1: list[uint8]): void {
 # The caller must be holding sufficient locks to ensure that no other checkpoint is running (in any other thread or
 # process) at the same time.
 # C: walCheckpoint
-safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0: Option[fn(): int], sync_flags: int,
-                              zBuf: ByteBuf): int {
+safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, bBusy0: bool, xBusy: fn(): int,
+                              sync_flags: int, zBuf: ByteBuf): int {
     var rc = SQLITE_OK;
-    var xBusy = xBusy0;
+    var bBusy = bBusy0;
     let szPage = walPagesize(pWal);     # Database page-size
     let mxFrame = pWal.mxFrame();
     let pInfo = walIndexPage0(pWal);    # The checkpoint status information
@@ -1474,13 +1481,13 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
         while (i < WAL_NREADER) {
             let y = readMark(pInfo, i);
             if (mxSafeFrame > y) {
-                rc = walBusyLock(pWal, xBusy, WAL_READ_LOCK(i), 1);
+                rc = walBusyLock(pWal, bBusy, xBusy, WAL_READ_LOCK(i), 1);
                 if (rc == SQLITE_OK) {
                     setReadMark(edits: pInfo, i, if (i == 1) { mxSafeFrame } else { READMARK_NOT_USED });
                     walUnlockExclusive(pWal, WAL_READ_LOCK(i), 1);
                 } else if (rc == SQLITE_BUSY) {
                     mxSafeFrame = y;
-                    xBusy = None;
+                    bBusy = false;
                 } else {
                     return rc;
                 }
@@ -1497,7 +1504,7 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
         }
 
         if (pIter != None) {
-            rc = walBusyLock(pWal, xBusy, WAL_READ_LOCK(0), 1);
+            rc = walBusyLock(pWal, bBusy, xBusy, WAL_READ_LOCK(0), 1);
             if (rc == SQLITE_OK) {
                 rc = walBackfill(pWal, db, pIter.unwrap(), mxSafeFrame, szPage, sync_flags, zBuf);
 
@@ -1521,7 +1528,7 @@ safe func walCheckpointStatic(pWal: Wal, db: Option[Sqlite3], eMode: int, xBusy0
             rc = SQLITE_BUSY;
         } else if (eMode >= SQLITE_CHECKPOINT_RESTART) {
             let salt1 = randomness(4);
-            rc = walBusyLock(pWal, xBusy, WAL_READ_LOCK(1), WAL_NREADER - 1);
+            rc = walBusyLock(pWal, bBusy, xBusy, WAL_READ_LOCK(1), WAL_NREADER - 1);
             if (rc == SQLITE_OK) {
                 if (eMode == SQLITE_CHECKPOINT_TRUNCATE) {
                     # IMPLEMENTATION-OF: R-44699-57140 This mode works the same way as SQLITE_CHECKPOINT_RESTART with
@@ -1614,7 +1621,7 @@ safe func walLimitSize(pWal: Wal, nMax: int): void {
     var rx = osFileSize(pWal.pWalFd, sz);
     if (rx == SQLITE_OK && sz.v > nMax) { rx = osTruncate(pWal.pWalFd, nMax); }
     endBenignMalloc();
-    if (rx != 0) { sqliteLog(rx, "cannot limit WAL size: %s", [PrintfArg.Text(pWal.zWalName)]); }
+    if (rx != 0) { sqliteLog(rx, "cannot limit WAL size: %s", [PrintfArg.Text(logName(pWal))]); }
 }
 
 # Close a connection to a log file. A pager without a WAL has nothing to close.
@@ -1637,7 +1644,8 @@ pub safe func walClose(pWalOpt: Option[Wal], db: Option[Sqlite3], sync_flags: in
                     rc = osLock(pWal.pDbFd, SQLITE_LOCK_EXCLUSIVE);
                     if (rc == SQLITE_OK) {
                         if (pWal.exclusiveMode == WAL_NORMAL_MODE) { pWal.exclusiveMode = WAL_EXCLUSIVE_MODE; }
-                        rc = walCheckpoint(pWal, db, SQLITE_CHECKPOINT_PASSIVE, None, sync_flags, nBuf, a, None, None);
+                        rc = walCheckpoint(pWal, db, SQLITE_CHECKPOINT_PASSIVE, noBusy, sync_flags, nBuf, a, None,
+                                           None);
                         if (rc == SQLITE_OK) {
                             let bPersist = FcntlArg();
                             bPersist.i = -1;
@@ -2645,19 +2653,17 @@ pub safe func walFrames(pWal0: Wal, szPage: int, pList: Option[PgHdr], nTruncate
 #
 # Obtain a CHECKPOINT lock and then backfill as much information as we can from WAL into the database.
 #
-# If parameter xBusy is not NULL, it is a pointer to a busy-handler callback. In this case this function runs a blocking
-# checkpoint.
+# If eMode is not PASSIVE, xBusy is a busy-handler callback. In this case this function runs a blocking checkpoint.
 #
 # eMode is PASSIVE, FULL, RESTART, or TRUNCATE; zBuf is a temporary buffer of nBuf bytes, the page size; pnLog receives
 # the number of frames in the WAL, and pnCkpt the number of backfilled frames in it.
 # C: sqlite3WalCheckpoint
-pub safe func walCheckpoint(pWal0: Wal, db: Option[Sqlite3], eMode: int, xBusy: Option[fn(): int],
-                            sync_flags: int, nBuf: int, zBuf: ByteBuf, pnLog: Option[IntOut],
-                            pnCkpt: Option[IntOut]): int {
+pub safe func walCheckpoint(pWal0: Wal, db: Option[Sqlite3], eMode: int, xBusy: fn(): int, sync_flags: int,
+                            nBuf: int, zBuf: ByteBuf, pnLog: Option[IntOut], pnCkpt: Option[IntOut]): int {
     let pWal = pWal0;
     let isChanged = IntOut();   # True if a new wal-index header is loaded
     var eMode2 = eMode;         # Mode to pass to walCheckpoint()
-    var xBusy2 = xBusy;         # Busy handler for eMode2
+    var bBusy2 = eMode != SQLITE_CHECKPOINT_PASSIVE;   # Whether eMode2 has a busy handler
 
     # EVIDENCE-OF: R-62920-47450 The busy-handler callback is never invoked in the SQLITE_CHECKPOINT_PASSIVE mode.
     if (pWal.readOnly != 0) { return SQLITE_READONLY; }
@@ -2677,12 +2683,12 @@ pub safe func walCheckpoint(pWal0: Wal, db: Option[Sqlite3], eMode: int, xBusy: 
         # configured, it is invoked and the writer lock retried until either the busy-handler returns 0 or the lock is
         # successfully obtained.
         if (eMode != SQLITE_CHECKPOINT_PASSIVE) {
-            rc = walBusyLock(pWal, xBusy2, WAL_WRITE_LOCK, 1);
+            rc = walBusyLock(pWal, bBusy2, xBusy, WAL_WRITE_LOCK, 1);
             if (rc == SQLITE_OK) {
                 pWal.writeLock = true;
             } else if (rc == SQLITE_BUSY) {
                 eMode2 = SQLITE_CHECKPOINT_PASSIVE;
-                xBusy2 = None;
+                bBusy2 = false;
                 rc = SQLITE_OK;
             }
         }
@@ -2699,7 +2705,7 @@ pub safe func walCheckpoint(pWal0: Wal, db: Option[Sqlite3], eMode: int, xBusy: 
         if (pWal.mxFrame() != 0 && walPagesize(pWal) != nBuf) {
             rc = SQLITE_CORRUPT;
         } else {
-            rc = walCheckpointStatic(pWal, db, eMode2, xBusy2, sync_flags, zBuf);
+            rc = walCheckpointStatic(pWal, db, eMode2, bBusy2, xBusy, sync_flags, zBuf);
         }
 
         # If no error occurred, set the output variables.

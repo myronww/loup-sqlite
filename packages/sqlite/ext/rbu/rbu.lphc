@@ -1,0 +1,962 @@
+@mode(host.native)
+
+# Port of the interface of sqlite3rbu.c (SQLite 3.46.0 amalgamation), and of its functions that do the steps.
+#
+# OVERVIEW
+#
+# RBU is for updates of a database that are large, on a device that has little memory or that can lose its power, while
+# other connections go on reading the database. An ordinary transaction that writes many rows to a table with indexes
+# writes the pages of the indexes many times, at random. RBU sorts the keys of each index and writes one b-tree after
+# the other. It can stop at any time and go on later, in another process.
+#
+# RBU DATABASES
+#
+# An "RBU database" has the update. For each table of the target database that has rows to be changed, it has a table
+# named "data_<target name>", or "data<digits>_<target name>" where the order of the tables matters: they are done in
+# the order of their names. It has all columns of the target table, in any order, and one more, "rbu_control".
+#
+# A table without an INTEGER PRIMARY KEY or any PRIMARY KEY, and a virtual table, also needs the column "rbu_rowid",
+# which other tables must not have.
+#
+# rbu_control is for each row one of
+#
+#   0     insert the row (an existing row with the key is an error)
+#   1     delete the row with this key
+#   2     replace: delete the row if it is there, and insert it
+#   a text  update the row with this key. The text has a character for each column in the order of the data_xxx table:
+#           'x'
+#         sets the column to the new value, '.' leaves it, 'd' sets it to rbu_delta(old value, new value), an SQL
+#         function of the application, and 'f' applies a delta in the format of fossil to it, with rbu_fossil_delta()
+#
+# A data_xxx can be a view, too. An update is not the same as running statements: the triggers of the target do not run,
+# and its foreign keys and CHECK constraints are not checked. The target may not be in WAL mode.
+#
+# HOW IT WORKS
+#
+#   1. The changes are written to a WAL file with the name "<target>-oal" (the "off-line access log"), which no other
+#      connection looks at. The target is opened through a VFS shim (sqlite.ext.rbu.vfs), so that SQLite takes that
+#      file for the WAL file. First the table is written, then each index, for which the keys are kept in a table
+#      "rbu_tmp_xxx" and read in the order of the index. A b-tree is written through an "imposter table": one that has
+#      only the columns of the b-tree and its root page.
+#   2. The *-oal file is renamed to the *-wal file. From now on every connection sees the update.
+#   3. The frames of the WAL file are copied to the database, a few in each step: a checkpoint.
+#
+# A vacuum (rbuVacuum) is an update that writes every row of a database to a new one, of which only the WAL file is
+# kept.
+#
+#   let p = rbuOpen(textBytes("target.db"), textBytes("rbu.db"), None);
+#   while (rbuStep(p) == SQLITE_OK) {}
+#   let (rc, zErr) = rbuClose(p);     # SQLITE_DONE if the update is applied
+#
+# An update that is not finished is resumed by opening it again with the same names. No other connection may write to
+# the target in between: if one did, rbuOpen() finds that out by the change counter and fails with SQLITE_BUSY.
+#
+# Not as in C (decision 0022): the callback for renaming has no argument of the application's, as a function can refer
+# to what it needs. A handle must still be closed: it refers to itself, and the memory would not be freed.
+
+from sqlite.api.connection import (dbFileVfs);
+from sqlite.compile.prepare import (PrepareOut, cText, errMsg, prepareV2);
+from sqlite.consts import (SQLITE_BUSY, SQLITE_CONSTRAINT, SQLITE_CORRUPT, SQLITE_DONE, SQLITE_ERROR,
+                           SQLITE_FCNTL_ZIPVFS, SQLITE_INTEGER, SQLITE_MISMATCH, SQLITE_MISUSE, SQLITE_NULL,
+                           SQLITE_OK, SQLITE_ROW, SQLITE_SYNC_NORMAL, SQLITE_TEXT);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rbu.checkpoint import (rbuCheckpointStep, rbuExclusiveCheckpoint, rbuLockDatabase, rbuMoveOalFile,
+                                       rbuSetupCheckpoint, targetFile);
+from sqlite.ext.rbu.lists import (rbuBadControlError);
+from sqlite.ext.rbu.objiter import (rbuObjIterFinalize, rbuObjIterFirst, rbuObjIterNext, setError);
+from sqlite.ext.rbu.open import (RetryOut, rbuCloseDb, rbuFileControl, rbuFunction, rbuLoadState, rbuOpenDatabase,
+                                 rbuSaveState);
+from sqlite.ext.rbu.prepare import (rbuGetUpdateStmt, rbuObjIterPrepareAll);
+from sqlite.ext.rbu.rbuint import (RBU_DELETE, RBU_IDX_DELETE, RBU_IDX_INSERT, RBU_INSERT, RBU_PK_EXTERNAL, RBU_PK_IPK,
+                                   RBU_PK_NONE, RBU_PK_VTAB, RBU_REPLACE, RBU_STAGE_CKPT, RBU_STAGE_DONE,
+                                   RBU_STAGE_MOVE, RBU_STAGE_OAL, RBU_UPDATE, RbuState, Sqlite3Rbu, rbuExec,
+                                   rbuExecQuiet, rbuFinalize, rbuIsVacuum, rbuMPrintfExec, rbuPrepare, rbuPrepareS,
+                                   rbuText, resetAndCollectError, strArg, textOr);
+from sqlite.ext.rbu.vfs import (rbuCreateVfs, rbuDestroyVfs, rbuVfsOf);
+from sqlite.os.os import (osDelete, osRename, osSync, vfsFind);
+from sqlite.util.bytes import (fromList, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.util.random import (randomness);
+from sqlite.util.util import (strICmp, toInt32);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindValue, columnInt, columnInt64, columnText, columnType, columnValue, resultError,
+                                 resultInt, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+# The state of an RBU handle, as rbuState() returns it.
+pub const SQLITE_RBU_STATE_OAL: int = 1;
+pub const SQLITE_RBU_STATE_MOVE: int = 2;
+pub const SQLITE_RBU_STATE_CHECKPOINT: int = 3;
+pub const SQLITE_RBU_STATE_DONE: int = 4;
+pub const SQLITE_RBU_STATE_ERROR: int = 5;
+
+# ---- The steps that write the *-oal file
+
+# What a row asks for: one of RBU_INSERT and so on, or 0 for an error, and the text of rbu_control for RBU_UPDATE.
+class StepType {
+    pub var eType: int = 0;
+    pub var zMask: list[uint8] = [];
+    pub new() {}
+}
+
+# The SELECT statement iterating through the keys for the current object (p->objiter.pSelect) currently points to a
+# valid row. This function determines the type of operation requested by this row.
+#
+# If RBU_UPDATE is returned, then zMask is the text value indicating the columns to update.
+#
+# If the rbu_control field contains an invalid value, an error code and message are left in the RBU handle and zero
+# returned.
+# C: rbuStepType
+safe func rbuStepType(p: Sqlite3Rbu): StepType {
+    let r = StepType();
+    let iCol = p.objiter.nCol;   # Index of rbu_control column
+    let pSelect = p.objiter.pSelect.unwrap();
+    let eType = columnType(pSelect, iCol);
+    if (eType == SQLITE_INTEGER) {
+        let iVal = columnInt(pSelect, iCol);
+        if (iVal == 0) { r.eType = RBU_INSERT; }
+        if (iVal == 1) { r.eType = RBU_DELETE; }
+        if (iVal == 2) { r.eType = RBU_REPLACE; }
+        if (iVal == 3) { r.eType = RBU_IDX_DELETE; }
+        if (iVal == 4) { r.eType = RBU_IDX_INSERT; }
+    } else if (eType == SQLITE_TEXT) {
+        match (columnText(pSelect, iCol)) {
+            Some(z) => { r.zMask = cText(z); }
+            None => {}
+        }
+        r.eType = RBU_UPDATE;
+    }
+    if (r.eType == 0) { rbuBadControlError(p); }
+    return r;
+}
+
+# Whether column i is part of the primary key.
+func isPk(p: Sqlite3Rbu, i: int): bool {
+    let pIter = p.objiter;
+    return i < pIter.abTblPk.len() && pIter.abTblPk[i] != 0;
+}
+
+# Binds a value of the current row.
+# C: sqlite3_bind_value(pWriter, iTo, sqlite3_column_value(pIter->pSelect, iFrom))
+safe func bindColumn(p0: Sqlite3Rbu, pWriter: Option[Vdbe], iTo: int, iFrom: int): void {
+    let p = p0;
+    match (pWriter) {
+        Some(w) => {
+            let pVal = columnValue(p.objiter.pSelect.unwrap(), iFrom);
+            p.rc = bindValue(w, iTo, pVal);
+        }
+        None => { p.rc = SQLITE_MISUSE; }
+    }
+}
+
+# Steps and resets the statement that writes.
+safe func runWriter(p0: Sqlite3Rbu, pWriter: Option[Vdbe]): void {
+    let p = p0;
+    step(pWriter.unwrap());
+    p.rc = resetAndCollectError(p, pWriter);
+}
+
+# Argument eType must be one of RBU_INSERT, RBU_DELETE, RBU_IDX_INSERT or RBU_IDX_DELETE. This function performs the
+# work of a single rbuStep() call for the type of operation specified by eType.
+# C: rbuStepOneOp
+safe func rbuStepOneOp(p0: Sqlite3Rbu, eType: int): void {
+    let p = p0;
+    let pIter = p.objiter;
+
+    # If this is a delete, decrement nPhaseOneStep by nIndex. If the DELETE statement below does actually delete a row,
+    # nPhaseOneStep will be incremented by the same amount when SQL function rbu_tmp_insert() is invoked by the trigger.
+    if (eType == RBU_DELETE) { p.nPhaseOneStep -= pIter.nIndex; }
+
+    var pWriter = pIter.pInsert;
+    if (eType == RBU_IDX_DELETE || eType == RBU_DELETE) { pWriter = pIter.pDelete; }
+
+    for (i in 0..pIter.nCol) {
+        # If this is an INSERT into a table b-tree and the table has an explicit INTEGER PRIMARY KEY, check that this is
+        # not an attempt to write a NULL into the IPK column. That is not permitted.
+        if (eType == RBU_INSERT && pIter.zIdx == None && pIter.eType == RBU_PK_IPK && isPk(p, i)
+                && columnType(pIter.pSelect.unwrap(), i) == SQLITE_NULL) {
+            p.rc = SQLITE_MISMATCH;
+            let zErr = textBytes("datatype mismatch");
+            p.zErrmsg = Some(zErr);
+            return;
+        }
+        if (eType == RBU_DELETE && !isPk(p, i)) { continue; }
+        bindColumn(p, pWriter, i + 1, i);
+        if (p.rc != SQLITE_OK) { return; }
+    }
+    if (pIter.zIdx == None && (pIter.eType == RBU_PK_VTAB || pIter.eType == RBU_PK_NONE
+            || (pIter.eType == RBU_PK_EXTERNAL && rbuIsVacuum(p)))) {
+        # For a virtual table, or a table with no primary key, the SELECT statement is:
+        #
+        #   SELECT <cols>, rbu_control, rbu_rowid FROM ....
+        #
+        # Hence column_value(pIter->nCol+1).
+        bindColumn(p, pWriter, pIter.nCol + 1, pIter.nCol + 1);
+    }
+    if (p.rc == SQLITE_OK) { runWriter(p, pWriter); }
+}
+
+# This function does the work for an rbuStep() call.
+#
+# The object-iterator (p->objiter) currently points to a valid object, and the input cursor (p->objiter.pSelect)
+# currently points to a valid input row. Perform whatever processing is required and return.
+#
+# If no  error occurs, SQLITE_OK is returned. Otherwise, an error code and message is left in the RBU handle and a copy
+# of the error code returned.
+# C: rbuStep
+safe func rbuStepRow(p0: Sqlite3Rbu): int {
+    let p = p0;
+    let pIter = p.objiter;
+    let t = rbuStepType(p);
+    let eType = t.eType;
+    if (eType == 0) { return p.rc; }
+    if (pIter.zIdx == None && (eType == RBU_IDX_DELETE || eType == RBU_IDX_INSERT)) {
+        rbuBadControlError(p);
+    } else if (eType == RBU_REPLACE) {
+        if (pIter.zIdx == None) {
+            p.nPhaseOneStep += pIter.nIndex;
+            rbuStepOneOp(p, RBU_DELETE);
+        }
+        if (p.rc == SQLITE_OK) { rbuStepOneOp(p, RBU_INSERT); }
+    } else if (eType != RBU_UPDATE) {
+        rbuStepOneOp(p, eType);
+    } else {
+        p.nPhaseOneStep -= pIter.nIndex;
+        let pUpdate = rbuGetUpdateStmt(p, pIter, t.zMask);
+        if (pUpdate != None) {
+            var i = 0;
+            while (p.rc == SQLITE_OK && i < pIter.nCol) {
+                if (isPk(p, i) || (t.zMask[pIter.aiSrcOrder[i]] as int) != 46) {   # '.'
+                    bindColumn(p, pUpdate, i + 1, i);
+                }
+                i += 1;
+            }
+            # Bind the rbu_rowid value to column _rowid_
+            if (p.rc == SQLITE_OK && (pIter.eType == RBU_PK_VTAB || pIter.eType == RBU_PK_NONE)) {
+                bindColumn(p, pUpdate, pIter.nCol + 1, pIter.nCol + 1);
+            }
+            if (p.rc == SQLITE_OK) { runWriter(p, pUpdate); }
+        }
+    }
+    return p.rc;
+}
+
+# Increment the schema cookie of the main database opened by p->dbMain.
+#
+# Or, if this is an RBU vacuum, set the schema cookie of the main db opened by p->dbMain to one more than the schema
+# cookie of the main db opened by p->dbRbu.
+# C: rbuIncrSchemaCookie
+safe func rbuIncrSchemaCookie(p: Sqlite3Rbu): void {
+    if (p.rc != SQLITE_OK) { return; }
+    var iCookie = 1000000;
+    let pStmt = rbuPrepareS(p, if (rbuIsVacuum(p)) { p.dbRbu } else { p.dbMain }, "PRAGMA schema_version");
+    match (pStmt) {
+        Some(s) => { if (step(s) == SQLITE_ROW) { iCookie = columnInt(s, 0); } }
+        None => {}
+    }
+    rbuFinalize(p, pStmt);
+    let args = [PrintfArg.Int(toInt32(iCookie + 1))];
+    rbuMPrintfExec(p, p.dbMain, "PRAGMA schema_version = %d", args);
+}
+
+# The second argument passed to this function is the name of a PRAGMA setting - "page_size", "auto_vacuum",
+# "user_version" or "application_id". This function executes the following on sqlite3rbu.dbRbu:
+#
+#   "PRAGMA main.$zPragma"
+#
+# where $zPragma is the string passed as the second argument, then on sqlite3rbu.dbMain:
+#
+#   "PRAGMA main.$zPragma = $val"
+#
+# where $val is the value returned by the first PRAGMA invocation.
+#
+# In short, it copies the value  of the specified PRAGMA setting from dbRbu to dbMain.
+# C: rbuCopyPragma
+safe func rbuCopyPragma(p: Sqlite3Rbu, zPragma: string): void {
+    if (p.rc != SQLITE_OK) { return; }
+    let args = [strArg(zPragma)];
+    let zSql = rbuText(p, "PRAGMA main.%s", args);
+    let pPragma = rbuPrepare(p, p.dbRbu, zSql);
+    match (pPragma) {
+        Some(s) => {
+            if (step(s) == SQLITE_ROW) {
+                let args2 = [strArg(zPragma), PrintfArg.Int(columnInt(s, 0))];
+                rbuMPrintfExec(p, p.dbMain, "PRAGMA main.%s = %d", args2);
+            }
+        }
+        None => {}
+    }
+    rbuFinalize(p, pPragma);
+}
+
+# The RBU handle passed as the only argument has just been opened and the state database is empty. If this RBU handle
+# was opened for an RBU vacuum operation, create the schema in the target db.
+# C: rbuCreateTargetSchema
+safe func rbuCreateTargetSchema(p0: Sqlite3Rbu): void {
+    let p = p0;
+    p.rc = rbuExec(p, p.dbMain, textBytes("PRAGMA writable_schema=1"));
+    var pSql: Option[Vdbe] = None;
+    if (p.rc == SQLITE_OK) {
+        pSql = rbuPrepareS(p, p.dbRbu, "SELECT sql FROM sqlite_schema WHERE sql!='' AND rootpage!=0"
+            + " AND name!='sqlite_sequence' "
+            + " ORDER BY type DESC");
+    }
+    while (p.rc == SQLITE_OK && step(pSql.unwrap()) == SQLITE_ROW) {
+        match (columnText(pSql.unwrap(), 0)) {
+            Some(zSql) => { p.rc = rbuExec(p, p.dbMain, zSql); }
+            None => {}
+        }
+    }
+    rbuFinalize(p, pSql);
+    if (p.rc != SQLITE_OK) { return; }
+
+    pSql = rbuPrepareS(p, p.dbRbu, "SELECT * FROM sqlite_schema WHERE rootpage=0 OR rootpage IS NULL");
+    var pInsert: Option[Vdbe] = None;
+    if (p.rc == SQLITE_OK) {
+        pInsert = rbuPrepareS(p, p.dbMain, "INSERT INTO sqlite_schema VALUES(?,?,?,?,?)");
+    }
+    while (p.rc == SQLITE_OK && step(pSql.unwrap()) == SQLITE_ROW) {
+        for (i in 0..5) { bindValue(pInsert.unwrap(), i + 1, columnValue(pSql.unwrap(), i)); }
+        step(pInsert.unwrap());
+        p.rc = reset(pInsert);
+    }
+    if (p.rc == SQLITE_OK) { p.rc = rbuExec(p, p.dbMain, textBytes("PRAGMA writable_schema=0")); }
+    rbuFinalize(p, pSql);
+    rbuFinalize(p, pInsert);
+}
+
+# C: sqlite3rbu_step, case RBU_STAGE_OAL
+safe func rbuOalStep(p0: Sqlite3Rbu): void {
+    let p = p0;
+    let pIter = p.objiter;
+
+    # If this is an RBU vacuum operation and the state table was empty when this handle was opened, create the target
+    # database schema.
+    if (rbuIsVacuum(p) && p.nProgress == 0 && p.rc == SQLITE_OK) {
+        rbuCreateTargetSchema(p);
+        rbuCopyPragma(p, "user_version");
+        rbuCopyPragma(p, "application_id");
+    }
+
+    while (p.rc == SQLITE_OK && pIter.zTbl != None) {
+        if (pIter.bCleanup) {
+            # Clean up the rbu_tmp_xxx table for the previous table. It cannot be dropped as there are currently active
+            # SQL statements. But the contents can be deleted.
+            if (!rbuIsVacuum(p) && pIter.hasIndexed) {
+                let args = [PrintfArg.Text(p.zStateDb), textArg(pIter.zDataTbl)];
+                rbuMPrintfExec(p, p.dbRbu, "DELETE FROM %s.'rbu_tmp_%q'", args);
+            }
+        } else {
+            rbuObjIterPrepareAll(p, pIter, 0);
+
+            # Advance to the next row to process.
+            if (p.rc == SQLITE_OK) {
+                if (step(pIter.pSelect.unwrap()) == SQLITE_ROW) {
+                    p.nProgress += 1;
+                    p.nStep += 1;
+                    rbuStepRow(p);
+                    return;
+                }
+                p.rc = reset(pIter.pSelect);
+                p.nStep = 0;
+            }
+        }
+        rbuObjIterNext(p, pIter);
+    }
+
+    if (p.rc == SQLITE_OK) {
+        rbuSaveState(p, RBU_STAGE_MOVE);
+        rbuIncrSchemaCookie(p);
+        if (p.rc == SQLITE_OK) { p.rc = rbuExec(p, p.dbMain, textBytes("COMMIT")); }
+        if (p.rc == SQLITE_OK) { p.rc = rbuExec(p, p.dbRbu, textBytes("COMMIT")); }
+        p.eStage = RBU_STAGE_MOVE;
+    }
+}
+
+# Do some work towards applying the RBU update to the target db.
+#
+# Return SQLITE_DONE if the update has been completely applied, or SQLITE_OK if no error occurs but there remains work
+# to do to apply the RBU update. If an error does occur, some other error code is returned.
+#
+# Once a call to rbuStep() has returned a value other than SQLITE_OK, all subsequent calls on the same RBU handle are
+# no-ops that immediately return the same value.
+# C: sqlite3rbu_step
+pub safe func rbuStep(p0: Sqlite3Rbu): int {
+    let p = p0;
+    if (p.eStage == RBU_STAGE_OAL) {
+        rbuOalStep(p);
+    } else if (p.eStage == RBU_STAGE_MOVE) {
+        if (p.rc == SQLITE_OK) {
+            rbuMoveOalFile(p);
+            p.nProgress += 1;
+        }
+    } else if (p.eStage == RBU_STAGE_CKPT) {
+        if (p.rc == SQLITE_OK) { rbuCheckpointStep(p); }
+    }
+    return p.rc;
+}
+
+# ---- Opening a handle
+
+# Compare strings z1 and z2, returning true if they are not identical. Either or both argument may be NULL. Two NULL
+# values are considered equal, and NULL is considered distinct from all other values.
+# C: rbuStrCompare
+func rbuStrCompare(z1: Option[list[uint8]], z2: Option[list[uint8]]): bool {
+    if (z1 == None && z2 == None) { return false; }
+    if (z1 == None || z2 == None) { return true; }
+    return strICmp(z1.unwrap(), z2.unwrap()) != 0;
+}
+
+# This function is called as part of rbuOpen() when initializing an rbu handle in OAL stage. If the rbu update has not
+# started (i.e. the rbu_state table was empty) it is a no-op. Otherwise, it arranges things so that the next call to
+# rbuStep() continues on from where the previous rbu handle left off.
+#
+# If an error occurs, an error code and error message are left in the rbu handle passed as the first argument.
+# C: rbuSetupOal
+safe func rbuSetupOal(p0: Sqlite3Rbu, pState: RbuState): void {
+    let p = p0;
+    if (pState.zTbl == None) { return; }
+    let pIter = p.objiter;
+    var rc = SQLITE_OK;
+    while (rc == SQLITE_OK && pIter.zTbl != None && (pIter.bCleanup
+            || rbuStrCompare(pIter.zIdx, pState.zIdx)
+            || (pState.zDataTbl == None && rbuStrCompare(pIter.zTbl, pState.zTbl))
+            || (pState.zDataTbl != None && rbuStrCompare(pIter.zDataTbl, pState.zDataTbl)))) {
+        rc = rbuObjIterNext(p, pIter);
+    }
+
+    if (rc == SQLITE_OK && pIter.zTbl == None) {
+        rc = SQLITE_ERROR;
+        let zErr = textBytes("rbu_state mismatch error");
+        p.zErrmsg = Some(zErr);
+    }
+
+    if (rc == SQLITE_OK) {
+        p.nStep = pState.nRow;
+        rc = rbuObjIterPrepareAll(p, pIter, p.nStep);
+    }
+    p.rc = rc;
+}
+
+# If there is a "*-oal" file in the file-system corresponding to the target database in the file-system, delete it. If
+# an error occurs, leave an error code and error message in the rbu handle.
+# C: rbuDeleteOalFile
+safe func rbuDeleteOalFile(p: Sqlite3Rbu): void {
+    if (p.rc != SQLITE_OK) { return; }
+    # C: a vacuum has no target, for which there is an empty text
+    let zTarget = textOr(p.zTarget, "");
+    let zMain = textBytes("main");
+    let oMain = Some(zMain);
+    match (dbFileVfs(p.dbMain.unwrap(), oMain)) {
+        Some(pVfs) => {
+            let zOal = zTarget + textBytes("-oal");
+            osDelete(pVfs, zOal, 0);
+        }
+        None => {}
+    }
+}
+
+# Allocate a private rbu VFS for the rbu handle passed as the only argument. This VFS will be used unless the call to
+# rbuOpen() specified a URI with a vfs=? option in place of a target database file name.
+# C: rbuCreateVfs
+safe func rbuPrivateVfs(p0: Sqlite3Rbu): void {
+    let p = p0;
+    let a = randomness(4);
+    let rnd = (a[0] as int) | ((a[1] as int) << 8) | ((a[2] as int) << 16) | ((a[3] as int) << 24);
+    let args = [PrintfArg.Int(toInt32(rnd))];
+    let zRnd = mprintf("rbu_vfs_%d", args).unwrap();
+    p.rc = rbuCreateVfs(zRnd, None);
+    if (p.rc == SQLITE_OK) {
+        let oRnd = Some(zRnd);
+        p.zVfsName = oRnd;
+        match (rbuVfsOf(vfsFind(oRnd).unwrap())) {
+            Some(v0) => {
+                let v = v0;
+                v.pRbu = Some(p);
+            }
+            None => {}
+        }
+    }
+}
+
+# This user-defined SQL function is invoked with a single argument - the name of a table expected to appear in the
+# target database. It returns the number of auxilliary indexes on the table.
+# C: rbuIndexCntFunc
+safe func rbuIndexCntFunc(p: Sqlite3Rbu, pCtx: Sqlite3Context, nVal: int, apVal: list[MemCell]): void {
+    let db = (if (rbuIsVacuum(p)) { p.dbRbu } else { p.dbMain }).unwrap();
+    let zTbl = valueTextBytes(apVal[0]);
+    let args = [textArg(zTbl)];
+    let zSql = rbuText(p, "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name = %Q", args);
+    let pOut = PrepareOut();
+    var rc = prepareV2(db, fromList(zSql), 0, -1, pOut);
+    if (rc == SQLITE_OK) {
+        var nIndex = 0;
+        let s = pOut.pStmt.unwrap();
+        if (step(s) == SQLITE_ROW) { nIndex = columnInt(s, 0); }
+        rc = finalize(pOut.pStmt);
+        if (rc == SQLITE_OK) {
+            resultInt(pCtx, nIndex);
+            return;
+        }
+    }
+    let zErr = errMsg(db);
+    resultError(pCtx, Some(fromList(zErr)), 0, zErr.len());
+}
+
+# If the RBU database contains the rbu_count table, use it to initialize the sqlite3rbu.nPhaseOneStep variable. The
+# schema of the rbu_count table is assumed to contain the same columns as:
+#
+#   CREATE TABLE rbu_count(tbl TEXT PRIMARY KEY, cnt INTEGER) WITHOUT ROWID;
+#
+# There should be one row in the table for each data_xxx table in the database. The 'tbl' column should contain the name
+# of a data_xxx table, and the cnt column the number of rows it contains.
+#
+# sqlite3rbu.nPhaseOneStep is initialized to the sum of (1 + nIndex) * cnt for all rows in the rbu_count table, where
+# nIndex is the number of indexes on the corresponding target database table.
+# C: rbuInitPhaseOneSteps
+safe func rbuInitPhaseOneSteps(p0: Sqlite3Rbu): void {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return; }
+    p.nPhaseOneStep = -1;
+    rbuFunction(p, p.dbRbu, "rbu_index_cnt", 1, rbuIndexCntFunc);
+
+    # Check for the rbu_count table. If it does not exist, or if an error occurs, nPhaseOneStep will be left set to -1.
+    var bExists = false;   # True if rbu_count exists
+    if (p.rc == SQLITE_OK) {
+        let pStmt = rbuPrepareS(p, p.dbRbu, "SELECT 1 FROM sqlite_schema WHERE tbl_name = 'rbu_count'");
+        if (p.rc == SQLITE_OK) {
+            if (step(pStmt.unwrap()) == SQLITE_ROW) { bExists = true; }
+            p.rc = finalize(pStmt);
+        }
+    }
+
+    if (p.rc == SQLITE_OK && bExists) {
+        let pStmt = rbuPrepareS(p, p.dbRbu, "SELECT sum(cnt * (1 + rbu_index_cnt(rbu_target_name(tbl))))"
+            + "FROM rbu_count");
+        if (p.rc == SQLITE_OK) {
+            if (step(pStmt.unwrap()) == SQLITE_ROW) { p.nPhaseOneStep = columnInt64(pStmt.unwrap(), 0); }
+            p.rc = finalize(pStmt);
+        }
+    }
+}
+
+# C: openRbuHandle
+safe func openRbuHandle(zTarget: Option[list[uint8]], zRbu: list[uint8], zState: Option[list[uint8]]): Sqlite3Rbu {
+    let p = Sqlite3Rbu();
+
+    # Create the custom VFS.
+    rbuPrivateVfs(p);
+    if (p.rc != SQLITE_OK) { return p; }
+
+    # Open the target, RBU and state databases
+    p.zTarget = zTarget;
+    p.zRbu = zRbu;
+    p.zState = zState;
+
+    # If the first attempt to open the database file fails and the bRetry flag it set, this means that the db was not
+    # opened because it seemed to be a wal-mode db. But, this may have happened due to an earlier RBU vacuum operation
+    # leaving an old wal file in the directory. If this is the case, it will have been checkpointed and deleted when the
+    # handle was closed and a second attempt to open the database may succeed.
+    let retry = RetryOut();
+    rbuOpenDatabase(p, None, Some(retry));
+    if (retry.b) { rbuOpenDatabase(p, None, None); }
+
+    match (rbuLoadState(p)) {
+        Some(pState) => { if (p.rc == SQLITE_OK) { startHandle(p, pState); } }
+        None => {}
+    }
+    return p;
+}
+
+# Takes the handle to where the state says, once the databases are open.
+# C: openRbuHandle, from the call of rbuLoadState
+safe func startHandle(p0: Sqlite3Rbu, pState: RbuState): void {
+    let p = p0;
+    if (pState.eStage == 0) {
+        rbuDeleteOalFile(p);
+        rbuInitPhaseOneSteps(p);
+        p.eStage = RBU_STAGE_OAL;
+    } else {
+        p.eStage = pState.eStage;
+        p.nPhaseOneStep = pState.nPhaseOneStep;
+    }
+    p.nProgress = toInt32(pState.nProgress);
+    p.iOalSz = pState.iOalSz;
+
+    if (p.rc == SQLITE_OK && p.pTargetFd.unwrap().pWalFd != None) {
+        if (p.eStage == RBU_STAGE_OAL) {
+            let zMsg = textBytes("cannot update wal mode database");
+            setError(p, Some(zMsg));
+        } else if (p.eStage == RBU_STAGE_MOVE) {
+            p.eStage = RBU_STAGE_CKPT;
+            p.nStep = 0;
+        }
+    }
+
+    if (p.rc == SQLITE_OK && (p.eStage == RBU_STAGE_OAL || p.eStage == RBU_STAGE_MOVE) && pState.eStage != 0) {
+        let pFd = (if (rbuIsVacuum(p)) { p.pRbuFd } else { p.pTargetFd }).unwrap();
+        if (pFd.iCookie != pState.iCookie) {
+            # At this point (pTargetFd->iCookie) contains the value of the change-counter cookie (the thing that gets
+            # incremented when a transaction is committed in rollback mode) currently stored on page 1 of the database
+            # file.
+            p.rc = SQLITE_BUSY;
+            let args = [strArg(if (rbuIsVacuum(p)) { "vacuum" } else { "update" })];
+            let zErr = mprintf("database modified during rbu %s", args);
+            p.zErrmsg = zErr;
+        }
+    }
+
+    if (p.rc != SQLITE_OK) { return; }
+    if (p.eStage == RBU_STAGE_OAL) {
+        startOal(p, pState);
+    } else if (p.eStage == RBU_STAGE_CKPT) {
+        let db = p.dbMain.unwrap();
+        if (!rbuIsVacuum(p) && rbuExclusiveCheckpoint(db)) {
+            # If the rbu_exclusive_checkpoint=1 URI parameter was specified and an incremental checkpoint is being
+            # resumed, attempt an exclusive lock on the db file. If this fails, so be it.
+            p.eStage = RBU_STAGE_DONE;
+            rbuLockDatabase(db);
+            p.eStage = RBU_STAGE_CKPT;
+        }
+        rbuSetupCheckpoint(p, Some(pState));
+    } else if (p.eStage == RBU_STAGE_DONE) {
+        p.rc = SQLITE_DONE;
+    } else if (p.eStage != RBU_STAGE_MOVE) {
+        p.rc = SQLITE_CORRUPT;
+    }
+}
+
+# C: openRbuHandle, the block for RBU_STAGE_OAL
+safe func startOal(p0: Sqlite3Rbu, pState: RbuState): void {
+    let p = p0;
+    p.rc = rbuExec(p, p.dbRbu, textBytes("BEGIN"));
+
+    # Point the object iterator at the first object
+    if (p.rc == SQLITE_OK) { p.rc = rbuObjIterFirst(p, p.objiter); }
+
+    # If the RBU database contains no data_xxx tables, declare the RBU update finished.
+    if (p.rc == SQLITE_OK && p.objiter.zTbl == None) {
+        p.rc = SQLITE_DONE;
+        p.eStage = RBU_STAGE_DONE;
+        return;
+    }
+    if (p.rc == SQLITE_OK && pState.eStage == 0 && rbuIsVacuum(p)) {
+        rbuCopyPragma(p, "page_size");
+        rbuCopyPragma(p, "auto_vacuum");
+    }
+
+    # Open transactions both databases. The *-oal file is opened or created at this point.
+    if (p.rc == SQLITE_OK) { p.rc = rbuExec(p, p.dbMain, textBytes("BEGIN IMMEDIATE")); }
+
+    # Check if the main database is a zipvfs db. If it is, set the upper level pager to use "journal_mode=off". This
+    # prevents it from generating a large journal using a temp file.
+    if (p.rc == SQLITE_OK && rbuFileControl(p.dbMain, SQLITE_FCNTL_ZIPVFS, None) == SQLITE_OK) {
+        p.rc = rbuExec(p, p.dbMain, textBytes("PRAGMA journal_mode=off"));
+    }
+
+    if (p.rc == SQLITE_OK) { rbuSetupOal(p, pState); }
+}
+
+# C: rbuMisuseError
+safe func rbuMisuseError(): Sqlite3Rbu {
+    let p = Sqlite3Rbu();
+    p.rc = SQLITE_MISUSE;
+    p.zTarget = Some([]);   # Not in C, where sqlite3rbu_close would take this for the handle of a vacuum
+    return p;
+}
+
+# Open an RBU handle.
+#
+# Argument zTarget is the path to the target database. Argument zRbu is the path to the RBU database. Each call to this
+# function must be matched by a call to rbuClose(). When opening the databases, RBU passes the SQLITE_CONFIG_URI flag.
+# So if either zTarget or zRbu begin with "file:", it will be interpreted as an SQLite database URI, not a regular file
+# name.
+#
+# If the zState argument is passed a NULL value, the RBU extension stores the current state of the update (how many rows
+# have been updated, which indexes are yet to be updated etc.) within the RBU database itself. This can be convenient,
+# as it means that the RBU application does not need to organize removing a separate state file after the update is
+# concluded. Or, if zState is non-NULL, it must be a path to a database file in which the RBU extension can store the
+# state of the update.
+#
+# When resuming an RBU update, the zState argument must be passed the same value as when the RBU update was started.
+#
+# Once the RBU update is finished, the RBU extension does not automatically remove any zState database file, even if it
+# created it.
+#
+# By default, RBU uses the default VFS to access the files on disk. To use a VFS other than the default, an SQLite
+# "file:" URI containing a "vfs=..." option may be passed as the zTarget option.
+# C: sqlite3rbu_open
+pub safe func rbuOpen(zTarget: list[uint8], zRbu: list[uint8], zState: Option[list[uint8]]): Sqlite3Rbu {
+    let oTarget = Some(zTarget);
+    return openRbuHandle(oTarget, zRbu, zState);
+}
+
+# Open an RBU handle to perform an RBU vacuum on database file zTarget. An RBU vacuum is similar to SQLite's built-in
+# VACUUM command, except that it can be suspended and resumed like an RBU update.
+#
+# The second argument to this function identifies a database in which to store the state of the RBU vacuum operation if
+# it is suspended. The first time rbuVacuum() is called, to start an RBU vacuum operation, the state database should
+# either not exist or be empty (contain no tables). If an RBU vacuum is suspended by calling rbuClose() on the RBU
+# handle before rbuStep() has returned SQLITE_DONE, the vacuum state is stored in the state database. The vacuum can be
+# resumed by calling this function to open a new RBU handle specifying the same target and state databases.
+#
+# If the second argument passed to this function is NULL, then the name of the state database is "<database>-vacuum",
+# where <database> is the name of the target database file. In this case, on UNIX, if the state database is not already
+# present in the file-system, it is created with the same permissions as the target db is made.
+#
+# With an RBU vacuum, it is an SQLITE_MISUSE error if the name of the state database ends with "-vactmp". This name is
+# reserved for internal use.
+#
+# This function does not delete the state database after an RBU vacuum is completed, even if it created it. However, if
+# the call to rbuClose() returns any value other than SQLITE_OK, the contents of the state tables within the state
+# database are zeroed. This way, the next call to rbuVacuum() opens a handle that starts a new RBU vacuum operation.
+# C: sqlite3rbu_vacuum
+pub safe func rbuVacuum(zTarget: list[uint8], zState: Option[list[uint8]]): Sqlite3Rbu {
+    match (zState) {
+        Some(z) => {
+            if (z.len() >= 7 && partOf(z, z.len() - 7, z.len()) == textBytes("-vactmp")) { return rbuMisuseError(); }
+        }
+        None => {}
+    }
+    return openRbuHandle(None, zTarget, zState);
+}
+
+# ---- What an application can do with a handle
+
+# Configure a limit for the amount of temp space that may be used by the RBU handle passed as the first argument. The
+# new limit is specified in bytes by the second parameter. If it is positive, the limit is updated. If the second
+# parameter to this function is passed zero, then the limit is removed entirely. If the second parameter is negative,
+# the limit is not modified (this is useful for querying the current limit).
+#
+# In all cases the returned value is the current limit in bytes (zero indicates unlimited).
+#
+# If the temp space limit is exceeded during operation, an SQLITE_FULL error is returned.
+# C: sqlite3rbu_temp_size_limit
+pub safe func rbuTempSizeLimit(p0: Sqlite3Rbu, n: int): int {
+    let p = p0;
+    if (n >= 0) { p.szTempLimit = n; }
+    return p.szTempLimit;
+}
+
+# Return the current amount of temp file space, in bytes, currently used by the RBU handle passed as the only argument.
+# C: sqlite3rbu_temp_size
+pub func rbuTempSize(p: Sqlite3Rbu): int { return p.szTemp; }
+
+# Return the database handle used by an RBU handle.
+#
+# If an RBU handle is opened with bRbu false, the target database; else the one open on the RBU database, which the
+# state database is attached to as "stat" if there is one. None if there is an error.
+#
+# If the target database has columns whose values are changed with rbu_delta(), an application must give it a function
+# of that name before the first step.
+#
+# Database handles returned by this function may only be used with care: after the first step the target has an open
+# transaction, and the step that ends the *-oal file closes both and opens them again.
+# C: sqlite3rbu_db
+pub func rbuDb(p: Sqlite3Rbu, bRbu: bool): Option[Sqlite3] {
+    if (bRbu) { return p.dbRbu; }
+    return p.dbMain;
+}
+
+# Force RBU to save its state to disk.
+#
+# If a power failure or application crash occurs during an update, following system recovery RBU may resume the update
+# from the point at which the state was last saved. In other words, from the most recent successful call to rbuClose()
+# or this function.
+#
+# SQLITE_OK is returned if successful, or an SQLite error code otherwise.
+# C: sqlite3rbu_savestate
+pub safe func rbuSavestate(p0: Sqlite3Rbu): int {
+    let p = p0;
+    var rc = p.rc;
+    if (rc == SQLITE_DONE) { return SQLITE_OK; }
+    if (p.eStage == RBU_STAGE_OAL && rc == SQLITE_OK) { rc = rbuExecQuiet(p.dbMain, "COMMIT"); }
+
+    # Sync the db file
+    if (rc == SQLITE_OK && p.eStage == RBU_STAGE_CKPT) { rc = osSync(targetFile(p), SQLITE_SYNC_NORMAL); }
+
+    p.rc = rc;
+    rbuSaveState(p, p.eStage);
+    rc = p.rc;
+
+    if (p.eStage == RBU_STAGE_OAL) {
+        if (rc == SQLITE_OK) { rc = rbuExecQuiet(p.dbRbu, "COMMIT"); }
+        if (rc == SQLITE_OK) { rc = rbuExecQuiet(p.dbRbu, if (rbuIsVacuum(p)) { "BEGIN" } else { "BEGIN IMMEDIATE" }); }
+        if (rc == SQLITE_OK) { rc = rbuExecQuiet(p.dbMain, "BEGIN IMMEDIATE"); }
+    }
+
+    p.rc = rc;
+    return rc;
+}
+
+# If the error code currently stored in the RBU handle is SQLITE_CONSTRAINT, then edit any error message string so as to
+# remove all occurrences of the pattern "rbu_imp_[0-9]*".
+# C: rbuEditErrmsg
+safe func rbuEditErrmsg(p0: Sqlite3Rbu): void {
+    let p = p0;
+    if (p.rc != SQLITE_CONSTRAINT || p.zErrmsg == None) { return; }
+    let zPattern = textBytes("rbu_imp_");
+    var z = p.zErrmsg.unwrap();
+    var i = 0;
+    while (i < z.len() - 8) {
+        if (partOf(z, i, i + 8) == zPattern) {
+            var j = i + 8;
+            while (j < z.len() && (z[j] as int) >= 48 && (z[j] as int) <= 57) { j += 1; }
+            let zNew = partOf(z, 0, i) + partOf(z, j, z.len());
+            z = zNew;
+        }
+        i += 1;
+    }
+    p.zErrmsg = Some(z);
+}
+
+# Close an RBU handle.
+#
+# If the RBU update has been completely applied, mark the RBU database as fully applied. Otherwise, assuming no error
+# has occurred, save the current state of the RBU update appliation to the RBU database.
+#
+# If an error has already occurred as part of an rbuStep() or rbuOpen() call, or if one occurs within this function, an
+# SQLite error code is returned. Additionally, the message is returned, or None.
+#
+# Otherwise, if no error occurs, this function returns SQLITE_OK if the update has been partially applied, or
+# SQLITE_DONE if it has been completely applied.
+# C: sqlite3rbu_close
+pub safe func rbuClose(p0: Sqlite3Rbu): (int, Option[list[uint8]]) {
+    let p = p0;
+    # Commit the transaction to the *-oal file.
+    if (p.rc == SQLITE_OK && p.eStage == RBU_STAGE_OAL) { p.rc = rbuExec(p, p.dbMain, textBytes("COMMIT")); }
+
+    # Sync the db file if currently doing an incremental checkpoint
+    if (p.rc == SQLITE_OK && p.eStage == RBU_STAGE_CKPT) { p.rc = osSync(targetFile(p), SQLITE_SYNC_NORMAL); }
+
+    rbuSaveState(p, p.eStage);
+
+    if (p.rc == SQLITE_OK && p.eStage == RBU_STAGE_OAL) { p.rc = rbuExec(p, p.dbRbu, textBytes("COMMIT")); }
+
+    # Close any open statement handles.
+    rbuObjIterFinalize(p.objiter);
+
+    # If this is an RBU vacuum handle and the vacuum has either finished successfully or encountered an error, delete
+    # the contents of the state table. This causes the next call to rbuVacuum() specifying the current target and state
+    # databases to start a new vacuum from scratch.
+    if (rbuIsVacuum(p) && p.rc != SQLITE_OK && p.dbRbu != None) {
+        let rc2 = rbuExecQuiet(p.dbRbu, "DELETE FROM stat.rbu_state");
+        if (p.rc == SQLITE_DONE && rc2 != SQLITE_OK) { p.rc = rc2; }
+    }
+
+    # Close the open database handle and VFS object.
+    rbuCloseDb(p.dbRbu);
+    rbuCloseDb(p.dbMain);
+    match (p.zVfsName) {
+        Some(zVfsName) => { rbuDestroyVfs(zVfsName); }
+        None => {}
+    }
+    p.zVfsName = None;
+
+    # Not in C, which frees the handle: the objects refer to each other
+    p.dbRbu = None;
+    p.dbMain = None;
+    p.pTargetFd = None;
+    p.pRbuFd = None;
+    p.aBuf = None;
+    p.aFrame = [];
+    p.xRename = osRename;
+
+    rbuEditErrmsg(p);
+    let zErrmsg = p.zErrmsg;
+    p.zErrmsg = None;
+    let rc = p.rc;
+    if (rc == SQLITE_OK) { p.rc = SQLITE_MISUSE; }
+    p.eStage = 0;
+    return (rc, zErrmsg);
+}
+
+# Return the total number of key-value operations (inserts, deletes or updates) that have been performed on the target
+# database since the current RBU update was started.
+# C: sqlite3rbu_progress
+pub func rbuProgress(p: Sqlite3Rbu): int { return p.nProgress; }
+
+# Obtain permyriadage (permyriadage is to 10000 as percentage is to 100) progress indications for the two stages of an
+# RBU update. This API may be useful for driving GUI progress indicators and similar.
+#
+# An RBU update is divided into two stages:
+#
+#   * Stage 1, in which changes are accumulated in an oal/wal file, and
+#   * Stage 2, in which the contents of the wal file are copied into the main database.
+#
+# The update is visible to non-RBU clients during stage 2. During stage 1 non-RBU reader clients may see the original
+# database.
+#
+# If this API is called during stage 2 of the update, the first number returned is 10000 to indicate that stage 1 has
+# finished and the second is a value between 0 and 10000 to indicate the permyriadage progress of stage 2. A value of
+# 5000 indicates that stage 2 is half finished, 9000 indicates that it is 90% finished, and so on.
+#
+# If this API is called during stage 1 of the update, the second number is 0. The first is only a value between 0 and
+# 10000 if the RBU database contains a special table:
+#
+#   CREATE TABLE rbu_count(tbl TEXT PRIMARY KEY, cnt INTEGER) WITHOUT ROWID;
+#
+# with a row for each source data table within the RBU database: the name of the table and the number of rows in it. If
+# the rbu_count table does not exist, or is not well formed, the first number is -1.
+#
+# Both are 0 for a handle that could not be opened (C leaves its output variables alone).
+# C: sqlite3rbu_bp_progress
+pub func rbuBpProgress(p: Sqlite3Rbu): (int, int) {
+    let MAX_PROGRESS = 10000;
+    if (p.eStage == RBU_STAGE_OAL) {
+        if (p.nPhaseOneStep > 0) { return (toInt32(MAX_PROGRESS * p.nProgress // p.nPhaseOneStep), 0); }
+        return (-1, 0);
+    }
+    if (p.eStage == RBU_STAGE_MOVE) { return (MAX_PROGRESS, 0); }
+    if (p.eStage == RBU_STAGE_CKPT) {
+        if (p.aFrame.len() == 0) { return (MAX_PROGRESS, 0); }
+        return (MAX_PROGRESS, toInt32(MAX_PROGRESS * p.nStep // p.aFrame.len()));
+    }
+    if (p.eStage == RBU_STAGE_DONE) { return (MAX_PROGRESS, MAX_PROGRESS); }
+    return (0, 0);
+}
+
+# Obtain an indication as to the current stage of an RBU update or vacuum.
+#
+# SQLITE_RBU_STATE_OAL:
+#   RBU is currently building a *-oal file. The next call to rbuStep() may either add further data to the *-oal file, or
+#   compute data that will be added by a subsequent call.
+#
+# SQLITE_RBU_STATE_MOVE:
+#   RBU has finished building the *-oal file. The next call to rbuStep() will move the *-oal file to the equivalent
+#   *-wal path. If the current operation is an RBU update, then the updated version of the database file will become
+#   visible to ordinary SQLite clients following the next call to rbuStep().
+#
+# SQLITE_RBU_STATE_CHECKPOINT:
+#   RBU is currently performing an incremental checkpoint. The next call to rbuStep() will copy a page of data from the
+#   *-wal file into the target database file.
+#
+# SQLITE_RBU_STATE_DONE:
+#   The RBU operation has finished. Any subsequent calls to rbuStep() will immediately return SQLITE_DONE.
+#
+# SQLITE_RBU_STATE_ERROR:
+#   An error has occurred. Any subsequent calls to rbuStep() will immediately return the SQLite error code associated
+#   with the error.
+# C: sqlite3rbu_state
+pub func rbuState(p: Sqlite3Rbu): int {
+    if (p.rc != SQLITE_OK && p.rc != SQLITE_DONE) { return SQLITE_RBU_STATE_ERROR; }
+    if (p.eStage == RBU_STAGE_OAL) { return SQLITE_RBU_STATE_OAL; }
+    if (p.eStage == RBU_STAGE_MOVE) { return SQLITE_RBU_STATE_MOVE; }
+    if (p.eStage == RBU_STAGE_CKPT) { return SQLITE_RBU_STATE_CHECKPOINT; }
+    if (p.eStage == RBU_STAGE_DONE) { return SQLITE_RBU_STATE_DONE; }
+    return 0;
+}
+
+# As part of applying an RBU update or performing an RBU vacuum operation, the system must at one point move the *-oal
+# file to the equivalent *-wal path. Normally, it does this with the operating system's rename(). If xRename is given it
+# does it with that, which is given the old and the new name and returns SQLITE_OK or another code, which is then the
+# handle's.
+# C: sqlite3rbu_rename_handler
+pub safe func rbuRenameHandler(p0: Sqlite3Rbu, xRename: Option[fn(list[uint8], list[uint8]): int]): void {
+    let p = p0;
+    match (xRename) {
+        Some(f) => { p.xRename = f; }
+        None => { p.xRename = osRename; }
+    }
+}

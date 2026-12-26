@@ -48,7 +48,7 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `ext/rtree/` | rtree.c and geopoly.c (decision 0019) | E27 |
 | `ext/session/` | sqlite3session.c (decision 0020) | E28 |
 | `ext/fts3/` | fts3*.c but fts3_icu.c, and a generated table (`scripts/gen-fts3.py`; decision 0021) | E26 |
-| `ext/`... | the other extensions | E29 |
+| `ext/rbu/` | sqlite3rbu.c (decision 0022) | E29 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the
@@ -181,6 +181,12 @@ The native build counts references and does not look for circles, so what C free
 | `new(z: list[T]) { this.z = z[0 : z.len()]; }`: a constructor that slices its parameter | `this.z = z;`: lists are values |
 | `var d = p; .. d = f();`, where `p` is a parameter of the type `Option` of a list | A function that returns the `Option` |
 | `for (ch in s)` over a string: each character that is not ASCII | `s.byteLength()` and `s.byteAt(i)`; `textBytes` does |
+| `let z = match (o) { Some(x) => { x } None => { d } };` with a list: `z` dangles, a use after free (ask B23) | A function with `match` and two `return`s (`textOr` in `ext/rbu/rbuint`) |
+| `return z;`, where `z` is a local `Option` of a list, or a list that another path returns from a call | `match (f()) { Some(x) => { return Some(x); } None => { return None; } }`, or a plain list, empty for NULL |
+| `let z = g(); if (..) { return z; } return z + w;`: the copy that is not returned | One variable that is changed, and one `return` |
+| `[textArg(z)]` with a `var z: Option[list[uint8]]` that a loop builds up | A plain list, and `PrintfArg.Text(z)` |
+| `Some(textBytes("main"))`, `c.z = Some(f().z)`: an `Option` built from a call | The value in a name first, then `Some(z)` |
+| `var x: Option[fn(): int] = None; .. x = Some(o.f);`: what the closure holds | The function itself, and a `bool` |
 | A closure in a field, replaced by another one (`pMem.xDel = f`) | An object that holds the closure (`Xdel`) |
 | A tuple from a method of an interface (ask B20) | An object (`Fts5Inst`) |
 | `func() { l.push(C(z)); }`, a closure that makes an object from its list parameter | Call a function that does it |

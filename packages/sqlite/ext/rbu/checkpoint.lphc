@@ -1,0 +1,252 @@
+@mode(host.native)
+
+# Port of the functions of sqlite3rbu.c (SQLite 3.46.0 amalgamation) that move the *-oal file to the place of the *-wal
+# file and copy its frames to the database, some at a time.
+#
+# Left out: the 8.3 file names (SQLITE_ENABLE_8_3_NAMES, which the reference build does not have), and what is for a
+# zipvfs database, of which there is none here.
+
+from sqlite.api.connection import (dbFile, dbFilename);
+from sqlite.consts import (SQLITE_DONE, SQLITE_LOCK_EXCLUSIVE, SQLITE_LOCK_SHARED, SQLITE_NOTICE, SQLITE_OK,
+                           SQLITE_SYNC_NORMAL);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.rbu.objiter import (rbuObjIterFinalize);
+from sqlite.ext.rbu.open import (rbuCloseDb, rbuFileControl, rbuFilename, rbuOpenDatabase, rbuOpenDbhandle);
+from sqlite.ext.rbu.rbuint import (RBU_EXCLUSIVE_CHECKPOINT, RBU_STAGE_CAPTURE, RBU_STAGE_CKPT, RBU_STAGE_DONE,
+                                   RbuFrame, RbuState, Sqlite3Rbu, rbuExecQuiet, rbuIsVacuum, textOr);
+from sqlite.os.os import (ShmOut, Sqlite3File, osLock, osRead, osSectorSize, osShmMap, osSync, osWrite);
+from sqlite.util.bytes import (ByteBuf, textBytes);
+from sqlite.util.rawmem import (shmGet4, shmPut4);
+from sqlite.util.uri import (uriBoolean);
+
+# The database file of the target, below the RBU VFS.
+# C: p->pTargetFd->pReal
+pub func targetFile(p: Sqlite3Rbu): Sqlite3File { return p.pTargetFd.unwrap().pReal; }
+
+# Its WAL file.
+# C: p->pTargetFd->pWalFd->pReal
+func targetWal(p: Sqlite3Rbu): Sqlite3File { return p.pTargetFd.unwrap().pWalFd.unwrap().pReal; }
+
+# Return the current wal-index header checksum for the target database as a 64-bit integer.
+#
+# The checksum is store in the first page of xShmMap memory as an 8-byte blob starting at byte offset 40.
+# C: rbuShmChecksum
+safe func rbuShmChecksum(p0: Sqlite3Rbu): int {
+    let p = p0;
+    if (p.rc != SQLITE_OK) { return 0; }
+    let out = ShmOut();
+    p.rc = osShmMap(targetFile(p), 0, 32 * 1024, 0, out);
+    if (p.rc != SQLITE_OK || out.page == None) { return 0; }
+    let page = out.page.unwrap();
+    return (shmGet4(page, 40) << 32) | shmGet4(page, 44);
+}
+
+# This function is called as part of initializing or reinitializing an incremental checkpoint.
+#
+# It populates the sqlite3rbu.aFrame[] array with the set of (wal frame -> db page) copy operations required to
+# checkpoint the current wal file, and obtains the set of shm locks required to safely perform the copy operations
+# directly on the file-system.
+#
+# If argument pState is not NULL, then the incremental checkpoint is being resumed. In this case, if the checksum of the
+# wal-index-header following recovery is not the same as the checksum saved in the RbuState object, then the rbu handle
+# is set to DONE state. This occurs if some other client appends a transaction to the wal file in the middle of an
+# incremental checkpoint.
+# C: rbuSetupCheckpoint
+pub safe func rbuSetupCheckpoint(p0: Sqlite3Rbu, pState: Option[RbuState]): void {
+    let p = p0;
+    # If pState is NULL, then the wal file may not have been opened and recovered. Running a read-statement here to
+    # ensure that doing so does not interfere with the "capture" process below.
+    if (pState == None) {
+        p.eStage = 0;
+        if (p.rc == SQLITE_OK) { p.rc = rbuExecQuiet(p.dbMain, "SELECT * FROM sqlite_schema"); }
+    }
+
+    # Assuming no error has occurred, run a "restart" checkpoint with the sqlite3rbu.eStage variable set to CAPTURE.
+    # This turns on the following special behaviour in the rbu VFS:
+    #
+    #   * If the exclusive shm WRITER or READ0 lock cannot be obtained, the checkpoint fails with SQLITE_BUSY (normally
+    #     SQLite would proceed with running a passive checkpoint instead of failing).
+    #
+    #   * Attempts to read from the *-wal file or write to the database file do not perform any IO. Instead, the
+    #     frame/page combinations that would be read/written are recorded in the sqlite3rbu.aFrame[] array.
+    #
+    #   * Calls to xShmLock(UNLOCK) to release the exclusive shm WRITER, READ0 and CHECKPOINT locks taken as part of the
+    #     checkpoint are no-ops. These locks will not be released until the connection is closed.
+    #
+    #   * Attempting to xSync() the database file causes an SQLITE_NOTICE error.
+    #
+    # As a result, unless an error (i.e. OOM or SQLITE_BUSY) occurs, the checkpoint below fails with SQLITE_NOTICE, and
+    # leaves the aFrame[] array populated with a set of (frame -> page) mappings. Because the WRITER, CHECKPOINT and
+    # READ0 locks are still held, it is safe to copy data from the wal file into the database file according to the
+    # contents of aFrame[].
+    if (p.rc == SQLITE_OK) {
+        p.eStage = RBU_STAGE_CAPTURE;
+        let rc2 = rbuExecQuiet(p.dbMain, "PRAGMA main.wal_checkpoint=restart");
+        if (rc2 != SQLITE_NOTICE) { p.rc = rc2; }
+    }
+
+    if (p.rc == SQLITE_OK && p.aFrame.len() > 0) {
+        p.eStage = RBU_STAGE_CKPT;
+        p.nStep = match (pState) { Some(s) => { s.nRow } None => { 0 } };
+        let aBuf = ByteBuf(p.pgsz);
+        p.aBuf = Some(aBuf);
+        p.iWalCksum = rbuShmChecksum(p);
+    }
+
+    if (p.rc == SQLITE_OK) {
+        let bChanged = match (pState) { Some(s) => { s.iWalCksum != p.iWalCksum } None => { false } };
+        if (p.aFrame.len() == 0 || bChanged) {
+            p.rc = SQLITE_DONE;
+            p.eStage = RBU_STAGE_DONE;
+        } else {
+            let nSectorSize = osSectorSize(targetFile(p));
+            p.nPagePerSector = if (nSectorSize > p.pgsz) { nSectorSize // p.pgsz } else { 1 };
+
+            # Call xSync() on the wal file. This causes SQLite to sync the directory in which the target database and
+            # the wal file reside, in case it has not been synced since the rename() call in rbuMoveOalFile().
+            p.rc = osSync(targetWal(p), SQLITE_SYNC_NORMAL);
+        }
+    }
+}
+
+# This is called as part of an incremental checkpoint operation. Copy a single frame of data from the wal file into the
+# database file, as indicated by the RbuFrame object.
+# C: rbuCheckpointFrame
+safe func rbuCheckpointFrame(p0: Sqlite3Rbu, pFrame: RbuFrame): void {
+    let p = p0;
+    let aBuf = p.aBuf.unwrap();
+    p.rc = osRead(targetWal(p), aBuf, 0, p.pgsz, (pFrame.iWalFrame - 1) * (p.pgsz + 24) + 32 + 24);
+    if (p.rc != SQLITE_OK) { return; }
+    p.rc = osWrite(targetFile(p), aBuf, 0, p.pgsz, (pFrame.iDbPage - 1) * p.pgsz);
+}
+
+# The checkpoint's part of a call of rbuStep().
+# C: sqlite3rbu_step, case RBU_STAGE_CKPT
+pub safe func rbuCheckpointStep(p0: Sqlite3Rbu): void {
+    let p = p0;
+    if (p.nStep >= p.aFrame.len()) {
+        let pDb = targetFile(p);
+
+        # Sync the db file
+        p.rc = osSync(pDb, SQLITE_SYNC_NORMAL);
+
+        # Update nBackfill
+        if (p.rc == SQLITE_OK) {
+            let out = ShmOut();
+            p.rc = osShmMap(pDb, 0, 32 * 1024, 0, out);
+            if (p.rc == SQLITE_OK) {
+                match (out.page) {
+                    Some(page0) => {
+                        let page = page0;
+                        shmPut4(edits: page, 24 * 4, p.iMaxFrame);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        if (p.rc == SQLITE_OK) {
+            p.eStage = RBU_STAGE_DONE;
+            p.rc = SQLITE_DONE;
+        }
+    } else {
+        # At one point the following block copied a single frame from the wal file to the database file. So that one
+        # call to rbuStep() checkpointed a single frame.
+        #
+        # However, if the sector-size is larger than the page-size, and the application calls rbuSavestate() or close()
+        # immediately after this step, then rbuStep() again, then a power failure occurs, then the database page written
+        # here may be damaged. Work around this by checkpointing frames until the next page in the aFrame[] lies on a
+        # different disk sector to the current one.
+        while (true) {
+            let pFrame = p.aFrame[p.nStep];
+            let iSector = (pFrame.iDbPage - 1) // p.nPagePerSector;
+            rbuCheckpointFrame(p, pFrame);
+            p.nStep += 1;
+            if (p.nStep >= p.aFrame.len() || p.rc != SQLITE_OK) { break; }
+            if (iSector != (p.aFrame[p.nStep].iDbPage - 1) // p.nPagePerSector) { break; }
+        }
+    }
+    p.nProgress += 1;
+}
+
+# This value is copied from the definition of ZIPVFS_CTRL_FILE_POINTER in zipvfs.h.
+const RBU_ZIPVFS_CTRL_FILE_POINTER: int = 230439;
+
+# Take an EXCLUSIVE lock on the database file. Return SQLITE_OK if successful, or an SQLite error code otherwise.
+# C: rbuLockDatabase
+pub safe func rbuLockDatabase(db: Sqlite3): int {
+    let oDb = Some(db);
+    # C asks for the file below zipvfs here. There is none, but the VFS sees the call.
+    rbuFileControl(oDb, RBU_ZIPVFS_CTRL_FILE_POINTER, None);
+    let zMain = textBytes("main");
+    let oMain = Some(zMain);
+    var rc = SQLITE_OK;
+    match (dbFile(db, oMain)) {
+        Some(fd) => {
+            if (fd.pMethods != None) {
+                rc = osLock(fd, SQLITE_LOCK_SHARED);
+                if (rc == SQLITE_OK) { rc = osLock(fd, SQLITE_LOCK_EXCLUSIVE); }
+            }
+        }
+        None => {}
+    }
+    return rc;
+}
+
+# Return true if the database handle passed as the only argument was opened with the rbu_exclusive_checkpoint=1 URI
+# parameter specified. Or false otherwise.
+# C: rbuExclusiveCheckpoint
+pub safe func rbuExclusiveCheckpoint(db: Sqlite3): bool {
+    let zUri = dbFilename(db, None);
+    return uriBoolean(zUri, textBytes(RBU_EXCLUSIVE_CHECKPOINT), false);
+}
+
+# The RBU handle is currently in RBU_STAGE_OAL state, with a SHARED lock on the database file. This proc moves the *-oal
+# file to the *-wal path, then reopens the database file (this time in vanilla, non-oal, WAL mode). If an error occurs,
+# leave an error code and error message in the rbu handle.
+# C: rbuMoveOalFile
+pub safe func rbuMoveOalFile(p0: Sqlite3Rbu): void {
+    let p = p0;
+    let zMove = rbuFilename(if (rbuIsVacuum(p)) { p.dbRbu } else { p.dbMain });
+    let zOal = zMove + textBytes("-oal");
+    let zWal = zMove + textBytes("-wal");
+
+    # Move the *-oal file to *-wal. At this point connection p->db is holding a SHARED lock on the target database file
+    # (because it is in WAL mode). So no other connection may be writing the db.
+    #
+    # In order to ensure that there are no database readers, an EXCLUSIVE lock is obtained here before the *-oal is
+    # moved to
+    # *-wal.
+
+    # Re-open the databases.
+    rbuObjIterFinalize(p.objiter);
+    rbuCloseDb(p.dbRbu);
+    rbuCloseDb(p.dbMain);
+    p.dbMain = None;
+    p.dbRbu = None;
+    p.pTargetFd = None;
+    p.pRbuFd = None;
+
+    # C: a vacuum has no target, for which sqlite3_open_v2 opens a database in memory
+    let zTarget = textOr(p.zTarget, ":memory:");
+    var dbMain = rbuOpenDbhandle(p, zTarget, true);
+    match (dbMain) {
+        Some(db) => { p.rc = rbuLockDatabase(db); }
+        None => {}
+    }
+
+    if (p.rc == SQLITE_OK) {
+        let xRename = p.xRename;
+        p.rc = xRename(zOal, zWal);
+    }
+
+    if (p.rc != SQLITE_OK || rbuIsVacuum(p) || !rbuExclusiveCheckpoint(dbMain.unwrap())) {
+        rbuCloseDb(dbMain);
+        dbMain = None;
+    }
+
+    if (p.rc == SQLITE_OK) {
+        rbuOpenDatabase(p, dbMain, None);
+        rbuSetupCheckpoint(p, None);
+    }
+}

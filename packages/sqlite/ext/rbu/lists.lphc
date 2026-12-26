@@ -1,0 +1,575 @@
+@mode(host.native)
+
+# Port of the functions of sqlite3rbu.c (SQLite 3.46.0 amalgamation) that write the lists and the clauses of its SQL
+# statements from the columns that the object iterator has found.
+#
+# Each returns an empty text if there is an error in the RBU handle, or if the list is empty (C: NULL).
+#
+# Not as in C (decision 0022): the columns of an index are numbered as in the table, those that a data_xxx table can
+# have without the generated ones. C reads behind its arrays for a number beyond them; here it is an error.
+
+from sqlite.compile.prepare import (cText);
+from sqlite.consts import (SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.rbu.objiter import (setError);
+from sqlite.ext.rbu.rbuint import (RBU_PK_EXTERNAL, RBU_PK_IPK, RBU_PK_NONE, RBU_PK_VTAB, RbuObjIter, Sqlite3Rbu,
+                                   rbuFinalize, rbuIsVacuum, rbuPrepare, rbuPrepareS, rbuText, strArg,
+                                   textOr);
+from sqlite.util.bytes import (partOf, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (bindText, columnInt, columnInt64, columnText);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# This function constructs and returns a string containing some SQL clause or list based on one or more of the column
+# names currently stored in the pIter->azTblCol[] array.
+# C: rbuObjIterGetCollist
+pub safe func rbuObjIterGetCollist(p: Sqlite3Rbu, pIter: RbuObjIter): list[uint8] {
+    var zList: list[uint8] = [];
+    var zSep = "";
+    for (z in pIter.azTblCol) {
+        let args = [PrintfArg.Text(zList), strArg(zSep), PrintfArg.Text(z)];
+        let zNew = rbuText(p, "%z%s\"%w\"", args);
+        zList = zNew;
+        zSep = ", ";
+    }
+    return zList;
+}
+
+# Return a comma separated list of the quoted PRIMARY KEY column names, in order, for the current table. Before each
+# column name, add the text zPre. After each column name, add the zPost text. Use zSeparator as the separator text
+# (usually ", ").
+# C: rbuObjIterGetPkList
+pub safe func rbuObjIterGetPkList(p: Sqlite3Rbu, pIter: RbuObjIter, zPre: string, zSeparator: string,
+                                  zPost: string): list[uint8] {
+    var zRet: list[uint8] = [];
+    var zSep = "";
+    var iPk = 1;
+    while (true) {
+        var i = 0;
+        while (i < pIter.azTblCol.len() && pIter.abTblPk[i] != iPk) { i += 1; }
+        if (i >= pIter.azTblCol.len()) { break; }
+        let args = [PrintfArg.Text(zRet), strArg(zSep), strArg(zPre), PrintfArg.Text(pIter.azTblCol[i]), strArg(zPost)];
+        let zNew = rbuText(p, "%z%s%s\"%w\"%s", args);
+        zRet = zNew;
+        zSep = zSeparator;
+        iPk += 1;
+    }
+    return zRet;
+}
+
+# This function is called as part of restarting an RBU vacuum within stage 1 of the process (while the *-oal file is
+# being built) while updating a table (not an index). The table may be a rowid table or a WITHOUT ROWID table. It
+# queries the target database to find the largest key that has already been written to the target table and constructs a
+# WHERE clause that can be used to extract the remaining rows from the source table. For a rowid table, the WHERE clause
+# is of the form:
+#
+#     "WHERE _rowid_ > ?"
+#
+# and for WITHOUT ROWID tables:
+#
+#     "WHERE (key1, key2) > (?, ?)"
+#
+# Instead of "?" placeholders, the actual WHERE clauses created by this function contain literal SQL values.
+# C: rbuVacuumTableStart
+pub safe func rbuVacuumTableStart(p: Sqlite3Rbu, pIter: RbuObjIter, bRowid: bool, zWrite: string): list[uint8] {
+    var zRet: list[uint8] = [];
+    if (bRowid) {
+        let args = [strArg(zWrite), textArg(pIter.zTbl)];
+        let zSql = rbuText(p, "SELECT max(_rowid_) FROM \"%s%w\"", args);
+        let pMax = rbuPrepare(p, p.dbMain, zSql);
+        if (p.rc == SQLITE_OK && step(pMax.unwrap()) == SQLITE_ROW) {
+            let args2 = [PrintfArg.Int(columnInt64(pMax.unwrap(), 0))];
+            let z = rbuText(p, " WHERE _rowid_ > %lld ", args2);
+            zRet = z;
+        }
+        rbuFinalize(p, pMax);
+        return zRet;
+    }
+    let zOrder = rbuObjIterGetPkList(p, pIter, "", ", ", " DESC");
+    let zSelect = rbuObjIterGetPkList(p, pIter, "quote(", "||','||", ")");
+    let zList = rbuObjIterGetPkList(p, pIter, "", ", ", "");
+    if (p.rc == SQLITE_OK) {
+        let args = [PrintfArg.Text(zSelect), strArg(zWrite), textArg(pIter.zTbl), PrintfArg.Text(zOrder)];
+        let zSql = rbuText(p, "SELECT %s FROM \"%s%w\" ORDER BY %s LIMIT 1", args);
+        let pMax = rbuPrepare(p, p.dbMain, zSql);
+        if (p.rc == SQLITE_OK && step(pMax.unwrap()) == SQLITE_ROW) {
+            let zVal = columnText(pMax.unwrap(), 0);
+            let args2 = [PrintfArg.Text(zList), textArg(zVal)];
+            let z = rbuText(p, " WHERE (%s) > (%s) ", args2);
+            zRet = z;
+        }
+        rbuFinalize(p, pMax);
+    }
+    return zRet;
+}
+
+# The name of the column that the rowid at the end of an index stands for: the INTEGER PRIMARY KEY if there is one, else
+# zRowid.
+safe func rowidColumn(pIter: RbuObjIter, zRowid: string): list[uint8] {
+    if (pIter.eType == RBU_PK_IPK) {
+        for (i in 0..pIter.azTblCol.len()) {
+            if (pIter.abTblPk[i] != 0) { return pIter.azTblCol[i]; }
+        }
+    }
+    return textBytes(zRowid);
+}
+
+# Whether the data_xxx table has column iCid of an index, with an error in the RBU handle if not. Not in C.
+safe func hasColumn(p: Sqlite3Rbu, pIter: RbuObjIter, iCid: int): bool {
+    if (iCid < pIter.azTblCol.len()) { return true; }
+    let args = [textArg(pIter.zIdx)];
+    let zMsg = mprintf("index %s has a column that rbu cannot read", args);
+    setError(p, zMsg);
+    return false;
+}
+
+# This function is called as part of restating an RBU vacuum when the current operation is writing content to an index.
+# If possible, it queries the target index b-tree for the largest key already written to it, then composes and returns
+# an expression that can be used in a WHERE clause to select the remaining required rows from the source table. It is
+# only possible to return such an expression if:
+#
+#   * The index contains no DESC columns, and
+#   * The last key written to the index before the operation was suspended does not contain any NULL values.
+#
+# The expression is of the form:
+#
+#   (index-field1, index-field2, ...) > (?, ?, ...)
+#
+# except that the "?" placeholders are replaced with literal values.
+#
+# If the expression cannot be created, NULL is returned. In this case, the caller has to use an OFFSET clause to extract
+# only the required rows from the source table, just as it does for an RBU update operation.
+# C: rbuVacuumIndexStart
+pub safe func rbuVacuumIndexStart(p0: Sqlite3Rbu, pIter: RbuObjIter): list[uint8] {
+    let p = p0;
+    var zOrder: list[uint8] = [];
+    var zLhs: list[uint8] = [];
+    var zSelect: list[uint8] = [];
+    var bFailed = false;
+    var zSep = "";
+    var iCol = 0;
+    let args = [textArg(pIter.zIdx)];
+    let zInfo = rbuText(p, "PRAGMA main.index_xinfo = %Q", args);
+    let pXInfo = rbuPrepare(p, p.dbMain, zInfo);
+    while (p.rc == SQLITE_OK && step(pXInfo.unwrap()) == SQLITE_ROW) {
+        let s = pXInfo.unwrap();
+        let iCid = columnInt(s, 1);
+        let zCollate = columnText(s, 4);
+        if (columnInt(s, 3) != 0) {
+            bFailed = true;
+            break;
+        }
+        if (iCid >= 0 && !hasColumn(p, pIter, iCid)) { break; }
+        var zCol = textBytes("_rowid_");
+        if (iCid >= 0) { zCol = pIter.azTblCol[iCid]; } else { zCol = rowidColumn(pIter, "_rowid_"); }
+
+        let args1 = [PrintfArg.Text(zLhs), strArg(zSep), PrintfArg.Text(zCol), textArg(zCollate)];
+        let z1 = rbuText(p, "%z%s \"%w\" COLLATE %Q", args1);
+        zLhs = z1;
+        let args2 = [PrintfArg.Text(zOrder), strArg(zSep), PrintfArg.Int(iCol), PrintfArg.Text(zCol),
+                     textArg(zCollate)];
+        let z2 = rbuText(p, "%z%s \"rbu_imp_%d%w\" COLLATE %Q DESC", args2);
+        zOrder = z2;
+        let args3 = [PrintfArg.Text(zSelect), strArg(zSep), PrintfArg.Int(iCol), PrintfArg.Text(zCol)];
+        let z3 = rbuText(p, "%z%s quote(\"rbu_imp_%d%w\")", args3);
+        zSelect = z3;
+        zSep = ", ";
+        iCol += 1;
+    }
+    rbuFinalize(p, pXInfo);
+    if (bFailed || p.rc != SQLITE_OK) { return []; }
+
+    var zRet: list[uint8] = [];
+    let args4 = [PrintfArg.Text(zSelect), textArg(pIter.zTbl), PrintfArg.Text(zOrder)];
+    let zSql = rbuText(p, "SELECT %s FROM \"rbu_imp_%w\" ORDER BY %s LIMIT 1", args4);
+    let pSel = rbuPrepare(p, p.dbMain, zSql);
+    if (p.rc == SQLITE_OK && step(pSel.unwrap()) == SQLITE_ROW) {
+        var zVector: list[uint8] = [];
+        zSep = "";
+        iCol = 0;
+        while (iCol < pIter.nCol) {
+            let zQuoted = columnText(pSel.unwrap(), iCol);
+            match (zQuoted) {
+                Some(z) => { if (z.len() > 0 && (z[0] as int) == 78) { bFailed = true; } }   # 'N'
+                None => { p.rc = SQLITE_NOMEM; }
+            }
+            if (bFailed) { break; }
+            let args5 = [PrintfArg.Text(zVector), strArg(zSep), textArg(zQuoted)];
+            let z5 = rbuText(p, "%z%s%s", args5);
+            zVector = z5;
+            zSep = ", ";
+            iCol += 1;
+        }
+        if (!bFailed) {
+            let args6 = [PrintfArg.Text(zLhs), PrintfArg.Text(zVector)];
+            let z6 = rbuText(p, "(%s) > (%s)", args6);
+            zRet = z6;
+        }
+    }
+    rbuFinalize(p, pSel);
+    return zRet;
+}
+
+# What rbuObjIterGetIndexCols returns besides the SELECT list.
+# C: its output parameters
+pub class IndexCols {
+    pub var zList: list[uint8] = [];           # The SELECT list (C: the returned value)
+    pub var zImposterCols: list[uint8] = [];   # OUT: Columns for imposter table
+    pub var zImposterPk: list[uint8] = [];     # OUT: Imposter PK clause
+    pub var zWhere: list[uint8] = [];          # OUT: WHERE clause
+    pub var nBind: int = 0;                              # OUT: Total number of columns
+    pub new() {}
+}
+
+# This function is used to create a SELECT list (the list of SQL expressions that follows a SELECT keyword) for a SELECT
+# statement used to read from an data_xxx or rbu_tmp_xxx table while updating the index object currently indicated by
+# the iterator object passed as the second argument. A "PRAGMA index_xinfo = <idxname>" statement is used to obtain the
+# required information.
+#
+# If the index is of the following form:
+#
+#   CREATE INDEX i1 ON t1(c, b COLLATE nocase);
+#
+# and "t1" is a table with an explicit INTEGER PRIMARY KEY column "ipk", the returned string is:
+#
+#   "`c` COLLATE 'BINARY', `b` COLLATE 'NOCASE', `ipk` COLLATE 'BINARY'"
+#
+# As well as the returned string, three other strings are returned: see IndexCols.
+# C: rbuObjIterGetIndexCols
+pub safe func rbuObjIterGetIndexCols(p0: Sqlite3Rbu, pIter: RbuObjIter): IndexCols {
+    let p = p0;
+    let r = IndexCols();
+    if (p.rc != SQLITE_OK) { return r; }
+    let args = [textArg(pIter.zIdx)];
+    let zInfo = rbuText(p, "PRAGMA main.index_xinfo = %Q", args);
+    let pXInfo = rbuPrepare(p, p.dbMain, zInfo);
+    while (p.rc == SQLITE_OK && step(pXInfo.unwrap()) == SQLITE_ROW) {
+        if (!addIndexCol(p, pIter, pXInfo.unwrap(), r)) { break; }
+    }
+    let rc2 = finalize(pXInfo);
+    if (p.rc == SQLITE_OK) { p.rc = rc2; }
+    if (p.rc != SQLITE_OK) {
+        let e = IndexCols();
+        e.nBind = r.nBind;
+        return e;
+    }
+    return r;
+}
+
+# Adds the column that a row of PRAGMA index_xinfo describes to the four lists.
+# C: the body of the loop of rbuObjIterGetIndexCols
+safe func addIndexCol(p: Sqlite3Rbu, pIter: RbuObjIter, pXInfo: Vdbe, r0: IndexCols): bool {
+    let r = r0;
+    let iCid = columnInt(pXInfo, 1);
+    let bDesc = columnInt(pXInfo, 3) != 0;
+    let zCollate = columnText(pXInfo, 4);
+    let zCom = if (r.nBind == 0) { "" } else { ", " };
+    let zAnd = if (r.nBind == 0) { "" } else { " AND " };
+    var zCol = textBytes("(NULL)");
+    var zType: list[uint8] = [];
+    if (iCid == -2) {
+        let iSeq = columnInt(pXInfo, 0);
+        var zSpan: list[uint8] = [];
+        if (iSeq < pIter.azIdxCol.len()) { zSpan = pIter.azIdxCol[iSeq]; }
+        let args = [PrintfArg.Text(r.zList), strArg(zCom), PrintfArg.Text(zSpan), textArg(zCollate)];
+        let z = rbuText(p, "%z%s(%s) COLLATE %Q", args);
+        r.zList = z;
+    } else {
+        if (iCid < 0) {
+            # An integer primary key. If the table has an explicit IPK, use its name. Otherwise, use "rbu_rowid".
+            let z = rowidColumn(pIter, if (rbuIsVacuum(p)) { "_rowid_" } else { "rbu_rowid" });
+            zCol = z;
+            let t = textBytes("INTEGER");
+            zType = t;
+        } else {
+            if (!hasColumn(p, pIter, iCid)) { return false; }
+            let c = pIter.azTblCol[iCid];
+            zCol = c;
+            let t = textOr(pIter.azTblType[iCid], "");
+            zType = t;
+        }
+        let args = [PrintfArg.Text(r.zList), strArg(zCom), PrintfArg.Text(zCol), textArg(zCollate)];
+        let z = rbuText(p, "%z%s\"%w\" COLLATE %Q", args);
+        r.zList = z;
+    }
+
+    # An expression has no name: %w makes "(NULL)" of that in C, which is as good as any
+    if (!pIter.bUnique || columnInt(pXInfo, 5) != 0) {
+        let args = [PrintfArg.Text(r.zImposterPk), strArg(zCom), PrintfArg.Int(r.nBind), PrintfArg.Text(zCol),
+                    strArg(if (bDesc) { " DESC" } else { "" })];
+        let z = rbuText(p, "%z%s\"rbu_imp_%d%w\"%s", args);
+        r.zImposterPk = z;
+    }
+    let args1 = [PrintfArg.Text(r.zImposterCols), strArg(zCom), PrintfArg.Int(r.nBind), PrintfArg.Text(zCol),
+                 PrintfArg.Text(zType), textArg(zCollate)];
+    let z1 = rbuText(p, "%z%s\"rbu_imp_%d%w\" %s COLLATE %Q", args1);
+    r.zImposterCols = z1;
+    let args2 = [PrintfArg.Text(r.zWhere), strArg(zAnd), PrintfArg.Int(r.nBind), PrintfArg.Text(zCol)];
+    let z2 = rbuText(p, "%z%s\"rbu_imp_%d%w\" IS ?", args2);
+    r.zWhere = z2;
+    r.nBind += 1;
+    return true;
+}
+
+# Assuming the current table columns are "a", "b" and "c", and the zObj paramter is passed "old", return a string of the
+# form:
+#
+#     "old.a, old.b, old.b"
+#
+# With the column names escaped.
+#
+# For tables with implicit rowids - RBU_PK_EXTERNAL and RBU_PK_NONE, append the text ", old._rowid_" to the returned
+# value.
+# C: rbuObjIterGetOldlist
+pub safe func rbuObjIterGetOldlist(p: Sqlite3Rbu, pIter: RbuObjIter, zObj: string): list[uint8] {
+    var zList: list[uint8] = [];
+    if (p.rc != SQLITE_OK || !pIter.hasIndexed) { return zList; }
+    var zS = "";
+    for (i in 0..pIter.azTblCol.len()) {
+        if (pIter.abIndexed[i]) {
+            let args = [PrintfArg.Text(zList), strArg(zS), strArg(zObj), PrintfArg.Text(pIter.azTblCol[i])];
+            let z = rbuText(p, "%z%s%s.\"%w\"", args);
+            zList = z;
+        } else {
+            let args = [PrintfArg.Text(zList), strArg(zS)];
+            let z = rbuText(p, "%z%sNULL", args);
+            zList = z;
+        }
+        zS = ", ";
+    }
+
+    # For a table with implicit rowids, append "old._rowid_" to the list.
+    if (pIter.eType == RBU_PK_EXTERNAL || pIter.eType == RBU_PK_NONE) {
+        let args = [PrintfArg.Text(zList), strArg(zObj)];
+        let z = rbuText(p, "%z, %s._rowid_", args);
+        zList = z;
+    }
+    return zList;
+}
+
+# Return an expression that can be used in a WHERE clause to match the primary key of the current table. For example, if
+# the table is:
+#
+#   CREATE TABLE t1(a, b, c, PRIMARY KEY(b, c));
+#
+# Return the string:
+#
+#   "b = ?1 AND c = ?2"
+# C: rbuObjIterGetWhere
+pub safe func rbuObjIterGetWhere(p: Sqlite3Rbu, pIter: RbuObjIter): list[uint8] {
+    if (pIter.eType == RBU_PK_VTAB || pIter.eType == RBU_PK_NONE) {
+        let args = [PrintfArg.Int(pIter.azTblCol.len() + 1)];
+        return rbuText(p, "_rowid_ = ?%d", args);
+    }
+    let bExternal = pIter.eType == RBU_PK_EXTERNAL;
+    var zList: list[uint8] = [];
+    var zSep = "";
+    for (i in 0..pIter.azTblCol.len()) {
+        if (pIter.abTblPk[i] == 0) { continue; }
+        if (bExternal) {
+            let args = [PrintfArg.Text(zList), strArg(zSep), PrintfArg.Int(i), PrintfArg.Int(i + 1)];
+            let z = rbuText(p, "%z%sc%d=?%d", args);
+            zList = z;
+        } else {
+            let args = [PrintfArg.Text(zList), strArg(zSep), PrintfArg.Text(pIter.azTblCol[i]), PrintfArg.Int(i + 1)];
+            let z = rbuText(p, "%z%s\"%w\"=?%d", args);
+            zList = z;
+        }
+        zSep = " AND ";
+    }
+    if (bExternal) {
+        let args = [PrintfArg.Text(zList)];
+        let z = rbuText(p, "_rowid_ = (SELECT id FROM rbu_imposter2 WHERE %z)", args);
+        zList = z;
+    }
+    return zList;
+}
+
+# The SELECT statement iterating through the keys for the current object (p->objiter.pSelect) currently points to a
+# valid row. However, there is something wrong with the rbu_control value in the rbu_control value stored in the
+# (p->nCol+1)'th column. Set the error code and error message of the RBU handle to something reflecting this.
+# C: rbuBadControlError
+pub safe func rbuBadControlError(p: Sqlite3Rbu): void {
+    let zMsg = textBytes("invalid rbu_control value");
+    setError(p, Some(zMsg));
+}
+
+# Return a string containing the comma separated list of assignments that should be included following the "SET" keyword
+# of an UPDATE statement used to update the table object that the iterator passed as the second argument currently
+# points to if the rbu_control column of the data_xxx table entry is set to zMask.
+# C: rbuObjIterGetSetlist
+pub safe func rbuObjIterGetSetlist(p: Sqlite3Rbu, pIter: RbuObjIter, zMask: list[uint8]): list[uint8] {
+    var zList: list[uint8] = [];
+    if (p.rc != SQLITE_OK) { return zList; }
+    if (zMask.len() != pIter.azTblCol.len()) {
+        rbuBadControlError(p);
+        return zList;
+    }
+    var zSep = "";
+    for (i in 0..pIter.azTblCol.len()) {
+        let c = zMask[pIter.aiSrcOrder[i]] as int;
+        let zCol = pIter.azTblCol[i];
+        if (c == 120) {   # 'x'
+            let args = [PrintfArg.Text(zList), strArg(zSep), PrintfArg.Text(zCol), PrintfArg.Int(i + 1)];
+            let z = rbuText(p, "%z%s\"%w\"=?%d", args);
+            zList = z;
+            zSep = ", ";
+        } else if (c == 100 || c == 102) {   # 'd' and 'f'
+            let zFunc = if (c == 100) { "rbu_delta" } else { "rbu_fossil_delta" };
+            let args = [PrintfArg.Text(zList), strArg(zSep), PrintfArg.Text(zCol), strArg(zFunc), PrintfArg.Text(zCol),
+                        PrintfArg.Int(i + 1)];
+            let z = rbuText(p, "%z%s\"%w\"=%s(\"%w\", ?%d)", args);
+            zList = z;
+            zSep = ", ";
+        }
+    }
+    return zList;
+}
+
+# Return a string consisting of nBind comma separated "?" expressions. For example, if nBind is 3, return "?,?,?".
+# C: rbuObjIterGetBindlist
+pub safe func rbuObjIterGetBindlist(p: Sqlite3Rbu, nBind: int): list[uint8] {
+    if (p.rc != SQLITE_OK) { return []; }
+    var zRet: list[uint8] = [];
+    for (i in 0..nBind) {
+        if (i > 0) { zRet.push(44 as uint8); }
+        zRet.push(63 as uint8);
+    }
+    return zRet;
+}
+
+# The iterator currently points to a table (not index) of type RBU_PK_WITHOUT_ROWID. This function creates the PRIMARY
+# KEY declaration for the corresponding imposter table. For example, if the iterator points to a table created as:
+#
+#   CREATE TABLE t1(a, b, c, PRIMARY KEY(b, a DESC)) WITHOUT ROWID
+#
+# this function returns:
+#
+#   PRIMARY KEY("b", "a" DESC)
+# C: rbuWithoutRowidPK
+pub safe func rbuWithoutRowidPK(p: Sqlite3Rbu, pIter: RbuObjIter): list[uint8] {
+    var z: list[uint8] = [];
+    if (p.rc != SQLITE_OK) { return z; }
+    var zSep = "PRIMARY KEY(";
+    var pXInfo: Option[Vdbe] = None;   # PRAGMA index_xinfo = <pk-index>
+    let args = [textArg(pIter.zTbl)];
+    let zSql = rbuText(p, "PRAGMA main.index_list = %Q", args);
+    let pXList = rbuPrepare(p, p.dbMain, zSql);   # PRAGMA index_list = (pIter->zTbl)
+    while (p.rc == SQLITE_OK && step(pXList.unwrap()) == SQLITE_ROW) {
+        match (columnText(pXList.unwrap(), 3)) {
+            Some(zOrig) => {
+                if (zOrig == textBytes("pk")) {
+                    let zIdx = columnText(pXList.unwrap(), 1);
+                    let args2 = [textArg(zIdx)];
+                    let zInfo = rbuText(p, "PRAGMA main.index_xinfo = %Q", args2);
+                    pXInfo = rbuPrepare(p, p.dbMain, zInfo);
+                    break;
+                }
+            }
+            None => {}
+        }
+    }
+    rbuFinalize(p, pXList);
+
+    while (p.rc == SQLITE_OK && pXInfo != None && step(pXInfo.unwrap()) == SQLITE_ROW) {
+        let s = pXInfo.unwrap();
+        if (columnInt(s, 5) != 0) {
+            let zCol = columnText(s, 2);
+            let zDesc = if (columnInt(s, 3) != 0) { " DESC" } else { "" };
+            let args3 = [PrintfArg.Text(z), strArg(zSep), textArg(zCol), strArg(zDesc)];
+            let zNew = rbuText(p, "%z%s\"%w\"%s", args3);
+            z = zNew;
+            zSep = ", ";
+        }
+    }
+    let args4 = [PrintfArg.Text(z)];
+    let zEnd = rbuText(p, "%z)", args4);
+    z = zEnd;
+    rbuFinalize(p, pXInfo);
+    return z;
+}
+
+# Returns the WHERE clause of a partial index, with what is in front of it, and splits the CREATE INDEX statement into
+# the texts of the columns, which are left in pIter->azIdxCol.
+# C: rbuObjIterGetIndexWhere
+pub safe func rbuObjIterGetIndexWhere(p0: Sqlite3Rbu, pIter: RbuObjIter): list[uint8] {
+    let p = p0;
+    var zRet: list[uint8] = [];
+    if (p.rc != SQLITE_OK) { return zRet; }
+    let pStmt = rbuPrepareS(p, p.dbMain, "SELECT trim(sql) FROM sqlite_schema WHERE type='index' AND name=?");
+    if (p.rc != SQLITE_OK) { return zRet; }
+    let s = pStmt.unwrap();
+    var rc = SQLITE_OK;
+    match (pIter.zIdx) {
+        Some(zIdx) => { rc = bindText(s, 1, cText(zIdx)); }
+        None => {}
+    }
+    if (rc == SQLITE_OK && step(s) == SQLITE_ROW) {
+        match (columnText(s, 0)) {
+            Some(zSql) => {
+                let i = splitIndexSql(pIter, cText(zSql));
+                let zText = cText(zSql);
+                if (i < zText.len()) {
+                    let zRest = partOf(zText, i, zText.len());
+                    zRet = zRest;
+                }
+            }
+            None => {}
+        }
+    }
+    let rc2 = finalize(pStmt);
+    if (rc == SQLITE_OK) { rc = rc2; }
+    p.rc = rc;
+    return zRet;
+}
+
+# Finds the columns in the text of a CREATE INDEX statement. Returns the offset of what follows them.
+# C: the loop of rbuObjIterGetIndexWhere
+safe func splitIndexSql(pIter0: RbuObjIter, zSql: list[uint8]): int {
+    let pIter = pIter0;
+    let n = zSql.len();
+    var azCol: list[list[uint8]] = [];
+    var nParen = 0;   # Number of open parenthesis
+    var iSpan = 0;    # Where the current column starts
+    var i = 0;
+    while (i < n) {
+        let c = zSql[i] as int;
+        let c2 = if (i + 1 < n) { zSql[i + 1] as int } else { 0 };
+        if (c == 40) {   # '('
+            if (nParen == 0) { iSpan = i + 1; }
+            nParen += 1;
+        } else if (c == 41) {   # ')'
+            nParen -= 1;
+            if (nParen == 0) {
+                azCol.push(partOf(zSql, iSpan, i));
+                i += 1;
+                break;
+            }
+        } else if (c == 44 && nParen == 1) {   # ','
+            azCol.push(partOf(zSql, iSpan, i));
+            iSpan = i + 1;
+        } else if (c == 34 || c == 39 || c == 96) {   # '"', '\'' and '`'
+            i += 1;
+            while (i < n) {
+                if ((zSql[i] as int) == c) {
+                    if (i + 1 >= n || (zSql[i + 1] as int) != c) { break; }
+                    i += 1;
+                }
+                i += 1;
+            }
+        } else if (c == 91) {   # '['
+            i += 1;
+            while (i < n && (zSql[i] as int) != 93) { i += 1; }
+        } else if (c == 45 && c2 == 45) {   # "--"
+            i += 2;
+            while (i < n && (zSql[i] as int) != 10) { i += 1; }
+        } else if (c == 47 && c2 == 42) {   # "/*"
+            i += 2;
+            while (i < n && !((zSql[i] as int) == 42 && i + 1 < n && (zSql[i + 1] as int) == 47)) { i += 1; }
+            i += 1;
+        }
+        i += 1;
+    }
+    pIter.azIdxCol = azCol;
+    return i;
+}
