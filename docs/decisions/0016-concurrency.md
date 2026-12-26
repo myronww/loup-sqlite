@@ -48,5 +48,8 @@ mutexes of Windows, and `unixShmBarrier`'s mutex, which C takes "for redundancy"
 - With one thread in the default build the mutexes cost less than 0.1% of the instructions. With `--runtime libos`,
   four threads that each fill and query a database in memory do in 6.5 seconds what takes one thread 16 to 17, on four
   cores. `CREATE INDEX` on 400,000 rows takes about 6.6 seconds with `PRAGMA threads = 3` and about 10 without.
+- **Open, found 2026-12-26:** `--runtime libos` counts atomically only for lists of numbers. Two threads that use the
+  same `list[string]` crash there in some runs (14 of 20). loup#4082 names all lists whose elements are counted, so also
+  those of objects. Whether threads of the port share such a list has not been checked; the tests have not shown it.
 - The tests are in `packages/sqlite/tests/threads/`, a build of its own in `scripts/native-tests.py`.
 - `ceil(-0.4)` is `0.0` in Loup's own runtime and `-0.0` in C: `sqlite.funcs.math` puts the sign back (ask B15).
