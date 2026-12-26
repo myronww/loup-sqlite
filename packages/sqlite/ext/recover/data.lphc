@@ -1,0 +1,259 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), the state RECOVER_STATE_WRITING: the rows of the tables that are in the
+# schema.
+
+from sqlite.consts import (SQLITE_DONE, SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.recover.recoverint import (RECOVER_EHIDDEN_STORED, RECOVER_EHIDDEN_VIRTUAL, RecoverHandle,
+                                           RecoverStateW1, RecoverTable, recoverBindValue, recoverError, recoverExecS,
+                                           recoverFinalize, recoverFreeValues, recoverMPrintf, recoverPrepare,
+                                           recoverPrepareS, recoverReset, recoverSqlCallback, recoverSqlCallbackS,
+                                           recoverStepStmt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (step);
+from sqlite.vdbe.vdbeapi import (bindInt64, clearBindings, columnInt, columnInt64, columnText, columnValue, valueDup);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK). In this case it
+# returns NULL.
+#
+# Otherwise, if the recover handle is configured to create an output database (was created by recoverInit()), then this
+# function prepares and returns an SQL statement to INSERT a new record into table pTab, assuming the first nField
+# fields of a record extracted from disk are valid.
+#
+# For example, if table pTab is:
+#
+#     CREATE TABLE name(a, b GENERATED ALWAYS AS (a+1) STORED, c, d, e);
+#
+# And nField is 4, then the SQL statement prepared and returned is:
+#
+#     INSERT INTO (a, c, d) VALUES (?1, ?2, ?3);
+#
+# In this case even though 4 values were extracted from the input db, only 3 are written to the output, as the generated
+# STORED column cannot be written.
+#
+# If the recover handle is in SQL callback mode, then the SQL statement prepared is such that evaluating it returns a
+# single row containing a single text value - itself an SQL statement similar to the above, except with SQL literals in
+# place of the variables. For example:
+#
+#     SELECT 'INSERT INTO (a, c, d) VALUES ('
+#          || quote(?1) || ', '
+#          || quote(?2) || ', '
+#          || quote(?3) || ')';
+# C: recoverInsertStmt
+safe func recoverInsertStmt(p: RecoverHandle, pTab: RecoverTable, nField: int): Option[Vdbe] {
+    if (nField <= 0) { return None; }
+    let bSql = p.bSql;
+    var zSep = "";
+    var zSqlSep = "";
+    let args = [PrintfArg.Text(pTab.zTab)];
+    var zSql = recoverMPrintf(p, "INSERT OR IGNORE INTO %Q(", args);
+    var zBind: list[uint8] = [];
+
+    if (pTab.iRowidBind != 0) {
+        zSql = zSql + textBytes("_rowid_");
+        let args2 = [PrintfArg.Int(pTab.iRowidBind)];
+        zBind = recoverMPrintf(p, if (bSql) { "quote(?%d)" } else { "?%d" }, args2);
+        zSqlSep = "||', '||";
+        zSep = ", ";
+    }
+
+    for (ii in 0..nField) {
+        let pCol = pTab.aCol[ii];
+        if (pCol.eHidden != RECOVER_EHIDDEN_VIRTUAL && pCol.eHidden != RECOVER_EHIDDEN_STORED) {
+            let args3 = [PrintfArg.Text(textBytes(zSep)), PrintfArg.Text(pCol.zCol)];
+            zSql = zSql + recoverMPrintf(p, "%s%Q", args3);
+            let args4 = [PrintfArg.Text(textBytes(if (bSql) { zSqlSep } else { zSep })), PrintfArg.Int(pCol.iBind)];
+            zBind = zBind + recoverMPrintf(p, if (bSql) { "%sescape_crnl(quote(?%d))" } else { "%s?%d" }, args4);
+            zSqlSep = "||', '||";
+            zSep = ", ";
+        }
+    }
+
+    let args5 = [PrintfArg.Text(zSql), PrintfArg.Text(zBind)];
+    let zFinal = recoverMPrintf(p, if (bSql) { "SELECT %Q || ') VALUES (' || %s || ')'" } else { "%s) VALUES (%s)" },
+                                args5);
+    return recoverPrepare(p, p.dbOut, zFinal);
+}
+
+# Search the list of RecoverTable objects at p->aTbl for one that has root page iRoot in the input database. If such an
+# object is found, return it. Otherwise, return NULL.
+# C: recoverFindTable
+safe func recoverFindTable(p: RecoverHandle, iRoot: int): Option[RecoverTable] {
+    for (i in 0..p.aTbl.len()) {
+        let pTab = p.aTbl[i];
+        if (pTab.iRoot == iRoot & 0xFFFFFFFF) { return Some(pTab); }
+    }
+    return None;
+}
+
+# Initialize resources required in RECOVER_STATE_WRITING state - during which tables recovered from the schema of the
+# input database are populated with recovered data.
+# C: recoverWriteDataInit
+pub safe func recoverWriteDataInit(p: RecoverHandle): void {
+    let p1 = p.w1;
+    # Figure out the maximum number of columns for any table in the schema, and allocate an array in which to accumulate
+    # the values that will be written to the output database in a single row.
+    var nMax = 0;
+    for (i in 0..p.aTbl.len()) {
+        let nCol = p.aTbl[i].aCol.len();
+        if (nCol > nMax) { nMax = nCol; }
+    }
+    p1.apVal = [];
+    for (i in 0..nMax + 1) { p1.apVal.push(None); }
+
+    # Prepare the SELECT to loop through schema tables (pTbls) and the SELECT to loop through cells that appear to
+    # belong to a single table (pSel).
+    let pTbls = recoverPrepareS(p, p.dbOut,
+        "SELECT rootpage FROM recovery.schema " +
+        "  WHERE type='table' AND (sql NOT LIKE 'create virtual%')" +
+        "  ORDER BY (tbl_name='sqlite_sequence') ASC");
+    p1.pTbls = pTbls;
+    let pSel = recoverPrepareS(p, p.dbOut,
+        "WITH RECURSIVE pages(page) AS (" +
+        "  SELECT ?1" +
+        "    UNION" +
+        "  SELECT child FROM sqlite_dbptr('getpage()'), pages " +
+        "    WHERE pgno=page" +
+        ") " +
+        "SELECT page, cell, field, value " +
+        "FROM sqlite_dbdata('getpage()') d, pages p WHERE p.page=d.pgno " +
+        "UNION ALL " +
+        "SELECT 0, 0, 0, 0");
+    p1.pSel = pSel;
+}
+
+# Clean up resources allocated by recoverWriteDataInit() (stuff in p->w1).
+# C: recoverWriteDataCleanup
+pub safe func recoverWriteDataCleanup(p0: RecoverHandle): void {
+    let p = p0;
+    let p1 = p.w1;
+    recoverFreeValues(p1.apVal, p1.apVal.len());
+    recoverFinalize(p, p1.pInsert);
+    recoverFinalize(p, p1.pTbls);
+    recoverFinalize(p, p1.pSel);
+    p.w1 = RecoverStateW1();
+}
+
+# Go on to the next table. SQLITE_DONE is returned if there is none.
+# C: recoverWriteDataStep, the block for pTab==0
+safe func recoverNextTable(p: RecoverHandle): int {
+    let p1 = p.w1;
+    let pTbls = p1.pTbls.unwrap();
+    if (step(pTbls) != SQLITE_ROW) { return SQLITE_DONE; }
+    let iRoot = columnInt64(pTbls, 0);
+    let oTab = recoverFindTable(p, iRoot);
+    p1.pTab = oTab;
+    recoverFinalize(p, p1.pInsert);
+    p1.pInsert = None;
+    match (oTab) {
+        Some(pTab) => {
+            # If this is the sqlite_sequence table, delete any rows added by earlier INSERT statements on tables with
+            # AUTOINCREMENT primary keys before recovering its contents. The p1->pTbls SELECT statement is rigged to
+            # deliver "sqlite_sequence" last of all, so we don't worry about it being modified after it is recovered.
+            if (strICmp(textBytes("sqlite_sequence"), pTab.zTab) == 0) {
+                recoverExecS(p, p.dbOut, "DELETE FROM sqlite_sequence");
+                recoverSqlCallbackS(p, "DELETE FROM sqlite_sequence");
+            }
+
+            # Bind the root page of this table within the original database to SELECT statement p1->pSel. The SELECT
+            # statement will then iterate through cells that look like they belong to table pTab.
+            bindInt64(p1.pSel.unwrap(), 1, iRoot);
+            p1.nVal = 0;
+            p1.bHaveRowid = false;
+            p1.iPrevPage = -1;
+            p1.iPrevCell = -1;
+        }
+        # If this table is unknown, the caller will invoke this function again and it will move on to the next table.
+        None => {}
+    }
+    return p.errCode;
+}
+
+# Write the row that is in p1->apVal[] to the output.
+# C: recoverWriteDataStep, the block for nVal>0
+safe func recoverWriteRow(p: RecoverHandle, pTab: RecoverTable, pInsert: Vdbe): void {
+    let p1 = p.w1;
+    for (ii in 0..pTab.aCol.len()) {
+        let pCol = pTab.aCol[ii];
+        if (pCol.iBind > 0) {
+            if (pCol.bIPK) {
+                bindInt64(pInsert, pCol.iBind, p1.iRowid);
+            } else if (pCol.iField < p1.nVal) {
+                recoverBindValue(p, pInsert, pCol.iBind, p1.apVal[pCol.iField]);
+            }
+        }
+    }
+    if (p.bRecoverRowid && pTab.iRowidBind > 0 && p1.bHaveRowid) { bindInt64(pInsert, pTab.iRowidBind, p1.iRowid); }
+    if (step(pInsert) == SQLITE_ROW) {
+        match (columnText(pInsert, 0)) {
+            Some(z) => { recoverSqlCallback(p, z); }
+            None => {}
+        }
+    }
+    recoverReset(p, p1.pInsert);
+    clearBindings(pInsert);
+}
+
+# Perform one step (recoverStep()) of work for the connection passed as the only argument, which is guaranteed to be in
+# RECOVER_STATE_WRITING state - during which tables recovered from the schema of the input database are populated with
+# recovered data.
+# C: recoverWriteDataStep
+pub safe func recoverWriteDataStep(p: RecoverHandle): int {
+    let p1 = p.w1;
+    if (p.errCode == SQLITE_OK && p1.pTab == None) {
+        let rc = recoverNextTable(p);
+        if (rc == SQLITE_DONE || p1.pTab == None) { return rc; }
+    }
+
+    if (p.errCode == SQLITE_OK && recoverStepStmt(p1.pSel) == SQLITE_ROW) {
+        let pTab = p1.pTab.unwrap();
+        let pSel = p1.pSel.unwrap();
+        let iPage = columnInt64(pSel, 0);
+        let iCell = columnInt(pSel, 1);
+        let iField = columnInt(pSel, 2);
+
+        if (p1.iPrevPage != iPage || p1.iPrevCell != iCell) {
+            # A new cell
+            if (p1.nVal >= 0) {
+                if (p1.pInsert == None || p1.nVal != p1.nInsert) {
+                    recoverFinalize(p, p1.pInsert);
+                    let pNew = recoverInsertStmt(p, pTab, p1.nVal);
+                    p1.pInsert = pNew;
+                    p1.nInsert = p1.nVal;
+                }
+                if (p1.nVal > 0) {
+                    match (p1.pInsert) {
+                        Some(pInsert) => { recoverWriteRow(p, pTab, pInsert); }
+                        None => {}
+                    }
+                }
+            }
+            let aNew = recoverFreeValues(p1.apVal, p1.nVal);
+            p1.apVal = aNew;
+            p1.nVal = -1;
+            p1.bHaveRowid = false;
+        }
+
+        if (iPage != 0) {
+            if (iField < 0) {
+                p1.iRowid = columnInt64(pSel, 3);
+                p1.nVal = 0;
+                p1.bHaveRowid = true;
+            } else if (iField < pTab.aCol.len()) {
+                let pVal = valueDup(columnValue(pSel, 3));
+                p1.apVal[iField] = pVal;
+                if (pVal == None) { recoverError(p, SQLITE_NOMEM, None); }
+                p1.nVal = iField + 1;
+            }
+            p1.iPrevCell = iCell;
+            p1.iPrevPage = iPage;
+        }
+    } else {
+        recoverReset(p, p1.pSel);
+        p1.pTab = None;
+    }
+    return p.errCode;
+}

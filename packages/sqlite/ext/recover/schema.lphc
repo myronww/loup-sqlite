@@ -1,0 +1,357 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), the output database: its settings, the database of the state, and the schema
+# that is recovered.
+
+from sqlite.api.backup import (backupFinish, backupInit, backupStep);
+from sqlite.api.open import (close, open, openV2);
+from sqlite.consts import (SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK, SQLITE_OPEN_CREATE, SQLITE_OPEN_READWRITE,
+                           SQLITE_OPEN_URI, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.recover.dbdata import (dbdataInit);
+from sqlite.ext.recover.funcs import (recoverFunctions);
+from sqlite.ext.recover.recoverint import (RECOVER_EHIDDEN_STORED, RECOVER_EHIDDEN_VIRTUAL, RecoverColumn,
+                                           RecoverHandle, RecoverTable, recoverDbError, recoverError, recoverExec,
+                                           recoverExecS, recoverFinalize, recoverMPrintf, recoverPrepareS,
+                                           recoverPreparePrintf, recoverReset, recoverRunSql, recoverSqlCallback,
+                                           recoverSqlCallbackN);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnInt, columnInt64, columnText);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# Otherwise, attempt to populate temporary table "recovery.schema" with the parts of the database schema that can be
+# extracted from the input database.
+#
+# It is not considered an error if part of all of the database schema cannot be recovered due to corruption.
+# C: recoverCacheSchema
+pub safe func recoverCacheSchema(p: RecoverHandle): void {
+    recoverExecS(p, p.dbOut,
+        "WITH RECURSIVE pages(p) AS (" +
+        "  SELECT 1" +
+        "    UNION" +
+        "  SELECT child FROM sqlite_dbptr('getpage()'), pages WHERE pgno=p" +
+        ")" +
+        "INSERT INTO recovery.schema SELECT" +
+        "  max(CASE WHEN field=0 THEN value ELSE NULL END)," +
+        "  max(CASE WHEN field=1 THEN value ELSE NULL END)," +
+        "  max(CASE WHEN field=2 THEN value ELSE NULL END)," +
+        "  max(CASE WHEN field=3 THEN value ELSE NULL END)," +
+        "  max(CASE WHEN field=4 THEN value ELSE NULL END)" +
+        "FROM sqlite_dbdata('getpage()') WHERE pgno IN (" +
+        "  SELECT p FROM pages" +
+        ") GROUP BY pgno, cell");
+}
+
+const aPragma: list[string] = ["encoding", "page_size", "auto_vacuum", "user_version", "application_id"];
+
+# Transfer the following settings from the input database to the output database:
+#
+#   + page-size,
+#   + auto-vacuum settings,
+#   + database encoding,
+#   + user-version (PRAGMA user_version), and
+#   + application-id (PRAGMA application_id), and
+# C: recoverTransferSettings
+pub safe func recoverTransferSettings(p0: RecoverHandle): void {
+    let p = p0;
+    if (p.errCode != SQLITE_OK) { return; }
+
+    # Truncate the output database to 0 pages in size. This is done by opening a new, empty, temp db, then using the
+    # backup API to clobber any existing output db with a copy of it.
+    let r = open([]);
+    let oDb2 = r.1;
+    if (oDb2 == None) {
+        recoverError(p, r.0, None);
+        return;
+    }
+    let db2 = oDb2.unwrap();
+    if (r.0 != SQLITE_OK) {
+        recoverDbError(p, db2);
+        close(db2);
+        return;
+    }
+
+    for (zPrag in aPragma) {
+        let args = [PrintfArg.Text(p.zDb), PrintfArg.Text(textBytes(zPrag))];
+        let p1 = recoverPreparePrintf(p, Some(p.dbIn), "PRAGMA %Q.%s", args);
+        match (p1) {
+            Some(q) => {
+                if (step(q) == SQLITE_ROW) {
+                    let oArg = columnText(q, 0);
+                    let args2 = [PrintfArg.Text(textBytes(zPrag)), textArg(oArg)];
+                    let z2 = recoverMPrintf(p, "PRAGMA %s = %Q", args2);
+                    recoverSqlCallback(p, z2);
+                    recoverExec(p, oDb2, z2);
+                    if (oArg == None) { recoverError(p, SQLITE_NOMEM, None); }
+                }
+            }
+            None => {}
+        }
+        recoverFinalize(p, p1);
+    }
+    recoverExecS(p, oDb2, "CREATE TABLE t1(a); DROP TABLE t1;");
+
+    if (p.errCode == SQLITE_OK) {
+        let db = p.dbOut.unwrap();
+        let zMain = textBytes("main");
+        let oMain = Some(zMain);
+        let oBackup = backupInit(db, oMain, db2, oMain);
+        match (oBackup) {
+            Some(pBackup) => {
+                backupStep(pBackup, -1);
+                p.errCode = backupFinish(oBackup);
+            }
+            None => { recoverDbError(p, db); }
+        }
+    }
+    close(db2);
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK).
+#
+# Otherwise, an attempt is made to open the output database, and to register all required user functions and virtual
+# table modules with the output handle.
+# C: recoverOpenOutput
+pub safe func recoverOpenOutput(p0: RecoverHandle): void {
+    let p = p0;
+    let flags = SQLITE_OPEN_URI | SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE;
+    let r = openV2(p.zUri, flags, None);
+    let oDb = r.1;
+    match (oDb) {
+        Some(db) => {
+            if (r.0 != SQLITE_OK) { recoverDbError(p, db); }
+
+            # Register the sqlite_dbdata and sqlite_dbptr virtual table modules. These two are registered with the
+            # output database handle - this module depends on the input handle supporting the sqlite_dbpage virtual
+            # table only.
+            if (p.errCode == SQLITE_OK) { p.errCode = dbdataInit(db); }
+            recoverFunctions(p, db);
+        }
+        None => { recoverError(p, SQLITE_NOMEM, None); }
+    }
+    p.dbOut = oDb;
+}
+
+# Attach the auxiliary database 'recovery' to the output database handle. This temporary database is used during the
+# recovery process and then discarded.
+# C: recoverOpenRecovery
+pub safe func recoverOpenRecovery(p: RecoverHandle): void {
+    let args = [textArg(p.zStateDb)];
+    let zSql = recoverMPrintf(p, "ATTACH %Q AS recovery;", args);
+    recoverExec(p, p.dbOut, zSql);
+    recoverExecS(p, p.dbOut,
+        "PRAGMA writable_schema = 1;" +
+        "CREATE TABLE recovery.map(pgno INTEGER PRIMARY KEY, parent INT);" +
+        "CREATE TABLE recovery.schema(type, name, tbl_name, rootpage, sql);");
+}
+
+func textOf(o: Option[list[uint8]]): list[uint8] {
+    match (o) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+safe func textColumn(q: Vdbe, i: int): list[uint8] {
+    let oText = columnText(q, i);
+    return textOf(oText);
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK).
+#
+# Otherwise, argument zName must be the name of a table that has just been created in the output database. This function
+# queries the output db for the schema of said table, and creates a RecoverTable object to store the schema in memory.
+# The new RecoverTable object is put into the list p->aTbl.
+#
+# Parameter iRoot must be the root page of table zName in the INPUT database.
+# C: recoverAddTable
+safe func recoverAddTable(p0: RecoverHandle, zName: list[uint8], iRoot: int): void {
+    let p = p0;
+    let args = [PrintfArg.Text(zName)];
+    let pStmt = recoverPreparePrintf(p, p.dbOut, "PRAGMA table_xinfo(%Q)", args);
+    if (pStmt == None) { return; }
+    let q = pStmt.unwrap();
+    var iPk = -1;
+    var iBind = 1;
+    var iField = 0;
+    let pNew = RecoverTable(zName, iRoot & 0xFFFFFFFF);
+    let zInteger = textBytes("integer");
+    while (step(q) == SQLITE_ROW) {
+        let iPKF = columnInt(q, 5);
+        let zType = textColumn(q, 2);
+        let eHidden = columnInt(q, 6);
+        let i = pNew.aCol.len();
+        if (iPk == -1 && iPKF == 1 && strICmp(zInteger, zType) == 0) { iPk = i; }
+        if (iPKF > 1) { iPk = -2; }
+        let zCol = textColumn(q, 1);
+        let pCol = RecoverColumn(zCol, eHidden);
+        if (eHidden == RECOVER_EHIDDEN_VIRTUAL) {
+            pCol.iField = -1;
+        } else {
+            pCol.iField = iField;
+            iField += 1;
+        }
+        if (eHidden != RECOVER_EHIDDEN_VIRTUAL && eHidden != RECOVER_EHIDDEN_STORED) {
+            pCol.iBind = iBind;
+            iBind += 1;
+        }
+        pNew.aCol.push(pCol);
+    }
+    recoverFinalize(p, pStmt);
+    if (p.errCode != SQLITE_OK) { return; }
+    var aNew = [pNew];                       # (`[pNew] + p.aTbl` is never released: ask B19)
+    for (pOld in p.aTbl) { aNew.push(pOld); }
+    p.aTbl = aNew;
+
+    let pStmt2 = recoverPreparePrintf(p, p.dbOut, "PRAGMA index_xinfo(%Q)", args);
+    match (pStmt2) {
+        Some(q2) => {
+            while (step(q2) == SQLITE_ROW) {
+                let iCol = columnInt(q2, 1);
+                if (iCol >= 0 && iCol < pNew.aCol.len()) {
+                    let pCol = pNew.aCol[iCol];
+                    pCol.iField = columnInt(q2, 0);
+                }
+                pNew.bIntkey = false;
+                iPk = -2;
+            }
+        }
+        None => {}
+    }
+    recoverFinalize(p, pStmt2);
+
+    if (p.errCode == SQLITE_OK) {
+        if (iPk >= 0) {
+            let pCol = pNew.aCol[iPk];
+            pCol.bIPK = true;
+        } else if (pNew.bIntkey) {
+            pNew.iRowidBind = iBind;
+        }
+    }
+}
+
+# This function is called after recoverCacheSchema() has cached those parts of the input database schema that could be
+# recovered in temporary table "recovery.schema". This function creates in the output database copies of all parts of
+# that schema that must be created before the tables can be populated. Specifically, this means:
+#
+#     * all tables that are not VIRTUAL, and
+#     * UNIQUE indexes.
+#
+# If the recovery handle uses SQL callbacks, then callbacks containing the associated "CREATE TABLE" and "CREATE INDEX"
+# statements are made.
+#
+# Additionally, records are added to the sqlite_schema table of the output database for any VIRTUAL tables. The CREATE
+# VIRTUAL TABLE records are written directly to sqlite_schema, not actually executed. If the handle is in SQL callback
+# mode, then callbacks are invoked with equivalent SQL statements.
+# C: recoverWriteSchema1
+pub safe func recoverWriteSchema1(p: RecoverHandle): void {
+    let pSelect = recoverPrepareS(p, p.dbOut,
+        "WITH dbschema(rootpage, name, sql, tbl, isVirtual, isIndex) AS (" +
+        "  SELECT rootpage, name, sql, " +
+        "    type='table', " +
+        "    sql LIKE 'create virtual%'," +
+        "    (type='index' AND (sql LIKE '%unique%' OR ?1))" +
+        "  FROM recovery.schema" +
+        ")" +
+        "SELECT rootpage, tbl, isVirtual, name, sql" +
+        " FROM dbschema " +
+        "  WHERE tbl OR isIndex" +
+        "  ORDER BY tbl DESC, name=='sqlite_sequence' DESC");
+    let pTblname = recoverPrepareS(p, p.dbOut,
+        "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY rowid DESC LIMIT 1");
+    match (pSelect) {
+        Some(q) => {
+            bindInt64(q, 1, if (p.bSlowIndexes) { 1 } else { 0 });
+            while (step(q) == SQLITE_ROW) { recoverWriteEntry(p, q, pTblname); }
+        }
+        None => {}
+    }
+    recoverFinalize(p, pSelect);
+    recoverFinalize(p, pTblname);
+}
+
+# The statement for an entry of the schema: its own, or one that makes the entry of a virtual table.
+safe func entrySql(p: RecoverHandle, q: Vdbe, bVirtual: bool): Option[list[uint8]] {
+    if (!bVirtual) {
+        match (columnText(q, 4)) {
+            Some(z) => { return Some(z); }
+            None => { return None; }
+        }
+    }
+    let oName = columnText(q, 3);
+    let zName = textArg(oName);
+    let oSql = columnText(q, 4);
+    let zSql = textArg(oSql);
+    let args = [zName, zName, zSql];
+    let zNew = recoverMPrintf(p, "INSERT INTO sqlite_schema VALUES('table', %Q, %Q, 0, %Q)", args);
+    return Some(zNew);
+}
+
+# C: recoverWriteSchema1, the body of its loop
+safe func recoverWriteEntry(p: RecoverHandle, q: Vdbe, pTblname: Option[Vdbe]): void {
+    let iRoot = columnInt64(q, 0);
+    let bTable = columnInt(q, 1) != 0;
+    let bVirtual = columnInt(q, 2) != 0;
+    let oSql = entrySql(p, q, bVirtual);
+    let zSql = textOf(oSql);
+    let rc = recoverRunSql(p.dbOut, zSql);
+    if (rc == SQLITE_OK) {
+        recoverSqlCallbackN(p, oSql);
+        if (bTable && !bVirtual) {
+            match (pTblname) {
+                Some(q2) => {
+                    if (step(q2) == SQLITE_ROW) {
+                        let oTbl = columnText(q2, 0);
+                        match (oTbl) {
+                            Some(zTbl) => { recoverAddTable(p, zTbl, iRoot); }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+            recoverReset(p, pTblname);
+        }
+    } else if (rc != SQLITE_ERROR) {
+        recoverDbError(p, p.dbOut.unwrap());
+    }
+}
+
+# This function is called after the output database has been populated. It adds all recovered schema elements that were
+# not created in the output database by recoverWriteSchema1() - everything except for tables and UNIQUE indexes.
+# Specifically:
+#
+#     * views,
+#     * triggers,
+#     * non-UNIQUE indexes.
+#
+# If the recover handle is in SQL callback mode, then equivalent callbacks are issued to create the schema elements.
+# C: recoverWriteSchema2
+pub safe func recoverWriteSchema2(p: RecoverHandle): void {
+    let pSelect = recoverPrepareS(p, p.dbOut,
+        if (p.bSlowIndexes) {
+            "SELECT rootpage, sql FROM recovery.schema   WHERE type!='table' AND type!='index'"
+        } else {
+            "SELECT rootpage, sql FROM recovery.schema " +
+            "  WHERE type!='table' AND (type!='index' OR sql NOT LIKE '%unique%')"
+        });
+    match (pSelect) {
+        Some(q) => {
+            while (step(q) == SQLITE_ROW) {
+                let oSql = columnText(q, 1);
+                let zSql = textOf(oSql);
+                let rc = recoverRunSql(p.dbOut, zSql);
+                if (rc == SQLITE_OK) {
+                    recoverSqlCallbackN(p, oSql);
+                } else if (rc != SQLITE_ERROR) {
+                    recoverDbError(p, p.dbOut.unwrap());
+                }
+            }
+        }
+        None => {}
+    }
+    recoverFinalize(p, pSelect);
+}

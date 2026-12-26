@@ -49,6 +49,7 @@ Modules are `host.native` (`.lphc`), under `packages/sqlite/` (decision 0001). I
 | `ext/session/` | sqlite3session.c (decision 0020) | E28 |
 | `ext/fts3/` | fts3*.c but fts3_icu.c, and a generated table (`scripts/gen-fts3.py`; decision 0021) | E26 |
 | `ext/rbu/` | sqlite3rbu.c (decision 0022) | E29 |
+| `ext/recover/`, `ext/expert/` | dbdata.c, sqlite3recover.c, sqlite3expert.c, all in shell.c (decision 0023) | E30 |
 
 Types that refer to each other in a cycle go in one module, because Loup rejects cyclic imports: the AST
 (`Expr`, `Select`, `SrcList`, ...) is in `sqlite.compile.objects`, as sqliteInt.h holds it in C, and the
@@ -181,6 +182,9 @@ The native build counts references and does not look for circles, so what C free
 | `new(z: list[T]) { this.z = z[0 : z.len()]; }`: a constructor that slices its parameter | `this.z = z;`: lists are values |
 | `var d = p; .. d = f();`, where `p` is a parameter of the type `Option` of a list | A function that returns the `Option` |
 | `for (ch in s)` over a string: each character that is not ASCII | `s.byteLength()` and `s.byteAt(i)`; `textBytes` does |
+| `[x] + l`, a list of objects with one in front | `var l2 = [x]; for (y in l) { l2.push(y); }` |
+| `f(z, C())`: a new object as an argument, in a loop or in the tail of a function | `let o = C(); f(z, o);` |
+| `o.s = if (b) { s1 } else { s2 };` with strings: one reference too many | `var s = s2; if (b) { s = s1; } o.s = s;` |
 | `let z = match (o) { Some(x) => { x } None => { d } };` with a list: `z` dangles, a use after free (ask B23) | A function with `match` and two `return`s (`textOr` in `ext/rbu/rbuint`) |
 | `return z;`, where `z` is a local `Option` of a list, or a list that another path returns from a call | `match (f()) { Some(x) => { return Some(x); } None => { return None; } }`, or a plain list, empty for NULL |
 | `let z = g(); if (..) { return z; } return z + w;`: the copy that is not returned | One variable that is changed, and one `return` |

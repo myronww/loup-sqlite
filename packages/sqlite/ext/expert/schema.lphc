@@ -1,0 +1,416 @@
+@mode(host.native)
+
+# Port of sqlite3expert.c (SQLite 3.46.0), the database "dbv": a virtual table for each table of the user's database,
+# which notes the constraints that the query planner asks it about, and the triggers that the statements would run.
+
+from sqlite.api.connection import (ColumnMetadata, tableColumnMetadata);
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, cText, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab);
+from sqlite.compile.where import (vtabCollation);
+from sqlite.consts import (SQLITE_DELETE, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_GE,
+                           SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LT,
+                           SQLITE_INSERT, SQLITE_OK, SQLITE_ROW, SQLITE_UPDATE);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.expert.expertint import (ErrOut, Expert, IdxColumn, IdxConstraint, IdxScan, IdxTable, IdxWrite,
+                                         UNIQUE_TABLE_NAME, idxDatabaseError, idxExec, idxFinalize, idxPrepareS,
+                                         idxPrintfPrepareStmt, idxStep, idxText);
+from sqlite.ext.misc.common import (noDestroy);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbe import (finalize, step);
+from sqlite.vdbe.vdbeapi import (columnInt, columnText, columnValue, resultValue);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+# Take the quotes of an SQL literal away.
+# C: expertDequote
+func expertDequote(zIn: list[uint8]): list[uint8] {
+    var zRet: list[uint8] = [];
+    var iIn = 1;
+    while (iIn < zIn.len() - 1) {
+        if (zIn[iIn] == 0x27) { iIn += 1; }
+        zRet.push(zIn[iIn]);
+        iIn += 1;
+    }
+    return zRet;
+}
+
+# C: expertModule
+class ExpertModule implements VtabModule {
+    pub var pExpert: Expert;
+
+    pub new(pExpert: Expert) { this.pExpert = pExpert; }
+
+    # This function is the implementation of both the xConnect and xCreate methods of the virtual table.
+    #
+    #   azArg[0]   -> module name
+    #   azArg[1]   -> database name
+    #   azArg[2]   -> table name
+    #   azArg[3]   -> the declaration of the table, in quotes
+    # C: expertConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        if (azArg.len() != 4) {
+            let zErr = textBytes("internal error!");
+            pOut.zErr = Some(zErr);
+            return SQLITE_ERROR;
+        }
+        let zCreateTable = expertDequote(azArg[3]);
+        let rc = declareVtab(db, zCreateTable);
+        if (rc == SQLITE_OK) {
+            let aTable = this.pExpert.aTable;
+            pOut.pVtab = Some(newVtab(ExpertVtab(this.pExpert, aTable[aTable.len() - 1])));
+        }
+        return rc;
+    }
+
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# C: struct ExpertVtab
+class ExpertVtab : VtabBase {
+    pub var pTab: IdxTable;
+    pub var pExpert: Expert;
+
+    pub new(pExpert: Expert, pTab: IdxTable) {
+        super();
+        this.pExpert = pExpert;
+        this.pTab = pTab;
+    }
+
+    # C: expertBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdxInfo0: IndexInfo): int {
+        let pIdxInfo = pIdxInfo0;
+        var n = 0;
+        let opmask = SQLITE_INDEX_CONSTRAINT_EQ | SQLITE_INDEX_CONSTRAINT_GT | SQLITE_INDEX_CONSTRAINT_LT
+            | SQLITE_INDEX_CONSTRAINT_GE | SQLITE_INDEX_CONSTRAINT_LE;
+        let pScan = IdxScan(this.pTab);
+        this.pExpert.aScan.push(pScan);
+
+        # Add the constraints to the IdxScan object
+        for (i in 0..pIdxInfo.aConstraint.len()) {
+            let pCons = pIdxInfo.aConstraint[i];
+            if (pCons.usable && pCons.iColumn >= 0 && !this.pTab.aCol[pCons.iColumn].bPk && (pCons.op & opmask) != 0) {
+                let zColl = vtabCollation(pIdxInfo, i).unwrap();
+                let pNew = IdxConstraint(zColl, pCons.iColumn);
+                if (pCons.op == SQLITE_INDEX_CONSTRAINT_EQ) { pScan.aEq.push(pNew); } else { pScan.aRange.push(pNew); }
+                n += 1;
+                let pUsage = pIdxInfo.aConstraintUsage[i];
+                pUsage.argvIndex = n;
+            }
+        }
+
+        # Add the ORDER BY to the IdxScan object
+        for (pOrder in pIdxInfo.aOrderBy) {
+            if (pOrder.iColumn >= 0) {
+                let pNew = IdxConstraint(this.pTab.aCol[pOrder.iColumn].zColl, pOrder.iColumn);
+                pNew.bDesc = pOrder.desc;
+                pScan.aOrder.push(pNew);
+                n += 1;
+            }
+        }
+
+        pIdxInfo.estimatedCost = 1000000.0 / ((n + 1) as float);
+        return SQLITE_OK;
+    }
+
+    # C: expertUpdate
+    pub override safe modifier func update(pVtab: Sqlite3Vtab, nArg: int, apArg: list[MemCell], pRowid: IntOut): int {
+        return SQLITE_OK;
+    }
+
+    # C: expertOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, ExpertCsr(this)));
+        return SQLITE_OK;
+    }
+}
+
+# C: struct ExpertCsr
+class ExpertCsr implements VtabCursorMethods {
+    pub var pTable: ExpertVtab;
+    pub var pData: Option[Vdbe] = None;
+
+    pub new(pTable: ExpertVtab) { this.pTable = pTable; }
+
+    # C: expertClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        finalize(this.pData);
+        this.pData = None;
+        return SQLITE_OK;
+    }
+
+    # C: expertEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int { return if (this.pData == None) { 1 } else { 0 }; }
+
+    # C: expertNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        if (idxStep(this.pData) == SQLITE_ROW) { return SQLITE_OK; }
+        let rc = finalize(this.pData);
+        this.pData = None;
+        return rc;
+    }
+
+    # C: expertRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = 0;
+        return SQLITE_OK;
+    }
+
+    # C: expertColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        match (this.pData) {
+            Some(q) => { resultValue(ctx, columnValue(q, i)); }
+            None => {}
+        }
+        return SQLITE_OK;
+    }
+
+    # C: expertFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[MemCell]): int {
+        let rc = finalize(this.pData);
+        this.pData = None;
+        if (rc != SQLITE_OK) { return rc; }
+        let err = ErrOut();
+        let args = [PrintfArg.Text(this.pTable.pTab.zName)];
+        let r = idxPrintfPrepareStmt(this.pTable.pExpert.db, err, "SELECT * FROM main.%Q WHERE sample()", args);
+        if (r.0 != SQLITE_OK) {
+            let pVtab = pCur.pVtab;
+            let zErr = err.z;
+            pVtab.zErrMsg = zErr;
+            return r.0;
+        }
+        let pStmt = r.1;
+        this.pData = pStmt;
+        return this.next(pCur);
+    }
+}
+
+# C: idxRegisterVtab
+safe func idxRegisterVtab(p: Expert): int {
+    let m = newVtabModule(ExpertModule(p));
+    m.hasCreate = true;
+    m.hasDestroy = true;
+    m.hasUpdate = true;
+    return createModule(p.dbv.unwrap(), textBytes("expert"), Some(m), noDestroy, false);
+}
+
+# Make an IdxTable object for table zTab in the main database of connection db.
+# C: idxGetTableInfo
+safe func idxGetTableInfo(db: Sqlite3, zTab: list[uint8], pErr: ErrOut): (int, Option[IdxTable]) {
+    let args = [PrintfArg.Text(zTab)];
+    let r = idxPrintfPrepareStmt(db, pErr, "PRAGMA table_xinfo=%Q", args);
+    var rc = r.0;
+    if (rc != SQLITE_OK) { return (rc, None); }
+    let p1 = r.1;
+    let pNew = IdxTable(zTab);
+    var nPk = 0;
+    let zMain = textBytes("main");
+    let oMain = Some(zMain);
+    match (p1) {
+        Some(q) => {
+            while (rc == SQLITE_OK && step(q) == SQLITE_ROW) {
+                let oCol = columnText(q, 1);
+                if (oCol == None) {
+                    rc = SQLITE_ERROR;
+                    break;
+                }
+                let meta = ColumnMetadata();
+                rc = tableColumnMetadata(db, oMain, zTab, oCol, meta);
+                let zColl = collOf(meta);
+                let iPk = columnInt(q, 5);
+                if (iPk > 0) { nPk += 1; }
+                pNew.aCol.push(IdxColumn(oCol.unwrap(), zColl, iPk == 1));
+            }
+        }
+        None => {}
+    }
+    rc = idxFinalize(rc, p1);
+    if (rc != SQLITE_OK) { return (rc, None); }
+    if (nPk != 1) {
+        for (i in 0..pNew.aCol.len()) {
+            let pCol = pNew.aCol[i];
+            pCol.bPk = false;
+        }
+    }
+    return (rc, Some(pNew));
+}
+
+func collOf(meta: ColumnMetadata): list[uint8] {
+    match (meta.zCollSeq) {
+        Some(z) => { return z; }
+        None => { return textBytes("binary"); }
+    }
+}
+
+# The authorizer of dbv, which notes the writes.
+# C: idxAuthCallback
+pub safe func idxAuthCallback(p0: Expert, eOp: int, z3: Option[list[uint8]], zDb: Option[list[uint8]]): int {
+    let p = p0;
+    if (eOp != SQLITE_INSERT && eOp != SQLITE_UPDATE && eOp != SQLITE_DELETE) { return SQLITE_OK; }
+    if (zDb == None || z3 == None || strICmp(zDb.unwrap(), textBytes("main")) != 0) { return SQLITE_OK; }
+    let zTab = z3.unwrap();
+    var i = p.aTable.len() - 1;
+    while (i >= 0 && strICmp(zTab, p.aTable[i].zName) != 0) { i -= 1; }
+    if (i < 0) { return SQLITE_OK; }
+    let pTab = p.aTable[i];
+    for (k in 0..p.aWrite.len()) {
+        let pWrite = p.aWrite[k];
+        if (pWrite.eOp == eOp && pWrite.pTab.zName == pTab.zName) { return SQLITE_OK; }
+    }
+    p.aWrite.push(IdxWrite(pTab, eOp));
+    return SQLITE_OK;
+}
+
+# The statement that does pWrite on the table UNIQUE_TABLE_NAME.
+# C: a block of idxProcessOneTrigger
+safe func writeStatement(pWrite: IdxWrite): list[uint8] {
+    let pTab = pWrite.pTab;
+    var zWrite: list[uint8] = [];
+    if (pWrite.eOp == SQLITE_INSERT) {
+        zWrite = textBytes("INSERT INTO '" + UNIQUE_TABLE_NAME + "' VALUES(");
+        for (i in 0..pTab.aCol.len()) { zWrite = zWrite + textBytes(if (i == 0) { "?" } else { ", ?" }); }
+        zWrite = zWrite + textBytes(")");
+    } else if (pWrite.eOp == SQLITE_UPDATE) {
+        zWrite = textBytes("UPDATE '" + UNIQUE_TABLE_NAME + "' SET ");
+        for (i in 0..pTab.aCol.len()) {
+            let args = [PrintfArg.Text(textBytes(if (i == 0) { "" } else { ", " })),
+                        PrintfArg.Text(pTab.aCol[i].zName)];
+            zWrite = zWrite + idxText("%s%Q=?", args);
+        }
+    } else {
+        zWrite = textBytes("DELETE FROM '" + UNIQUE_TABLE_NAME + "'");
+    }
+    return zWrite;
+}
+
+# Compile the triggers that a write runs, against dbv.
+# C: idxProcessOneTrigger
+safe func idxProcessOneTrigger(p: Expert, pWrite: IdxWrite, pErr: ErrOut): int {
+    let zTab = pWrite.pTab.zName;
+    let dbv = p.dbv.unwrap();
+
+    # Create the table and its triggers in the temp schema
+    let args = [PrintfArg.Text(zTab)];
+    let r = idxPrintfPrepareStmt(p.db, pErr,
+        "SELECT 'CREATE TEMP' || substr(sql, 7) FROM sqlite_schema " +
+        "WHERE tbl_name = %Q AND type IN ('table', 'trigger') " +
+        "ORDER BY type;", args);
+    var rc = r.0;
+    let pSelect = r.1;
+    while (rc == SQLITE_OK && idxStep(pSelect) == SQLITE_ROW) {
+        let oCreate = columnText(pSelect.unwrap(), 0);
+        match (oCreate) {
+            Some(zCreate) => { rc = idxExec(dbv, zCreate, pErr); }
+            None => {}
+        }
+    }
+    rc = idxFinalize(rc, pSelect);
+
+    # Rename the table in the temp schema to UNIQUE_TABLE_NAME
+    if (rc == SQLITE_OK) {
+        let zAlter = idxText("ALTER TABLE temp.%Q RENAME TO '" + UNIQUE_TABLE_NAME + "'", args);
+        rc = idxExec(dbv, zAlter, pErr);
+    }
+    if (rc == SQLITE_OK) {
+        let zWrite = writeStatement(pWrite);
+        let pOut = PrepareOut();
+        rc = prepareV2(dbv, fromList(zWrite), 0, -1, pOut);
+        rc = idxFinalize(rc, pOut.pStmt);
+        if (rc != SQLITE_OK) { idxDatabaseError(dbv, pErr); }
+    }
+    if (rc == SQLITE_OK) {
+        let zDrop = textBytes("DROP TABLE " + UNIQUE_TABLE_NAME);
+        rc = idxExec(dbv, zDrop, pErr);
+    }
+    return rc;
+}
+
+# Do so for all writes, and for those that this finds.
+# C: idxProcessTriggers
+pub safe func idxProcessTriggers(p: Expert, pErr: ErrOut): int {
+    var rc = SQLITE_OK;
+    var nDone = 0;
+    while (rc == SQLITE_OK && nDone < p.aWrite.len()) {
+        let nWrite = p.aWrite.len();
+        var i = nWrite - 1;
+        while (rc == SQLITE_OK && i >= nDone) {
+            rc = idxProcessOneTrigger(p, p.aWrite[i], pErr);
+            i -= 1;
+        }
+        nDone = nWrite;
+    }
+    return rc;
+}
+
+# For each table in the main db schema:
+#
+#   1) Add an entry to the p->aTable list, and
+#   2) Create the equivalent virtual table in dbv.
+# C: idxCreateVtabSchema
+pub safe func idxCreateVtabSchema(p: Expert, pErr: ErrOut): int {
+    idxRegisterVtab(p);
+    let dbv = p.dbv.unwrap();
+    let r = idxPrepareS(p.db, pErr,
+        "SELECT type, name, sql, 1 FROM sqlite_schema " +
+        "WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%%' " +
+        " UNION ALL " +
+        "SELECT type, name, sql, 2 FROM sqlite_schema " +
+        "WHERE type = 'trigger'" +
+        "  AND tbl_name IN(SELECT name FROM sqlite_schema WHERE type = 'view') " +
+        "ORDER BY 4, 1");
+    var rc = r.0;
+    let pSchema = r.1;
+    while (rc == SQLITE_OK && idxStep(pSchema) == SQLITE_ROW) {
+        let q = pSchema.unwrap();
+        let oType = columnText(q, 0);
+        let oName = columnText(q, 1);
+        let oSql = columnText(q, 2);
+        if (oType != None && oName != None) {
+            let zType = oType.unwrap();
+            if (zType[0] == 0x76 || zType[1] == 0x72) {      # view, trigger
+                match (oSql) {
+                    Some(zSql) => { rc = idxExec(dbv, zSql, pErr); }
+                    None => {}
+                }
+            } else {
+                rc = idxCreateVtab(p, dbv, oName.unwrap(), pErr);
+            }
+        }
+    }
+    return idxFinalize(rc, pSchema);
+}
+
+# C: a block of idxCreateVtabSchema
+safe func idxCreateVtab(p0: Expert, dbv: Sqlite3, zName: list[uint8], pErr: ErrOut): int {
+    let p = p0;
+    let r = idxGetTableInfo(p.db, zName, pErr);
+    if (r.0 != SQLITE_OK) { return r.0; }
+    let pTab = r.1.unwrap();
+    p.aTable.push(pTab);
+
+    # The statement the vtab will pass to sqlite3_declare_vtab()
+    var zInner = textBytes("CREATE TABLE x(");
+    for (i in 0..pTab.aCol.len()) {
+        let args = [PrintfArg.Text(textBytes(if (i == 0) { "" } else { ", " })), PrintfArg.Text(pTab.aCol[i].zName),
+                    PrintfArg.Text(pTab.aCol[i].zColl)];
+        zInner = zInner + idxText("%s%Q COLLATE %s", args);
+    }
+    zInner = zInner + textBytes(")");
+
+    # The CVT statement to create the vtab
+    let args2 = [PrintfArg.Text(zName), PrintfArg.Text(zInner)];
+    let zOuter = idxText("CREATE VIRTUAL TABLE %Q USING expert(%Q)", args2);
+    return idxExec(dbv, zOuter, pErr);
+}

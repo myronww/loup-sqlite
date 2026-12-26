@@ -71,6 +71,16 @@ UPDATE p SET b=b+1 WHERE a=3; INSERT INTO lg VALUES(1); DELETE FROM p WHERE a=5;
 UPDATE p SET b=b+1 WHERE a=3;
 .session s isempty
 .session s close""",
+    "recover": ".recover",
+    "recover-options": ".recover --ignore-freelist --no-rowids --lost-and-found x\n.recover -x\n.recover --recovery-db /nodir/x",
+    "expert": """.expert -verbose
+SELECT * FROM p WHERE c='c1' AND b>2 ORDER BY a DESC; UPDATE p SET c=1 WHERE c=2;
+.expert
+SELECT nosuch FROM p;
+.expert -sample 200
+.expert
+.expert""",
+    "expert-sample": ".expert -sample 100\nSELECT * FROM p WHERE c='c1' OR b=2;\n.expert -sample 50\nSELECT * FROM p WHERE c=1;",
     "analyze": "ANALYZE p;",
     "index": "CREATE UNIQUE INDEX pc ON p(c, b); DROP INDEX pc;",
     "table-key": "CREATE TABLE q(a, b UNIQUE, PRIMARY KEY(a, b)) WITHOUT ROWID; DROP TABLE q;",
@@ -110,7 +120,7 @@ INSERT INTO f3(f3) VALUES('nosuch'); SELECT matchinfo(f3, 'q') FROM f3 WHERE f3 
 # Each of these takes longer, and lost thousands of bytes each time.
 COUNT = {"alter": 500, "open": 500, "vacuum": 500, "fts-create": 1500, "fts3-create": 1500,
          "fts3-commands": 1000, "shell-schema": 500, "shell-sha3sum": 500, "shell-dbinfo": 500, "analyze": 1000, "integrity": 1000,
-         "table-key": 1000, "rtree-create": 1000}
+         "table-key": 1000, "rtree-create": 1000, "recover": 150, "recover-options": 150, "expert": 150, "expert-sample": 150}
 
 
 def memory(shell: str, sql: str, n: int) -> int:

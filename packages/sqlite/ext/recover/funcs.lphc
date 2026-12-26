@@ -1,0 +1,206 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), the SQL functions of the output database.
+
+from sqlite.api.extend import (FunctionImpl, createFunction);
+from sqlite.consts import (SQLITE_OK, SQLITE_ROW, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (blobBytes);
+from sqlite.ext.recover.recoverint import (RecoverHandle, recoverBitmapQuery, recoverPageCount, recoverPreparePrintf,
+                                           recoverReset);
+from sqlite.util.bytes import (compare, fromList, get4, textBytes);
+from sqlite.util.printf import (PrintfArg, snprintf);
+from sqlite.vdbe.vdbe import (step);
+from sqlite.vdbe.vdbeapi import (bindInt64, columnValue, resultBlob, resultError, resultErrorCode, resultInt,
+                                 resultInt64, resultText, resultValue, valueInt, valueInt64, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context);
+from sqlite.vdbe.vdbemem import (MemCell, xdelTransient);
+
+# Implementation of SQL scalar function "read_i32". The first argument to this function must be a blob. The second a
+# non-negative integer. This function reads and returns a 32-bit big-endian integer from byte offset (4*<arg2>) of the
+# blob.
+#
+#     SELECT read_i32(<blob>, <idx>)
+# C: recoverReadI32
+safe func readI32(p: RecoverHandle, pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let aBlob = blobBytes(argv[0]);
+    let iInt = valueInt(argv[1]) & 0xFFFF;
+    if ((iInt + 1) * 4 <= aBlob.len()) { resultInt64(pCtx, get4(fromList(aBlob), iInt * 4)); }
+}
+
+# Implementation of SQL scalar function "page_is_used". This function is used as part of the procedure for locating
+# orphan rows for the lost-and-found table, and it depends on those routines having populated the laf.pUsed variable.
+#
+# The only argument to this function is a page-number. It returns true if the page has already been used somehow during
+# data recovery, or false otherwise.
+#
+#     SELECT page_is_used(<pgno>);
+# C: recoverPageIsUsed
+safe func pageIsUsed(p: RecoverHandle, pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let pgno = valueInt64(argv[0]);
+    resultInt(pCtx, if (recoverBitmapQuery(p.laf.pUsed, pgno)) { 1 } else { 0 });
+}
+
+# The implementation of a user-defined SQL function invoked by the sqlite_dbdata and sqlite_dbptr virtual table modules
+# to access pages of the database being recovered.
+#
+# This function always takes a single integer argument. If the argument is zero, then the value returned is the number
+# of pages in the db being recovered. If the argument is greater than zero, it is a page number. The value returned in
+# this case is an SQL blob containing the data for the identified page of the db being recovered. e.g.
+#
+#     SELECT getpage(0);       -- return number of pages in db
+#     SELECT getpage(4);       -- return page 4 of db as a blob of data
+# C: recoverGetPage
+safe func getPage(p0: RecoverHandle, pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let p = p0;
+    let pgno = valueInt64(argv[0]);
+    if (pgno == 0) {
+        resultInt64(pCtx, recoverPageCount(p));
+        return;
+    }
+    if (p.pGetPage == None) {
+        let args = [PrintfArg.Text(p.zDb)];
+        let pNew = recoverPreparePrintf(p, Some(p.dbIn), "SELECT data FROM sqlite_dbpage(%Q) WHERE pgno=?", args);
+        p.pGetPage = pNew;
+    }
+    let oStmt = p.pGetPage;
+    if (p.errCode == SQLITE_OK) {
+        match (oStmt) {
+            Some(pStmt) => {
+                bindInt64(pStmt, 1, pgno);
+                if (step(pStmt) == SQLITE_ROW) {
+                    let aData = blobBytes(columnValue(pStmt, 0));
+                    var pPg = fromList(aData);
+                    let nPg = aData.len();
+                    if (pgno == 1 && nPg == p.pgsz) {
+                        match (p.pPage1Cache) {
+                            Some(pCache) => {
+                                if (compare(pCache, 0, pPg, 0, nPg) == 0) {
+                                    let pDisk = p.pPage1Disk.unwrap();
+                                    pPg = pDisk;
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    resultBlob(pCtx, Some(pPg), 0, nPg - p.nReserve, xdelTransient());
+                }
+                recoverReset(p, oStmt);
+            }
+            None => {}
+        }
+    }
+
+    if (p.errCode != SQLITE_OK) {
+        match (p.zErrMsg) {
+            Some(zErr) => { resultError(pCtx, Some(fromList(zErr)), 0, zErr.len()); }
+            None => {}
+        }
+        resultErrorCode(pCtx, p.errCode);
+    }
+}
+
+# True if zPart is somewhere in z.
+# C: strstr
+func contains(z: list[uint8], zPart: list[uint8]): bool {
+    let n = zPart.len();
+    for (i in 0..z.len() - n + 1) {
+        if (z[i] == zPart[0]) {
+            var j = 1;
+            while (j < n && z[i + j] == zPart[j]) { j += 1; }
+            if (j == n) { return true; }
+        }
+    }
+    return false;
+}
+
+# Find a string that is not found anywhere in z[].
+#
+# Try to use zA and zB first.  If both of those are already found in z[] then make up some string.
+# C: recoverUnusedString
+safe func unusedString(z: list[uint8], zA: string, zB: string): list[uint8] {
+    if (!contains(z, textBytes(zA))) { return textBytes(zA); }
+    if (!contains(z, textBytes(zB))) { return textBytes(zB); }
+    var i = 0;
+    while (true) {
+        let args = [PrintfArg.Text(textBytes(zA)), PrintfArg.Int(i)];
+        let zBuf = snprintf(20, "(%s%u)", args);
+        i += 1;
+        if (!contains(z, zBuf)) { return zBuf; }
+    }
+}
+
+# True if z has the byte c.
+func hasByte(z: list[uint8], c: int): bool {
+    for (b in z) { if (b as int == c) { return true; } }
+    return false;
+}
+
+# Implementation of scalar SQL function "escape_crnl".  The argument passed to this function is the output of built-in
+# function quote(). If the first character of the input is "'", indicating that the value passed to quote() was a text
+# value, then this function searches the input for "\n" and "\r" characters and adds a wrapper similar to the following:
+#
+#   replace(replace(<input>, '\n', char(10), '\r', char(13));
+#
+# Or, if the first character of the input is not "'", then a copy of the input is returned.
+# C: recoverEscapeCrnl
+safe func escapeCrnl(p: RecoverHandle, pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+    let oText = valueTextBytes(argv[0]);
+    match (oText) {
+        Some(z) => {
+            if (z.len() > 0 && z[0] == 0x27) {
+                let bNL = hasByte(z, 10);
+                let bCR = hasByte(z, 13);
+                if (bNL || bCR) {
+                    let zOut = escaped(z, bNL, bCR);
+                    resultText(pCtx, Some(fromList(zOut)), 0, zOut.len(), xdelTransient());
+                    return;
+                }
+            }
+        }
+        None => {}
+    }
+    resultValue(pCtx, argv[0]);
+}
+
+# C: recoverEscapeCrnl, the block for a text with one of the two
+safe func escaped(z: list[uint8], bNL: bool, bCR: bool): list[uint8] {
+    let zNL = if (bNL) { unusedString(z, "\\n", "\\012") } else { textBytes("") };
+    let zCR = if (bCR) { unusedString(z, "\\r", "\\015") } else { textBytes("") };
+    var zOut = textBytes(if (bNL && bCR) { "replace(replace(" } else { "replace(" });
+    for (b in z) {
+        if (b as int == 10) {
+            for (c in zNL) { zOut.push(c); }
+        } else if (b as int == 13) {
+            for (c in zCR) { zOut.push(c); }
+        } else {
+            zOut.push(b);
+        }
+    }
+    if (bNL) { zOut = zOut + textBytes(",'") + zNL + textBytes("', char(10))"); }
+    if (bCR) { zOut = zOut + textBytes(",'") + zCR + textBytes("', char(13))"); }
+    return zOut;
+}
+
+# Adds an SQL function that is given the handle.
+# C: sqlite3_create_function(db, zName, nArg, SQLITE_UTF8, (void*)p, xFunc, 0, 0)
+safe func recoverFunction(p0: RecoverHandle, db: Sqlite3, zName: string, nArg: int,
+                          xFunc: fn(RecoverHandle, Sqlite3Context, int, list[MemCell]): void): void {
+    let p = p0;
+    if (p.errCode != SQLITE_OK) { return; }
+    let f = FunctionImpl();
+    f.setFunc(func(pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+        let a = argv;
+        xFunc(p, pCtx, argc, a);
+    });
+    p.errCode = createFunction(db, textBytes(zName), nArg, SQLITE_UTF8, f);
+}
+
+# Register the custom user-functions with the output handle.
+# C: recoverOpenOutput, aFunc[]
+pub safe func recoverFunctions(p: RecoverHandle, db: Sqlite3): void {
+    recoverFunction(p, db, "getpage", 1, getPage);
+    recoverFunction(p, db, "page_is_used", 1, pageIsUsed);
+    recoverFunction(p, db, "read_i32", 2, readI32);
+    recoverFunction(p, db, "escape_crnl", 1, escapeCrnl);
+}

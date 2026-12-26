@@ -1,0 +1,295 @@
+@mode(host.native)
+
+# Port of sqlite3expert.c (SQLite 3.46.0), the table sqlite_stat1 of the database "dbm", which is made out of the rows
+# of the user's database or of a sample of them.
+
+from sqlite.api.extend import (FunctionImpl, createFunction);
+from sqlite.consts import (SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_OK, SQLITE_ROW, SQLITE_TEXT, SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.expert.expertint import (ErrOut, Expert, UNIQUE_TABLE_NAME, idxExec, idxExecS, idxFinalize,
+                                         idxPrepareS, idxPrepareStmt, idxStep, idxText, columnBytes);
+from sqlite.ext.misc.common import (blobBytes);
+from sqlite.util.bytes import (fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, textArg);
+from sqlite.util.random import (randomness);
+from sqlite.vdbe.vdbe import (reset);
+from sqlite.vdbe.vdbeapi import (bindText, columnInt, columnInt64, columnText, resultBlob, resultDouble, resultInt,
+                                 resultInt64, resultText, valueDouble, valueInt, valueInt64, valueTextBytes);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, valueType, xdelTransient);
+
+# C: struct IdxSampleCtx
+class IdxSampleCtx {
+    pub var iTarget: int = 0;
+    pub var target: float = 0.0;             # Target nRet/nRow value
+    pub var nRow: float = 0.0;               # Number of rows seen
+    pub var nRet: float = 0.0;               # Number of rows returned
+
+    pub new() {}
+}
+
+# C: idxSampleFunc
+safe func idxSampleFunc(p0: IdxSampleCtx, pCtx: Sqlite3Context): void {
+    let p = p0;
+    var bRet = true;
+    if (p.nRow != 0.0) {
+        bRet = p.nRet / p.nRow <= p.target;
+        if (!bRet) {
+            let rnd = randomness(2);
+            bRet = ((rnd[0] as int) | (rnd[1] as int) << 8) % 100 <= p.iTarget;
+        }
+    }
+    resultInt(pCtx, if (bRet) { 1 } else { 0 });
+    p.nRow += 1.0;
+    if (bRet) { p.nRet += 1.0; }
+}
+
+# C: struct IdxRemSlot
+class IdxRemSlot {
+    pub var eType: int = 0;                  # SQLITE_NULL, INTEGER, REAL, TEXT, BLOB
+    pub var iVal: int = 0;                   # SQLITE_INTEGER value
+    pub var rVal: float = 0.0;               # SQLITE_FLOAT value
+    pub var bAlloc: bool = false;            # True once there was a text or blob that is not empty (C: z!=0)
+    pub var z: list[uint8] = [];             # SQLITE_TEXT/BLOB value
+
+    pub new() {}
+}
+
+# C: struct IdxRemCtx
+class IdxRemCtx {
+    pub var aSlot: list[IdxRemSlot] = [];
+
+    pub new(nSlot: int) { for (i in 0..nSlot) { this.aSlot.push(IdxRemSlot()); } }
+}
+
+safe func textOrEmpty(pVal: MemCell): list[uint8] {
+    match (valueTextBytes(pVal)) {
+        Some(z) => { return z; }
+        None => { return []; }
+    }
+}
+
+# Implementation of scalar function rem(): remembers its second argument in the slot that the first one names, and
+# returns what was there.
+# C: idxRemFunc
+safe func idxRemFunc(p: IdxRemCtx, pCtx: Sqlite3Context, argv: list[MemCell]): void {
+    let iSlot = valueInt(argv[0]);
+    if (iSlot < 0 || iSlot >= p.aSlot.len()) { return; }   # the function stays in the user's database, after the slots
+    let pSlot = p.aSlot[iSlot];
+    if (pSlot.eType == SQLITE_INTEGER) {
+        resultInt64(pCtx, pSlot.iVal);
+    } else if (pSlot.eType == SQLITE_FLOAT) {
+        resultDouble(pCtx, pSlot.rVal);
+    } else if (pSlot.bAlloc) {
+        # (An empty value that has never been anything else has no buffer in C, and comes back as NULL.)
+        if (pSlot.eType == SQLITE_BLOB) {
+            resultBlob(pCtx, Some(fromList(pSlot.z)), 0, pSlot.z.len(), xdelTransient());
+        } else if (pSlot.eType == SQLITE_TEXT) {
+            resultText(pCtx, Some(fromList(pSlot.z)), 0, pSlot.z.len(), xdelTransient());
+        }
+    }
+
+    pSlot.eType = valueType(argv[1]);
+    if (pSlot.eType == SQLITE_INTEGER) {
+        pSlot.iVal = valueInt64(argv[1]);
+    } else if (pSlot.eType == SQLITE_FLOAT) {
+        pSlot.rVal = valueDouble(argv[1]);
+    } else if (pSlot.eType == SQLITE_BLOB || pSlot.eType == SQLITE_TEXT) {
+        let z = if (pSlot.eType == SQLITE_BLOB) { blobBytes(argv[1]) } else { textOrEmpty(argv[1]) };
+        if (z.len() > 0) { pSlot.bAlloc = true; }
+        pSlot.z = z;
+    }
+}
+
+# One more than the greatest number of columns of an index.
+# C: idxLargestIndex
+safe func idxLargestIndex(db: Sqlite3, pErr: ErrOut): (int, int) {
+    let r = idxPrepareS(db, pErr,
+        "SELECT max(i.seqno) FROM " +
+        "  sqlite_schema AS s, " +
+        "  pragma_index_list(s.name) AS l, " +
+        "  pragma_index_info(l.name) AS i " +
+        "WHERE s.type = 'table'");
+    let pMax = r.1;
+    var nMax = 0;
+    if (r.0 == SQLITE_OK && idxStep(pMax) == SQLITE_ROW) { nMax = columnInt(pMax.unwrap(), 0) + 1; }
+    return (idxFinalize(r.0, pMax), nMax);
+}
+
+# The query whose rows tell which columns of the index have another value than in the row before: 0 or 1 for each. The
+# second result is how many columns there are.
+# C: a block of idxPopulateOneStat1
+safe func statQuery(p: Expert, pIndexXInfo: Option[Vdbe], zTab: list[uint8], zIdx: list[uint8]): (list[uint8], int) {
+    let q = pIndexXInfo.unwrap();
+    var zCols: list[uint8] = [];
+    var zOrder: list[uint8] = [];
+    var nCol = 0;
+    bindText(q, 1, zIdx);
+    while (idxStep(pIndexXInfo) == SQLITE_ROW) {
+        let zSep = textBytes(if (nCol == 0) { "" } else { ", " });
+        let zComma = PrintfArg.Text(zSep);
+        let oName = columnText(q, 0);
+        let zName = textArg(oName);
+        let oColl = columnText(q, 1);
+        let zColl = textArg(oColl);
+        let args = [zComma, zName, PrintfArg.Int(nCol), zName, zColl];
+        zCols = zCols + idxText("%sx.%Q IS rem(%d, x.%Q) COLLATE %s", args);
+        nCol += 1;
+        let args2 = [zComma, PrintfArg.Int(nCol)];
+        zOrder = zOrder + idxText("%s%d", args2);
+    }
+    reset(pIndexXInfo);
+    if (p.iSample == 100) {
+        let args3 = [PrintfArg.Text(zCols), PrintfArg.Text(zTab), PrintfArg.Text(zOrder)];
+        let zQuery = idxText("SELECT %s FROM %Q x ORDER BY %s", args3);
+        return (zQuery, nCol);
+    }
+    let args4 = [PrintfArg.Text(zCols), PrintfArg.Text(zOrder)];
+    let zQuery = idxText("SELECT %s FROM temp." + UNIQUE_TABLE_NAME + " x ORDER BY %s", args4);
+    return (zQuery, nCol);
+}
+
+# C: p->iSample==100 ? p->db : p->dbv
+func remDb(p: Expert): Sqlite3 { return if (p.iSample == 100) { p.db } else { p.dbv.unwrap() }; }
+
+# C: idxPopulateOneStat1
+safe func idxPopulateOneStat1(p: Expert, pIndexXInfo: Option[Vdbe], pWriteStat: Option[Vdbe], zTab: list[uint8],
+                              zIdx: list[uint8], pErr: ErrOut): int {
+    # Formulate the query text
+    let q = statQuery(p, pIndexXInfo, zTab, zIdx);
+    let nCol = q.1;
+    let r = idxPrepareStmt(remDb(p), pErr, q.0);
+    var rc = r.0;
+    let pQuery = r.1;
+    if (rc == SQLITE_OK && idxStep(pQuery) == SQLITE_ROW) {
+        var aStat: list[int] = [];
+        for (i in 0..nCol + 1) { aStat.push(1); }
+        while (idxStep(pQuery) == SQLITE_ROW) {
+            aStat[0] = aStat[0] + 1;
+            var i = 0;
+            while (i < nCol && columnInt(pQuery.unwrap(), i) != 0) { i += 1; }
+            while (i < nCol) {
+                aStat[i + 1] = aStat[i + 1] + 1;
+                i += 1;
+            }
+        }
+        let s0 = aStat[0];
+        var sStat = str(s0);
+        for (i in 1..nCol + 1) { sStat += " " + str((s0 + aStat[i] // 2) // aStat[i]); }
+        let zStat = textBytes(sStat);
+
+        let w = pWriteStat.unwrap();
+        bindText(w, 1, zTab);
+        bindText(w, 2, zIdx);
+        bindText(w, 3, zStat);
+        idxStep(pWriteStat);
+        rc = reset(pWriteStat);
+
+        match (p.hIdx.find(zIdx)) {
+            Some(pEntry0) => {
+                let pEntry = pEntry0;
+                pEntry.zVal2 = Some(zStat);
+            }
+            None => {}
+        }
+    }
+    return idxFinalize(rc, pQuery);
+}
+
+# C: idxBuildSampleTable
+safe func idxBuildSampleTable(p: Expert, zTab: list[uint8]): int {
+    let dbv = p.dbv.unwrap();
+    let rc = idxExecS(dbv, "DROP TABLE IF EXISTS temp." + UNIQUE_TABLE_NAME);
+    if (rc != SQLITE_OK) { return rc; }
+    let args = [PrintfArg.Text(zTab)];
+    let zSql = idxText("CREATE TABLE temp." + UNIQUE_TABLE_NAME + " AS SELECT * FROM %Q", args);
+    let noErr = ErrOut();
+    return idxExec(dbv, zSql, noErr);
+}
+
+# Register rem() and sample().
+# C: a block of idxPopulateStat1
+safe func registerFunctions(p: Expert, nMax: int, sample: IdxSampleCtx): int {
+    let remctx = IdxRemCtx(nMax + 1);
+    let f = FunctionImpl();
+    f.setFunc(func(pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {
+        let a = argv;
+        safe { idxRemFunc(remctx, pCtx, a); }
+    });
+    let rc = createFunction(remDb(p), textBytes("rem"), 2, SQLITE_UTF8, f);
+    if (rc != SQLITE_OK) { return rc; }
+    let f2 = FunctionImpl();
+    f2.setFunc(func(pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void { safe { idxSampleFunc(sample,
+                                                                                                       pCtx); } });
+    return createFunction(p.db, textBytes("sample"), 0, SQLITE_UTF8, f2);
+}
+
+# This function is called as part of expertAnalyze(). Candidate indexes have already been created in database
+# Expert.dbm, this function populates sqlite_stat1 table in the same database.
+# C: idxPopulateStat1
+pub safe func idxPopulateStat1(p: Expert, pErr: ErrOut): int {
+    # If iSample==0, no sqlite_stat1 data is required.
+    if (p.iSample == 0) { return SQLITE_OK; }
+    let dbm = p.dbm.unwrap();
+    let r = idxLargestIndex(dbm, pErr);
+    if (r.1 <= 0 || r.0 != SQLITE_OK) { return r.0; }
+
+    let noStmt: Option[Vdbe] = None;
+    var pAllIndex = noStmt;
+    var pIndexXInfo = noStmt;
+    var pWrite = noStmt;
+    let sample = IdxSampleCtx();
+    var rc = idxExecS(dbm, "ANALYZE; PRAGMA writable_schema=1");
+    if (rc == SQLITE_OK) { rc = registerFunctions(p, r.1, sample); }
+    if (rc == SQLITE_OK) {
+        let r1 = idxPrepareS(dbm, pErr,
+            "SELECT s.rowid, s.name, l.name FROM " +
+            "  sqlite_schema AS s, " +
+            "  pragma_index_list(s.name) AS l " +
+            "WHERE s.type = 'table'");
+        rc = r1.0;
+        pAllIndex = r1.1;
+    }
+    if (rc == SQLITE_OK) {
+        let r2 = idxPrepareS(dbm, pErr, "SELECT name, coll FROM pragma_index_xinfo(?) WHERE key");
+        rc = r2.0;
+        pIndexXInfo = r2.1;
+    }
+    if (rc == SQLITE_OK) {
+        let r3 = idxPrepareS(dbm, pErr, "INSERT INTO sqlite_stat1 VALUES(?, ?, ?)");
+        rc = r3.0;
+        pWrite = r3.1;
+    }
+
+    var iPrev = -100000;
+    while (rc == SQLITE_OK && idxStep(pAllIndex) == SQLITE_ROW) {
+        let q = pAllIndex.unwrap();
+        let iRowid = columnInt64(q, 0);
+        let oTab = columnText(q, 1);
+        let oIdx = columnText(q, 2);
+        if (oTab != None && oIdx != None) {
+            let zTab = columnBytes(q, 1);
+            let zIdx = columnBytes(q, 2);
+            if (p.iSample < 100 && iPrev != iRowid) {
+                sample.target = (p.iSample as float) / 100.0;
+                sample.iTarget = p.iSample;
+                sample.nRow = 0.0;
+                sample.nRet = 0.0;
+                rc = idxBuildSampleTable(p, zTab);
+                if (rc != SQLITE_OK) { break; }
+            }
+            rc = idxPopulateOneStat1(p, pIndexXInfo, pWrite, zTab, zIdx, pErr);
+            iPrev = iRowid;
+        }
+    }
+    if (rc == SQLITE_OK && p.iSample < 100) {
+        rc = idxExecS(p.dbv.unwrap(), "DROP TABLE IF EXISTS temp." + UNIQUE_TABLE_NAME);
+    }
+
+    rc = idxFinalize(rc, pAllIndex);
+    rc = idxFinalize(rc, pIndexXInfo);
+    rc = idxFinalize(rc, pWrite);
+    if (rc == SQLITE_OK) { rc = idxExecS(dbm, "ANALYZE sqlite_schema"); }
+    idxExecS(p.db, "DROP TABLE IF EXISTS temp." + UNIQUE_TABLE_NAME);
+    return rc;
+}

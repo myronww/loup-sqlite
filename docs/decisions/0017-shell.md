@@ -32,7 +32,6 @@ the port's system calls are its own already (decision 0013).
 
 - `scripts/shell-tests.py` runs the cases of `apps/sqlite3/tests` and compares standard output, standard error and exit
   code with what the C shell printed. `--bless` writes those answers with `oracle/build/sqlite3`.
-- `.expert` and `.recover` need ext/expert and ext/recover, which are not ported; `.archive` needs zlib, which the
-  oracle's build does not have either. They are unknown commands, as in a C shell without them, but `.help` lists the
-  first two. `.session` came with E28. `-memtrace` and `-pcachetrace` are accepted and do nothing.
+- `.archive` needs zlib, which the oracle's build does not have either: it is an unknown command, as in a C shell
+  without it. `.session` came with E28, `.expert` and `.recover` with decision 0023. `-memtrace` and `-pcachetrace` are accepted and do nothing.
 - There is no line editing, as in a C shell built without readline.

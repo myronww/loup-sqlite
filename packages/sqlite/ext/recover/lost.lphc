@@ -1,0 +1,354 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), the states RECOVER_STATE_LOSTANDFOUND[123]: the rows on pages that belong to
+# no table of the schema.
+
+from sqlite.consts import (SQLITE_DONE, SQLITE_ERROR, SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW);
+from sqlite.ext.recover.recoverint import (RecoverBitmap, RecoverHandle, recoverBindValue, recoverBitmapQuery,
+                                           recoverBitmapSet, recoverError, recoverExec, recoverFinalize,
+                                           recoverFreeValues, recoverMPrintf, recoverPageCount, recoverPrepareS,
+                                           recoverPreparePrintf, recoverReset, recoverSqlCallback, recoverStepStmt);
+from sqlite.util.bytes import (textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf, textArg);
+from sqlite.vdbe.vdbe import (finalize);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindText, bindValue, clearBindings, columnInt, columnInt64, columnText,
+                                 columnValue, valueDup);
+
+# This function attempts to create a lost and found table within the output db. If successful, it returns the name of
+# the new table.
+#
+# If an error occurs, NULL is returned and an error code and error message left in the recover handle.
+# C: recoverLostAndFoundCreate
+safe func recoverLostAndFoundCreate(p: RecoverHandle, nField: int): Option[list[uint8]] {
+    let pProbe = recoverPrepareS(p, p.dbOut, "SELECT 1 FROM sqlite_schema WHERE name=?");
+    var zTbl: list[uint8] = [];
+    var bFound = false;
+    var ii = -1;
+    while (!bFound && p.errCode == SQLITE_OK && ii < 1000) {
+        let args = [textArg(p.zLostAndFound), PrintfArg.Int(ii)];
+        zTbl = recoverMPrintf(p, if (ii < 0) { "%s" } else { "%s_%d" }, args);
+        match (pProbe) {
+            Some(q) => {
+                bindText(q, 1, zTbl);
+                bFound = recoverStepStmt(pProbe) != SQLITE_ROW;
+                recoverReset(p, pProbe);
+                if (!bFound) { clearBindings(q); }
+            }
+            None => {}
+        }
+        ii += 1;
+    }
+    recoverFinalize(p, pProbe);
+
+    if (!bFound) {
+        if (p.errCode == SQLITE_OK) {
+            let args = [textArg(p.zLostAndFound)];
+            let oErr = mprintf("failed to create %s output table", args);
+            recoverError(p, SQLITE_ERROR, oErr);
+        }
+        return None;
+    }
+
+    var zField: list[uint8] = [];
+    var zSep = "rootpgno INTEGER, pgno INTEGER, nfield INTEGER, id INTEGER, ";
+    for (i in 0..nField) {
+        zField = zField + textBytes(zSep + "c" + str(i));
+        zSep = ", ";
+    }
+    let args = [PrintfArg.Text(zTbl), PrintfArg.Text(zField)];
+    let zSql = recoverMPrintf(p, "CREATE TABLE %s(%s)", args);
+    recoverExec(p, p.dbOut, zSql);
+    recoverSqlCallback(p, zSql);
+    return Some(zTbl);
+}
+
+# Synthesize and prepare an INSERT statement to write to the lost_and_found table in the output database. The name of
+# the table is zTab, and it has nField c* fields.
+# C: recoverLostAndFoundInsert
+safe func recoverLostAndFoundInsert(p0: RecoverHandle, zTab: Option[list[uint8]], nField: int): void {
+    let p = p0;
+    var zBind = "";
+    for (ii in 0..nField + 4) {
+        zBind += (if (ii == 0) { "" } else if (p.bSql) { "|| ', ' ||" } else { ", " });
+        zBind += (if (p.bSql) { "quote(?)" } else { "?" });
+    }
+    let args = [textArg(zTab), PrintfArg.Text(textBytes(zBind))];
+    let pNew = recoverPreparePrintf(p, p.dbOut,
+        if (p.bSql) { "SELECT 'INSERT INTO %s VALUES(' || %s || ')'" } else { "INSERT INTO %s VALUES(%s)" }, args);
+    p.laf.pInsert = pNew;
+}
+
+# Input database page iPg contains data that will be written to the lost-and-found table of the output database. This
+# function attempts to identify the root page of the tree that page iPg belonged to.
+# C: recoverLostAndFoundFindRoot
+safe func recoverLostAndFoundFindRoot(p: RecoverHandle, iPg: int): int {
+    let pLaf = p.laf;
+    if (pLaf.pFindRoot == None) {
+        let pNew = recoverPrepareS(p, p.dbOut,
+            "WITH RECURSIVE p(pgno) AS (" +
+            "  SELECT ?" +
+            "    UNION" +
+            "  SELECT parent FROM recovery.map AS m, p WHERE m.pgno=p.pgno" +
+            ") " +
+            "SELECT p.pgno FROM p, recovery.map m WHERE m.pgno=p.pgno " +
+            "    AND m.parent IS NULL");
+        pLaf.pFindRoot = pNew;
+    }
+    var iRoot = iPg;
+    if (p.errCode == SQLITE_OK) {
+        match (pLaf.pFindRoot) {
+            Some(q) => {
+                bindInt64(q, 1, iPg);
+                if (recoverStepStmt(pLaf.pFindRoot) == SQLITE_ROW) { iRoot = columnInt64(q, 0); }
+                recoverReset(p, pLaf.pFindRoot);
+            }
+            None => {}
+        }
+    }
+    return iRoot;
+}
+
+# Recover data from page iPage of the input database and write it to the lost-and-found table in the output database.
+# C: recoverLostAndFoundOnePage
+safe func recoverLostAndFoundOnePage(p: RecoverHandle, iPage: int): void {
+    let pLaf = p.laf;
+    var nVal = -1;
+    var iPrevCell = 0;
+    var bHaveRowid = false;
+    var iRowid = 0;
+    let iRoot = recoverLostAndFoundFindRoot(p, iPage);
+    if (p.errCode != SQLITE_OK || pLaf.pPageData == None) { return; }
+    let pPageData = pLaf.pPageData.unwrap();
+    let pInsert = pLaf.pInsert.unwrap();
+
+    bindInt64(pPageData, 1, iPage);
+    while (p.errCode == SQLITE_OK && recoverStepStmt(pLaf.pPageData) == SQLITE_ROW) {
+        let iCell = columnInt(pPageData, 0);
+        let iField = columnInt(pPageData, 1);
+
+        if (iPrevCell != iCell && nVal >= 0) {
+            # Insert the new row
+            bindInt64(pInsert, 1, iRoot);                       # rootpgno
+            bindInt64(pInsert, 2, iPage);                       # pgno
+            bindInt64(pInsert, 3, nVal);                        # nfield
+            if (bHaveRowid) { bindInt64(pInsert, 4, iRowid); }  # id
+            for (ii in 0..nVal) { recoverBindValue(p, pInsert, 5 + ii, pLaf.apVal[ii]); }
+            if (recoverStepStmt(pLaf.pInsert) == SQLITE_ROW) {
+                match (columnText(pInsert, 0)) {
+                    Some(z) => { recoverSqlCallback(p, z); }
+                    None => {}
+                }
+            }
+            recoverReset(p, pLaf.pInsert);
+
+            # Discard the accumulated row data
+            let aNew = recoverFreeValues(pLaf.apVal, nVal);
+            pLaf.apVal = aNew;
+            clearBindings(pInsert);
+            bHaveRowid = false;
+            nVal = -1;
+        }
+
+        if (iCell < 0) { break; }
+
+        if (iField < 0) {
+            iRowid = columnInt64(pPageData, 2);
+            bHaveRowid = true;
+            nVal = 0;
+        } else if (iField < pLaf.nMaxField) {
+            let pVal = valueDup(columnValue(pPageData, 2));
+            pLaf.apVal[iField] = pVal;
+            nVal = iField + 1;
+            if (pVal == None) { recoverError(p, SQLITE_NOMEM, None); }
+        }
+        iPrevCell = iCell;
+    }
+    recoverReset(p, pLaf.pPageData);
+
+    let aLeft = recoverFreeValues(pLaf.apVal, nVal);
+    pLaf.apVal = aLeft;
+}
+
+# Perform one step (recoverStep()) of work for the connection passed as the only argument, which is guaranteed to be in
+# RECOVER_STATE_LOSTANDFOUND3 state - during which the lost-and-found table of the output database is populated with
+# recovered data that can not be assigned to any recovered schema object.
+# C: recoverLostAndFound3Step
+pub safe func recoverLostAndFound3Step(p: RecoverHandle): int {
+    let pLaf = p.laf;
+    if (p.errCode == SQLITE_OK) {
+        if (pLaf.pInsert == None) { return SQLITE_DONE; }
+        if (recoverStepStmt(pLaf.pAllPage) != SQLITE_ROW) {
+            recoverReset(p, pLaf.pAllPage);
+            return SQLITE_DONE;
+        }
+        let iPage = columnInt64(pLaf.pAllPage.unwrap(), 0);
+        if (!recoverBitmapQuery(pLaf.pUsed, iPage)) { recoverLostAndFoundOnePage(p, iPage); }
+    }
+    return SQLITE_OK;
+}
+
+# Initialize resources required in RECOVER_STATE_LOSTANDFOUND3 state - during which the lost-and-found table of the
+# output database is populated with recovered data that can not be assigned to any recovered schema object.
+# C: recoverLostAndFound3Init
+pub safe func recoverLostAndFound3Init(p: RecoverHandle): void {
+    let pLaf = p.laf;
+    if (pLaf.nMaxField <= 0) { return; }
+    let zTab = recoverLostAndFoundCreate(p, pLaf.nMaxField);
+    recoverLostAndFoundInsert(p, zTab, pLaf.nMaxField);
+
+    let args = [PrintfArg.Int(pLaf.nPg)];
+    let pAllPage = recoverPreparePrintf(p, p.dbOut,
+        "WITH RECURSIVE seq(ii) AS (" +
+        "  SELECT 1 UNION ALL SELECT ii+1 FROM seq WHERE ii<%lld" +
+        ")" +
+        "SELECT ii FROM seq", args);
+    pLaf.pAllPage = pAllPage;
+    let pPageData = recoverPrepareS(p, p.dbOut,
+        "SELECT cell, field, value " +
+        "FROM sqlite_dbdata('getpage()') d WHERE d.pgno=? " +
+        "UNION ALL " +
+        "SELECT -1, -1, -1");
+    pLaf.pPageData = pPageData;
+    pLaf.apVal = [];
+    for (i in 0..pLaf.nMaxField) { pLaf.apVal.push(None); }
+}
+
+# Initialize resources required by recoverStep() in RECOVER_STATE_LOSTANDFOUND1 state - during which the set of pages
+# not already allocated to a recovered schema element is determined.
+# C: recoverLostAndFound1Init
+pub safe func recoverLostAndFound1Init(p: RecoverHandle): void {
+    let pLaf = p.laf;
+    pLaf.nPg = recoverPageCount(p);
+    pLaf.pUsed = Some(RecoverBitmap(pLaf.nPg));
+
+    # Prepare a statement to iterate through all pages that are part of any tree in the recoverable part of the input
+    # database schema to the bitmap. And, if !p->bFreelistCorrupt, add all pages that appear to be part of the freelist.
+    let pStmt = recoverPrepareS(p, p.dbOut,
+        "WITH trunk(pgno) AS (" +
+        "  SELECT read_i32(getpage(1), 8) AS x WHERE x>0" +
+        "    UNION" +
+        "  SELECT read_i32(getpage(trunk.pgno), 0) AS x FROM trunk WHERE x>0" +
+        ")," +
+        "trunkdata(pgno, data) AS (" +
+        "  SELECT pgno, getpage(pgno) FROM trunk" +
+        ")," +
+        "freelist(data, n, freepgno) AS (" +
+        "  SELECT data, min(16384, read_i32(data, 1)-1), pgno FROM trunkdata" +
+        "    UNION ALL" +
+        "  SELECT data, n-1, read_i32(data, 2+n) FROM freelist WHERE n>=0" +
+        ")," +
+        "" +
+        "roots(r) AS (" +
+        "  SELECT 1 UNION ALL" +
+        "  SELECT rootpage FROM recovery.schema WHERE rootpage>0" +
+        ")," +
+        "used(page) AS (" +
+        "  SELECT r FROM roots" +
+        "    UNION" +
+        "  SELECT child FROM sqlite_dbptr('getpage()'), used " +
+        "    WHERE pgno=page" +
+        ") " +
+        "SELECT page FROM used" +
+        " UNION ALL " +
+        "SELECT freepgno FROM freelist WHERE NOT ?");
+    match (pStmt) {
+        Some(q) => { bindInt64(q, 1, if (p.bFreelistCorrupt) { 1 } else { 0 }); }
+        None => {}
+    }
+    pLaf.pUsedPages = pStmt;
+}
+
+# Perform one step (recoverStep()) of work for the connection passed as the only argument, which is guaranteed to be in
+# RECOVER_STATE_LOSTANDFOUND1 state - during which the set of pages not already allocated to a recovered schema element
+# is determined.
+# C: recoverLostAndFound1Step
+pub safe func recoverLostAndFound1Step(p: RecoverHandle): int {
+    let pLaf = p.laf;
+    if (p.errCode != SQLITE_OK) { return p.errCode; }
+    let rc = recoverStepStmt(pLaf.pUsedPages);
+    if (rc == SQLITE_ROW) {
+        recoverBitmapSet(pLaf.pUsed, columnInt64(pLaf.pUsedPages.unwrap(), 0));
+        return SQLITE_OK;
+    }
+    recoverFinalize(p, pLaf.pUsedPages);
+    pLaf.pUsedPages = None;
+    return rc;
+}
+
+# Initialize resources required by RECOVER_STATE_LOSTANDFOUND2 state - during which the pages identified in
+# RECOVER_STATE_LOSTANDFOUND1 are sorted into sets that likely belonged to the same database tree.
+# C: recoverLostAndFound2Init
+pub safe func recoverLostAndFound2Init(p: RecoverHandle): void {
+    let pLaf = p.laf;
+    let pMapInsert = recoverPrepareS(p, p.dbOut,
+        "INSERT OR IGNORE INTO recovery.map(pgno, parent) VALUES(?, ?)");
+    pLaf.pMapInsert = pMapInsert;
+    let args = [PrintfArg.Int(pLaf.nPg)];
+    let pAllAndParent = recoverPreparePrintf(p, p.dbOut,
+        "WITH RECURSIVE seq(ii) AS (" +
+        "  SELECT 1 UNION ALL SELECT ii+1 FROM seq WHERE ii<%lld" +
+        ")" +
+        "SELECT pgno, child FROM sqlite_dbptr('getpage()') " +
+        " UNION ALL " +
+        "SELECT NULL, ii FROM seq", args);
+    pLaf.pAllAndParent = pAllAndParent;
+    # The schema is "getpage" here, without "()": it works in C because the table lends the cursor a statement that was
+    # prepared for "getpage()".
+    let pMaxField = recoverPrepareS(p, p.dbOut, "SELECT max(field)+1 FROM sqlite_dbdata('getpage') WHERE pgno = ?");
+    pLaf.pMaxField = pMaxField;
+}
+
+# Perform one step (recoverStep()) of work for the connection passed as the only argument, which is guaranteed to be in
+# RECOVER_STATE_LOSTANDFOUND2 state - during which the pages identified in RECOVER_STATE_LOSTANDFOUND1 are sorted into
+# sets that likely belonged to the same database tree.
+# C: recoverLostAndFound2Step
+pub safe func recoverLostAndFound2Step(p: RecoverHandle): int {
+    let pLaf = p.laf;
+    if (p.errCode != SQLITE_OK) { return p.errCode; }
+    if (recoverStepStmt(pLaf.pAllAndParent) != SQLITE_ROW) {
+        recoverFinalize(p, pLaf.pAllAndParent);
+        pLaf.pAllAndParent = None;
+        return SQLITE_DONE;
+    }
+    let pAll = pLaf.pAllAndParent.unwrap();
+    let iChild = columnInt(pAll, 1);
+    if (!recoverBitmapQuery(pLaf.pUsed, iChild)) {
+        let pMapInsert = pLaf.pMapInsert.unwrap();
+        bindInt64(pMapInsert, 1, iChild);
+        bindValue(pMapInsert, 2, columnValue(pAll, 0));
+        recoverStepStmt(pLaf.pMapInsert);
+        recoverReset(p, pLaf.pMapInsert);
+        let pMaxField = pLaf.pMaxField.unwrap();
+        bindInt64(pMaxField, 1, iChild);
+        if (recoverStepStmt(pLaf.pMaxField) == SQLITE_ROW) {
+            let nMax = columnInt(pMaxField, 0);
+            if (nMax > pLaf.nMaxField) { pLaf.nMaxField = nMax; }
+        }
+        recoverReset(p, pLaf.pMaxField);
+    }
+    return p.errCode;
+}
+
+# Free all resources allocated as part of recoverStep() calls in one of the RECOVER_STATE_LOSTANDFOUND[123] states.
+# C: recoverLostAndFoundCleanup
+pub safe func recoverLostAndFoundCleanup(p: RecoverHandle): void {
+    let pLaf = p.laf;
+    pLaf.pUsed = None;
+    finalize(pLaf.pUsedPages);
+    finalize(pLaf.pAllAndParent);
+    finalize(pLaf.pMapInsert);
+    finalize(pLaf.pMaxField);
+    finalize(pLaf.pFindRoot);
+    finalize(pLaf.pInsert);
+    finalize(pLaf.pAllPage);
+    finalize(pLaf.pPageData);
+    pLaf.pUsedPages = None;
+    pLaf.pAllAndParent = None;
+    pLaf.pMapInsert = None;
+    pLaf.pMaxField = None;
+    pLaf.pFindRoot = None;
+    pLaf.pInsert = None;
+    pLaf.pAllPage = None;
+    pLaf.pPageData = None;
+    pLaf.apVal = [];
+}

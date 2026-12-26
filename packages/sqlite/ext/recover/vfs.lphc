@@ -1,0 +1,318 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), the wrapper around the file of the input database. It gives SQLite a page 1
+# with a header that is right, whatever the file has, and the page size that the pages of the file are found to have.
+#
+# In C the wrapper is one set of methods for the whole process, which takes itself out of the file while it calls the
+# methods below, and which needs a mutex. Here it is an object of the file, and there is nothing to share.
+
+from sqlite.api.connection import (dbFile);
+from sqlite.consts import (SQLITE_OK, SQLITE_UTF8, SQLITE_UTF16BE, SQLITE_UTF16LE);
+from sqlite.ext.recover.recoverint import (RecoverHandle);
+from sqlite.os.os import (BufOut, FcntlArg, IntOut, OsFile, ShmOut);
+from sqlite.util.bytes import (ByteBuf, clone, copy, fill, fromList, get2, get4, getByte, getVarint, put2, put4,
+                               putByte);
+from sqlite.util.random import (randomness);
+from sqlite.util.util import (toInt32);
+
+# The buffer a[n0, n0+n), with n bytes from iTmp on to work with. If this buffer or a prefix thereof appears to contain
+# a well-formed SQLite b-tree page, return true.
+#
+# C reads a little behind a page that ends with a broken cell, where the work buffer comes: the two are parts of one
+# buffer here, too.
+# C: recoverIsValidPage
+safe func isValidPage(aBuf0: ByteBuf, iTmp: int, i0: int, n: int): bool {
+    let a = aBuf0;
+    let eType = getByte(a, i0);
+    if (eType != 0x02 && eType != 0x05 && eType != 0x0A && eType != 0x0D) { return false; }
+
+    var iFree = get2(a, i0 + 1);
+    let nCell = get2(a, i0 + 3);                   # Number of cells on page
+    var iContent = get2(a, i0 + 5);
+    if (iContent == 0) { iContent = 65536; }
+    let nFrag = getByte(a, i0 + 7);
+    if (iContent > n) { return false; }
+
+    fill(edits: a, iTmp, n, 0);
+    fill(edits: a, iTmp, iContent, 0xFF);
+
+    # Follow the free-list. This is the same format for all b-tree pages.
+    if (iFree != 0 && iFree <= iContent) { return false; }
+    while (iFree != 0) {
+        if (iFree > n - 4) { return false; }
+        let iNext = get2(a, i0 + iFree);
+        let nByte = get2(a, i0 + iFree + 2);
+        if (iFree + nByte > n || nByte < 4) { return false; }
+        if (iNext != 0 && iNext < iFree + nByte) { return false; }
+        fill(edits: a, iTmp + iFree, nByte, 0xFF);
+        iFree = iNext;
+    }
+
+    # Run through the cells
+    let bPointer = eType == 0x02 || eType == 0x05;
+    let iCellOff = if (bPointer) { 12 } else { 8 };  # Offset of cell array in page
+    if (iCellOff + 2 * nCell > iContent) { return false; }
+    for (ii in 0..nCell) {
+        let iOff = get2(a, i0 + iCellOff + 2 * ii);
+        if (iOff < iContent || iOff > n) { return false; }
+        var nByte = if (bPointer) { 4 } else { 0 };
+        let r = getVarint(a, i0 + iOff + nByte);
+        nByte += r.0;
+        let nPayload = ((r.1 as wrapping uint64) as wrapping int64) as int;
+        if (eType == 0x0D) {
+            let r2 = getVarint(a, i0 + iOff + nByte);
+            nByte += r2.0;
+        }
+        if (eType != 0x05) {
+            let X = if (eType == 0x0D) { n - 35 } else { (n - 12) * 64 // 255 - 23 };
+            let M = (n - 12) * 32 // 255 - 23;
+            if (nPayload < X) {
+                nByte = toInt32(nByte + nPayload);
+            } else {
+                let K = M + (nPayload - M) % (n - 4);
+                nByte += (if (K <= X) { K } else { M }) + 4;
+            }
+        }
+        if (iOff + nByte > n) { return false; }
+        for (iByte in iOff..iOff + nByte) {
+            if (getByte(a, iTmp + iByte) != 0) { return false; }
+            putByte(edits: a, iTmp + iByte, 0xFF);
+        }
+    }
+
+    var nActual = 0;
+    for (ii in 0..n) { if (getByte(a, iTmp + ii) == 0) { nActual += 1; } }
+    return nActual == nFrag;
+}
+
+const PAGESIZE_MIN: int = 512;
+const PAGESIZE_MAX: int = 65536;
+const DETECT_BLOCKS: int = 4;
+
+# Detect the page-size of the database file by searching the first part of the file for a well-formed SQLite b-tree
+# page. If parameter nReserve is non-zero, then as well as searching for a b-tree page with zero reserved bytes, this
+# function searches for one with nReserve reserved bytes at the end of it.
+#
+# If successful, set p->detectedPgsz to the detected page-size in bytes and return SQLITE_OK. Or, if no error occurs but
+# no valid page can be found, return SQLITE_OK but leave p->detectedPgsz set to 0. Or, if an error occurs, then an
+# SQLite error code is returned.
+# C: recoverVfsDetectPagesize
+safe func detectPagesize(p0: RecoverHandle, pFd: OsFile, nReserve0: int, nSz: int): int {
+    let p = p0;
+    var nReserve = nReserve0;
+    var rc = SQLITE_OK;
+    var pgsz = 0;
+    let aPg = ByteBuf(2 * PAGESIZE_MAX + 16);
+    var nBlk = (nSz + PAGESIZE_MAX - 1) // PAGESIZE_MAX;
+    if (nBlk > DETECT_BLOCKS) { nBlk = DETECT_BLOCKS; }
+
+    while (true) {
+        var iBlk = 0;
+        while (rc == SQLITE_OK && iBlk < nBlk) {
+            let nByte = if (nSz >= (iBlk + 1) * PAGESIZE_MAX) { PAGESIZE_MAX } else { nSz % PAGESIZE_MAX };
+            fill(edits: aPg, 0, PAGESIZE_MAX, 0);
+            rc = pFd.read(aPg, 0, nByte, iBlk * PAGESIZE_MAX);
+            if (rc == SQLITE_OK) {
+                var pgsz2 = if (pgsz != 0) { pgsz * 2 } else { PAGESIZE_MIN };
+                while (pgsz2 <= PAGESIZE_MAX) {
+                    var iOff = 0;
+                    while (iOff < PAGESIZE_MAX) {
+                        if (isValidPage(aPg, PAGESIZE_MAX, iOff, pgsz2 - nReserve)) {
+                            pgsz = pgsz2;
+                            break;
+                        }
+                        iOff += pgsz2;
+                    }
+                    pgsz2 = pgsz2 * 2;
+                }
+            }
+            iBlk += 1;
+        }
+        if (pgsz > p.detectedPgsz) {
+            p.detectedPgsz = pgsz;
+            p.nReserve = nReserve;
+        }
+        if (nReserve == 0) { break; }
+        nReserve = 0;
+    }
+
+    p.detectedPgsz = pgsz;
+    return rc;
+}
+
+# The fields of the header that page 1 keeps. The only fields that really matter to recovery are:
+#
+#   + Database page size (16-bits at offset 16)
+#   + Size of db in pages (32-bits at offset 28)
+#   + Database encoding (32-bits at offset 56)
+#
+# Also preserved are:
+#
+#   + first freelist page (32-bits at offset 32)
+#   + size of freelist (32-bits at offset 36)
+#   + the wal-mode flags (16-bits at offset 18)
+#
+# We also try to preserve the auto-vacuum, incr-value, user-version and application-id fields - all 32 bit quantities at
+# offsets 52, 60, 64 and 68. All other fields are set to known good values.
+#
+# Byte offset 105 should also contain the page-size as a 16-bit integer.
+const aPreserve: list[int] = [32, 36, 52, 60, 64, 68];
+const aHdrText: list[uint8] = [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+                               0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+                               0xFF, 0xFF, 0x01, 0x01, 0x00, 0x40, 0x20, 0x20,
+                               0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+                               0x00, 0x00, 0x10, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                               0x00, 0x2e, 0x5b, 0x30,
+                               0x0D, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00];
+
+# Make the page 1 that SQLite sees out of the one that was read into buf[off, off+nByte).
+# C: recoverVfsRead, the block for page 1
+safe func fixPageOne(p0: RecoverHandle, pFd: OsFile, buf0: ByteBuf, off: int, nByte: int): int {
+    let p = p0;
+    let buf = buf0;
+    var pgsz = get2(buf, off + 16);
+    var nReserve = getByte(buf, off + 20);
+    var enc = get4(buf, off + 56);
+    if (pgsz == 0x01) { pgsz = 65536; }
+
+    let pSize = IntOut();
+    var rc = pFd.fileSize(pSize);
+    if (rc == SQLITE_OK && p.detectedPgsz == 0) { rc = detectPagesize(p, pFd, nReserve, pSize.v); }
+    if (p.detectedPgsz != 0) {
+        pgsz = p.detectedPgsz;
+        nReserve = p.nReserve;
+    }
+    let dbsz = if (pgsz != 0) { pSize.v // pgsz } else { 0 };
+    if (enc != SQLITE_UTF8 && enc != SQLITE_UTF16BE && enc != SQLITE_UTF16LE) { enc = SQLITE_UTF8; }
+
+    p.pgsz = nByte;
+    p.pPage1Disk = Some(clone(buf, off, nByte));
+    let aHdr = fromList(aHdrText);
+    putByte(edits: aHdr, 18, getByte(buf, off + 18));
+    putByte(edits: aHdr, 19, getByte(buf, off + 19));
+    put4(edits: aHdr, 28, dbsz);
+    put4(edits: aHdr, 56, enc);
+    put2(edits: aHdr, 105, pgsz - nReserve);
+    if (pgsz == 65536) { pgsz = 1; }
+    put2(edits: aHdr, 16, pgsz);
+    putByte(edits: aHdr, 20, nReserve);
+    for (i in aPreserve) { copy(edits: aHdr, i, buf, off + i, 4); }
+    copy(edits: buf, off, aHdr, 0, 108);
+    fill(edits: buf, off + 108, nByte - 108, 0);
+    p.pPage1Cache = Some(clone(buf, off, nByte));
+    return rc;
+}
+
+# Methods of the wrapper VFS. All methods except for read() invoke the equivalent method on the lower level VFS.
+# C: recover_methods, and recover_g
+class RecoverIo implements OsFile {
+    pub var p: RecoverHandle;
+    pub var real: OsFile;
+
+    pub new(p: RecoverHandle, real: OsFile) {
+        this.p = p;
+        this.real = real;
+    }
+
+    # C: recoverInstallWrapper, iVersion
+    pub func version(): int { return if (this.hasShm()) { 2 } else { 1 }; }
+
+    # C: recoverVfsClose
+    pub modifier func close(): int { return this.real.close(); }
+
+    # The read() method of the wrapper VFS. This is used to intercept calls to read page 1 of the input database.
+    # C: recoverVfsRead
+    pub modifier func read(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        let rc = this.real.read(buf, off, iAmt, iOfst);
+        safe {
+            if (iAmt == 16) {
+                # The change counter: the page cache is not to be used again
+                let aRnd = fromList(randomness(16));
+                let b = buf;
+                copy(edits: b, off, aRnd, 0, 16);
+            } else if (rc == SQLITE_OK && iOfst == 0 && iAmt >= 108) {
+                return fixPageOne(this.p, this.real, buf, off, iAmt);
+            }
+        }
+        return rc;
+    }
+
+    pub modifier func write(buf: ByteBuf, off: int, iAmt: int, iOfst: int): int {
+        return this.real.write(buf, off, iAmt, iOfst);
+    }
+    pub modifier func truncate(size: int): int { return this.real.truncate(size); }
+    pub modifier func sync(flags: int): int { return this.real.sync(flags); }
+    pub modifier func fileSize(pSize: IntOut): int { return this.real.fileSize(pSize); }
+    pub modifier func lock(eLock: int): int { return this.real.lock(eLock); }
+    pub modifier func unlock(eLock: int): int { return this.real.unlock(eLock); }
+    pub modifier func checkReservedLock(pResOut: IntOut): int { return this.real.checkReservedLock(pResOut); }
+    pub modifier func fileControl(op: int, pArg: FcntlArg): int { return this.real.fileControl(op, pArg); }
+    pub func sectorSize(): int { return this.real.sectorSize(); }
+    pub func deviceCharacteristics(): int { return this.real.deviceCharacteristics(); }
+    pub func hasShm(): bool { return this.real.version() > 1 && this.real.hasShm(); }
+    pub func hasShmLock(): bool { return this.real.hasShmLock(); }
+    pub modifier func shmMap(iPg: int, pgsz: int, bExtend: int, pp: ShmOut): int {
+        return this.real.shmMap(iPg, pgsz, bExtend, pp);
+    }
+    pub modifier func shmLock(offset: int, n: int, flags: int): int { return this.real.shmLock(offset, n, flags); }
+    pub modifier func shmBarrier(): void { this.real.shmBarrier(); }
+    pub modifier func shmUnmap(deleteFlag: int): int { return this.real.shmUnmap(deleteFlag); }
+
+    # C: recoverVfsFetch
+    pub modifier func fetch(iOfst: int, iAmt: int, pp: BufOut): int {
+        let out = pp;
+        safe { out.buf = None; }
+        return SQLITE_OK;
+    }
+
+    # C: recoverVfsUnfetch
+    pub modifier func unfetch(iOfst: int, p: Option[ByteBuf]): int { return SQLITE_OK; }
+
+    pub func isMemJournal(): bool { return this.real.isMemJournal(); }
+}
+
+# Install the VFS wrapper around the file-descriptor open on the input database for recover handle p. The methods below
+# are returned, for recoverUninstallWrapper(): None if the database has no file.
+# C: recoverInstallWrapper
+pub safe func recoverInstallWrapper(p: RecoverHandle): Option[OsFile] {
+    let zDb = p.zDb;
+    let oDb = Some(zDb);
+    match (dbFile(p.dbIn, oDb)) {
+        Some(pFd0) => {
+            let pFd = pFd0;
+            match (pFd.pMethods) {
+                Some(real) => {
+                    pFd.pMethods = Some(RecoverIo(p, real));
+                    return Some(real);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return None;
+}
+
+# Uninstall the VFS wrapper that was installed around the file-descriptor open on the input database.
+# C: recoverUninstallWrapper
+pub safe func recoverUninstallWrapper(p: RecoverHandle, real: Option[OsFile]): void {
+    let zDb = p.zDb;
+    let oDb = Some(zDb);
+    match (dbFile(p.dbIn, oDb)) {
+        Some(pFd0) => {
+            let pFd = pFd0;
+            match (pFd.pMethods) {
+                Some(m) => { pFd.pMethods = real; }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}

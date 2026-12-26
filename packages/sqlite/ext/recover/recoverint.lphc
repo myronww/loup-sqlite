@@ -1,0 +1,455 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c (SQLite 3.46.0), what its parts share: the structures, the errors, and the ways to run SQL.
+#
+# The handle keeps the first error. Most functions do nothing once there is one.
+
+from sqlite.api.main import (dbErrCode);
+from sqlite.compile.prepare import (PrepareOut, cText, errMsg, exec, prepareV2);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.util.bytes import (ByteBuf, fromList, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindValue, columnInt64, dbHandle);
+from sqlite.vdbe.vdbeint import (Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell, valueFree);
+
+# When recovering rows of data that can be associated with table definitions recovered from the sqlite_schema table,
+# each table is represented by an instance of the following object.
+#
+# iRoot:
+#   The root page in the original database. Not necessarily (and usually not) the same in the recovered database.
+#
+# bIntkey:
+#   Set to true for intkey tables, false for WITHOUT ROWID.
+#
+# iRowidBind:
+#   Each column in the aCol[] array has associated with it the index of the bind parameter its values will be bound to
+#   in the INSERT statement used to construct the output database. If the table does has a rowid but not an INTEGER
+#   PRIMARY KEY column, then iRowidBind contains the index of the bind paramater to which the rowid value should be
+#   bound. Otherwise, it contains 0. If the table does contain an INTEGER PRIMARY KEY column, then the rowid value
+#   should be bound to the index associated with the column.
+# C: struct RecoverTable
+pub class RecoverTable {
+    pub var iRoot: int;                      # Root page in original database
+    pub var zTab: list[uint8];               # Name of table
+    pub var aCol: list[RecoverColumn] = [];  # Array of columns
+    pub var bIntkey: bool = true;            # True for intkey, false for without rowid
+    pub var iRowidBind: int = 0;             # If >0, bind rowid to INSERT here
+
+    pub new(zTab: list[uint8], iRoot: int) {
+        this.zTab = zTab;
+        this.iRoot = iRoot;
+    }
+}
+
+# Each database column is represented by an instance of the following object stored in the RecoverTable.aCol[] array of
+# the associated table.
+#
+# iField:
+#   The index of the associated field within database records. Or -1 if there is no associated field (e.g. for virtual
+#   generated columns).
+#
+# iBind:
+#   The bind index of the INSERT statement to bind this columns values to. Or 0 if there is no such index.
+# C: struct RecoverColumn
+pub class RecoverColumn {
+    pub var iField: int = 0;                 # Field in record on disk
+    pub var iBind: int = 0;                  # Binding to use in INSERT
+    pub var bIPK: bool = false;              # True for IPK column
+    pub var zCol: list[uint8];               # Name of column
+    pub var eHidden: int;                    # A RECOVER_EHIDDEN_* constant value
+
+    pub new(zCol: list[uint8], eHidden: int) {
+        this.zCol = zCol;
+        this.eHidden = eHidden;
+    }
+}
+
+pub const RECOVER_EHIDDEN_NONE: int = 0;      # Normal database column
+pub const RECOVER_EHIDDEN_HIDDEN: int = 1;    # Column is __HIDDEN__
+pub const RECOVER_EHIDDEN_VIRTUAL: int = 2;   # Virtual generated column
+pub const RECOVER_EHIDDEN_STORED: int = 3;    # Stored generated column
+
+# Bitmap object used to track pages in the input database. The range of valid keys is 1 to nPg, inclusive. The bit of
+# key iKey is the bit (iKey%32) of aElem[iKey/32].
+# C: struct RecoverBitmap, recoverBitmapAlloc
+pub class RecoverBitmap {
+    pub var nPg: int;                        # Size of bitmap
+    pub var aElem: list[uint32] = [];        # Array of 32-bit bitmasks
+
+    pub new(nPg: int) {
+        this.nPg = nPg;
+        for (i in 0..(nPg + 1 + 31) // 32) { this.aElem.push(0 as uint32); }
+    }
+}
+
+# State variables (part of the RecoverHandle) used while recovering data for tables identified in the recovered schema
+# (state RECOVER_STATE_WRITING).
+# C: struct RecoverStateW1
+pub class RecoverStateW1 {
+    pub var pTbls: Option[Vdbe] = None;
+    pub var pSel: Option[Vdbe] = None;
+    pub var pInsert: Option[Vdbe] = None;
+    pub var nInsert: int = 0;
+
+    pub var pTab: Option[RecoverTable] = None;   # Table currently being written
+    pub var apVal: list[Option[MemCell]] = [];   # Array of nMax values, nMax being the most columns of any table
+    pub var nVal: int = 0;                       # Number of valid entries in apVal[]
+    pub var bHaveRowid: bool = false;
+    pub var iRowid: int = 0;
+    pub var iPrevPage: int = 0;
+    pub var iPrevCell: int = 0;
+
+    pub new() {}
+}
+
+# State variables (part of the RecoverHandle) used while recovering data destined for the lost and found table (states
+# RECOVER_STATE_LOSTANDFOUND[123]).
+# C: struct RecoverStateLAF
+pub class RecoverStateLAF {
+    pub var pUsed: Option[RecoverBitmap] = None;
+    pub var nPg: int = 0;                        # Size of db in pages
+    pub var pAllAndParent: Option[Vdbe] = None;
+    pub var pMapInsert: Option[Vdbe] = None;
+    pub var pMaxField: Option[Vdbe] = None;
+    pub var pUsedPages: Option[Vdbe] = None;
+    pub var pFindRoot: Option[Vdbe] = None;
+    pub var pInsert: Option[Vdbe] = None;        # INSERT INTO lost_and_found ...
+    pub var pAllPage: Option[Vdbe] = None;
+    pub var pPageData: Option[Vdbe] = None;
+    pub var apVal: list[Option[MemCell]] = [];
+    pub var nMaxField: int = 0;
+
+    pub new() {}
+}
+
+# The various states in which a RecoverHandle may exist:
+#
+#   RECOVER_STATE_INIT:
+#    The object is initially created in this state. recoverStep() has yet to be called. This is the only state in which
+#    it is permitted to configure it.
+#
+#   RECOVER_STATE_WRITING:
+#    The tables of the recovered schema are populated.
+#
+#   RECOVER_STATE_LOSTANDFOUND1:
+#    State to populate the bitmap of pages used by other tables or the database freelist.
+#
+#   RECOVER_STATE_LOSTANDFOUND2:
+#    Populate the recovery.map table - used to figure out a "root" page for each lost page from in the database from
+#    which records are extracted.
+#
+#   RECOVER_STATE_LOSTANDFOUND3:
+#    Populate the lost-and-found table itself.
+pub const RECOVER_STATE_INIT: int = 0;
+pub const RECOVER_STATE_WRITING: int = 1;
+pub const RECOVER_STATE_LOSTANDFOUND1: int = 2;
+pub const RECOVER_STATE_LOSTANDFOUND2: int = 3;
+pub const RECOVER_STATE_LOSTANDFOUND3: int = 4;
+pub const RECOVER_STATE_SCHEMA2: int = 5;
+pub const RECOVER_STATE_DONE: int = 6;
+
+func noSql(zSql: Option[list[uint8]]): int { return SQLITE_OK; }
+
+# Main recover handle structure.
+# C: struct sqlite3_recover
+pub class RecoverHandle {
+    # Copies of the parameters of recoverInit() and recoverInitSql()
+    pub var dbIn: Sqlite3;                           # Input database
+    pub var zDb: list[uint8];                        # Name of input db ("main" etc.)
+    pub var zUri: list[uint8];                       # URI for output database
+    pub var xSql: fn(Option[list[uint8]]): int = noSql;   # SQL callback function
+    pub var bSql: bool = false;                      # True if there is one
+
+    # Values configured by the recoverConfig functions
+    pub var zStateDb: Option[list[uint8]] = None;    # State database to use (or NULL)
+    pub var zLostAndFound: Option[list[uint8]] = None;  # Name of lost-and-found table (or NULL)
+    pub var bFreelistCorrupt: bool = false;          # SQLITE_RECOVER_FREELIST_CORRUPT setting
+    pub var bRecoverRowid: bool = true;              # SQLITE_RECOVER_ROWIDS setting
+    pub var bSlowIndexes: bool = false;              # SQLITE_RECOVER_SLOWINDEXES setting
+
+    pub var pgsz: int = 0;
+    pub var detectedPgsz: int = 0;
+    pub var nReserve: int = 0;
+    pub var pPage1Disk: Option[ByteBuf] = None;
+    pub var pPage1Cache: Option[ByteBuf] = None;
+
+    # Error code and error message
+    pub var errCode: int = SQLITE_OK;                # For recoverErrcode()
+    pub var zErrMsg: Option[list[uint8]] = None;     # For recoverErrmsg()
+
+    pub var eState: int = RECOVER_STATE_INIT;
+    pub var bCloseTransaction: bool = false;
+
+    pub var w1: RecoverStateW1;                      # Variables used with eState==RECOVER_STATE_WRITING
+    pub var laf: RecoverStateLAF;                    # Variables used with states RECOVER_STATE_LOSTANDFOUND[123]
+
+    # Fields used within recoverRun()
+    pub var dbOut: Option[Sqlite3] = None;           # Output database
+    pub var pGetPage: Option[Vdbe] = None;           # SELECT against input db sqlite_dbdata
+    pub var aTbl: list[RecoverTable] = [];           # Tables recovered from schema, the last first (C: pTblList)
+
+    pub new(dbIn: Sqlite3, zDb: list[uint8], zUri: list[uint8]) {
+        this.dbIn = dbIn;
+        this.zDb = zDb;
+        this.zUri = zUri;
+        this.w1 = RecoverStateW1();
+        this.laf = RecoverStateLAF();
+    }
+}
+
+# Set the bit associated with page iPg in bitvec pMap.
+# C: recoverBitmapSet
+pub safe func recoverBitmapSet(pMap0: Option[RecoverBitmap], iPg: int): void {
+    match (pMap0) {
+        Some(pMap1) => {
+            let pMap = pMap1;
+            # (C counts on iPg being above 0: it comes from the pages of the database.)
+            if (iPg <= pMap.nPg && iPg >= 0) {
+                pMap.aElem[iPg // 32] = pMap.aElem[iPg // 32] | ((1 as uint32) << (iPg % 32));
+            }
+        }
+        None => {}
+    }
+}
+
+# Query bitmap object pMap for the state of the bit associated with page iPg.
+# C: recoverBitmapQuery
+pub func recoverBitmapQuery(pMap0: Option[RecoverBitmap], iPg: int): bool {
+    match (pMap0) {
+        Some(pMap) => {
+            if (iPg <= pMap.nPg && iPg > 0) {
+                return (pMap.aElem[iPg // 32] & ((1 as uint32) << (iPg % 32))) != 0;
+            }
+        }
+        None => {}
+    }
+    return true;
+}
+
+# Set the error code and error message for the recover handle passed as the first argument. The error code is set to the
+# value of parameter errCode.
+# C: recoverError
+pub safe func recoverError(p0: RecoverHandle, errCode: int, zMsg: Option[list[uint8]]): void {
+    let p = p0;
+    p.zErrMsg = zMsg;
+    p.errCode = errCode;
+}
+
+# Set the recover handle error to the error code and message of database handle db.
+# C: recoverDbError
+pub safe func recoverDbError(p: RecoverHandle, db: Sqlite3): void {
+    let zErr = errMsg(db);
+    let oErr = Some(zErr);
+    recoverError(p, dbErrCode(db), oErr);
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK).
+#
+# Otherwise, it attempts to prepare the SQL statement in zSql against database handle db. If successful, the statement
+# handle is returned. Or, if an error occurs, NULL is returned and an error left in the recover handle.
+# C: recoverPrepare
+pub safe func recoverPrepare(p: RecoverHandle, db: Option[Sqlite3], zSql: list[uint8]): Option[Vdbe] {
+    if (p.errCode != SQLITE_OK) { return None; }
+    match (db) {
+        Some(d) => {
+            let pOut = PrepareOut();
+            let zText = cText(zSql);
+            if (prepareV2(d, fromList(zText), 0, -1, pOut) != SQLITE_OK) {
+                recoverDbError(p, d);
+                return None;
+            }
+            return pOut.pStmt;
+        }
+        None => { return None; }
+    }
+}
+
+# The same for a constant.
+pub safe func recoverPrepareS(p: RecoverHandle, db: Option[Sqlite3], zSql: string): Option[Vdbe] {
+    let z = textBytes(zSql);
+    return recoverPrepare(p, db, z);
+}
+
+# The same for a format and its arguments.
+# C: recoverPreparePrintf
+pub safe func recoverPreparePrintf(p: RecoverHandle, db: Option[Sqlite3], zFmt: string,
+                                   args: list[PrintfArg]): Option[Vdbe] {
+    let z = recoverMPrintf(p, zFmt, args);
+    return recoverPrepare(p, db, z);
+}
+
+# Step a statement that may be NULL.
+# C: sqlite3_step
+pub safe func recoverStepStmt(pStmt: Option[Vdbe]): int {
+    match (pStmt) {
+        Some(q) => { return step(q); }
+        None => { return SQLITE_MISUSE; }
+    }
+}
+
+# Reset SQLite statement handle pStmt. If the call to reset() indicates that an error occurred, and there is not already
+# an error in the recover handle passed as the first argument, set the error code and error message appropriately.
+# C: recoverReset
+pub safe func recoverReset(p: RecoverHandle, pStmt: Option[Vdbe]): void {
+    match (pStmt) {
+        Some(q) => {
+            let rc = reset(pStmt);
+            if (rc != SQLITE_OK && rc != SQLITE_CONSTRAINT && p.errCode == SQLITE_OK) { recoverDbError(p,
+                                                                                                       dbHandle(q)); }
+        }
+        None => {}
+    }
+}
+
+# Finalize SQLite statement handle pStmt, and keep the error if there is one, as recoverReset() does.
+# C: recoverFinalize
+pub safe func recoverFinalize(p: RecoverHandle, pStmt: Option[Vdbe]): void {
+    match (pStmt) {
+        Some(q) => {
+            let db = dbHandle(q);
+            let rc = finalize(pStmt);
+            if (rc != SQLITE_OK && p.errCode == SQLITE_OK) { recoverDbError(p, db); }
+        }
+        None => {}
+    }
+}
+
+func noRow(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int { return 0; }
+
+# Runs SQL and returns the result code.
+# C: sqlite3_exec(db, zSql, 0, 0, 0)
+pub safe func recoverRunSql(db: Option[Sqlite3], zSql: list[uint8]): int {
+    match (db) {
+        Some(d) => {
+            let r = exec(d, zSql, noRow, false);
+            return r.0;
+        }
+        None => { return SQLITE_MISUSE; }
+    }
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK).
+#
+# Otherwise, execute SQL script zSql. If an error occurs, leave an error code and message in the recover handle.
+# C: recoverExec
+pub safe func recoverExec(p: RecoverHandle, db: Option[Sqlite3], zSql: list[uint8]): void {
+    if (p.errCode != SQLITE_OK) { return; }
+    if (recoverRunSql(db, zSql) != SQLITE_OK) {
+        match (db) {
+            Some(d) => { recoverDbError(p, d); }
+            None => {}
+        }
+    }
+}
+
+pub safe func recoverExecS(p: RecoverHandle, db: Option[Sqlite3], zSql: string): void {
+    let z = textBytes(zSql);
+    recoverExec(p, db, z);
+}
+
+# Bind the value pVal to parameter iBind of statement pStmt. Leave an error in the recover handle passed as the first
+# argument if an error (e.g. an OOM) occurs.
+# C: recoverBindValue
+pub safe func recoverBindValue(p: RecoverHandle, pStmt: Vdbe, iBind: int, pVal: Option[MemCell]): void {
+    if (p.errCode != SQLITE_OK) { return; }
+    match (pVal) {
+        Some(v) => {
+            let rc = bindValue(pStmt, iBind, v);
+            if (rc != SQLITE_OK) { recoverError(p, rc, None); }
+        }
+        None => {}
+    }
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK). An empty text (C:
+# NULL) is returned in this case.
+#
+# Otherwise, the text of the printf() style format string zFmt and its arguments is returned.
+# C: recoverMPrintf
+pub safe func recoverMPrintf(p0: RecoverHandle, zFmt: string, args: list[PrintfArg]): list[uint8] {
+    let p = p0;
+    if (p.errCode != SQLITE_OK) { return []; }
+    match (mprintf(zFmt, args)) {
+        Some(z) => { return z; }
+        None => {
+            p.errCode = SQLITE_NOMEM;
+            return [];
+        }
+    }
+}
+
+# This function is a no-op if recover handle p already contains an error (if p->errCode!=SQLITE_OK). Zero is returned in
+# this case.
+#
+# Otherwise, execute "PRAGMA page_count" against the input database. If successful, return the integer result. Or, if an
+# error occurs, leave an error code and error message in the RecoverHandle and return zero.
+# C: recoverPageCount
+pub safe func recoverPageCount(p: RecoverHandle): int {
+    if (p.errCode != SQLITE_OK) { return 0; }
+    var nPg = 0;
+    let args = [PrintfArg.Text(p.zDb)];
+    let pStmt = recoverPreparePrintf(p, Some(p.dbIn), "PRAGMA %Q.page_count", args);
+    match (pStmt) {
+        Some(q) => {
+            step(q);
+            nPg = columnInt64(q, 0);
+        }
+        None => {}
+    }
+    recoverFinalize(p, pStmt);
+    return nPg;
+}
+
+# If this recover handle is not in SQL callback mode (i.e. was not created using recoverInitSql()) of if an error has
+# already occurred, this function is a no-op. Otherwise, issue a callback with SQL statement zSql as the parameter.
+#
+# The text is NULL for an entry of the schema that has none, as the index of a UNIQUE constraint.
+#
+# If the callback returns non-zero, set the recover handle error code to the value returned (so that the caller will
+# abandon processing).
+# C: recoverSqlCallback
+pub safe func recoverSqlCallbackN(p: RecoverHandle, zSql: Option[list[uint8]]): void {
+    if (p.errCode == SQLITE_OK && p.bSql) {
+        let xSql = p.xSql;
+        let res = xSql(zSql);
+        if (res != 0) {
+            let args = [PrintfArg.Int(res)];
+            let oErr = mprintf("callback returned an error - %d", args);
+            recoverError(p, SQLITE_ERROR, oErr);
+        }
+    }
+}
+
+# The same for a text that is there.
+pub safe func recoverSqlCallback(p: RecoverHandle, zSql: list[uint8]): void {
+    let zText = cText(zSql);
+    let oText = Some(zText);
+    recoverSqlCallbackN(p, oText);
+}
+
+# The same for a constant.
+pub safe func recoverSqlCallbackS(p: RecoverHandle, zSql: string): void {
+    let z = textBytes(zSql);
+    recoverSqlCallback(p, z);
+}
+
+# Free the first n values of a list, and forget them.
+pub safe func recoverFreeValues(apVal: list[Option[MemCell]], n: int): list[Option[MemCell]] {
+    var aNew: list[Option[MemCell]] = [];
+    for (i in 0..apVal.len()) {
+        if (i < n) {
+            match (apVal[i]) {
+                Some(v0) => {
+                    let v = v0;
+                    valueFree(edits: v);
+                }
+                None => {}
+            }
+        }
+        aNew.push(None);
+    }
+    return aNew;
+}

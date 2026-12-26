@@ -1,0 +1,283 @@
+@mode(host.native)
+
+# Port of sqlite3recover.c and sqlite3recover.h (SQLite 3.46.0): the "recover" extension, designed to recover data from
+# corrupted database files. This is its public interface.
+#
+# To recover data from a corrupted database, an application:
+#
+#   1) Creates a RecoverHandle by calling either recoverInit() or recoverInitSql().
+#
+#   2) Configures the new handle using one or more calls to recoverLostAndFound() and the others of its kind.
+#
+#   3) Executes the recovery by repeatedly calling recoverStep() on the handle until it returns something other than
+#      SQLITE_OK. If it returns SQLITE_DONE, then the recovery operation completed without error. If it returns some
+#      other non-SQLITE_OK value, then an error has occurred. recoverRun() does all this.
+#
+#   4) Retrieves any error code and English language error message using recoverErrcode() and recoverErrmsg().
+#
+#   5) Frees all resources using recoverFinish(). This has to be done: the handle and its output database refer to each
+#      other.
+#
+# The application may abandon the recovery operation at any point before it is finished by passing the handle to
+# recoverFinish(). This is not an error, but the final state of the output database, or the results of running the
+# partial script delivered to the SQL callback, are undefined.
+
+from sqlite.api.connection import (getAutocommit);
+from sqlite.api.main import (fileControl);
+from sqlite.api.open import (close);
+from sqlite.compile.prepare import (cText);
+from sqlite.consts import (SQLITE_DONE, SQLITE_FCNTL_RESET_CACHE, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_OK);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.recover.data import (recoverWriteDataCleanup, recoverWriteDataInit, recoverWriteDataStep);
+from sqlite.ext.recover.lost import (recoverLostAndFound1Init, recoverLostAndFound1Step, recoverLostAndFound2Init,
+                                     recoverLostAndFound2Step, recoverLostAndFound3Init, recoverLostAndFound3Step,
+                                     recoverLostAndFoundCleanup);
+from sqlite.ext.recover.recoverint import (RECOVER_STATE_DONE, RECOVER_STATE_INIT, RECOVER_STATE_LOSTANDFOUND1,
+                                           RECOVER_STATE_LOSTANDFOUND2, RECOVER_STATE_LOSTANDFOUND3,
+                                           RECOVER_STATE_SCHEMA2, RECOVER_STATE_WRITING, RecoverHandle, recoverExecS,
+                                           recoverRunSql, recoverSqlCallbackS);
+from sqlite.ext.recover.schema import (recoverCacheSchema, recoverOpenOutput, recoverOpenRecovery,
+                                       recoverTransferSettings, recoverWriteSchema1, recoverWriteSchema2);
+from sqlite.ext.recover.vfs import (recoverInstallWrapper, recoverUninstallWrapper);
+from sqlite.os.os import (FcntlArg);
+from sqlite.util.bytes import (textBytes);
+from sqlite.vdbe.vdbe import (finalize);
+
+# C: sqlite3_file_control(p->dbIn, p->zDb, SQLITE_FCNTL_RESET_CACHE, 0)
+safe func resetCache(p: RecoverHandle): void {
+    let zDb = p.zDb;
+    let oDb = Some(zDb);
+    fileControl(p.dbIn, oDb, SQLITE_FCNTL_RESET_CACHE, FcntlArg());
+}
+
+# C: sqlite3_exec(p->dbIn, "END", 0, 0, 0)
+safe func endInput(p0: RecoverHandle): void {
+    let p = p0;
+    let rc = recoverRunSql(Some(p.dbIn), textBytes("END"));
+    if (p.errCode == SQLITE_OK) { p.errCode = rc; }
+}
+
+# Free all resources allocated as part of recoverStep() calls.
+# C: recoverFinalCleanup
+safe func recoverFinalCleanup(p0: RecoverHandle): void {
+    let p = p0;
+    recoverWriteDataCleanup(p);
+    recoverLostAndFoundCleanup(p);
+    p.aTbl = [];
+    finalize(p.pGetPage);
+    p.pGetPage = None;
+    resetCache(p);
+    match (p.dbOut) {
+        Some(db) => { close(db); }
+        None => {}
+    }
+    p.dbOut = None;
+}
+
+# This function does the work of a single recoverStep() call. It is guaranteed that the handle is not in an error state
+# when this function is called.
+# C: recoverStep
+safe func recoverDoStep(p0: RecoverHandle): void {
+    let p = p0;
+    if (p.eState == RECOVER_STATE_INIT) {
+        # This is the very first call to recoverStep() on this object.
+        recoverSqlCallbackS(p, "BEGIN");
+        recoverSqlCallbackS(p, "PRAGMA writable_schema = on");
+
+        let real = recoverInstallWrapper(p);
+
+        # Open the output database. And register required virtual tables and user functions with the new handle.
+        recoverOpenOutput(p);
+
+        # Open transactions on both the input and output databases.
+        resetCache(p);
+        recoverExecS(p, Some(p.dbIn), "PRAGMA writable_schema = on");
+        recoverExecS(p, Some(p.dbIn), "BEGIN");
+        if (p.errCode == SQLITE_OK) { p.bCloseTransaction = true; }
+        recoverExecS(p, Some(p.dbIn), "SELECT 1 FROM sqlite_schema");
+        recoverTransferSettings(p);
+        recoverOpenRecovery(p);
+        recoverCacheSchema(p);
+
+        recoverUninstallWrapper(p, real);
+
+        recoverExecS(p, p.dbOut, "BEGIN");
+
+        recoverWriteSchema1(p);
+        p.eState = RECOVER_STATE_WRITING;
+    } else if (p.eState == RECOVER_STATE_WRITING) {
+        if (p.w1.pTbls == None) { recoverWriteDataInit(p); }
+        if (recoverWriteDataStep(p) == SQLITE_DONE) {
+            recoverWriteDataCleanup(p);
+            p.eState = if (p.zLostAndFound != None) { RECOVER_STATE_LOSTANDFOUND1 } else { RECOVER_STATE_SCHEMA2 };
+        }
+    } else if (p.eState == RECOVER_STATE_LOSTANDFOUND1) {
+        if (p.laf.pUsed == None) { recoverLostAndFound1Init(p); }
+        if (recoverLostAndFound1Step(p) == SQLITE_DONE) { p.eState = RECOVER_STATE_LOSTANDFOUND2; }
+    } else if (p.eState == RECOVER_STATE_LOSTANDFOUND2) {
+        if (p.laf.pAllAndParent == None) { recoverLostAndFound2Init(p); }
+        if (recoverLostAndFound2Step(p) == SQLITE_DONE) { p.eState = RECOVER_STATE_LOSTANDFOUND3; }
+    } else if (p.eState == RECOVER_STATE_LOSTANDFOUND3) {
+        if (p.laf.pInsert == None) { recoverLostAndFound3Init(p); }
+        if (recoverLostAndFound3Step(p) == SQLITE_DONE) { p.eState = RECOVER_STATE_SCHEMA2; }
+    } else if (p.eState == RECOVER_STATE_SCHEMA2) {
+        recoverWriteSchema2(p);
+        p.eState = RECOVER_STATE_DONE;
+
+        # If no error has occurred, commit the write transaction on the output database. Regardless of whether or not an
+        # error has occurred, make an attempt to end the read transaction on the input database.
+        recoverExecS(p, p.dbOut, "COMMIT");
+        endInput(p);
+
+        recoverSqlCallbackS(p, "PRAGMA writable_schema = off");
+        recoverSqlCallbackS(p, "COMMIT");
+        p.eState = RECOVER_STATE_DONE;
+        recoverFinalCleanup(p);
+    }
+}
+
+# The first two arguments identify the (possibly corrupt) database to recover data from: an open database handle, and
+# the name of a database attached to that handle (i.e. "main", "temp" or the name of an attached database).
+#
+# Data is recovered into a new database, identified by zUri, which may be an absolute or relative file path, or may be
+# an SQLite URI. If the identified database file already exists, it is overwritten.
+# C: sqlite3_recover_init
+pub safe func recoverInit(db: Sqlite3, zDb: list[uint8], zUri: list[uint8]): RecoverHandle {
+    return RecoverHandle(db, zDb, zUri);
+}
+
+# Any recovered data will be returned to the user as a series of SQL statements. Executing these SQL statements results
+# in the same database as would have been created had recoverInit() been used. For each SQL statement in the output, the
+# callback function xSql is invoked once, with the text of the statement (or NULL,
+# for an entry of the schema that has no SQL). If the xSql callback returns any value other
+# than SQLITE_OK, then processing is immediately abandoned.
+# C: sqlite3_recover_init_sql
+pub safe func recoverInitSql(db: Sqlite3, zDb: list[uint8], xSql: fn(Option[list[uint8]]): int): RecoverHandle {
+    let p = RecoverHandle(db, zDb, []);
+    p.xSql = xSql;
+    p.bSql = true;
+    return p;
+}
+
+# If an error has been encountered during a prior call to recoverStep(), then this function returns an English language
+# explanation of the error, if there is one.
+# C: sqlite3_recover_errmsg
+pub safe func recoverErrmsg(p: RecoverHandle): Option[list[uint8]] {
+    if (p.errCode == SQLITE_NOMEM) {
+        let z = textBytes("out of memory");
+        return Some(z);
+    }
+    return p.zErrMsg;
+}
+
+# If this function is called after an error occurs, an SQLite error code is returned. Otherwise, SQLITE_OK.
+# C: sqlite3_recover_errcode
+pub func recoverErrcode(p: RecoverHandle): int { return p.errCode; }
+
+# The following functions configure a RecoverHandle that has just been created. They return SQLITE_MISUSE after the
+# first call to recoverStep() or recoverRun() on the object, and SQLITE_OK before.
+
+safe func configOption(z: Option[list[uint8]]): Option[list[uint8]] {
+    match (z) {
+        Some(x) => {
+            let y = cText(x);
+            return Some(y);
+        }
+        None => { return None; }
+    }
+}
+
+# Set the name of the auxiliary database that is ATTACH-ed to the database connection and used to hold state information
+# during the recovery process.  This option is for debugging use only and is subject to change or removal at any time.
+# C: sqlite3_recover_config(p, 789, zState)
+pub safe func recoverStateDb(p0: RecoverHandle, zState: list[uint8]): int {
+    let p = p0;
+    if (p.eState != RECOVER_STATE_INIT) { return SQLITE_MISUSE; }
+    let z = zState;
+    let oState = Some(z);
+    let zOption = configOption(oState);
+    p.zStateDb = zOption;
+    return SQLITE_OK;
+}
+
+# The name of a "lost-and-found" table in the output database, or NULL. If the name is non-NULL and the database
+# contains seemingly valid pages that cannot be associated with any table in the recovered part of the schema, data is
+# extracted from these pages to add to the lost-and-found table.
+# C: sqlite3_recover_config(p, SQLITE_RECOVER_LOST_AND_FOUND, zName)
+pub safe func recoverLostAndFound(p0: RecoverHandle, zName: Option[list[uint8]]): int {
+    let p = p0;
+    if (p.eState != RECOVER_STATE_INIT) { return SQLITE_MISUSE; }
+    p.zLostAndFound = configOption(zName);
+    return SQLITE_OK;
+}
+
+# If this option is set and a lost-and-found table has been configured, then is assumed that the freelist is corrupt and
+# an attempt is made to recover records from pages that appear to be linked into the freelist. Otherwise, pages on the
+# freelist are ignored. Setting this option can recover more data from the database, but often ends up "recovering"
+# deleted records. The default value is false.
+# C: sqlite3_recover_config(p, SQLITE_RECOVER_FREELIST_CORRUPT, &b)
+pub safe func recoverFreelistCorrupt(p0: RecoverHandle, b: bool): int {
+    let p = p0;
+    if (p.eState != RECOVER_STATE_INIT) { return SQLITE_MISUSE; }
+    p.bFreelistCorrupt = b;
+    return SQLITE_OK;
+}
+
+# If this option is set, then an attempt is made to recover rowid values that are not also INTEGER PRIMARY KEY values.
+# If this option is clear, then new rowids are assigned to all recovered rows. The default value is true.
+# C: sqlite3_recover_config(p, SQLITE_RECOVER_ROWIDS, &b)
+pub safe func recoverRowids(p0: RecoverHandle, b: bool): int {
+    let p = p0;
+    if (p.eState != RECOVER_STATE_INIT) { return SQLITE_MISUSE; }
+    p.bRecoverRowid = b;
+    return SQLITE_OK;
+}
+
+# If this option is clear, then when creating an output database, the recover module creates and populates non-UNIQUE
+# indexes right at the end of the recovery operation - after all recoverable data has been inserted into the new
+# database. This is faster overall, but means that the final call to recoverStep() for a recovery operation may be need
+# to create a large number of indexes, which may be very slow.
+#
+# Or, if this option is set, then non-UNIQUE indexes are created in the output database before it is populated with
+# recovered data. This is slower overall, but avoids the slow call to recoverStep() at the end of the recovery
+# operation.
+#
+# The default option value is false.
+# C: sqlite3_recover_config(p, SQLITE_RECOVER_SLOWINDEXES, &b)
+pub safe func recoverSlowIndexes(p0: RecoverHandle, b: bool): int {
+    let p = p0;
+    if (p.eState != RECOVER_STATE_INIT) { return SQLITE_MISUSE; }
+    p.bSlowIndexes = b;
+    return SQLITE_OK;
+}
+
+# Do a unit of work towards the recovery job. Return SQLITE_OK if no error has occurred but database recovery is not
+# finished, SQLITE_DONE if database recovery has been successfully completed, or an SQLite error code if an error has
+# occurred. It is not considered an error if some or all of the data cannot be recovered due to database corruption.
+#
+# Once something other than SQLITE_OK has been returned, all further such calls on the same handle are no-ops that
+# return the same value.
+# C: sqlite3_recover_step
+pub safe func recoverStep(p: RecoverHandle): int {
+    if (p.errCode == SQLITE_OK) { recoverDoStep(p); }
+    if (p.eState == RECOVER_STATE_DONE && p.errCode == SQLITE_OK) { return SQLITE_DONE; }
+    return p.errCode;
+}
+
+# Do the configured recovery operation. Return SQLITE_OK if successful, or else an SQLite error code.
+# C: sqlite3_recover_run
+pub safe func recoverRun(p: RecoverHandle): int {
+    while (recoverStep(p) == SQLITE_OK) {}
+    return p.errCode;
+}
+
+# Free all resources associated with the handle. This function returns the same value as recoverErrcode().
+# C: sqlite3_recover_finish
+pub safe func recoverFinish(p0: RecoverHandle): int {
+    let p = p0;
+    recoverFinalCleanup(p);
+    if (p.bCloseTransaction && !getAutocommit(p.dbIn)) { endInput(p); }
+    p.pPage1Cache = None;
+    p.pPage1Disk = None;
+    return p.errCode;
+}

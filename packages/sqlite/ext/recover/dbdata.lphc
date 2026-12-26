@@ -1,0 +1,688 @@
+@mode(host.native)
+
+# Port of ext/recover/dbdata.c (SQLite 3.46.0): two eponymous virtual tables, "sqlite_dbdata" and "sqlite_dbptr". Both
+# modules require that the "sqlite_dbpage" eponymous virtual table be available.
+#
+# SQLITE_DBDATA:
+#   sqlite_dbdata is used to extract data directly from a database b-tree page and its associated overflow pages,
+#   bypassing the b-tree layer. The table schema is equivalent to:
+#
+#     CREATE TABLE sqlite_dbdata(
+#       pgno INTEGER,
+#       cell INTEGER,
+#       field INTEGER,
+#       value ANY,
+#       schema TEXT HIDDEN
+#     );
+#
+#   Each page of the database is inspected. If it cannot be interpreted as a b-tree page, or if it is a b-tree page
+#   containing 0 entries, the sqlite_dbdata table contains no rows for that page.  Otherwise, the table contains one row
+#   for each field in the record associated with each cell on the page. For intkey b-trees, the key value is stored in
+#   field -1.
+#
+#   For example, for the database:
+#
+#     CREATE TABLE t1(a, b);     -- root page is page 2
+#     INSERT INTO t1(rowid, a, b) VALUES(5, 'v', 'five');
+#     INSERT INTO t1(rowid, a, b) VALUES(10, 'x', 'ten');
+#
+#   the sqlite_dbdata table contains, as well as from entries related to page 1, content equivalent to:
+#
+#     INSERT INTO sqlite_dbdata(pgno, cell, field, value) VALUES
+#         (2, 0, -1, 5     ),
+#         (2, 0,  0, 'v'   ),
+#         (2, 0,  1, 'five'),
+#         (2, 1, -1, 10    ),
+#         (2, 1,  0, 'x'   ),
+#         (2, 1,  1, 'ten' );
+#
+#   If database corruption is encountered, this module does not report an error. Instead, it attempts to extract as much
+#   data as possible and ignores the corruption.
+#
+# SQLITE_DBPTR:
+#   The sqlite_dbptr table has the following schema:
+#
+#     CREATE TABLE sqlite_dbptr(
+#       pgno INTEGER,
+#       child INTEGER,
+#       schema TEXT HIDDEN
+#     );
+#
+#   It contains one entry for each b-tree pointer between a parent and child page in the database.
+
+from sqlite.compile.objects import (Sqlite3Vtab);
+from sqlite.compile.prepare import (PrepareOut, cText, errMsg, prepareV2);
+from sqlite.compile.vtab import (createModule, declareVtab, vtabConfig);
+from sqlite.consts import (SQLITE_CONSTRAINT, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_NOMEM, SQLITE_OK, SQLITE_ROW,
+                           SQLITE_UTF16BE, SQLITE_UTF16LE, SQLITE_VTAB_USES_ALL_SCHEMAS);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.misc.common import (blobBytes, floatOf, noDestroy);
+from sqlite.mem.malloc import (SQLITE_MAX_ALLOCATION_SIZE);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (ByteBuf, fromList, get2, get4, getByte, getVarint, joined, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg, mprintf);
+from sqlite.util.util import (toInt32);
+from sqlite.vdbe.vdbe import (finalize, reset, step);
+from sqlite.vdbe.vdbeapi import (bindInt64, bindText, columnInt, columnValue, resultBlob, resultDouble, resultInt,
+                                 resultInt64, resultNull, resultText, resultText16, resultText16be, valueInt,
+                                 valueTextBytes);
+from sqlite.vdbe.vdbeint import (IndexInfo, Sqlite3Context, Sqlite3VtabCursor, Vdbe, VtabBase, VtabCursorMethods,
+                                 VtabCursorOut, VtabModule, VtabOut, newVtab, newVtabModule);
+from sqlite.vdbe.vdbemem import (MemCell, xdelTransient);
+
+# Bytes of zero after each page and each record. This way small overreads caused by corrupt pages find something.
+const DBDATA_PADDING_BYTES: int = 100;
+
+# Column and schema definitions for sqlite_dbdata
+const DBDATA_COLUMN_PGNO: int = 0;
+const DBDATA_COLUMN_CELL: int = 1;
+const DBDATA_COLUMN_FIELD: int = 2;
+const DBDATA_COLUMN_VALUE: int = 3;
+const DBDATA_COLUMN_SCHEMA: int = 4;
+const DBDATA_SCHEMA: string =
+    "CREATE TABLE x(  pgno INTEGER,  cell INTEGER,  field INTEGER,  value ANY,  schema TEXT HIDDEN)";
+
+# Column and schema definitions for sqlite_dbptr
+const DBPTR_COLUMN_PGNO: int = 0;
+const DBPTR_COLUMN_CHILD: int = 1;
+const DBPTR_COLUMN_SCHEMA: int = 2;
+const DBPTR_SCHEMA: string = "CREATE TABLE x(  pgno INTEGER,  child INTEGER,  schema TEXT HIDDEN)";
+
+# Maximum number of fields that may appear in a single record. This is the "hard-limit", according to comments in
+# sqliteLimit.h.
+const DBDATA_MX_FIELD: int = 32676;
+
+# This is a copy of the MX_CELL() macro in the SQLite core. Given a page-size, it returns the maximum number of cells
+# that may be present on the page.
+# C: DBDATA_MX_CELL
+func mxCell(pgsz: int): int { return (pgsz - 8) // 6; }
+
+# C: dbdata_module, and the pAux it is registered with
+class DbdataModule implements VtabModule {
+    pub var bPtr: bool;                   # True for sqlite_dbptr
+
+    pub new(bPtr: bool) { this.bPtr = bPtr; }
+
+    # Connect to an sqlite_dbdata or sqlite_dbptr virtual table.
+    # C: dbdataConnect
+    pub safe modifier func connect(db: Sqlite3, azArg: list[list[uint8]], pOut0: VtabOut): int {
+        let pOut = pOut0;
+        let rc = declareVtab(db, textBytes(if (this.bPtr) { DBPTR_SCHEMA } else { DBDATA_SCHEMA }));
+        vtabConfig(db, SQLITE_VTAB_USES_ALL_SCHEMAS, 0);
+        if (rc == SQLITE_OK) { pOut.pVtab = Some(newVtab(DbdataTable(db, this.bPtr))); }
+        return rc;
+    }
+
+    # C: xCreate is NULL
+    pub safe modifier func create(db: Sqlite3, azArg: list[list[uint8]], pOut: VtabOut): int {
+        return this.connect(db, azArg, pOut);
+    }
+
+    pub safe modifier func shadowName(zName: list[uint8]): int { return 0; }
+}
+
+# Table object
+# C: struct DbdataTable
+class DbdataTable : VtabBase {
+    pub var db: Sqlite3;                  # The database connection
+    pub var pStmt: Option[Vdbe] = None;   # For fetching database pages
+    pub var bPtr: bool;                   # True for sqlite_dbptr table
+
+    pub new(db: Sqlite3, bPtr: bool) {
+        super();
+        this.db = db;
+        this.bPtr = bPtr;
+    }
+
+    # Disconnect from a sqlite_dbdata or sqlite_dbptr virtual table.
+    # C: dbdataDisconnect
+    pub override safe modifier func disconnect(pVtab: Sqlite3Vtab): int {
+        finalize(this.pStmt);
+        this.pStmt = None;
+        return SQLITE_OK;
+    }
+
+    # This function interprets two types of constraints:
+    #
+    #       schema=?
+    #       pgno=?
+    #
+    # If neither are present, idxNum is set to 0. If schema=? is present, the 0x01 bit in idxNum is set. If pgno=? is
+    # present, the 0x02 bit in idxNum is set.
+    #
+    # If both parameters are present, schema is in position 0 and pgno in position 1.
+    # C: dbdataBestIndex
+    pub override safe modifier func bestIndex(pVtab: Sqlite3Vtab, pIdx0: IndexInfo): int {
+        let pIdx = pIdx0;
+        var iSchema = -1;
+        var iPgno = -1;
+        let colSchema = if (this.bPtr) { DBPTR_COLUMN_SCHEMA } else { DBDATA_COLUMN_SCHEMA };
+
+        for (i in 0..pIdx.aConstraint.len()) {
+            let p = pIdx.aConstraint[i];
+            if (p.op == SQLITE_INDEX_CONSTRAINT_EQ) {
+                if (p.iColumn == colSchema) {
+                    if (!p.usable) { return SQLITE_CONSTRAINT; }
+                    iSchema = i;
+                }
+                if (p.iColumn == DBDATA_COLUMN_PGNO && p.usable) { iPgno = i; }
+            }
+        }
+
+        if (iSchema >= 0) {
+            let u = pIdx.aConstraintUsage[iSchema];
+            u.argvIndex = 1;
+            u.omit = true;
+        }
+        if (iPgno >= 0) {
+            let u = pIdx.aConstraintUsage[iPgno];
+            u.argvIndex = if (iSchema >= 0) { 2 } else { 1 };
+            u.omit = true;
+            pIdx.estimatedCost = 100.0;
+            pIdx.estimatedRows = 50;
+
+            let nOrderBy = pIdx.aOrderBy.len();
+            if (!this.bPtr && nOrderBy > 0 && !pIdx.aOrderBy[0].desc) {
+                let iCol = pIdx.aOrderBy[0].iColumn;
+                if (nOrderBy == 1) {
+                    pIdx.orderByConsumed = iCol == 0 || iCol == 1;
+                } else if (nOrderBy == 2 && !pIdx.aOrderBy[1].desc && iCol == 0) {
+                    pIdx.orderByConsumed = pIdx.aOrderBy[1].iColumn == 1;
+                }
+            }
+        } else {
+            pIdx.estimatedCost = 100000000.0;
+            pIdx.estimatedRows = 1000000000;
+        }
+        pIdx.idxNum = (if (iSchema >= 0) { 1 } else { 0 }) | (if (iPgno >= 0) { 2 } else { 0 });
+        return SQLITE_OK;
+    }
+
+    # Open a new sqlite_dbdata or sqlite_dbptr cursor.
+    # C: dbdataOpen
+    pub override safe modifier func open(pVtab: Sqlite3Vtab, pOut0: VtabCursorOut): int {
+        let pOut = pOut0;
+        pOut.pCursor = Some(Sqlite3VtabCursor(pVtab, DbdataCursor(this)));
+        return SQLITE_OK;
+    }
+}
+
+# A page with the padding after it.
+# C: the parameters ppPage and pnPage of dbdataLoadPage
+class PageOut {
+    pub var a: Option[ByteBuf] = None;
+    pub var n: int = 0;
+
+    pub new() {}
+}
+
+# Cursor object
+# C: struct DbdataCursor
+class DbdataCursor implements VtabCursorMethods {
+    pub var pTab: DbdataTable;
+    pub var pStmt: Option[Vdbe] = None;   # For fetching database pages
+
+    pub var iPgno: int = 0;               # Current page number
+    pub var aPage: Option[ByteBuf] = None; # Buffer containing page
+    pub var nPage: int = 0;               # Size of aPage[] in bytes
+    pub var nCell: int = 0;               # Number of cells on aPage[]
+    pub var iCell: int = 0;               # Current cell number
+    pub var bOnePage: bool = false;       # True to stop after one page
+    pub var szDb: int = 0;
+    pub var iRowid: int = 0;
+
+    # Only for the sqlite_dbdata table
+    pub var rec: ByteBuf;                 # The record, with the padding after it
+    pub var nBuf: int = 0;                # What C has allocated for it
+    pub var nRec: int = 0;                # Size of rec in bytes
+    pub var nHdr: int = 0;                # Size of header in bytes
+    pub var iField: int = 0;              # Current field number
+    pub var iHdr: int = 0;                # Offset in rec of the type of the current field (C: pHdrPtr)
+    pub var iPtr: int = 0;                # Offset in rec of the current field (C: pPtr)
+    pub var enc: int = 0;                 # Text encoding
+
+    pub var iIntkey: int = 0;             # Integer key value
+
+    pub new(pTab: DbdataTable) {
+        this.pTab = pTab;
+        this.rec = ByteBuf(0);
+    }
+
+    # Restore a cursor object to the state it was in when first allocated by open().
+    # C: dbdataResetCursor
+    safe modifier func resetCursor(): void {
+        let pTab = this.pTab;
+        let pStmt = this.pStmt;
+        if (pTab.pStmt == None) { pTab.pStmt = pStmt; } else { finalize(pStmt); }
+        this.pStmt = None;
+        this.iPgno = 1;
+        this.iCell = 0;
+        this.iField = 0;
+        this.bOnePage = false;
+        this.aPage = None;
+        this.rec = ByteBuf(0);
+        this.nBuf = 0;
+        this.nRec = 0;
+    }
+
+    # Close an sqlite_dbdata or sqlite_dbptr cursor.
+    # C: dbdataClose
+    pub safe modifier func close(pCur: Sqlite3VtabCursor): int {
+        this.resetCursor();
+        return SQLITE_OK;
+    }
+
+    # Load page pgno from the database via the sqlite_dbpage virtual table.
+    # C: dbdataLoadPage
+    safe modifier func loadPage(pgno: int, pOut0: PageOut): int {
+        let pOut = pOut0;
+        pOut.a = None;
+        pOut.n = 0;
+        if (pgno == 0) { return SQLITE_OK; }
+        let oStmt = this.pStmt;
+        match (oStmt) {
+            Some(pStmt) => {
+                bindInt64(pStmt, 2, pgno);
+                if (step(pStmt) == SQLITE_ROW) {
+                    let aData = blobBytes(columnValue(pStmt, 0));
+                    if (aData.len() > 0) {
+                        let aPad = ByteBuf(DBDATA_PADDING_BYTES);
+                        let aFull = joined(aData, aPad.d);
+                        pOut.a = Some(fromList(aFull));
+                        pOut.n = aData.len();
+                    }
+                }
+                return reset(oStmt);
+            }
+            None => { return SQLITE_OK; }
+        }
+    }
+
+    # Go to the first page from iPgno on that can be a page of a b-tree. aPage stays None at the end of the database.
+    # C: dbdataNext, the inner loop
+    safe modifier func nextPage(iOff: int): int {
+        let out = PageOut();
+        while (true) {
+            if (!this.bOnePage && this.iPgno > this.szDb) { return SQLITE_OK; }
+            let rc = this.loadPage(this.iPgno & 0xFFFFFFFF, out);
+            this.nPage = out.n;
+            if (rc != SQLITE_OK) { return rc; }
+            if (out.n >= 256) { break; }
+            if (this.bOnePage) { return SQLITE_OK; }
+            this.iPgno += 1;
+        }
+        let a = out.a.unwrap();
+        this.aPage = Some(a);
+        this.iCell = if (this.pTab.bPtr) { -2 } else { 0 };
+        this.nCell = get2(a, iOff + 3);
+        if (this.nCell > mxCell(this.nPage)) { this.nCell = mxCell(this.nPage); }
+        return SQLITE_OK;
+    }
+
+    # Load the record of the current cell, if there is one. bNextPage is the variable of C: go on with the next page.
+    # C: dbdataNext, the block for nRec==0
+    safe modifier func loadRecord(aPage: ByteBuf, iOff0: int, bNextPage0: IntOut): int {
+        let bNextPage = bNextPage0;
+        var iOff = iOff0;
+        var bHasRowid = false;
+        var nPointer = 0;
+        let eType = getByte(aPage, iOff);
+        if (eType == 0x02) {
+            nPointer = 4;
+        } else if (eType == 0x0d) {
+            bHasRowid = true;
+        } else if (eType != 0x0a) {
+            # This is not a b-tree page with records on it. Continue.
+            this.iCell = this.nCell;
+        }
+        bNextPage.v = 1;
+        if (this.iCell >= this.nCell) { return SQLITE_OK; }
+
+        let iCellPtr = iOff + 8 + nPointer + this.iCell * 2;
+        if (iCellPtr > this.nPage) { return SQLITE_OK; }
+        # For an interior node cell, skip past the child-page number
+        iOff = get2(aPage, iCellPtr) + nPointer;
+
+        # Load the "byte of payload including overflow" field
+        if (iOff > this.nPage || iOff <= iCellPtr) { return SQLITE_OK; }
+        let r = varintU32(aPage, iOff);
+        iOff += r.0;
+        var nPayload = r.1;
+        if (nPayload > 0x7fffff00) { nPayload = nPayload & 0x3fff; }
+        if (nPayload == 0) { nPayload = 1; }
+
+        # If this is a leaf intkey cell, load the rowid
+        if (bHasRowid && iOff < this.nPage) {
+            let r2 = varint(aPage, iOff);
+            iOff += r2.0;
+            this.iIntkey = r2.1;
+        }
+
+        # Figure out how much data to read from the local page
+        let U = this.nPage;
+        let X = if (bHasRowid) { U - 35 } else { (U - 12) * 64 // 255 - 23 };
+        var nLocal = nPayload;
+        if (nPayload > X) {
+            let M = (U - 12) * 32 // 255 - 23;
+            let K = M + (nPayload - M) % (U - 4);
+            nLocal = if (K <= X) { K } else { M };
+        }
+        if (nLocal + iOff > this.nPage) { return SQLITE_OK; }
+        bNextPage.v = 0;
+
+        # Allocate space for payload. And a bit more to catch small buffer overruns caused by attempting to read a
+        # varint or similar from near the end of a corrupt record. (The port lets the buffer grow with what there is: a
+        # corrupt cell can ask for gigabytes.)
+        # C: dbdataBufferSize
+        if (nPayload + DBDATA_PADDING_BYTES > this.nBuf) {
+            let nNew = nPayload + DBDATA_PADDING_BYTES + 16384;
+            if (nNew > SQLITE_MAX_ALLOCATION_SIZE) { return SQLITE_NOMEM; }
+            this.nBuf = nNew;
+        }
+
+        # Load the nLocal bytes of payload
+        let aLocal = partOf(aPage.d, iOff, iOff + nLocal);
+        let rec = fromList(aLocal);
+        this.rec = rec;
+        iOff += nLocal;
+
+        # Load content from overflow pages
+        if (nPayload > nLocal) {
+            var nRem = nPayload - nLocal;
+            var pgnoOvfl = get4(aPage, iOff);
+            let out = PageOut();
+            while (nRem > 0) {
+                let rc = this.loadPage(pgnoOvfl, out);
+                if (rc != SQLITE_OK) { return rc; }
+                if (out.a == None) { break; }
+                let aOvfl = out.a.unwrap();
+                let nCopy = if (U - 4 > nRem) { nRem } else { U - 4 };
+                # (C counts on all pages having one size.)
+                for (i in 4..nCopy + 4) { rec.d.push(if (i < aOvfl.d.len()) { aOvfl.d[i] } else { 0 as uint8 }); }
+                nRem -= nCopy;
+                pgnoOvfl = get4(aOvfl, 0);
+            }
+            nPayload -= nRem;
+        }
+        for (i in 0..DBDATA_PADDING_BYTES) { rec.d.push(0 as uint8); }
+        this.nRec = nPayload;
+
+        let r3 = varintU32(rec, 0);
+        this.nHdr = if (r3.1 > nPayload) { 0 } else { r3.1 };
+        this.iHdr = r3.0;
+        this.iPtr = this.nHdr;
+        this.iField = if (bHasRowid) { -1 } else { 0 };
+        return SQLITE_OK;
+    }
+
+    # Move an sqlite_dbdata or sqlite_dbptr cursor to the next entry.
+    # C: dbdataNext
+    pub safe modifier func next(pCur: Sqlite3VtabCursor): int {
+        this.iRowid += 1;
+        while (true) {
+            let iOff = if (this.iPgno == 1) { 100 } else { 0 };
+            if (this.aPage == None) {
+                let rc = this.nextPage(iOff);
+                if (rc != SQLITE_OK || this.aPage == None) { return rc; }
+            }
+            let aPage = this.aPage.unwrap();
+
+            var bNextPage = false;
+            if (this.pTab.bPtr) {
+                let eType = getByte(aPage, iOff);
+                if (eType != 0x02 && eType != 0x05) { this.iCell = this.nCell; }
+                this.iCell += 1;
+                if (this.iCell < this.nCell) { return SQLITE_OK; }
+                bNextPage = true;
+            } else if (this.nRec == 0) {
+                # If there is no record loaded, load it now.
+                let bNext = IntOut();
+                let rc = this.loadRecord(aPage, iOff, bNext);
+                if (rc != SQLITE_OK) { return rc; }
+                bNextPage = bNext.v != 0;
+            } else {
+                this.iField += 1;
+                if (this.iField > 0) {
+                    if (this.iHdr >= this.nRec || this.iField >= DBDATA_MX_FIELD) {
+                        bNextPage = true;
+                    } else {
+                        let r = varintU32(this.rec, this.iHdr);
+                        this.iHdr += r.0;
+                        let szField = valueSize(toInt32(r.1));
+                        if (this.nRec - this.iPtr < szField) { this.iPtr = this.nRec; } else { this.iPtr += szField; }
+                    }
+                }
+            }
+
+            if (bNextPage) {
+                this.aPage = None;
+                this.nRec = 0;
+                if (this.bOnePage) { return SQLITE_OK; }
+                this.iPgno += 1;
+            } else {
+                if (this.iField < 0 || this.iHdr < this.nHdr) { return SQLITE_OK; }
+                # Advance to the next cell. The next iteration of the loop will load the record and so on.
+                this.nRec = 0;
+                this.iCell += 1;
+            }
+        }
+    }
+
+    # Return true if the cursor is at EOF.
+    # C: dbdataEof
+    pub safe modifier func eof(pCur: Sqlite3VtabCursor): int { return if (this.aPage == None) { 1 } else { 0 }; }
+
+    # Determine the size in pages of database zSchema (where zSchema is "main", "temp" or the name of an attached
+    # database) and set szDb accordingly.
+    # C: dbdataDbsize
+    safe modifier func dbsize(zSchema: list[uint8]): int {
+        let nFunc = functionLen(zSchema);
+        let zName = if (nFunc > 0) { partOf(zSchema, 0, nFunc) } else { zSchema };
+        let args = [PrintfArg.Text(zName)];
+        let oSql = mprintf(if (nFunc > 0) { "SELECT %s(0)" } else { "PRAGMA %Q.page_count" }, args);
+        if (oSql == None) { return SQLITE_NOMEM; }
+        let pOut = PrepareOut();
+        let rc = prepareV2(this.pTab.db, fromList(oSql.unwrap()), 0, -1, pOut);
+        if (rc != SQLITE_OK) { return rc; }
+        match (pOut.pStmt) {
+            Some(pStmt) => {
+                if (step(pStmt) == SQLITE_ROW) { this.szDb = columnInt(pStmt, 0); }
+                return finalize(pOut.pStmt);
+            }
+            None => { return SQLITE_OK; }
+        }
+    }
+
+    # Attempt to figure out the encoding of the database by retrieving page 1 and inspecting the header field.
+    # C: dbdataGetEncoding
+    safe modifier func getEncoding(): int {
+        let out = PageOut();
+        let rc = this.loadPage(1, out);
+        if (rc == SQLITE_OK && out.n >= 56 + 4) { this.enc = get4(out.a.unwrap(), 56); }
+        return rc;
+    }
+
+    # Find the statement that reads the pages: that of the table, if no cursor has it, whatever schema it was made for.
+    # C: dbdataFilter, the preparation of pStmt
+    safe modifier func findStmt(zSchema: list[uint8]): int {
+        let pTab = this.pTab;
+        if (pTab.pStmt != None) {
+            let pStmt = pTab.pStmt;
+            this.pStmt = pStmt;
+            pTab.pStmt = None;
+            return SQLITE_OK;
+        }
+        let nFunc = functionLen(zSchema);
+        var zSql = textBytes("SELECT data FROM sqlite_dbpage(?) WHERE pgno=?");
+        if (nFunc > 0) {
+            let args = [PrintfArg.Text(partOf(zSchema, 0, nFunc))];
+            let oSql = mprintf("SELECT %s(?2)", args);
+            if (oSql == None) { return SQLITE_NOMEM; }
+            zSql = oSql.unwrap();
+        }
+        let pOut = PrepareOut();
+        let rc = prepareV2(pTab.db, fromList(zSql), 0, -1, pOut);
+        let pNew = pOut.pStmt;
+        this.pStmt = pNew;
+        return rc;
+    }
+
+    # xFilter method for sqlite_dbdata and sqlite_dbptr.
+    # C: dbdataFilter
+    pub safe modifier func filter(pCur: Sqlite3VtabCursor, idxNum: int, idxStr: Option[list[uint8]], argc: int,
+                                  argv: list[MemCell]): int {
+        var rc = SQLITE_OK;
+        this.resetCursor();
+        let zSchema = if ((idxNum & 0x01) != 0) { schemaArg(argv[0]) } else { textBytes("main") };
+        if ((idxNum & 0x02) != 0) {
+            this.iPgno = valueInt(argv[idxNum & 0x01]);
+            this.bOnePage = true;
+        } else {
+            rc = this.dbsize(zSchema);
+        }
+
+        if (rc == SQLITE_OK) { rc = this.findStmt(zSchema); }
+        if (rc == SQLITE_OK) {
+            match (this.pStmt) {
+                Some(pStmt) => { rc = bindText(pStmt, 1, zSchema); }
+                None => {}
+            }
+        }
+
+        # Try to determine the encoding of the db by inspecting the header field on page 1.
+        if (rc == SQLITE_OK) { rc = this.getEncoding(); }
+        if (rc != SQLITE_OK) {
+            let pVtab = pCur.pVtab;
+            let zErr = errMsg(this.pTab.db);
+            pVtab.zErrMsg = Some(zErr);
+            return rc;
+        }
+        return this.next(pCur);
+    }
+
+    # Return a column for the sqlite_dbdata or sqlite_dbptr table.
+    # C: dbdataColumn
+    pub safe modifier func column(pCur: Sqlite3VtabCursor, ctx: Sqlite3Context, i: int): int {
+        if (this.pTab.bPtr) {
+            if (i == DBPTR_COLUMN_PGNO) {
+                resultInt64(ctx, this.iPgno);
+            } else if (i == DBPTR_COLUMN_CHILD) {
+                let aPage = this.aPage.unwrap();
+                var iOff = if (this.iPgno == 1) { 100 } else { 0 };
+                if (this.iCell < 0) {
+                    iOff += 8;
+                } else {
+                    iOff += 12 + this.iCell * 2;
+                    if (iOff > this.nPage) { return SQLITE_OK; }
+                    iOff = get2(aPage, iOff);
+                }
+                if (iOff <= this.nPage) { resultInt64(ctx, get4(aPage, iOff)); }
+            }
+        } else if (i == DBDATA_COLUMN_PGNO) {
+            resultInt64(ctx, this.iPgno);
+        } else if (i == DBDATA_COLUMN_CELL) {
+            resultInt(ctx, this.iCell);
+        } else if (i == DBDATA_COLUMN_FIELD) {
+            resultInt(ctx, this.iField);
+        } else if (i == DBDATA_COLUMN_VALUE) {
+            if (this.iField < 0) {
+                resultInt64(ctx, this.iIntkey);
+            } else if (this.nRec >= this.iPtr) {
+                let r = varintU32(this.rec, this.iHdr);
+                resultField(ctx, this.enc, toInt32(r.1), this.rec, this.iPtr, this.nRec - this.iPtr);
+            }
+        }
+        return SQLITE_OK;
+    }
+
+    # Return the rowid for an sqlite_dbdata or sqlite_dptr table.
+    # C: dbdataRowid
+    pub safe modifier func rowid(pCur: Sqlite3VtabCursor, pRowid0: IntOut): int {
+        let pRowid = pRowid0;
+        pRowid.v = this.iRowid;
+        return SQLITE_OK;
+    }
+}
+
+# The schema that a constraint names.
+safe func schemaArg(pVal: MemCell): list[uint8] {
+    match (valueTextBytes(pVal)) {
+        Some(z) => { return cText(z); }
+        None => { return []; }
+    }
+}
+
+# If zSchema ends in "()", the length of what is before that. Or 0 otherwise.
+# C: dbdataIsFunction
+func functionLen(zSchema: list[uint8]): int {
+    let n = zSchema.len();
+    return if (n > 2 && zSchema[n - 2] == 0x28 && zSchema[n - 1] == 0x29) { n - 2 } else { 0 };
+}
+
+# Read a varint. Returns the number of bytes, and the value.
+# C: dbdataGetVarint
+func varint(z: ByteBuf, i: int): (int, int) {
+    let r = getVarint(z, i);
+    return (r.0, ((r.1 as wrapping uint64) as wrapping int64) as int);
+}
+
+# Like varint(), but the value is 0 if it is less than 0 or greater than 0xFFFFFFFF. This can be used for all varints in
+# an SQLite database except for key values in intkey tables.
+# C: dbdataGetVarintU32
+func varintU32(z: ByteBuf, i: int): (int, int) {
+    let r = varint(z, i);
+    return (r.0, if (r.1 < 0 || r.1 > 0xFFFFFFFF) { 0 } else { r.1 });
+}
+
+# Return the number of bytes of space used by an SQLite value of type eType.
+# C: dbdataValueBytes
+func valueSize(eType: int): int {
+    if (eType <= 0) { return 0; }
+    if (eType <= 4) { return eType; }
+    if (eType == 5) { return 6; }
+    if (eType <= 7) { return 8; }
+    return if (eType < 12) { 0 } else { (eType - 12) // 2 };
+}
+
+# Load a value of type eType from the buffer and use it to set the result of context object pCtx.
+# C: dbdataValue
+safe func resultField(pCtx: Sqlite3Context, enc: int, eType: int, a: ByteBuf, i: int, nData: int): void {
+    if (eType < 0) { return; }
+    let n = valueSize(eType);
+    if (n > nData) {
+        if (eType == 7) {
+            resultDouble(pCtx, 0.0);
+        } else if (eType < 7) {
+            resultInt(pCtx, 0);
+        } else if (eType % 2 != 0) {
+            resultText(pCtx, Some(ByteBuf(1)), 0, 0, xdelTransient());
+        } else {
+            resultBlob(pCtx, Some(ByteBuf(1)), 0, 0, xdelTransient());
+        }
+    } else if (eType == 0 || eType == 10 || eType == 11) {
+        resultNull(pCtx);
+    } else if (eType == 8 || eType == 9) {
+        resultInt(pCtx, eType - 8);
+    } else if (eType < 8) {
+        var v = getByte(a, i);
+        if (v > 127) { v -= 256; }
+        for (k in 1..n) { v = v << 8 | getByte(a, i + k); }
+        if (eType == 7) { resultDouble(pCtx, floatOf(v)); } else { resultInt64(pCtx, v); }
+    } else if (eType % 2 == 0) {
+        resultBlob(pCtx, Some(a), i, n, xdelTransient());
+    } else if (enc == SQLITE_UTF16BE) {
+        resultText16be(pCtx, Some(a), i, n, xdelTransient());
+    } else if (enc == SQLITE_UTF16LE) {
+        resultText16(pCtx, Some(a), i, n, xdelTransient());
+    } else {
+        resultText(pCtx, Some(a), i, n, xdelTransient());
+    }
+}
+
+# Invoke this routine to register the "sqlite_dbdata" and "sqlite_dbptr" virtual table modules
+# C: sqlite3_dbdata_init, sqlite3DbdataRegister
+pub safe func dbdataInit(db: Sqlite3): int {
+    let rc = createModule(db, textBytes("sqlite_dbdata"), Some(newVtabModule(DbdataModule(false))), noDestroy, false);
+    if (rc != SQLITE_OK) { return rc; }
+    return createModule(db, textBytes("sqlite_dbptr"), Some(newVtabModule(DbdataModule(true))), noDestroy, false);
+}

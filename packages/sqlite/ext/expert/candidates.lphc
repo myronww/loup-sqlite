@@ -1,0 +1,307 @@
+@mode(host.native)
+
+# Port of sqlite3expert.c (SQLite 3.46.0), the candidate indexes, which are made in the database "dbm", and the look at
+# which of them the query planner takes.
+
+from sqlite.compile.prepare import (exec);
+from sqlite.consts import (SQLITE_BUSY_TIMEOUT, SQLITE_OK, SQLITE_ROW);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.expert.expertint import (ErrOut, Expert, IdxConstraint, IdxHash, IdxScan, IdxStatement, IdxTable,
+                                         idxExec, idxFinalize, idxIdentifierRequiresQuotes, idxPrintfPrepareStmt,
+                                         idxStep, idxText);
+from sqlite.os.os import (IntOut);
+from sqlite.util.bytes import (joined, partOf, textBytes);
+from sqlite.util.printf import (PrintfArg);
+from sqlite.util.util import (strICmp);
+from sqlite.vdbe.vdbeapi import (columnInt, columnText);
+from sqlite.vdbe.vdbeint import (Vdbe);
+
+# An index column definition suitable for constraint pCons.
+# C: idxAppendColDefn
+safe func idxColDefn(pTab: IdxTable, pCons: IdxConstraint): list[uint8] {
+    let p = pTab.aCol[pCons.iCol];
+    let args = [PrintfArg.Text(p.zName)];
+    var zRet = idxText(if (idxIdentifierRequiresQuotes(p.zName)) { "%Q" } else { "%s" }, args);
+    if (strICmp(p.zColl, pCons.zColl) != 0) {
+        let args2 = [PrintfArg.Text(pCons.zColl)];
+        let bQuote = idxIdentifierRequiresQuotes(pCons.zColl);
+        zRet = zRet + idxText(if (bQuote) { " COLLATE %Q" } else { " COLLATE %s" }, args2);
+    }
+    if (pCons.bDesc) { zRet = zRet + textBytes(" DESC"); }
+    return zRet;
+}
+
+# True if the constraint is on the column that the row of PRAGMA index_xinfo tells of.
+safe func isOnColumn(pCons: IdxConstraint, iCol: int, zColl: Option[list[uint8]]): bool {
+    match (zColl) {
+        Some(z) => { return pCons.iCol == iCol && strICmp(pCons.zColl, z) == 0; }
+        None => { return false; }
+    }
+}
+
+# True if the index that pInfo lists has the columns of aEq, in any order, and then those of aTail.
+# C: idxFindCompatible, the inner loop
+safe func isCompatible(pInfo: Option[Vdbe], aEq: list[IdxConstraint], aTail: list[IdxConstraint]): bool {
+    var iTail = 0;
+    # Zero the IdxConstraint.bFlag values in the aEq list
+    for (i in 0..aEq.len()) {
+        let p = aEq[i];
+        p.bFlag = false;
+    }
+    while (idxStep(pInfo) == SQLITE_ROW) {
+        let q = pInfo.unwrap();
+        let iIdx = columnInt(q, 0);
+        let iCol = columnInt(q, 1);
+        let zColl = columnText(q, 4);
+        if (iIdx < aEq.len()) {
+            var bFound = false;
+            for (i in 0..aEq.len()) {
+                let p = aEq[i];
+                if (!p.bFlag && isOnColumn(p, iCol, zColl)) {
+                    p.bFlag = true;
+                    bFound = true;
+                    break;
+                }
+            }
+            if (!bFound) { return false; }
+        } else if (iTail < aTail.len()) {
+            if (!isOnColumn(aTail[iTail], iCol, zColl)) { return false; }
+            iTail += 1;
+        }
+    }
+    return true;
+}
+
+# Search database dbm for an index compatible with the one idxCreateFromCons() would create from arguments pScan, aEq
+# and aTail. If no error occurs and such an index is found, return true.
+# C: idxFindCompatible
+safe func idxFindCompatible(dbm: Sqlite3, pScan: IdxScan, aEq: list[IdxConstraint],
+                            aTail: list[IdxConstraint]): (int, bool) {
+    let err = ErrOut();
+    let args = [PrintfArg.Text(pScan.pTab.zName)];
+    let r = idxPrintfPrepareStmt(dbm, err, "PRAGMA index_list=%Q", args);
+    var rc = r.0;
+    let pIdxList = r.1;
+    var bFound = false;
+    while (rc == SQLITE_OK && !bFound && idxStep(pIdxList) == SQLITE_ROW) {
+        let oIdx = columnText(pIdxList.unwrap(), 1);
+        match (oIdx) {
+            Some(zIdx) => {
+                let args2 = [PrintfArg.Text(zIdx)];
+                let r2 = idxPrintfPrepareStmt(dbm, err, "PRAGMA index_xInfo=%Q", args2);
+                rc = r2.0;
+                let pInfo = r2.1;
+                let bMatch = rc == SQLITE_OK && isCompatible(pInfo, aEq, aTail);
+                rc = idxFinalize(rc, pInfo);
+                bFound = rc == SQLITE_OK && bMatch;
+            }
+            None => {}
+        }
+    }
+    rc = idxFinalize(rc, pIdxList);
+    return (if (bFound) { SQLITE_OK } else { rc }, bFound);
+}
+
+func isText(o: Option[list[uint8]], zText: list[uint8]): bool {
+    match (o) {
+        Some(z) => { return z == zText; }
+        None => { return false; }
+    }
+}
+
+# True if there is something in the schema of dbm with this name.
+safe func isNameUsed(dbm: Sqlite3, zName: list[uint8]): bool {
+    let args = [PrintfArg.Text(zName)];
+    let zFind = idxText("SELECT count(*) FROM sqlite_schema WHERE name=%Q AND type in ('index','table','view')", args);
+    let n = IntOut();
+    let zNone = textBytes("0");
+    # C: countNonzeros
+    let r = exec(dbm, zFind, func(azVal: list[Option[list[uint8]]], azCol: list[list[uint8]]): int {
+        if (!isText(azVal[0], zNone)) { n.v = 1; }
+        return 0;
+    }, true);
+    return n.v != 0;
+}
+
+# Hash the list of columns to come up with a name for the index, one that is unique among table, view and index names.
+# None if the search for one is given up.
+# C: a block of idxCreateFromCons
+safe func indexName(dbm: Sqlite3, zTable: list[uint8], zCols: list[uint8]): Option[list[uint8]] {
+    var h = 0;
+    for (nCollision in 0..50) {
+        for (b in zCols) {
+            let c = b as int;
+            h = (h + (h << 3) + (if (c > 127) { c - 256 } else { c })) & 0xffffffff;
+        }
+        let args = [PrintfArg.Text(zTable), PrintfArg.Int(h)];
+        let zName = idxText("%s_idx_%08x", args);
+        if (!isNameUsed(dbm, zName)) { return Some(zName); }
+    }
+    return None;
+}
+
+# Create an index for the == constraints aEq and what comes after them, unless there is one.
+# C: idxCreateFromCons
+safe func idxCreateFromCons(p: Expert, pScan: IdxScan, aEq: list[IdxConstraint], aTail: list[IdxConstraint]): int {
+    if (aEq.len() == 0 && aTail.len() == 0) { return SQLITE_OK; }
+    let dbm = p.dbm.unwrap();
+    let r = idxFindCompatible(dbm, pScan, aEq, aTail);
+    if (r.1 || r.0 != SQLITE_OK) { return r.0; }
+    let pTab = pScan.pTab;
+    var zCols: list[uint8] = [];
+    for (i in 0..aEq.len()) {
+        if (zCols.len() > 0) { zCols = zCols + textBytes(", "); }
+        zCols = zCols + idxColDefn(pTab, aEq[i]);
+    }
+    for (i in 0..aTail.len()) {
+        if (zCols.len() > 0) { zCols = zCols + textBytes(", "); }
+        zCols = zCols + idxColDefn(pTab, aTail[i]);
+    }
+
+    let zTable = pTab.zName;
+    let oName = indexName(dbm, zTable, zCols);
+    match (oName) {
+        Some(zName) => {
+            let bQuote = idxIdentifierRequiresQuotes(zTable);
+            let args = [PrintfArg.Text(zName), PrintfArg.Text(zTable), PrintfArg.Text(zCols)];
+            let zIdx = idxText(if (bQuote) { "CREATE INDEX \"%w\" ON \"%w\"(%s)" } else { "CREATE INDEX %s ON %s(%s)" },
+                               args);
+            let noErr = ErrOut();
+            if (idxExec(dbm, zIdx, noErr) != SQLITE_OK) { return SQLITE_BUSY_TIMEOUT; }
+            p.hIdx.add(zName, zIdx);
+            return SQLITE_OK;
+        }
+        # This return means "Gave up trying to find a unique index name."
+        None => { return SQLITE_BUSY_TIMEOUT; }
+    }
+}
+
+# Return true if aCons contains a constraint compatible with p.
+# C: idxFindConstraint
+func idxFindConstraint(aCons: list[IdxConstraint], p: IdxConstraint): bool {
+    for (i in 0..aCons.len()) { if (aCons[i].iCol == p.iCol) { return true; } }
+    return false;
+}
+
+# Create indexes for the scan pScan. The range/ORDER BY constraints for inclusion are aTail.
+# C: idxCreateFromWhere
+safe func idxCreateFromWhere(p: Expert, pScan: IdxScan, aTail: list[IdxConstraint]): int {
+    # Gather up all the == constraints.
+    var aEq: list[IdxConstraint] = [];
+    var i = pScan.aEq.len() - 1;
+    while (i >= 0) {
+        let pCon = pScan.aEq[i];
+        if (!idxFindConstraint(aEq, pCon) && !idxFindConstraint(aTail, pCon)) {
+            var aNew = [pCon];                 # (`[pCon] + aEq` is never released: ask B19)
+            for (pOld in aEq) { aNew.push(pOld); }
+            aEq = aNew;
+        }
+        i -= 1;
+    }
+
+    # Create an index using the == constraints collected above. And the range constraint/ORDER BY terms passed in by the
+    # caller, if any.
+    var rc = idxCreateFromCons(p, pScan, aEq, aTail);
+
+    # If no range/ORDER BY passed by the caller, create a version of the index for each range constraint.
+    if (aTail.len() == 0) {
+        i = pScan.aRange.len() - 1;
+        while (rc == SQLITE_OK && i >= 0) {
+            let pCon = pScan.aRange[i];
+            if (!idxFindConstraint(aEq, pCon)) {
+                let aOne = [pCon];
+                rc = idxCreateFromCons(p, pScan, aEq, aOne);
+            }
+            i -= 1;
+        }
+    }
+    return rc;
+}
+
+# Create candidate indexes in database [dbm] based on the data in the list of scans.
+# C: idxCreateCandidates
+pub safe func idxCreateCandidates(p: Expert): int {
+    var i = p.aScan.len() - 1;
+    while (i >= 0) {
+        let pScan = p.aScan[i];
+        let rc = idxCreateFromWhere(p, pScan, []);
+        if (rc != SQLITE_OK) { return rc; }
+        if (pScan.aOrder.len() > 0) {
+            let rc2 = idxCreateFromWhere(p, pScan, pScan.aOrder);
+            if (rc2 != SQLITE_OK) { return rc2; }
+        }
+        i -= 1;
+    }
+    return SQLITE_OK;
+}
+
+# True if the text zPart is in z at i, and something comes after it.
+func isAt(z: list[uint8], i: int, zPart: list[uint8]): bool {
+    if (i + zPart.len() >= z.len()) { return false; }
+    for (k in 0..zPart.len()) { if (z[i + k] != zPart[k]) { return false; } }
+    return true;
+}
+
+# The name of the index that a line of a query plan uses. Empty if there is none.
+# C: a block of idxFindIndexes
+func indexOfDetail(z: list[uint8]): list[uint8] {
+    let zUsing = textBytes(" USING INDEX ");
+    let zCovering = textBytes(" USING COVERING INDEX ");
+    for (i in 0..z.len()) {
+        let iIdx = if (isAt(z, i, zUsing)) { i + 13 } else if (isAt(z, i, zCovering)) { i + 22 } else { 0 };
+        if (iIdx > 0) {
+            var iEnd = iIdx;
+            while (iEnd < z.len() && (z[iEnd] != 0x20 || iEnd + 1 >= z.len() || z[iEnd + 1] != 0x28)) { iEnd += 1; }
+            return partOf(z, iIdx, iEnd);
+        }
+    }
+    return [];
+}
+
+# C: a part of idxFindIndexes
+safe func idxFindForStatement(p: Expert, pStmt0: IdxStatement, pErr: ErrOut): int {
+    let pStmt = pStmt0;
+    let hUsed = IdxHash();
+    var zEQP: list[uint8] = [];
+    let args = [PrintfArg.Text(pStmt.zSql)];
+    let r = idxPrintfPrepareStmt(p.dbm.unwrap(), pErr, "EXPLAIN QUERY PLAN %s", args);
+    let pExplain = r.1;
+    while (r.0 == SQLITE_OK && idxStep(pExplain) == SQLITE_ROW) {
+        let oDetail = columnText(pExplain.unwrap(), 3);
+        match (oDetail) {
+            Some(zDetail) => {
+                let zIdx = indexOfDetail(zDetail);
+                match (p.hIdx.find(zIdx)) {
+                    Some(pEntry) => { hUsed.add(pEntry.zVal, []); }
+                    None => {}
+                }
+                if (zDetail.len() == 0 || zDetail[0] != 0x2d) {
+                    zEQP = joined(zEQP, zDetail) + textBytes("\n");
+                    pStmt.zEQP = Some(zEQP);
+                }
+            }
+            None => {}
+        }
+    }
+    var zIdx: list[uint8] = [];
+    var i = hUsed.aEntry.len() - 1;
+    while (i >= 0) {
+        zIdx = zIdx + hUsed.aEntry[i].zKey + textBytes(";\n");
+        pStmt.zIdx = Some(zIdx);
+        i -= 1;
+    }
+    return idxFinalize(r.0, pExplain);
+}
+
+# This function is called after candidate indexes have been created. It runs all the queries to see which indexes they
+# prefer, and populates IdxStatement.zIdx and IdxStatement.zEQP with the results.
+# C: idxFindIndexes
+pub safe func idxFindIndexes(p: Expert, pErr: ErrOut): int {
+    var i = p.aStatement.len() - 1;
+    while (i >= 0) {
+        let rc = idxFindForStatement(p, p.aStatement[i], pErr);
+        if (rc != SQLITE_OK) { return rc; }
+        i -= 1;
+    }
+    return SQLITE_OK;
+}

@@ -1,0 +1,329 @@
+@mode(host.native)
+
+# Port of sqlite3expert.c and sqlite3expert.h (SQLite 3.46.0): the "expert" extension, which proposes indexes for SQL
+# statements. This is its public interface:
+#
+#   1) Create an object with expertNew() for the database that the statements are for.
+#   2) Give it the statements, with expertSql().
+#   3) Call expertAnalyze(), once.
+#   4) Get what it found with the functions expertReport...().
+#   5) Free it with expertDestroy(). This has to be done: the object and its databases refer to each other.
+
+from sqlite.api.connection import (dbConfig);
+from sqlite.api.extend import (FunctionImpl, collationNeeded, createCollationV2, createFunction);
+from sqlite.api.open import (close, open);
+from sqlite.compile.auth import (setAuthorizer);
+from sqlite.compile.prepare import (PrepareOut, cText, prepareV2);
+from sqlite.consts import (SQLITE_BUSY_TIMEOUT, SQLITE_DBCONFIG_TRIGGER_EQP, SQLITE_DETERMINISTIC, SQLITE_DIRECTONLY,
+                           SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, SQLITE_ROW, SQLITE_UTF16BE, SQLITE_UTF16LE,
+                           SQLITE_UTF8);
+from sqlite.db import (Sqlite3);
+from sqlite.ext.expert.candidates import (idxCreateCandidates, idxFindIndexes);
+from sqlite.ext.expert.expertint import (ErrOut, Expert, IdxStatement, idxDatabaseError, idxExec, idxFinalize,
+                                         idxPrepareS, idxPrepareStmt, idxStep, columnBytes);
+from sqlite.ext.expert.schema import (idxAuthCallback, idxCreateVtabSchema, idxProcessTriggers);
+from sqlite.ext.expert.stat import (idxPopulateStat1);
+from sqlite.ext.misc.common import (noDestroy);
+from sqlite.util.bytes import (ByteBuf, fromList, joined, partOf, textBytes);
+from sqlite.vdbe.vdbe import (finalize);
+from sqlite.vdbe.vdbeapi import (columnInt, columnText, sql);
+from sqlite.vdbe.vdbeint import (Sqlite3Context, Vdbe);
+from sqlite.vdbe.vdbemem import (MemCell);
+
+# Define and possibly pretend to use a useless collation sequence. This pretense allows expert to accept SQL using
+# custom collations. The statements never run.
+# C: dummyCompare
+func dummyCompare(n1: int, a1: ByteBuf, i1: int, n2: int, a2: ByteBuf, i2: int): int { return 0; }
+
+# And a callback to register above upon actual need
+# C: useDummyCS
+func useDummyCS(db: Sqlite3, etr: int, zName: list[uint8]): void {
+    let z = zName;
+    safe { createCollationV2(db, z, etr, dummyCompare, true, noDestroy, false); }
+}
+
+# Dummy functions for no-op implementation of UDFs during expert's work
+# C: dummyUDF, dummyUDFvalue
+func dummyUDF(pCtx: Sqlite3Context, argc: int, argv: list[MemCell]): void {}
+func dummyUDFvalue(pCtx: Sqlite3Context): void {}
+
+# Registers a function of the user's database, which row q tells about, with dbDst.
+# C: the body of registerUDFs's loop
+safe func registerUDF(q: Vdbe, dbDst: Sqlite3): int {
+    let zName = columnBytes(q, 0);
+    let zType = columnBytes(q, 1);
+    let zEnc = columnBytes(q, 2);
+    let zUtf16le = textBytes("utf16le");
+    let zUtf16be = textBytes("utf16be");
+    let zScalar = textBytes("s");
+    var enc = SQLITE_UTF8;
+    if (zEnc == zUtf16le) { enc = SQLITE_UTF16LE; }
+    if (zEnc == zUtf16be) { enc = SQLITE_UTF16BE; }
+    enc = enc | (columnInt(q, 4) & (SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY));
+    let f = FunctionImpl();
+    if (zType == zScalar) {
+        f.setFunc(dummyUDF);
+    } else {
+        f.setStep(dummyUDF);
+        f.setFinal(dummyUDFvalue);
+    }
+    return createFunction(dbDst, zName, columnInt(q, 3), enc, f);
+}
+
+# Register UDFs from user database with another.
+# C: registerUDFs
+safe func registerUDFs(dbSrc: Sqlite3, dbDst: Sqlite3): int {
+    let noErr = ErrOut();
+    let r = idxPrepareS(dbSrc, noErr,
+        "SELECT name,type,enc,narg,flags FROM pragma_function_list() WHERE builtin==0");
+    if (r.0 != SQLITE_OK) { return r.0; }
+    let pStmt = r.1;
+    var rc = idxStep(pStmt);
+    while (rc == SQLITE_ROW) {
+        rc = registerUDF(pStmt.unwrap(), dbDst);
+        if (rc == SQLITE_OK) { rc = idxStep(pStmt); }
+    }
+    finalize(pStmt);
+    return if (rc == SQLITE_DONE) { SQLITE_OK } else { rc };
+}
+
+# Copy the entire schema of database [db] into [dbm].
+# C: a block of sqlite3_expert_new
+safe func copySchema(p: Expert, pErr: ErrOut): int {
+    let r = idxPrepareS(p.db, pErr,
+        "SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'" +
+        " AND sql NOT LIKE 'CREATE VIRTUAL %' ORDER BY rowid");
+    var rc = r.0;
+    let pSql = r.1;
+    while (rc == SQLITE_OK && idxStep(pSql) == SQLITE_ROW) {
+        let oSql = columnText(pSql.unwrap(), 0);
+        match (oSql) {
+            Some(zSql) => { rc = idxExec(p.dbm.unwrap(), zSql, pErr); }
+            None => {}
+        }
+    }
+    return idxFinalize(rc, pSql);
+}
+
+# C: a part of sqlite3_expert_new
+safe func expertInit(p0: Expert, pErr: ErrOut): int {
+    let p = p0;
+    # Open two in-memory databases to work with. The "vtab database" (dbv) will contain a virtual table corresponding to
+    # each real table in the user database schema, and a copy of each view. It is used to collect information regarding
+    # the WHERE, ORDER BY and other clauses of the user's query.
+    let zMemory = textBytes(":memory:");
+    let r = open(zMemory);
+    p.dbv = r.1;
+    if (r.0 != SQLITE_OK) { return r.0; }
+    let r2 = open(zMemory);
+    p.dbm = r2.1;
+    if (r2.0 != SQLITE_OK) { return r2.0; }
+    let dbv = p.dbv.unwrap();
+    let dbm = p.dbm.unwrap();
+    dbConfig(dbm, SQLITE_DBCONFIG_TRIGGER_EQP, 1);
+
+    # Allow custom collations to be dealt with through prepare.
+    collationNeeded(dbm, useDummyCS, true);
+    collationNeeded(dbv, useDummyCS, true);
+
+    # Register UDFs from database [db] with [dbm] and [dbv].
+    var rc = registerUDFs(p.db, dbm);
+    if (rc == SQLITE_OK) { rc = registerUDFs(p.db, dbv); }
+    if (rc == SQLITE_OK) { rc = copySchema(p, pErr); }
+
+    # Create the vtab schema
+    if (rc == SQLITE_OK) { rc = idxCreateVtabSchema(p, pErr); }
+
+    # Register the auth callback with dbv
+    if (rc == SQLITE_OK) {
+        setAuthorizer(dbv, func(eOp: int, z3: Option[list[uint8]], z4: Option[list[uint8]], zDb: Option[list[uint8]],
+                                zTrigger: Option[list[uint8]]): int {
+            let zTab = z3;
+            let zName = zDb;
+            safe { return idxAuthCallback(p, eOp, zTab, zName); }
+        }, true);
+    }
+    return rc;
+}
+
+# Create a new Expert object, for the main database of connection db.
+#
+# If an error occurs, NULL is returned and an error message, if there is one, is the second result.
+# C: sqlite3_expert_new
+pub safe func expertNew(db: Sqlite3): (Option[Expert], Option[list[uint8]]) {
+    let err = ErrOut();
+    let p = Expert(db);
+    let rc = expertInit(p, err);
+    let zErr = err.z;
+    if (rc != SQLITE_OK) {
+        expertDestroy(p);
+        return (None, zErr);
+    }
+    return (Some(p), zErr);
+}
+
+# Percentage of the rows to sample (0 to 100) for the statistics that the query planner is given: 0, and there are none.
+# C: sqlite3_expert_config(p, EXPERT_CONFIG_SAMPLE, iVal)
+pub safe func expertSample(p0: Expert, iVal: int): void {
+    let p = p0;
+    p.iSample = if (iVal < 0) { 0 } else if (iVal > 100) { 100 } else { iVal };
+}
+
+# Specify zero or more SQL statements to be included in the analysis.
+#
+# Buffer zSql must contain zero or more complete SQL statements. This function parses all statements contained in the
+# buffer and adds them to the internal list of statements to analyze. If successful, SQLITE_OK is returned. Or, if an
+# error occurs - for example due to a error in the SQL - an SQLite error code and an error message.
+#
+# If an error does occur while processing one of the statements in the buffer passed as the second argument, none of the
+# statements in the buffer are added to the analysis.
+#
+# This function must be called before expertAnalyze(). If a call to this function is made on an object that has already
+# been passed to expertAnalyze() SQLITE_MISUSE is returned immediately and no statements are added to the analysis.
+# C: sqlite3_expert_sql
+pub safe func expertSql(p0: Expert, zSql: list[uint8]): (int, Option[list[uint8]]) {
+    let p = p0;
+    if (p.bRun) { return (SQLITE_MISUSE, None); }
+    let nScanOrig = p.aScan.len();
+    let nStmtOrig = p.aStatement.len();
+    let err = ErrOut();
+    let dbv = p.dbv.unwrap();
+    let zAll = cText(zSql);
+    let bAll = fromList(zAll);
+    var iStmt = 0;
+    var rc = SQLITE_OK;
+    while (rc == SQLITE_OK && iStmt < zAll.len()) {
+        # Ensure that the provided statement compiles against user's DB.
+        let zPart = partOf(zAll, iStmt, zAll.len());
+        let r = idxPrepareStmt(p.db, err, zPart);
+        rc = r.0;
+        if (rc != SQLITE_OK) { break; }
+        finalize(r.1);
+        let pOut = PrepareOut();
+        rc = prepareV2(dbv, bAll, iStmt, -1, pOut);
+        if (rc == SQLITE_OK) {
+            iStmt = pOut.zTail;
+            if (pOut.pStmt != None) {
+                let oText = sql(pOut.pStmt);
+                match (oText) {
+                    Some(z) => { p.aStatement.push(IdxStatement(z)); }
+                    None => {}
+                }
+                finalize(pOut.pStmt);
+            }
+        } else {
+            idxDatabaseError(dbv, err);
+        }
+    }
+
+    if (rc != SQLITE_OK) {
+        while (p.aScan.len() > nScanOrig) { p.aScan.pop(); }
+        while (p.aStatement.len() > nStmtOrig) { p.aStatement.pop(); }
+    }
+    let zErr = err.z;
+    return (rc, zErr);
+}
+
+# This function is called after the object has been configured with all SQL statements using expertSql() to actually
+# perform the analysis. It may only be called once.
+#
+# If successful, SQLITE_OK is returned and the functions for the report may be called. Or, if an error occurs, an SQLite
+# error code and a message, if there is one.
+# C: sqlite3_expert_analyze
+pub safe func expertAnalyze(p0: Expert): (int, Option[list[uint8]]) {
+    let p = p0;
+    let err = ErrOut();
+    # Do trigger processing to collect any extra IdxScan structures
+    var rc = idxProcessTriggers(p, err);
+
+    # Create candidate indexes within the in-memory database file
+    if (rc == SQLITE_OK) {
+        rc = idxCreateCandidates(p);
+    } else if (rc == SQLITE_BUSY_TIMEOUT) {
+        let zMsg = textBytes("Cannot find a unique index name to propose.");
+        return (rc, Some(zMsg));
+    }
+
+    # Generate the stat1 data
+    if (rc == SQLITE_OK) { rc = idxPopulateStat1(p, err); }
+
+    # Formulate the text for expertReportCandidates()
+    if (rc == SQLITE_OK) { formulateCandidates(p); }
+
+    # Figure out which of the candidate indexes are preferred by the query planner and report the results to the user.
+    if (rc == SQLITE_OK) { rc = idxFindIndexes(p, err); }
+    if (rc == SQLITE_OK) { p.bRun = true; }
+    let zErr = err.z;
+    return (rc, zErr);
+}
+
+# C: a block of sqlite3_expert_analyze
+safe func formulateCandidates(p0: Expert): void {
+    let p = p0;
+    var z: list[uint8] = [];
+    var i = p.hIdx.aEntry.len() - 1;
+    while (i >= 0) {
+        let pEntry = p.hIdx.aEntry[i];
+        z = z + pEntry.zVal + textBytes(";");
+        match (pEntry.zVal2) {
+            Some(zVal2) => { z = joined(z + textBytes(" -- stat1: "), zVal2); }
+            None => {}
+        }
+        z = z + textBytes("\n");
+        p.zCandidates = Some(z);
+        i -= 1;
+    }
+}
+
+# Return the total number of statements specified using expertSql(). The total number of statements is important because
+# the functions below take the number of one: the first is 0.
+# C: sqlite3_expert_count
+pub func expertCount(p: Expert): int { return p.aStatement.len(); }
+
+# The number of a statement is right, and there is a report on it.
+func hasReport(p: Expert, iStmt: int): bool { return p.bRun && iStmt >= 0 && iStmt < p.aStatement.len(); }
+
+# The SQL text of a statement.
+# C: sqlite3_expert_report(p, iStmt, EXPERT_REPORT_SQL)
+pub func expertReportSql(p: Expert, iStmt: int): Option[list[uint8]] {
+    if (!hasReport(p, iStmt)) { return None; }
+    let z = p.aStatement[iStmt].zSql;
+    return Some(z);
+}
+
+# The CREATE INDEX statements for all recommended indexes for the statement. If there are none, NULL.
+# C: sqlite3_expert_report(p, iStmt, EXPERT_REPORT_INDEXES)
+pub func expertReportIndexes(p: Expert, iStmt: int): Option[list[uint8]] {
+    if (!hasReport(p, iStmt)) { return None; }
+    return p.aStatement[iStmt].zIdx;
+}
+
+# The EXPLAIN QUERY PLAN output for the statement, with the recommended indexes.
+# C: sqlite3_expert_report(p, iStmt, EXPERT_REPORT_PLAN)
+pub func expertReportPlan(p: Expert, iStmt: int): Option[list[uint8]] {
+    if (!hasReport(p, iStmt)) { return None; }
+    return p.aStatement[iStmt].zEQP;
+}
+
+# The CREATE INDEX statements for all candidate indexes that were considered.
+# C: sqlite3_expert_report(p, iStmt, EXPERT_REPORT_CANDIDATES)
+pub func expertReportCandidates(p: Expert): Option[list[uint8]] {
+    if (!p.bRun) { return None; }
+    return p.zCandidates;
+}
+
+# Free an Expert object.
+# C: sqlite3_expert_destroy
+pub safe func expertDestroy(p0: Expert): void {
+    let p = p0;
+    match (p.dbm) {
+        Some(db) => { close(db); }
+        None => {}
+    }
+    match (p.dbv) {
+        Some(db) => { close(db); }
+        None => {}
+    }
+    p.dbm = None;
+    p.dbv = None;
+}
