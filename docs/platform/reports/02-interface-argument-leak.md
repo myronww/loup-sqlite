@@ -3,7 +3,7 @@
 A class that has nothing to do with the interface changes who owns the arguments of an interface call. `Other.update`
 below takes one `int`; because it exists and is called, the caller of `T.update` never releases the list it passes.
 
-`repro/iface_arg_list.loup`:
+[`iface_arg_list.loup`](https://github.com/myronww/loup-sqlite/blob/6263da2e312ff55654236c7af020f0d06ba91c12/docs/platform/reports/repro/iface_arg_list.loup):
 
 ```loup
 @mode(host.native)
@@ -40,12 +40,12 @@ safe func main(): void {
 }
 ```
 
-Rename `Other.update` to `Other.other` (`repro/iface_arg_list.workaround.loup`) and nothing is left.
+Rename `Other.update` to `Other.other` ([`iface_arg_list.workaround.loup`](https://github.com/myronww/loup-sqlite/blob/6263da2e312ff55654236c7af020f0d06ba91c12/docs/platform/reports/repro/iface_arg_list.workaround.loup)) and nothing is left.
 
-Each program makes 100 calls and prints the right answer on every lane. What is left at exit, from `LOUP_ARC_LIVE=1`
+The programs are in [`repro/`](https://github.com/myronww/loup-sqlite/tree/6263da2e312ff55654236c7af020f0d06ba91c12/docs/platform/reports/repro). Each makes 100 calls and prints the right answer on every lane. What is left at exit, from `LOUP_ARC_LIVE=1`
 (`total` = class objects, `coll` = lists and dicts, `val` and `str` = strings):
 
-| Program | libc runtime, 47f6f72d7 | libc runtime, 1afbd51b3 | libOS runtime, 1afbd51b3 (`total` only) | Stage0, 1afbd51b3 |
+| Program | libc runtime, 47f6f72d7 | libc runtime, 224ef506f | libOS runtime, 224ef506f (`total` only) | Stage0, 224ef506f |
 |---|---|---|---|---|
 | `iface_arg_list` | coll=100 | coll=100 | total=0 (does not count lists or strings) | coll=100 |
 | `iface_arg_list.workaround` | nothing left | nothing left | not run | nothing left |
@@ -72,8 +72,9 @@ proposed fix, deciding per dispatch site from the interface's implementers, woul
 
 **Measured on** x86_64 Linux (Ubuntu 24.04), clang 18.1.3, all `1.36.1 (freestanding-capable)`:
 
-- main at 1afbd51b3 (2026-12-26): `loup build` with both runtimes, `loup run`, and Stage0
+- main at 224ef506f (2026-12-27): `loup build` with both runtimes, and Stage0
   (`loup-bootstrap build --target native --backend llvm`). `loup-llvm` was built from that commit with `-O1`, no LTO;
-- main at 47f6f72d7, the commit that the port is built with: `loup build` with the libc runtime.
+- main at 1afbd51b3 (2026-12-26): `loup run`;
+- main at 47f6f72d7 (2026-12-22): `loup build` with the libc runtime.
 
-Found by the port of SQLite to Loup (loup-sqlite); B22 in its own list.
+Found by the port of SQLite to Loup ([loup-sqlite](https://github.com/myronww/loup-sqlite)).
