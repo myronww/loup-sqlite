@@ -67,7 +67,8 @@ functions, collations, hooks, blobs, backup. Files need a native build (`loup bu
 only. The functions of SQLite's C API are in `sqlite.api` (decision 0014).
 
 Threads can use SQLite in programs built with `loup build --runtime libos`: each with a `Database` of its own, or
-together with one (decision 0016). In other builds one thread at a time may use it, and `threadsafe()` of
+together with one (decision 0016). Give each thread rows and lists of its own: Loup may crash when two threads use one
+list of strings or objects at the same time. In other builds one thread at a time may use it, and `threadsafe()` of
 `sqlite.api.connection` is 0.
 
 Programs with async code use the pool of `loup.db`, and are built with `loup build --runtime libos`:

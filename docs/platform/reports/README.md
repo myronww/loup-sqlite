@@ -25,13 +25,13 @@ a class leak that has nothing to do with the code that leaks.
 
 ## To add to issues that exist
 
-[comments.md](comments.md) has short comments for #2065 (B17), #2194, #1433 and #1465 (all B19).
+[comments.md](comments.md) has short comments for #2065 (B17), #4082 (B14), #2194, #1433 and #1465 (all B19).
 
-## Nothing to send
+## Nothing new to file
 
 | Ask | Why |
 |---|---|
-| B14, two threads and one list | Filed already as #4082, with the cause. Its `list[int]` program still aborts at 1afbd51b3 on the libc runtime (6 of 6 runs) and is right on libOS; with `list[string]` it crashes on libOS too (12 of 20 runs), as #4082 says |
+| B14, two threads and one list | Filed already as #4082, with the cause; the comment adds a fix for libOS that was tried. Its `list[int]` program still aborts at 1afbd51b3 on the libc runtime (6 of 6 runs) and is right on libOS; with `list[string]` it crashes on libOS too (12 of 20 runs), as #4082 says |
 | B18, an `Option` of an interface moved out of a field | Fixed: right at 1afbd51b3 on both runtimes |
 | B19, a function that returns the sum of two list parameters | Filed already as #4274, which has this case; still there at 1afbd51b3 |
 | B19: a forwarded `Option` of a list; a slice used at once, or of a parameter; a returned `Option` local; an enum returned out of a list; a list of enums written in a call; an `Option[T]` local in a generic class; `for (ch in s)` with characters that are not ASCII | Fixed at 1afbd51b3 for loup-llvm (libc runtime). Stage0 was tried for the first only, and is clean |

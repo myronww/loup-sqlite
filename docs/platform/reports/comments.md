@@ -1,6 +1,6 @@
 # Comments for issues that Loup already has
 
-Four problems are on Loup's list already. These comments would add what is new; each stands on its own.
+Five problems are on Loup's list already. These comments would add what is new; each stands on its own.
 
 ## #2065: an import cycle is not reported (`loup run`)
 
@@ -13,6 +13,31 @@ Four problems are on Loup's list already. These comments would add what is new; 
 > modules of the cycle were merged and calls went to the wrong one, or a call to `name__M<n>` had no lowering.
 
 The program is in `repro/import_cycle/`; `LOUPPATH=$PWD loup check main.loup` in that directory shows it.
+
+## #4082: two threads that use the same list crash
+
+> For libOS, where no fix had been tried: a compare-and-swap loop for the count, in place of the load, subtract and store,
+> in `__loup_runtime_value_release_rc` and `__loup_runtime_clo_entry_release_1` of `libos_core.loup` cures the
+> `list[string]` program. At 47f6f72d7 it crashed in 14 of 20 runs before and in none of 20 after (x86_64 Linux,
+> `loup build --runtime libos`). The loop subtracts one while the count is above 1 and leaves the last reference to the
+> existing drop:
+>
+> ```loup
+> func dec_shared(h: uint64): bool {      # true: another holder is left
+>     var rc = __loup_ld64(h);
+>     while (rc > (1 as uint64)) {
+>         if (rc == __loup_runtime_val_immortal_word()) { return true; }
+>         let seen = __loup_atomic_cas64(h, rc, rc - (1 as uint64));
+>         if (seen == rc) { return true; }
+>         rc = seen;
+>     }
+>     return false;
+> }
+> ```
+>
+> Other plain subtractions of the same kind, which this program does not reach, are in `__loup_runtime_rd_marked`,
+> `__loup_runtime_list_clear_vobj`, `__loup_runtime_dict_clear_vobj`, `__loup_runtime_value_clear_at`,
+> `__loup_runtime_value_drop_at` (tuples) and `__loup_runtime_any_drop_value`; `__loup_runtime_any_hold` adds plainly.
 
 ## #2194: `Some(<fresh value>)` as an argument leaks (Stage0)
 
