@@ -85,7 +85,7 @@ def run_build(build_name: str) -> tuple[int, str]:
 
     env = dict(os.environ)
     env["LOUPPATH"] = os.pathsep.join(filter(None, [str(ROOT / "packages"), str(work), env.get("LOUPPATH")]))
-    command = [LOUP, "build"] + (["--runtime", "libos"] if is_libos else [])
+    command = [LOUP, "build", "--runtime", "libos" if is_libos else "libc"]
     build = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
     if build.returncode != 0:
         return 1, build.stdout + build.stderr + f"native-tests: the build of {build_name}'s tests failed\n"
