@@ -1,8 +1,8 @@
 # Reports for the Loup team
 
-Reports of the bugs B14–B23 of [asks.md](../asks.md), written 2026-12-26 and **filed 2026-12-27** in code-craft-ai-company/loup
+Reports of the bugs B14–B24 of [asks.md](../asks.md), written 2026-12-26 and **filed 2026-12-27** in code-craft-ai-company/loup
 (a private repository), whose issue numbers these are. Before that every program was run again with main of that day
-(224ef506f). The files here are the texts as they were sent.
+(224ef506f). B24 was found and filed a day later. The files here are the texts as they were sent.
 
 ## Filed as new issues
 
@@ -16,12 +16,7 @@ Reports of the bugs B14–B23 of [asks.md](../asks.md), written 2026-12-26 and *
 | loup#4531 | [09](09-option-of-list-leak.md) | B19 | Native leak: `Some(f())` returned from a function, and an `Option` variable assigned from a call, never release the list |
 | loup#4532 | [10](10-enum-payload-option-leak.md) | B19 | Native leak (both compilers): a call that returns `Option[class]`, written as an enum payload, never releases the object |
 | loup#4533 | [11](11-if-value-string-leak.md) | B19 | Native leak (both compilers): a string field assigned from an `if` used as a value is never released |
-
-## Written, not filed
-
-| Text | Ask | Title |
-|---|---|---|
-| [12](12-enum-of-match.md) | B24 | loup-llvm: an enum chosen by a `match` value and put in a list literal does not build |
+| loup#4645 (filed 2026-12-28) | [12](12-enum-of-match.md) | B24 | loup-llvm: an enum chosen by a `match` value and put in a list literal does not build |
 
 ## Added to issues that exist
 
