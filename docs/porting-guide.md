@@ -261,6 +261,10 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
 - **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same
   files natively and runs them. So a test file must also be valid `host.dual`: declarations only at module scope.
   The tests in `tests/native/` and `tests/threads/` run natively only, the latter with `--runtime libos`.
+- **Two test files do not finish in the interpreter:** `ast_test` and `fts3_test` stop with exit 134, by the look of
+  it for lack of memory (`fts3_test` uses 7.5 GB in 90 minutes under a limit of 9 GB, and stops at the default 4 GB
+  too, on Loup 47f6f72d7 and 33702626a). Both pass natively. Eleven slow files need more than the 360 seconds of
+  `scripts/test.sh` on a machine of 4 cores; they pass with `loup test --timeout 3000`.
 - **Every gate runs through `scripts/test.sh`**, which CI also runs.
 
 ## 9. Before a module is done

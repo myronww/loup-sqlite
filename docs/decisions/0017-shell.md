@@ -24,7 +24,8 @@ the port's system calls are its own already (decision 0013).
 5. **Processes are system calls** (`os/unixproc`): `fork` and `execve` of `/bin/sh -c`, `pipe2`, `wait4`.
 6. **The handler of SIGINT only counts.** A handler may run between any two instructions, where a Loup function may not
    allocate, so it is assembly. It runs in a page that the shell copies it to, with the count in
-   the page after it: Loup's own linker takes no writable data from assembly. A progress handler looks at the count and stops the statement, and a second signal ends the program.
+    the page after it: Loup's own linker takes no writable data from assembly. A progress handler looks at the count
+    and stops the statement, and a second signal ends the program.
 7. **Local time is read from the TZif files** (`os/localtime`), with the rule for later years at the end of them. The
    unix VFS installs it, so `datetime(..., 'localtime')` works in every program that calls `osInit()`, not only here.
 8. **Numbers of the C heap differ.** `.stats` shows what decision 0005 counts.
