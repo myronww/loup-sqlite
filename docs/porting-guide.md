@@ -186,6 +186,7 @@ The native build counts references and does not look for circles, so what C free
 | `f(z, C())`: a new object as an argument, in a loop or in the tail of a function | `let o = C(); f(z, o);` |
 | `o.s = if (b) { s1 } else { s2 };` with strings: one reference too many | `var s = s2; if (b) { s = s1; } o.s = s;` |
 | `let z = match (o) { Some(x) => { x } None => { d } };` with a list: `z` dangles, a use after free (ask B23) | A function with `match` and two `return`s (`textOr` in `ext/rbu/rbuint`) |
+| `let a = match (o) { Some(n) => Arg.Int(n), None => Arg.Int(0) };`, an enum, then `[a]`: does not build (ask B24) | A function that returns the enum, as `textArg` does |
 | `return z;`, where `z` is a local `Option` of a list, or a list that another path returns from a call | `match (f()) { Some(x) => { return Some(x); } None => { return None; } }`, or a plain list, empty for NULL |
 | `let z = g(); if (..) { return z; } return z + w;`: the copy that is not returned | One variable that is changed, and one `return` |
 | `[textArg(z)]` with a `var z: Option[list[uint8]]` that a loop builds up | A plain list, and `PrintfArg.Text(z)` |

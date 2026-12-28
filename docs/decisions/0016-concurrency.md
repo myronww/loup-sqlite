@@ -44,7 +44,9 @@ mutexes of Windows, and `unixShmBarrier`'s mutex, which C takes "for redundancy"
 
 ## Consequences
 
-- When the default runtime counts lists atomically, `listsCanBeShared` can say so, and nothing else changes.
+- Loup made `--runtime libos` the default of `loup build` on x86-64 Linux on 2026-12-24. With such a Loup a plain
+  `loup build` has threads; `--runtime libc` is the build without. The text above says "default" for the C library's.
+- When the C library's runtime counts lists atomically, `listsCanBeShared` can say so, and nothing else changes.
 - With one thread in the default build the mutexes cost less than 0.1% of the instructions. With `--runtime libos`,
   four threads that each fill and query a database in memory do in 6.5 seconds what takes one thread 16 to 17, on four
   cores. `CREATE INDEX` on 400,000 rows takes about 6.6 seconds with `PRAGMA threads = 3` and about 10 without.
