@@ -25,6 +25,7 @@ Status: foundations. The plan is in [docs/ROADMAP.md](docs/ROADMAP.md) and is tr
 ## Build and test
 
 Needs Loup 1.36.1 or later (`loup --version`); the official installer puts it in `~/.loup/bin`.
+Last tested with Loup main of 2026-12-28 (082df382c, which calls itself 1.36.2).
 
 ```sh
 oracle/build.sh     # once: fetch and build reference SQLite (about 3 minutes)

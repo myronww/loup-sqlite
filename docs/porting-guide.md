@@ -265,6 +265,13 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
   it for lack of memory (`fts3_test` uses 7.5 GB in 90 minutes under a limit of 9 GB, and stops at the default 4 GB
   too, on Loup 47f6f72d7 and 33702626a). Both pass natively. Eleven slow files need more than the 360 seconds of
   `scripts/test.sh` on a machine of 4 cores; they pass with `loup test --timeout 3000`.
+- **Incremental builds** (`separate = true` under `[build]`, or `loup build --separate`; Loup main since 2026-12-28,
+  082df382c) keep one object per module in `.loup-cache/` and compile only what changed. `scripts/native-tests.py`
+  uses them; run again without a change it takes 89 s, builds included. The front end still reads the whole program,
+  which is most of the time: after an edit of one module the shell builds in 163 s, in place of 251 s for a whole
+  build with the Loup before it (33702626a). Do not use them for programs that ship: nothing is inlined across
+  modules, and the shell on Loup's own runtime takes 2.6 times as long for the same SQL (4.0 s for 1.5 s; on the C
+  library about 1.1 times). An older Loup ignores the key in a hosted build.
 - **Every gate runs through `scripts/test.sh`**, which CI also runs.
 
 ## 9. Before a module is done

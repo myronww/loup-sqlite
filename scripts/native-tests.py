@@ -11,7 +11,7 @@ The tests of tests/native/ run here only: they need what the interpreter lacks, 
 The tests of loup.db are async functions, which need Loup's own runtime (`--runtime libos`); those of sqlite are built
 for libc. The tests of tests/threads/ are a build of their own, for libos, whose lists threads can share (decision
 0016).
-The builds run at the same time.
+The builds run at the same time. They are incremental (`separate = true`): objects are kept below .temp/native-tests.
 
 Test files must therefore also be valid host.dual: declarations only at module scope.
 
@@ -43,8 +43,9 @@ def run_build(build_name: str) -> tuple[int, str]:
     name = build_name.replace("/", "_") + "_native_tests"
     work = ROOT / ".temp" / "native-tests" / name
     mods = work / name
-    if work.exists():
-        shutil.rmtree(work)
+    # The rest of the directory stays: .loup-cache has the objects of the last build, and only what changed is compiled.
+    if mods.exists():
+        shutil.rmtree(mods)
     mods.mkdir(parents=True)
     declaration = r"^(async )?func (test_\w+)\(\): (?:Task\[void\]|void)"
     tests = []  # (module, function)
@@ -80,7 +81,7 @@ def run_build(build_name: str) -> tuple[int, str]:
     (work / "main.loup").write_text("\n".join(lines) + "\n")
     (work / "native_tests.lppkg").write_text(
         'name = "native-tests"\nversion = "0.1.0"\n\n[build]\nentry = "main.loup"\n'
-        'delivery = "native"\nprofile = "release"\n'
+        'delivery = "native"\nprofile = "release"\nseparate = true\n'
     )
 
     env = dict(os.environ)
