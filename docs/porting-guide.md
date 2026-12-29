@@ -261,10 +261,11 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
 - **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same
   files natively and runs them. So a test file must also be valid `host.dual`: declarations only at module scope.
   The tests in `tests/native/` and `tests/threads/` run natively only, the latter with `--runtime libos`.
-- **Two test files do not finish in the interpreter:** `ast_test` and `fts3_test` stop with exit 134, by the look of
-  it for lack of memory (`fts3_test` uses 7.5 GB in 90 minutes under a limit of 9 GB, and stops at the default 4 GB
-  too, on Loup 47f6f72d7 and 33702626a). Both pass natively. Eleven slow files need more than the 360 seconds of
-  `scripts/test.sh` on a machine of 4 cores; they pass with `loup test --timeout 3000`.
+- **One test file does not finish in the interpreter:** `fts3_test` stops with exit 134, by the look of it for lack
+  of memory (it uses 7.5 GB in 90 minutes under a limit of 9 GB, and stops at the default 4 GB too, on Loup
+  47f6f72d7 and 33702626a; it still stops at 082df382c). `ast_test` stopped the same way on the two older ones and
+  passes at 082df382c. Both pass natively. Eleven slow files needed more than the 360 seconds of `scripts/test.sh`
+  on a machine of 4 cores (33702626a); they pass with `loup test --timeout 3000`.
 - **Incremental builds** (`separate = true` under `[build]`, or `loup build --separate`; Loup main since 2026-12-28,
   082df382c) keep one object per module in `.loup-cache/` and compile only what changed. `scripts/native-tests.py`
   uses them; run again without a change it takes 89 s, builds included. The front end still reads the whole program,
