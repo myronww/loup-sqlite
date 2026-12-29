@@ -261,11 +261,14 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
 - **Every test runs twice:** `loup test` runs it in the interpreter, and `scripts/native-tests.py` builds the same
   files natively and runs them. So a test file must also be valid `host.dual`: declarations only at module scope.
   The tests in `tests/native/` and `tests/threads/` run natively only, the latter with `--runtime libos`.
-- **One test file does not finish in the interpreter:** `fts3_test` stops with exit 134, by the look of it for lack
-  of memory (it uses 7.5 GB in 90 minutes under a limit of 9 GB, and stops at the default 4 GB too, on Loup
-  47f6f72d7 and 33702626a; it still stops at 082df382c). `ast_test` stopped the same way on the two older ones and
-  passes at 082df382c. Both pass natively. Eleven slow files needed more than the 360 seconds of `scripts/test.sh`
-  on a machine of 4 cores (33702626a); they pass with `loup test --timeout 3000`.
+- **The interpreter needs about 35 bytes for a byte that a database stores**, and `loup test` stops a file (exit 134)
+  at 4 GB, a quarter of which the port itself takes. So a test must not store much: a long text comes from
+  `replace(hex(zeroblob(n)),'00',...)`, not from a recursive query in a subquery, which stores all the shorter texts
+  too (87 MB for 5000 of them: `fts3_test` did not finish for that reason). `ast_test` stopped too on Loup 47f6f72d7
+  and 33702626a and passes at 082df382c.
+- **A slow test file is split** so that each part stays well below the 360 seconds of `scripts/test.sh`, and the parts
+  run at the same time. On 33702626a eleven files needed longer on a machine of 4 cores; they pass with `loup test
+  --timeout 3000`.
 - **Incremental builds** (`separate = true` under `[build]`, or `loup build --separate`; Loup main since 2026-12-28,
   082df382c) keep one object per module in `.loup-cache/` and compile only what changed. `scripts/native-tests.py`
   uses them; run again without a change it takes 89 s, builds included. The front end still reads the whole program,
