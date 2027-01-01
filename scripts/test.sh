@@ -6,7 +6,7 @@
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
 #
-# Needs `loup` (newer than 1.36.1, whose native compiler cannot build the port) on PATH, or LOUP=/path/to/loup.
+# Needs `loup` (1.36.3 or later) on PATH, or LOUP=/path/to/loup.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOUP="${LOUP:-loup}"

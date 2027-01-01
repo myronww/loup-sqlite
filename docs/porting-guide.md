@@ -272,11 +272,9 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
   time limit, `scripts/native-tests.py` one after another. The scripts of the file are dealt out at each `@reset_db`,
   which also seeds the PRNG anew, so they must not use what an earlier one left. Loading the port takes 45 s of each
   part, so do not make more of them than needed; a part should take two to three minutes.
-- **Loup 1.36.1, the release, checks the port and runs its interpreted tests, but cannot build it natively:** the
-  methods of an enum of another module do not compile (E_OWN_UNKNOWN_TYPE), and without them the test programs crash
-  at once. Loup main of 2026-12-28 can. To keep the first half working: no `match` of an integer with constants
-  (write `if`), no `safe` or `modifier` in an interface, an `Option` parameter gets `Some(x)`, and no list constant made
-  of other modules' constants (they read as None in the interpreter). `pragma.lphc` has numbers for that reason.
+- **The port needs Loup 1.36.3.** The release 1.36.1 runs the interpreted tests but cannot build natively: the methods of
+  an enum of another module do not compile (E_OWN_UNKNOWN_TYPE), and without them the test programs crash at once. CI
+  installs the release that `.github/workflows/ci.yml` names: test with that one too, not only with Loup main.
 - **Incremental builds** (`separate = true` under `[build]`, or `loup build --separate`; Loup main since 2026-12-28,
   082df382c) keep one object per module in `.loup-cache/` and compile only what changed. `scripts/native-tests.py`
   uses them; run again without a change it takes 89 s, builds included. The front end still reads the whole program,
