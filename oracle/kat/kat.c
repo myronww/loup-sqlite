@@ -8471,7 +8471,7 @@ static void katAttach(void){
 **   @hook 0|1       sqlite3_wal_hook: prints its calls, or removes it
 **   @int I          sqlite3_interrupt on connection I
 **   @io 0|1         prints after each command how many calls the VFS received, and a hash of them
-**   @reset_db       forgets every file, and the rows of the tables of these modules
+**   @reset_db       forgets every file, and the rows of the tables of these modules, and seeds the PRNG anew
 ** The commands for the rest of the API are in api.h. */
 static sqlite3 *ksDb[10];
 static sqlite3_stmt *ksStmt[10];
@@ -8850,6 +8850,8 @@ static void ksCommand(char *zLine){
   }else if( strcmp(a[0], "@int")==0 ){ sqlite3_interrupt(ksDb[i]);
   }else if( strcmp(a[0], "@io")==0 ){ ksIo = i; kvLogDrop();
   }else if( strcmp(a[0], "@reset_db")==0 ){
+    /* The same random numbers for each script, whichever ran before it */
+    sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
     kvReset();
     kvLogDigest = 1;
     tvFailN = 0;

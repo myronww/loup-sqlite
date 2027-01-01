@@ -24,7 +24,8 @@ Status: foundations. The plan is in [docs/ROADMAP.md](docs/ROADMAP.md) and is tr
 
 ## Build and test
 
-Needs Loup 1.36.1 or later (`loup --version`); the official installer puts it in `~/.loup/bin`.
+Needs a Loup newer than 1.36.1 (`loup --version`): that release checks the port and runs its interpreted tests, but its
+native compiler cannot build it. The official installer puts Loup in `~/.loup/bin`.
 Last tested with Loup main of 2026-12-28 (082df382c, which calls itself 1.36.2).
 
 ```sh

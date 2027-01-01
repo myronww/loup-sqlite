@@ -6,7 +6,7 @@
 #   scripts/test.sh            # everything
 #   scripts/test.sh --unit     # package check + tests only
 #
-# Needs `loup` (1.36.1 or later) on PATH, or LOUP=/path/to/loup.
+# Needs `loup` (newer than 1.36.1, whose native compiler cannot build the port) on PATH, or LOUP=/path/to/loup.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOUP="${LOUP:-loup}"
@@ -27,7 +27,7 @@ for pkg in $PACKAGES; do
     else
         # A module that fails fails every module importing it: the errors are those of the first.
         echo "failing modules:" $bad
-        (cd "$ROOT/packages/$pkg" && "$LOUP" check --no-color --format short "$(head -1 <<<"$bad")" 2>&1 | head -30)
+        (cd "$ROOT/packages/$pkg" && "$LOUP" check --no-color --format short "$(head -1 <<<"$bad")" 2>&1 | head -30) || true
         fail=1
     fi
 done

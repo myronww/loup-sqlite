@@ -3,8 +3,8 @@
 
 `loup test` runs the tests in the interpreter only, while the port ships as native code, and the two lanes are
 separate compilers. For each package, this script copies tests/*_test.lpscr into a scratch package as host.dual modules
-with public test functions, generates a native main that calls every test_* function, builds it with `loup build`, and
-runs it from the package's directory (tests read tests/data/ relative to it).
+with public test functions, generates a native main that calls every test_* function (a corpus test with each of its
+cases), builds it with `loup build`, and runs it from the package's directory (tests read tests/data/ relative to it).
 
 The tests of tests/native/ run here only: they need what the interpreter lacks, the system calls of the unix VFS.
 
@@ -47,34 +47,46 @@ def run_build(build_name: str) -> tuple[int, str]:
     if mods.exists():
         shutil.rmtree(mods)
     mods.mkdir(parents=True)
-    declaration = r"^(async )?func (test_\w+)\(\): (?:Task\[void\]|void)"
+    declaration = r"^(async )?func (test_\w+)\((\w+: string)?\): (?:Task\[void\]|void)"
     tests = []  # (module, function)
+    corpora = []  # the same of the corpus tests, which take each of the cases that cases_*() lists
     for src in [f for d in directories for f in sorted((pkg / "tests" / d).glob("*_test.lpscr"))]:
         text = src.read_text()
         text = re.sub(r"^@mode\(host\.scripted\)", "@mode(host.dual)", text, count=1, flags=re.M)
         module = src.stem
-        tests += [(module, fn) for _, fn in re.findall(declaration, text, flags=re.M)]
+        for _, fn, parameter in re.findall(declaration, text, flags=re.M):
+            (corpora if parameter else tests).append((module, fn))
         text = re.sub(declaration, r"pub \g<0>", text, flags=re.M)
+        text = re.sub(r"^func cases_\w+\(\): list\[string\]", r"pub \g<0>", text, flags=re.M)
         (mods / f"{module}.loup").write_text(text)
 
     lines = ["@mode(host.native)", ""]
-    for module in sorted({m for m, _ in tests}):
-        fns = ", ".join(f for m, f in tests if m == module)
+    for module in sorted({m for m, _ in tests + corpora}):
+        fns = [f for m, f in tests if m == module]
+        fns += [g for m, f in corpora if m == module for g in (f.replace("test_", "cases_", 1), f)]
+        fns = ", ".join(fns)
         lines.append(f"from {name}.{module} import ({fns});")
     lines += ["", f"{'async ' if is_async else ''}func main(): {'Task[int]' if is_async else 'int'} {{",
-              "    var failed = 0;"]
-    for module, fn in tests:
+              "    var failed = 0;", f"    var total = {len(tests)};"]
+    for module, fn in tests + corpora:
+        is_corpus = (module, fn) in corpora
+        pad = "    " if is_corpus else ""
+        label = f"{module}.{fn}" + ("[{$ c $}]" if is_corpus else "")
+        if is_corpus:
+            lines += [f"    for (c in {fn.replace('test_', 'cases_', 1)}()) {{", "        total += 1;"]
         lines += [
-            "    try {",
-            f"        {'await ' if is_async else ''}{fn}();",
-            f'        println("PASS  {module}.{fn}");',
-            "    } catch (Exception as e) {",
-            f'        println(i"FAIL  {module}.{fn}: {{$ e.message $}}");',
-            "        failed += 1;",
-            "    }",
+            f"{pad}    try {{",
+            f"{pad}        {'await ' if is_async else ''}{fn}({'c' if is_corpus else ''});",
+            f'{pad}        println(i"PASS  {label}");',
+            f"{pad}    }} catch (Exception as e) {{",
+            f'{pad}        println(i"FAIL  {label}: {{$ e.message $}}");',
+            f"{pad}        failed += 1;",
+            f"{pad}    }}",
         ]
+        if is_corpus:
+            lines.append("    }")
     lines += [
-        f'    println(i"{build_name} native: {{$ {len(tests)} - failed $}} passed, {{$ failed $}} failed");',
+        f'    println(i"{build_name} native: {{$ total - failed $}} passed, {{$ failed $}} failed");',
         "    return if (failed == 0) { 0 } else { 1 };",
         "}",
     ]

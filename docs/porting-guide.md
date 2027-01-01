@@ -266,9 +266,17 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
   `replace(hex(zeroblob(n)),'00',...)`, not from a recursive query in a subquery, which stores all the shorter texts
   too (87 MB for 5000 of them: `fts3_test` did not finish for that reason). `ast_test` stopped too on Loup 47f6f72d7
   and 33702626a and passes at 082df382c.
-- **A slow test file is split** so that each part stays well below the 360 seconds of `scripts/test.sh`, and the parts
-  run at the same time. On 33702626a eleven files needed longer on a machine of 4 cores; they pass with `loup test
-  --timeout 3000`.
+- **A slow test file runs in parts**, so that each stays well below the 360 seconds of `scripts/test.sh` and they run
+  at the same time. It is a corpus test: `cases_x()` returns `parts(12)`, and `test_x(zPart: string)` calls
+  `runPart("tests/data/x.kat", zPart)` (`sqlite.tests.sqlscript`). `loup test` runs each part on its own with its own
+  time limit, `scripts/native-tests.py` one after another. The scripts of the file are dealt out at each `@reset_db`,
+  which also seeds the PRNG anew, so they must not use what an earlier one left. Loading the port takes 45 s of each
+  part, so do not make more of them than needed; a part should take two to three minutes.
+- **Loup 1.36.1, the release, checks the port and runs its interpreted tests, but cannot build it natively:** the
+  methods of an enum of another module do not compile (E_OWN_UNKNOWN_TYPE), and without them the test programs crash
+  at once. Loup main of 2026-12-28 can. To keep the first half working: no `match` of an integer with constants
+  (write `if`), no `safe` or `modifier` in an interface, an `Option` parameter gets `Some(x)`, and no list constant made
+  of other modules' constants (they read as None in the interpreter). `pragma.lphc` has numbers for that reason.
 - **Incremental builds** (`separate = true` under `[build]`, or `loup build --separate`; Loup main since 2026-12-28,
   082df382c) keep one object per module in `.loup-cache/` and compile only what changed. `scripts/native-tests.py`
   uses them; run again without a change it takes 89 s, builds included. The front end still reads the whole program,
