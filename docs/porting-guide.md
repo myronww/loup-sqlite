@@ -266,7 +266,7 @@ through `sqlite3_exec`), it calls a hook that the upper layer installs (`install
   `replace(hex(zeroblob(n)),'00',...)`, not from a recursive query in a subquery, which stores all the shorter texts
   too (87 MB for 5000 of them: `fts3_test` did not finish for that reason). `ast_test` stopped too on Loup 47f6f72d7
   and 33702626a and passes at 082df382c.
-- **A slow test file runs in parts**, so that each stays well below the 360 seconds of `scripts/test.sh` and they run
+- **A slow test file runs in parts**, so that each stays well below the 600 seconds of `scripts/test.sh` and they run
   at the same time. It is a corpus test: `cases_x()` returns `parts(12)`, and `test_x(zPart: string)` calls
   `runPart("tests/data/x.kat", zPart)` (`sqlite.tests.sqlscript`). `loup test` runs each part on its own with its own
   time limit, `scripts/native-tests.py` one after another. The scripts of the file are dealt out at each `@reset_db`,
