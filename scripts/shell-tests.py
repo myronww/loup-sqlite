@@ -44,10 +44,17 @@ def read_cases(path: pathlib.Path) -> list[tuple[str, list[str], str]]:
     return cases
 
 
-def run_case(shell: pathlib.Path, arguments: list[str], stdin: str) -> str:
+def make_opener(directory: str) -> None:
+    """An `xdg-open` that finds no program, so that `.excel` prints the same whether the system has one or not."""
+    path = pathlib.Path(directory, "xdg-open")
+    path.write_text("#!/bin/sh\necho 'xdg-open: no program for this file'\nexit 3\n")
+    path.chmod(0o755)
+
+
+def run_case(shell: pathlib.Path, arguments: list[str], stdin: str, tools: str) -> str:
     with tempfile.TemporaryDirectory(prefix="loup-shell-") as directory:
         os.symlink(shell, os.path.join(directory, "sq"))
-        env = {"PATH": "/usr/bin:/bin", "HOME": directory, "TZ": "America/New_York", "TMPDIR": directory}
+        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": directory, "TZ": "America/New_York", "TMPDIR": directory}
         try:
             run = subprocess.run(["./sq", *arguments], input=stdin.encode(), cwd=directory, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
@@ -61,9 +68,9 @@ def run_case(shell: pathlib.Path, arguments: list[str], stdin: str) -> str:
     return f"{text}[exit {code}]\n"
 
 
-def run_file(pool: concurrent.futures.Executor, shell: pathlib.Path, path: pathlib.Path) -> dict[str, str]:
+def run_file(pool: concurrent.futures.Executor, shell: pathlib.Path, path: pathlib.Path, tools: str) -> dict[str, str]:
     cases = read_cases(path)
-    outputs = pool.map(lambda case: run_case(shell, case[1], case[2]), cases)
+    outputs = pool.map(lambda case: run_case(shell, case[1], case[2], tools), cases)
     return {case[0]: output for case, output in zip(cases, outputs)}
 
 
@@ -85,9 +92,10 @@ def main() -> int:
             return 1
         shell = APP / "sqlite3"
     failed = total = 0
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(4) as pool, tempfile.TemporaryDirectory(prefix="loup-tools-") as tools:
+        make_opener(tools)
         for path in paths:
-            outputs = run_file(pool, shell.resolve(), path)
+            outputs = run_file(pool, shell.resolve(), path, tools)
             expected_path = path.with_suffix(".expected")
             if options.bless:
                 expected_path.write_bytes("".join(f"=== {n}\n{text}" for n, text in outputs.items()).encode())

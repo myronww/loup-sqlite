@@ -8964,6 +8964,8 @@ static ssize_t kuPread(int fd, void *p, size_t n, off_t o){ return kuFail("pread
 static ssize_t kuPwrite(int fd, const void *p, size_t n, off_t o){ return kuFail("pwrite") ? -1 : pwrite(fd, p, n, o); }
 static int kuFchmod(int fd, mode_t m){ return kuFail("fchmod") ? -1 : fchmod(fd, m); }
 static int kuFchown(int fd, uid_t u, gid_t g){ return kuFail("fchown") ? -1 : fchown(fd, u, g); }
+/* SQLite calls fchown only as root: with this the answers are the same for every user (a user may give a file to itself) */
+static uid_t kuGeteuid(void){ return 0; }
 static int kuUnlink(const char *z){ return kuFail("unlink") ? -1 : unlink(z); }
 static int kuMkdir(const char *z, mode_t m){ return kuFail("mkdir") ? -1 : mkdir(z, m); }
 static int kuRmdir(const char *z){ return kuFail("rmdir") ? -1 : rmdir(z); }
@@ -8984,7 +8986,7 @@ static void kuInstall(void){
     KU("open",kuOpen), KU("close",kuClose), KU("access",kuAccess), KU("getcwd",kuGetcwd), KU("stat",kuStat),
     KU("fstat",kuFstat), KU("lstat",kuLstat), KU("ftruncate",kuFtruncate), KU("fcntl",kuFcntl), KU("read",kuRead),
     KU("pread",kuPread), KU("pwrite",kuPwrite), KU("fchmod",kuFchmod), KU("fchown",kuFchown), KU("unlink",kuUnlink),
-    KU("mkdir",kuMkdir), KU("rmdir",kuRmdir), KU("readlink",kuReadlink), KU("mmap",kuMmap),
+    KU("mkdir",kuMkdir), KU("rmdir",kuRmdir), KU("readlink",kuReadlink), KU("mmap",kuMmap), KU("geteuid",kuGeteuid),
 #undef KU
   };
   sqlite3_vfs *p = sqlite3_vfs_find("unix");
