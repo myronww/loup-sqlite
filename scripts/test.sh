@@ -59,7 +59,9 @@ for pkg in $PACKAGES; do
     # Not tests/native and tests/threads, whose tests need system calls. Four files at a time, each with a `loup test`
     # of its own: one for all would first list the parts of every file that has some, one file after another, and each
     # listing loads the port (45 s). Those files go first, as they take longest.
-    (cd "$ROOT/packages/$pkg" && { grep -l '^func cases_' tests/*_test.lpscr; grep -L '^func cases_' tests/*_test.lpscr; } \
+    # (grep fails when no file has parts, which is no failure here.)
+    (cd "$ROOT/packages/$pkg" \
+        && { grep -l '^func cases_' tests/*_test.lpscr || true; grep -L '^func cases_' tests/*_test.lpscr || true; } \
         | xargs -P 4 -n 1 "$LOUP" test --timeout 600) || fail=1
 done
 
